@@ -23,6 +23,7 @@ import { restoreLiveSpendableOutputs } from './staleOutputRelease'
 import { ensureHoldingFresh } from './accountMove'
 import { moveActiveAccountForSpend, spendNeedsMove } from './spendAutoMove'
 import { activeAccountSpendRefusal } from './vaultAccountHolding'
+import { vaultRetiredSpendRefusal } from './vault'
 import { runExclusiveSpend as runExclusiveSpendCoordinated } from './walletCoordinator'
 import {
   assertRuntimeCurrent,
@@ -226,6 +227,8 @@ export function runExclusiveSpend<T>(
   if (!runtime && import.meta.env?.MODE !== 'test') {
     throw new Error('WALLET_LOCKED')
   }
+  const retiredRefusal = vaultRetiredSpendRefusal(runtime?.instance?.identityKey)
+  if (retiredRefusal) throw new Error(retiredRefusal)
   // One install per account: an account another device holds never signs here.
   const heldElsewhere = activeAccountSpendRefusal(runtime?.instance ?? null)
   if (heldElsewhere) {

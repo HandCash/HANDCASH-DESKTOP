@@ -56,6 +56,7 @@ const PUBLISHED_TOAST = {
   update: 'BAP profile updated',
   rotate: 'BAP signing key rotated',
   link: 'BAP profile linked to your identity key',
+  revoke: 'BAP identity revoked',
 } as const
 
 function downloadJson(value: string, filename: string) {

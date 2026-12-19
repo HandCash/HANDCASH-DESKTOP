@@ -23,6 +23,79 @@ export const DEV_SERVER_CERT_TYPE = Utils.toBase64(
 /** Unfunded revoke outpoint — revoke is ledger + relinquish until a dust UTXO is wired. */
 export const DEV_SERVER_NULL_OUTPOINT = `${'00'.repeat(32)}.0`
 
+/** Dedicated 1-sat UTXO value for SPV-verifiable BRC-52 dev server cert revocation. */
+export const DEV_SERVER_REVOCATION_SATOSHIS = 1
+
+/** Wallet basket holding dedicated 1-sat revocation outpoints. */
+export const DEV_SERVER_REVOCATION_BASKET = 'dev-server-revocation'
+
+export type DevServerRevocationStatus = 'planned' | 'funded' | 'spent'
+
+/**
+ * Plan/tracker record for a dedicated 1-sat revocation outpoint on a BRC-52
+ * developer server certificate. Spending this outpoint proves revocation via SPV.
+ */
+export type DevServerRevocationPlan = {
+  certSerialNumber: string
+  subjectPublicKey: string
+  certifierIdentityKey: string
+  lockingScript: string
+  satoshis: typeof DEV_SERVER_REVOCATION_SATOSHIS
+  basket: typeof DEV_SERVER_REVOCATION_BASKET
+  outpoint: string | null
+  status: DevServerRevocationStatus
+  spendTxid?: string
+}
+
+export function isNullRevocationOutpoint(outpoint: string): boolean {
+  return !outpoint || outpoint === DEV_SERVER_NULL_OUTPOINT
+}
+
+export function planDevServerRevocationOutpoint(args: {
+  certSerialNumber: string
+  subjectPublicKey: string
+  certifierIdentityKey: string
+  lockingScript: string
+  fundedOutpoint?: string
+}): DevServerRevocationPlan {
+  const funded = args.fundedOutpoint?.trim()
+  if (funded && isNullRevocationOutpoint(funded)) {
+    throw new Error('Funded revocation outpoint cannot be the null outpoint.')
+  }
+  return {
+    certSerialNumber: args.certSerialNumber,
+    subjectPublicKey: args.subjectPublicKey.toLowerCase(),
+    certifierIdentityKey: args.certifierIdentityKey.toLowerCase(),
+    lockingScript: args.lockingScript.toLowerCase(),
+    satoshis: DEV_SERVER_REVOCATION_SATOSHIS,
+    basket: DEV_SERVER_REVOCATION_BASKET,
+    outpoint: funded ?? null,
+    status: funded ? 'funded' : 'planned',
+  }
+}
+
+export function buildDevServerRevocationSpendPlan(plan: DevServerRevocationPlan): {
+  outpoint: string
+  satoshis: number
+  description: string
+  labels: string[]
+} {
+  if (plan.status === 'spent') {
+    throw new Error(`Revocation outpoint for certificate ${plan.certSerialNumber} is already spent.`)
+  }
+  if (!plan.outpoint || isNullRevocationOutpoint(plan.outpoint)) {
+    throw new Error(
+      `Certificate ${plan.certSerialNumber} has no funded revocation outpoint; revoke via ledger/relinquish.`,
+    )
+  }
+  return {
+    outpoint: plan.outpoint,
+    satoshis: plan.satoshis,
+    description: `Revoke dev server certificate ${plan.certSerialNumber.slice(0, 12)}`,
+    labels: ['dev-server-revoke', `cert:${plan.certSerialNumber}`],
+  }
+}
+
 export type DevServerCertificate = {
   type: string
   serialNumber: string
@@ -56,7 +129,11 @@ function certifierFor(runtime: WalletRuntime): { wallet: ProtoWallet; identityKe
  */
 export async function issueDevServerCertificate(
   runtime: WalletRuntime,
-  args: { subjectPublicKey: string; keyN: number },
+  args: {
+    subjectPublicKey: string
+    keyN: number
+    revocationOutpointResolver?: () => Promise<string>
+  },
 ): Promise<DevServerCertificate> {
   const { wallet, identityKey } = certifierFor(runtime)
   const subject = args.subjectPublicKey.toLowerCase()
@@ -70,7 +147,7 @@ export async function issueDevServerCertificate(
     subject,
     plain,
     DEV_SERVER_CERT_TYPE,
-    async () => DEV_SERVER_NULL_OUTPOINT,
+    args.revocationOutpointResolver ?? (async () => DEV_SERVER_NULL_OUTPOINT),
   )
   const keyring = await MasterCertificate.createKeyringForVerifier(
     wallet,

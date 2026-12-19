@@ -3,6 +3,7 @@ import {
   BAP_BASKET,
   BAP_KEY_ID,
   BAP_PROTOCOL_ID,
+  BAP_REVOKED_ADDRESS,
   IMPORTED_BAP_BASKET,
   bapAddress,
   bapAliasScript,
@@ -86,8 +87,9 @@ export type IdentityPublishRequest =
     }
   | { kind: 'rotate'; identityKey: string }
   | { kind: 'link'; identityKey: string }
+  | { kind: 'revoke'; identityKey: string }
 
-export type IdentityRecordPurpose = 'image' | 'publish' | 'update' | 'rotate' | 'link'
+export type IdentityRecordPurpose = 'image' | 'publish' | 'update' | 'rotate' | 'link' | 'revoke'
 
 export type IdentityRecordTx = {
   purpose: IdentityRecordPurpose
@@ -103,7 +105,7 @@ export type IdentityPlanKey = { seq: number; publicKey: string }
 
 /** Everything the user approves before an identity record is signed. Public data only. */
 export type IdentityPublishPlan = {
-  kind: 'publish' | 'update' | 'rotate' | 'link'
+  kind: 'publish' | 'update' | 'rotate' | 'link' | 'revoke'
   identityKey: string
   bapId: string
   signer: 'wallet' | 'imported'
@@ -482,7 +484,26 @@ async function prepare(runtime: WalletRuntime, request: IdentityPublishRequest):
   let imageTxid: string | undefined
   const priorImage = prior ? issuerIdentityImageRef(prior) : undefined
   const linked = bapIdentityLinks(bapId, beefs).some((link) => link.identityKey === key)
-  if (request.kind === 'link') {
+  if (request.kind === 'revoke') {
+    if (!prior) refuse('not-published', 'Publish the identity before revoking it.')
+    if (!chain) refuse('missing-package', 'The identity package is missing; restore an identity backup.')
+    const seq = chain.keys.at(-1)!.seq
+    const outgoing = currentIssuerSigningKey(master, chain)
+    const rootKey = bapKey(master, 0)
+    const outputs = [
+      idOutput(signer, bapId, 0, bapIdScript({ bapId, address: BAP_REVOKED_ADDRESS, signer: rootKey })),
+    ]
+    steps.push({ kind: 'records', tx: recordTx('revoke', 'Revoke issuer identity', outputs), outputs: () => outputs })
+    base = {
+      kind: 'revoke',
+      ...who,
+      name: prior.name,
+      description: prior.description,
+      image: { status: 'reused', txid: priorImage ?? '' },
+      signingKey: planKey(0, rootKey),
+      retiredKey: planKey(seq, outgoing),
+    }
+  } else if (request.kind === 'link') {
     if (!prior || !chain) refuse('not-published', 'Publish the identity before linking it.')
     if (linked) refuse('already-linked', 'This profile already labels the identity key.')
     const seq = chain.keys.at(-1)!.seq
@@ -556,7 +577,7 @@ async function prepare(runtime: WalletRuntime, request: IdentityPublishRequest):
       retiredKey: null,
     }
   }
-  if (!linked) {
+  if (!linked && request.kind !== 'revoke') {
     const link = { identityKey: key, bapId, bapSeq: base.signingKey.seq }
     steps.push({ kind: 'link', tx: linkTx(key, bapId, bapAddress(master, link.bapSeq)), link })
   }
@@ -616,11 +637,13 @@ export async function publishIdentityPlan(
         assertCurrent(runtime)
         continue
       }
-      if (step.tx.purpose !== 'image' && !imageTxid) refuse('no-image', 'Choose an image first.')
+      if (step.tx.purpose !== 'image' && step.tx.purpose !== 'revoke' && !imageTxid) {
+        refuse('no-image', 'Choose an image first.')
+      }
       const sent = await sendIdentityRecords(active, step.tx, step.outputs(imageTxid ?? UNSIGNED_IMAGE_TXID))
       prepared.beefs.push(sent.tx)
       if (step.tx.purpose === 'image') imageTxid = sent.txid
-      else aliasTxid = sent.txid
+      else if (step.tx.purpose !== 'revoke') aliasTxid = sent.txid
       assertCurrent(runtime)
     }
     const identity = packaged(runtime, prepared.key, approved.bapId, prepared.beefs, aliasTxid)

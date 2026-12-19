@@ -23,7 +23,7 @@ import {
   deviceAuthStatus,
   deviceAuthUnlock,
 } from './deviceAuth.js'
-import { durableGetItem, durableSetItem } from './durableStorage.js'
+import { durableGetItem, durableRemoveItem, durableSetItem } from './durableStorage.js'
 import { initCreatedVaultAccounts, readVaultAccounts } from './vaultAccounts'
 import {
   accountRootKeyHex,
@@ -44,6 +44,9 @@ export type MnemonicScheme = 'brc-157' | 'brc-75' | 'legacy-hd'
 const VAULT_KEY = 'handcash.brc100.vault.v1'
 const VAULT_BACKUP_KEY = 'handcash.brc100.vault.backup.v1'
 const VAULT_AUDIT_KEY = 'handcash.brc100.vault.audit.v1'
+const VAULT_MIGRATION_TARGET_KEY = 'handcash.brc100.vault.migration-target.v1'
+const VAULT_RETIRED_PREFIX = 'handcash.brc100.vault.retired.v1:'
+const VAULT_RETIRED_INDEX_KEY = 'handcash.brc100.vault.retired.index.v1'
 const TOOLBOX_DB = 'wallet-toolbox-mainnet'
 
 export type Chain = 'main' | 'test'
@@ -82,6 +85,14 @@ export type VaultRecord = {
   derivation?: AccountDerivation
   /** v3 multi-factor wraps of the DEK. */
   wraps?: VaultWraps
+  /** Set on retired vaults: strictly read-only, signing/spending is blocked. */
+  readOnly?: true
+}
+
+export type RetiredVaultRecord = VaultRecord & {
+  readOnly: true
+  retiredAt: number
+  replacedByIdentityKey: string
 }
 
 export type VaultUnlockFactors = {
@@ -97,7 +108,7 @@ export type UnlockedVault = {
 
 export type VaultAuditEntry = {
   at: number
-  action: 'create' | 'restore' | 'password' | 'blocked-create' | 'blocked-overwrite' | 'mismatch-warn'
+  action: 'create' | 'restore' | 'password' | 'blocked-create' | 'blocked-overwrite' | 'mismatch-warn' | 'retire' | 'blocked-retired-spend'
   identityKeyPrefix: string
   previousIdentityKeyPrefix?: string
   detail?: string
@@ -674,6 +685,139 @@ export function readVaultBackupMeta(): Pick<
   } catch {
     return null
   }
+}
+
+function readRetiredIndex(): string[] {
+  const raw = durableGetItem(VAULT_RETIRED_INDEX_KEY)
+  if (!raw) return []
+  try {
+    const parsed = JSON.parse(raw)
+    return Array.isArray(parsed)
+      ? parsed.filter((k): k is string => typeof k === 'string' && k.length > 0)
+      : []
+  } catch {
+    return []
+  }
+}
+
+/** Read a retired (read-only) vault record by its identity key. */
+export function readRetiredVault(identityKey: string): RetiredVaultRecord | null {
+  const normalized = identityKey.trim().toLowerCase()
+  if (!normalized) return null
+  const raw = durableGetItem(`${VAULT_RETIRED_PREFIX}${normalized}`)
+  if (!raw) return null
+  try {
+    const parsed = JSON.parse(raw) as Partial<RetiredVaultRecord>
+    if (!parsed.identityKey || parsed.readOnly !== true) return null
+    return parsed as RetiredVaultRecord
+  } catch {
+    return null
+  }
+}
+
+/** List metadata for every retired (read-only) vault stored on this device. */
+export function listRetiredVaults(): Array<
+  Pick<RetiredVaultRecord, 'handle' | 'identityKey' | 'address' | 'chain' | 'retiredAt' | 'replacedByIdentityKey' | 'readOnly'>
+> {
+  const out: Array<
+    Pick<RetiredVaultRecord, 'handle' | 'identityKey' | 'address' | 'chain' | 'retiredAt' | 'replacedByIdentityKey' | 'readOnly'>
+  > = []
+  for (const ik of readRetiredIndex()) {
+    const rec = readRetiredVault(ik)
+    if (!rec) continue
+    out.push({
+      handle: rec.handle,
+      identityKey: rec.identityKey,
+      address: rec.address,
+      chain: rec.chain,
+      retiredAt: rec.retiredAt,
+      replacedByIdentityKey: rec.replacedByIdentityKey,
+      readOnly: true,
+    })
+  }
+  return out
+}
+
+export function isRetiredVaultIdentity(identityKey: string | null | undefined): boolean {
+  if (!identityKey) return false
+  return readRetiredVault(identityKey) !== null
+}
+
+/** Spend-guard refusal message when an identity belongs to a retired read-only vault. */
+export function vaultRetiredSpendRefusal(identityKey: string | null | undefined): string | null {
+  if (!isRetiredVaultIdentity(identityKey)) return null
+  appendAudit({
+    at: Date.now(),
+    action: 'blocked-retired-spend',
+    identityKeyPrefix: prefixIk(identityKey ?? undefined),
+    detail: 'read-only-vault',
+  })
+  return 'This vault has been retired and is read-only. Spending and signing are disabled.'
+}
+
+/** Throw if the given identity key belongs to a retired read-only vault. */
+export function assertVaultNotRetired(identityKey: string | null | undefined): void {
+  const refusal = vaultRetiredSpendRefusal(identityKey)
+  if (refusal) throw new Error(refusal)
+}
+
+/**
+ * Archive the current active vault into `retired.v1:<oldIk>` as strictly
+ * read-only. Never deletes or wipes the old vault record.
+ */
+export function retireCurrentVault(replacedByIdentityKey: string): RetiredVaultRecord {
+  const raw = readVaultRaw()
+  if (!raw) throw new Error('No active wallet vault to retire.')
+  const current = JSON.parse(raw) as VaultRecord
+  const normalizedOld = current.identityKey.toLowerCase()
+  const normalizedNew = replacedByIdentityKey.trim().toLowerCase()
+  if (!normalizedNew || normalizedNew === normalizedOld) {
+    throw new Error('Replacement vault identity key must differ from the current vault.')
+  }
+  const retired: RetiredVaultRecord = {
+    ...current,
+    readOnly: true,
+    retiredAt: Date.now(),
+    replacedByIdentityKey: normalizedNew,
+  }
+  const wrote = durableSetItem(`${VAULT_RETIRED_PREFIX}${normalizedOld}`, JSON.stringify(retired))
+  if (!wrote) throw new Error('Failed to archive retired vault.')
+  const index = readRetiredIndex()
+  if (!index.includes(normalizedOld)) {
+    durableSetItem(VAULT_RETIRED_INDEX_KEY, JSON.stringify([...index, normalizedOld]))
+  }
+  appendAudit({
+    at: retired.retiredAt,
+    action: 'retire',
+    identityKeyPrefix: prefixIk(current.identityKey),
+    previousIdentityKeyPrefix: prefixIk(current.identityKey),
+    detail: `replacedBy:${prefixIk(normalizedNew)}`,
+  })
+  return retired
+}
+
+/** Stage a migration target vault without overwriting the active vault. */
+export function writeMigrationTargetVault(record: VaultRecord): void {
+  const active = readVaultMeta()
+  if (active && active.identityKey.toLowerCase() === record.identityKey.toLowerCase()) {
+    throw new Error('Migration target vault must have a different identity from the active vault.')
+  }
+  const wrote = durableSetItem(VAULT_MIGRATION_TARGET_KEY, JSON.stringify(record))
+  if (!wrote) throw new Error('Failed to persist migration target vault.')
+}
+
+export function readMigrationTargetVault(): VaultRecord | null {
+  const raw = durableGetItem(VAULT_MIGRATION_TARGET_KEY)
+  if (!raw) return null
+  try {
+    return JSON.parse(raw) as VaultRecord
+  } catch {
+    return null
+  }
+}
+
+export function clearMigrationTargetVault(): void {
+  durableRemoveItem(VAULT_MIGRATION_TARGET_KEY)
 }
 
 export function normalizeHandle(input: string): string {

@@ -8,7 +8,7 @@ export type IdentityReviewStage = 'quoting' | 'reviewing' | 'publishing' | 'refu
 type Props = {
   stage: IdentityReviewStage | null
   /** What is under review, before the quote names the kind. */
-  pending: 'publish' | 'rotate' | 'link' | null
+  pending: 'publish' | 'rotate' | 'link' | 'revoke' | null
   plan: IdentityPublishPlan | null
   error: string | null
   onApprove: () => void
@@ -40,6 +40,12 @@ const COPY = {
     effect:
       'Your identity key and the BAP profile both sign that it names the assets you issue. Public and permanent on-chain.',
     approve: 'Sign and link',
+  },
+  revoke: {
+    title: 'Revoke BAP identity',
+    effect:
+      'Permanently marks this BAP identity revoked on-chain (ID <bapId> 0). Future updates are blocked.',
+    approve: 'Sign and revoke',
   },
 } as const
 

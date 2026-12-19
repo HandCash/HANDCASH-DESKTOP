@@ -1700,6 +1700,24 @@ export const storageRegistry = Object.freeze({
     layer: 'runtime',
     replication: devOnly('Device-local UTXO consolidation batching policy preference'),
   }),
+  vaultMigrationJournal: defineStorage({
+    key: 'handcash.vault.migrationJournal.v1',
+    owner: 'custody',
+    scope: 'device',
+    version: 1,
+    persistenceScope: 'device',
+    layer: 'custody',
+    replication: devOnly('Device-local vault root key rotation progress journal for crash resume'),
+  }),
+  pendingAccountTransfers: defineStorage({
+    key: 'handcash.vault.pendingTransfers.v1',
+    owner: 'custody',
+    scope: 'device',
+    version: 1,
+    persistenceScope: 'device',
+    layer: 'custody',
+    replication: devOnly('Device-local pending approval-gated incoming and outgoing account transfers'),
+  }),
 })
 
 export type StorageRegistryName = keyof typeof storageRegistry
