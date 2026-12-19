@@ -109,7 +109,7 @@ impl LogScrubber {
                     out.push_str(&input[start..end]);
                 }
             } else {
-                let ch = input[i..].chars().next().unwrap();
+                let Some(ch) = input[i..].chars().next() else { break; };
                 out.push(ch);
                 i += ch.len_utf8();
             }
@@ -297,7 +297,7 @@ fn scrub_blobs(input: &str) -> String {
                 out.push_str(&input[start..i]);
             }
         } else {
-            let ch = input[i..].chars().next().unwrap();
+            let Some(ch) = input[i..].chars().next() else { break; };
             out.push(ch);
             i += ch.len_utf8();
         }
@@ -331,7 +331,7 @@ fn scrub_addresses(input: &str) -> String {
                 continue;
             }
         }
-        let ch = input[i..].chars().next().unwrap();
+        let Some(ch) = input[i..].chars().next() else { break; };
         out.push(ch);
         i += ch.len_utf8();
     }
@@ -405,7 +405,7 @@ fn scrub_paymails(input: &str, key: &[u8; 32]) -> String {
                 continue;
             }
         }
-        let ch = input[i..].chars().next().unwrap();
+        let Some(ch) = input[i..].chars().next() else { break; };
         out.push(ch);
         i += ch.len_utf8();
     }
@@ -441,7 +441,7 @@ fn scrub_handles(input: &str, key: &[u8; 32]) -> String {
             i = end;
             continue;
         }
-        let ch = input[i..].chars().next().unwrap();
+        let Some(ch) = input[i..].chars().next() else { break; };
         out.push(ch);
         i += ch.len_utf8();
     }
@@ -542,7 +542,7 @@ fn scrub_labelled_amounts(input: &str) -> String {
                 }
             }
         }
-        let ch = input[i..].chars().next().unwrap();
+        let Some(ch) = input[i..].chars().next() else { break; };
         out.push(ch);
         i += ch.len_utf8();
     }
@@ -613,7 +613,7 @@ fn scrub_unit_amounts(input: &str) -> String {
                 }
             }
         }
-        let ch = input[i..].chars().next().unwrap();
+        let Some(ch) = input[i..].chars().next() else { break; };
         out.push(ch);
         i += ch.len_utf8();
     }
@@ -653,7 +653,7 @@ fn scrub_fiat(input: &str) -> String {
                 continue;
             }
         }
-        let ch = input[i..].chars().next().unwrap();
+        let Some(ch) = input[i..].chars().next() else { break; };
         out.push(ch);
         i += ch.len_utf8();
     }
@@ -695,7 +695,7 @@ fn scrub_labelled_peers(input: &str, key: &[u8; 32]) -> String {
                 }
             }
         }
-        let ch = input[i..].chars().next().unwrap();
+        let Some(ch) = input[i..].chars().next() else { break; };
         out.push(ch);
         i += ch.len_utf8();
     }
@@ -737,7 +737,7 @@ fn scrub_labelled_tx(input: &str) -> String {
                 }
             }
         }
-        let ch = input[i..].chars().next().unwrap();
+        let Some(ch) = input[i..].chars().next() else { break; };
         out.push(ch);
         i += ch.len_utf8();
     }

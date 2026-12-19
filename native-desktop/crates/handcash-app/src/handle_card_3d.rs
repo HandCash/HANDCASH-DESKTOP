@@ -770,7 +770,7 @@ pub fn build_minimal_card_glb() -> Vec<u8> {
             }]
         }]
     });
-    let mut json_bytes = serde_json::to_vec(&gltf).unwrap();
+    let mut json_bytes = serde_json::to_vec(&gltf).unwrap_or_else(|_| b"{}".to_vec());
     while json_bytes.len() % 4 != 0 { json_bytes.push(b' '); }
 
     let total_len = 12 + 8 + json_bytes.len() + 8 + bin.len();

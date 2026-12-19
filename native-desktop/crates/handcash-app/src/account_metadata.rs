@@ -755,9 +755,7 @@ fn merge_sealed_imported_sources(
         });
         return Some(json!({ "v": 2, "sources": sources }));
     }
-    if is_v1(a) && is_v1(b) {
-        let va = a.unwrap();
-        let vb = b.unwrap();
+    if let (Some(va), Some(vb)) = (a.filter(|v| is_v1(Some(v))), b.filter(|v| is_v1(Some(v)))) {
         let ta = va.get("updatedAt").and_then(Value::as_i64).unwrap_or(0);
         let tb = vb.get("updatedAt").and_then(Value::as_i64).unwrap_or(0);
         if tb > ta { return Some(vb.clone()); }

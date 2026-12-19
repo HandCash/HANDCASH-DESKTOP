@@ -863,7 +863,7 @@ async fn run_scan_login_relay(services: Arc<AppServices>, session_id: u64, base_
                                     Err(_) => continue,
                                 }
                             }
-                            Some(Value::Object(_)) => m.get("body").cloned().unwrap(),
+                            Some(v @ Value::Object(_)) => v.clone(),
                             _ => continue,
                         };
                         if req.get("t").and_then(Value::as_str) != Some("req") {

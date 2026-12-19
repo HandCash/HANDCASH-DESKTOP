@@ -808,8 +808,10 @@ pub fn merge_remote_identity_bundle(
                 }
                 let link_val = if has_key_profile {
                     json!({ "key": presented_key, "issuedAt": issued_at, "receivedAt": now })
+                } else if let Some(bap_id) = verified_bap {
+                    json!({ "bapId": bap_id, "issuedAt": issued_at, "receivedAt": now })
                 } else {
-                    json!({ "bapId": verified_bap.unwrap(), "issuedAt": issued_at, "receivedAt": now })
+                    continue;
                 };
                 links.insert(owner, link_val);
                 pres_added += 1;

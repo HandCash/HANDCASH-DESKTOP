@@ -91,9 +91,9 @@ pub fn bootstrap_wallet_storage_endpoints_by_identity(identity_key: &str) -> &'s
 pub fn known_wallet_storage_identity_key_for_url(url: &str) -> Option<&'static str> {
     let norm = normalize_https_service_base_url(url)?;
     match norm.to_ascii_lowercase().as_str() {
-        "https://handcash-wallet-storage.bcryderman.workers.dev"
+        BOOTSTRAP_WALLET_STORAGE_URL_MAIN
         | "https://wallet-storage.handcash.io" => Some(HANDCASH_WALLET_STORAGE_IDENTITY_KEY_MAIN),
-        "https://handcash-wallet-storage-test.bcryderman.workers.dev"
+        BOOTSTRAP_WALLET_STORAGE_URL_TEST
         | "https://wallet-storage-test.handcash.io" => Some(HANDCASH_WALLET_STORAGE_IDENTITY_KEY_TEST),
         _ => None,
     }

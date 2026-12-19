@@ -550,7 +550,9 @@ pub fn resolve_caller_context(headers: &HashMap<String, String>) -> Result<Calle
                     "Invalid or opaque Origin header",
                     None,
                 ))
-                .unwrap(),
+                .unwrap_or_else(|_| {
+                    r#"{"code":101,"message":"Invalid or opaque Origin header"}"#.to_string()
+                }),
             });
         };
         return Ok(CallerContext {
@@ -573,7 +575,9 @@ pub fn resolve_caller_context(headers: &HashMap<String, String>) -> Result<Calle
                 "Origin header or non-web BRC-185-Context + Originator headers are required",
                 None,
             ))
-            .unwrap(),
+            .unwrap_or_else(|_| {
+                r#"{"code":101,"message":"Origin header or non-web BRC-185-Context + Originator headers are required"}"#.to_string()
+            }),
         });
     }
     Ok(CallerContext {

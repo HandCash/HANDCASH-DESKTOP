@@ -578,8 +578,8 @@ fn handle_app_auth_endpoint(
                 "tier": identity.tier.as_str(),
                 "capabilities": identity.capabilities,
             });
-            if let Some(n) = identity.name {
-                out.as_object_mut().unwrap().insert("name".into(), json!(n));
+            if let (Some(n), Some(obj)) = (identity.name, out.as_object_mut()) {
+                obj.insert("name".into(), json!(n));
             }
             json_reply(200, out)
         }
