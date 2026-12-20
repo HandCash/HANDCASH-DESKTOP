@@ -96,7 +96,6 @@ BRCs the wallet relies on without implementing: [BRC-2](https://github.com/bsv-b
 | Ingest payment by txid | SPV-first funding ingest from a known payment txid (DM tip / pay-sent). | [BRC-9](https://github.com/bsv-blockchain/BRCs/blob/master/transactions/0009.md) (uncited) | — | [`src/wallet/ingestPaymentByTxid.ts`](../src/wallet/ingestPaymentByTxid.ts) |
 | Input certainty | Prove every coin good before a signed transaction leaves `createAction` / `signAction` — for every path: app payments, BSV and BRC-29 sends, items, market, tokens, burns, sweeps, consolidation. | — (local) | [BRC-100](https://github.com/bsv-blockchain/BRCs/blob/master/wallet/0100.md) | [`src/wallet/inputCertainty.ts`](../src/wallet/inputCertainty.ts) |
 | Live send receive | Headless live send/receive — same production functions the UI calls. | [BRC-29](https://github.com/bsv-blockchain/BRCs/blob/master/payments/0029.md) | — | [`src/wallet/liveSendReceive.ts`](../src/wallet/liveSendReceive.ts) |
-| Local tx reclaim path | May the wallet take back the inputs of a signed transaction that never reached the chain? | — (local) | — | [`src/wallet/localTxReclaimPath.ts`](../src/wallet/localTxReclaimPath.ts) |
 | Payment filters | No module header; exports `PaymentKindFilter`, `PaymentTimeFilter`, `PaymentStatusFilter`, `PaymentOriginFilter`, …. | [BRC-114](https://github.com/bsv-blockchain/BRCs/blob/master/wallet/0114.md) | — | [`src/wallet/paymentFilters.ts`](../src/wallet/paymentFilters.ts) |
 | Payment notice | BRC-29 payment notices — the payee's only way to find a payment. | [BRC-29](https://github.com/bsv-blockchain/BRCs/blob/master/payments/0029.md) | — | [`src/wallet/paymentNotice.ts`](../src/wallet/paymentNotice.ts) |
 | Payment reconcile | Reconcile earlier payments before the next one, after a restore. | [BRC-29](https://github.com/bsv-blockchain/BRCs/blob/master/payments/0029.md) | — | [`src/wallet/paymentReconcile.ts`](../src/wallet/paymentReconcile.ts) |
@@ -160,9 +159,7 @@ BRCs the wallet relies on without implementing: [BRC-2](https://github.com/bsv-b
 
 | Feature | What it does | Implements | Uses | Module |
 |---|---|---|---|---|
-| API (brc250) | No module header; exports `Brc250Manifest`, `fetchBrc250Manifest`, `createGoogleAttempt`, `readGoogleAttempt`, …. | BRC-250 (draft) | — | [`src/wallet/brc250/api.ts`](../src/wallet/brc250/api.ts) |
 | BAP records | BAP (Bitcoin Attestation Protocol) records as 1Sat / Yours wallets write them. | [BRC-100](https://github.com/bsv-blockchain/BRCs/blob/master/wallet/0100.md) | — | [`src/wallet/bapRecords.ts`](../src/wallet/bapRecords.ts) |
-| Claim ticket | HMAC claim tickets for BRC-169 handle minting. | [BRC-169](https://github.com/bsv-blockchain/BRCs/blob/master/peer-to-peer/0169.md) | — | [`src/wallet/claimTicket.ts`](../src/wallet/claimTicket.ts) |
 | Identity card | Identity cards: a wallet presents one of the identity keys it controls to the people it talks to, peer to peer. | BRC-248, [BRC-3](https://github.com/bsv-blockchain/BRCs/blob/master/wallet/0003.md) **+ part with no BRC** | — | [`src/wallet/identityCard.ts`](../src/wallet/identityCard.ts) |
 | Identity card share | Identity cards ride the same sealed peer channel as chat: the direct IPv6 session when one is live, otherwise the recipient's BRC-33 box. | none | [BRC-33](https://github.com/bsv-blockchain/BRCs/blob/master/peer-to-peer/0033.md) | [`src/wallet/identityCardShare.ts`](../src/wallet/identityCardShare.ts) |
 | Identity image | No module header; exports `encodeIdentityImage`. | BRC-248 (uncited) | — | [`src/wallet/identityImage.ts`](../src/wallet/identityImage.ts) |
@@ -220,15 +217,11 @@ BRCs the wallet relies on without implementing: [BRC-2](https://github.com/bsv-b
 | Bounce continuation | A transaction-bounce deposit is finished by the page that asked for it: it posts the signed deposit to its server and then internalizes the refund. | [BRC-100](https://github.com/bsv-blockchain/BRCs/blob/master/wallet/0100.md), [BRC-29](https://github.com/bsv-blockchain/BRCs/blob/master/payments/0029.md) | — | [`src/wallet/bounceContinuation.ts`](../src/wallet/bounceContinuation.ts) |
 | BRC-100 | Frozen BRC-100 surface. | [BRC-100](https://github.com/bsv-blockchain/BRCs/blob/master/wallet/0100.md) | — | [`src/contracts/brc100.ts`](../src/contracts/brc100.ts) |
 | BRC-100 handler | One market mutation per method/item, even if a browser repeats its request. | [BRC-100](https://github.com/bsv-blockchain/BRCs/blob/master/wallet/0100.md) | — | [`src/wallet/brc100Handler.ts`](../src/wallet/brc100Handler.ts) |
-| Bridge deadline | How long the bridge waits for the renderer, per BRC-100 method. | [BRC-100](https://github.com/bsv-blockchain/BRCs/blob/master/wallet/0100.md) | — | [`electron/bridgeDeadline.ts`](../electron/bridgeDeadline.ts) |
 | Bridge origin | Who is calling the BRC-100 bridge. | [BRC-100](https://github.com/bsv-blockchain/BRCs/blob/master/wallet/0100.md), [BRC-116](https://github.com/bsv-blockchain/BRCs/blob/master/wallet/0116.md) (uncited) | — | [`src/wallet/bridgeOrigin.ts`](../src/wallet/bridgeOrigin.ts) |
 | Bridge: admin identity proof (createAdminIdentityProof) | HandCash-only BRC-100 bridge methods (not in BRC-100): createAdminIdentityProof. | none | — | `src/wallet/brc100Handler.ts` |
 | Bridge: cloud handle claim (claimCloudHandle, getClaimedCloudHandle, clearClaimedCloudHandle) | HandCash-only BRC-100 bridge methods (not in BRC-100): claimCloudHandle, getClaimedCloudHandle, clearClaimedCloudHandle. | none | — | `src/wallet/brc100Handler.ts` |
 | Bridge: key recovery (openKeyRecovery) | HandCash-only BRC-100 bridge methods (not in BRC-100): openKeyRecovery. | none | — | `src/wallet/brc100Handler.ts` |
 | Bridge: wallet balance (getBalance) | HandCash-only BRC-100 bridge methods (not in BRC-100): getBalance. | none | [BRC-2](https://github.com/bsv-blockchain/BRCs/blob/master/wallet/0002.md) | `src/wallet/brc100Handler.ts` |
-| Device peer server | LAN device-peer HTTP (0.0.0.0:3340). | none | — | [`electron/devicePeerServer.ts`](../electron/devicePeerServer.ts) |
-| HTTP server | No module header; exports `failPendingBridgeRequests`, `startHttpServer`, `BridgeServerHandle`. | [BRC-219](https://github.com/bsv-blockchain/BRCs/blob/master/wallet/0219.md) | — | [`electron/httpServer.ts`](../electron/httpServer.ts) |
-| One sat app capabilities | Capabilities exposed to BRC-100 applications through the bridge manifest and health endpoint. | [BRC-100](https://github.com/bsv-blockchain/BRCs/blob/master/wallet/0100.md) | — | [`electron/oneSatAppCapabilities.ts`](../electron/oneSatAppCapabilities.ts) |
 | Permissions | No module header; exports `PermissionDecision`, `ConnectedApp`, `PendingPermission`, `PendingAction`, …. | [BRC-116](https://github.com/bsv-blockchain/BRCs/blob/master/wallet/0116.md) (uncited), [BRC-100](https://github.com/bsv-blockchain/BRCs/blob/master/wallet/0100.md), [BRC-165](https://github.com/bsv-blockchain/BRCs/blob/master/tokens/0165.md) | — | [`src/wallet/permissions.ts`](../src/wallet/permissions.ts) |
 | Spending authorization | BRC-73 / BRC-116 spendingAuthorization — monthly satoshis grant per origin. | [BRC-73](https://github.com/bsv-blockchain/BRCs/blob/master/wallet/0073.md), [BRC-116](https://github.com/bsv-blockchain/BRCs/blob/master/wallet/0116.md) | — | [`src/wallet/spendingAuthorization.ts`](../src/wallet/spendingAuthorization.ts) |
 
@@ -237,7 +230,6 @@ BRCs the wallet relies on without implementing: [BRC-2](https://github.com/bsv-b
 | Feature | What it does | Implements | Uses | Module |
 |---|---|---|---|---|
 | BRC-140 backup | BRC-140 — Threshold key sharing via Shamir's Secret Sharing. | [BRC-140](https://github.com/bsv-blockchain/BRCs/blob/master/key-derivation/0140.md) | — | [`src/wallet/brc140Backup.ts`](../src/wallet/brc140Backup.ts) |
-| Crypto (brc250) | No module header; exports `BRC250_DEVICE_PROTOCOL`, `authorityPrivateKey`, `requestPreimage`, `signedHeaders`, …. | BRC-250 (draft) | — | [`src/wallet/brc250/crypto.ts`](../src/wallet/brc250/crypto.ts) |
 | Crypto backend | libsecp256k1 + BSV BDK script engine in WebAssembly (`@bsv/verifast`). | none | [BRC-42](https://github.com/bsv-blockchain/BRCs/blob/master/key-derivation/0042.md) | [`src/wallet/cryptoBackend.ts`](../src/wallet/cryptoBackend.ts) |
 | Dev keys | Developer keys — keys this account hands to a developer's server. A new key is a server wallet only. | [BRC-42](https://github.com/bsv-blockchain/BRCs/blob/master/key-derivation/0042.md), [BRC-29](https://github.com/bsv-blockchain/BRCs/blob/master/payments/0029.md) | — | [`src/wallet/devKeys.ts`](../src/wallet/devKeys.ts) |
 | Vault | Vault custody: DEK-wrapped root key + BIP39 mnemonic, durable across origins. | [BRC-208](https://github.com/bsv-blockchain/BRCs/blob/master/wallet/0208.md), [BRC-157](https://github.com/bsv-blockchain/BRCs/blob/master/key-derivation/0157.md), [BRC-75](https://github.com/bsv-blockchain/BRCs/blob/master/key-derivation/0075.md) | [BRC-42](https://github.com/bsv-blockchain/BRCs/blob/master/key-derivation/0042.md) | [`src/wallet/vault.ts`](../src/wallet/vault.ts) |
@@ -291,7 +283,6 @@ BRCs the wallet relies on without implementing: [BRC-2](https://github.com/bsv-b
 | Backup status | No module header; exports `BackupStep`, `isKeysBackupConfirmed`, `isKeysBackupDeferred`, `markKeysBackupDeferred`, …. | — (local) | — | [`src/wallet/backupStatus.ts`](../src/wallet/backupStatus.ts) |
 | BRC-38 history repair | BRC-38 export refuses any document containing a JSON `null`, and the monitor writes them: a service that answers without a txid leaves `{"txid":null}` in `provenTxReqs[].history.notes`. | [BRC-38](https://github.com/bsv-blockchain/BRCs/blob/master/outpoints/0038.md) | — | [`src/wallet/brc38HistoryRepair.ts`](../src/wallet/brc38HistoryRepair.ts) |
 | BRC-38 stream export | BRC-38 export that never holds the wallet in memory. | [BRC-38](https://github.com/bsv-blockchain/BRCs/blob/master/outpoints/0038.md) | — | [`src/wallet/brc38StreamExport.ts`](../src/wallet/brc38StreamExport.ts) |
-| BRC-39 archive | Append-only on-device BRC-39 (UTXO / localState) archive. | — (local) | — | [`electron/brc39Archive.ts`](../electron/brc39Archive.ts) |
 | BRC-39 encrypt | Main-thread client for `brc39.worker.ts`. | [BRC-39](https://github.com/bsv-blockchain/BRCs/blob/master/outpoints/0039.md) | — | [`src/wallet/brc39Encrypt.ts`](../src/wallet/brc39Encrypt.ts) |
 | BRC-39 lean | BRC-39 encrypt/decrypt that holds each copy of the document once. | [BRC-39](https://github.com/bsv-blockchain/BRCs/blob/master/outpoints/0039.md) | [BRC-38](https://github.com/bsv-blockchain/BRCs/blob/master/outpoints/0038.md) | [`src/wallet/brc39Lean.ts`](../src/wallet/brc39Lean.ts) |
 | BRC-39 local archive | Renderer bridge for the append-only on-device BRC-39 (UTXO) archive. | none | [BRC-39](https://github.com/bsv-blockchain/BRCs/blob/master/outpoints/0039.md) | [`src/wallet/brc39LocalArchive.ts`](../src/wallet/brc39LocalArchive.ts) |
@@ -324,7 +315,6 @@ BRCs the wallet relies on without implementing: [BRC-2](https://github.com/bsv-b
 | Account move | Automatic account movement between installs of one vault (draft BRC-249). | BRC-249 (draft) | — | [`src/wallet/accountMove.ts`](../src/wallet/accountMove.ts) |
 | Account move machine | Moving an account another install holds onto this one (draft BRC-249, "Moving on demand"). | BRC-249 (draft) | — | [`src/wallet/accountMoveMachine.ts`](../src/wallet/accountMoveMachine.ts) |
 | Account release | Moving a vault account on demand (draft BRC-249, "Moving on demand"). | BRC-249 (draft) | [BRC-33](https://github.com/bsv-blockchain/BRCs/blob/master/peer-to-peer/0033.md) | [`src/wallet/accountRelease.ts`](../src/wallet/accountRelease.ts) |
-| Device service (brc250) | No module header; exports `startBrc250DeviceService`, `stopBrc250DeviceService`, `subscribeBrc250Approval`, `refreshBrc250Approvals`. | BRC-250 (draft) | — | [`src/wallet/brc250/deviceService.ts`](../src/wallet/brc250/deviceService.ts) |
 | Device wallets | Known devices roster + device code QR. | [BRC-100](https://github.com/bsv-blockchain/BRCs/blob/master/wallet/0100.md) | — | [`src/wallet/deviceWallets.ts`](../src/wallet/deviceWallets.ts) |
 | Holding freshness | When local holding may be trusted without a network read (draft BRC-249, "Spending" and "Checking"). | BRC-249 (draft) | — | [`src/wallet/holdingFreshness.ts`](../src/wallet/holdingFreshness.ts) |
 | Vault account discovery | Find vault sub-accounts from the vault master alone (BRC-208 recovery). | [BRC-208](https://github.com/bsv-blockchain/BRCs/blob/master/wallet/0208.md) | — | [`src/wallet/vaultAccountDiscovery.ts`](../src/wallet/vaultAccountDiscovery.ts) |
@@ -361,17 +351,12 @@ BRCs the wallet relies on without implementing: [BRC-2](https://github.com/bsv-b
 | Device auth | Shared device-unlock factor: seals a vault DEK behind OS biometrics / device credential (Mobile) or OS keychain + optional Touch ID (Desktop). | none | — | [`src/wallet/deviceAuth.ts`](../src/wallet/deviceAuth.ts) |
 | Device key backup | Directional sealed device-key backups (cold only). | [BRC-78](https://github.com/bsv-blockchain/BRCs/blob/master/peer-to-peer/0078.md) **+ part with no BRC** | — | [`src/wallet/deviceKeyBackup.ts`](../src/wallet/deviceKeyBackup.ts) |
 | Device lock prefs | How this device unlocks HandCash after onboarding. | — (local) | — | [`src/wallet/deviceLockPrefs.ts`](../src/wallet/deviceLockPrefs.ts) |
-| Enrollment (brc250) | No module header; exports `GoogleEnrollmentSession`, `beginGoogleEnrollment`, `recoveryEmailUrl`, `googleEnrollmentEmail`, …. | BRC-250 (draft) (uncited) | [BRC-140](https://github.com/bsv-blockchain/BRCs/blob/master/key-derivation/0140.md) | [`src/wallet/brc250/enrollment.ts`](../src/wallet/brc250/enrollment.ts) |
 | Key slice share | No module header; exports `KeySliceShareOutcome`, `KeySliceSharePayload`, `shareKeySlice`. | none | [BRC-140](https://github.com/bsv-blockchain/BRCs/blob/master/key-derivation/0140.md) | [`src/wallet/keySliceShare.ts`](../src/wallet/keySliceShare.ts) |
-| Login (brc250) | No module header; exports `NewDeviceLogin`, `PendingDeviceApproval`, `VaultTransfer`, `beginNewDeviceGoogleLogin`, …. | BRC-250 (draft) | [BRC-42](https://github.com/bsv-blockchain/BRCs/blob/master/key-derivation/0042.md) | [`src/wallet/brc250/login.ts`](../src/wallet/brc250/login.ts) |
-| Store (brc250) | No module header; exports `getEmailRecoveryEnrollment`, `setEmailRecoveryEnrollment`, `getPendingGoogleRecovery`, `setPendingGoogleRecovery`. | BRC-250 (draft) (uncited) | — | [`src/wallet/brc250/store.ts`](../src/wallet/brc250/store.ts) |
-| Types (brc250) | No module header; exports `BRC250_HOST`, `Brc250Purpose`, `Brc250Identifier`, `GoogleLoginProof`, …. | BRC-250 (draft) | — | [`src/wallet/brc250/types.ts`](../src/wallet/brc250/types.ts) |
 
 ### Application shell
 
 | Feature | What it does | Implements | Uses | Module |
 |---|---|---|---|---|
-| Main | Renderer origin: - Dev: Vite on http://localhost:5173 - Packaged: prefer the same localhost origin when that IndexedDB partition holds the toolbox UTXO set (common after npm run dev). | none | — | [`electron/main.ts`](../electron/main.ts) |
 
 ### None of the above
 
@@ -387,8 +372,6 @@ Jev judged these to follow a BRC their source never names (≥ 0.9), or to have 
 - [`src/wallet/accountHolderRecord.ts`](../src/wallet/accountHolderRecord.ts) — implements BRC-249 (draft) Vault Account Holding Across Devices (0.95)
 - [`src/wallet/appIdentity.ts`](../src/wallet/appIdentity.ts) — implements [BRC-116](https://github.com/bsv-blockchain/BRCs/blob/master/wallet/0116.md) Wallet Permissions and Counterparty Trust (0.97)
 - [`src/wallet/blockHeaders.ts`](../src/wallet/blockHeaders.ts) — implements [BRC-9](https://github.com/bsv-blockchain/BRCs/blob/master/transactions/0009.md) Simplified Payment Verification (0.93)
-- [`src/wallet/brc250/enrollment.ts`](../src/wallet/brc250/enrollment.ts) — implements BRC-250 (draft) Device Login and Recovery (1.00)
-- [`src/wallet/brc250/store.ts`](../src/wallet/brc250/store.ts) — implements BRC-250 (draft) Device Login and Recovery (0.92)
 - [`src/wallet/bridgeOrigin.ts`](../src/wallet/bridgeOrigin.ts) — implements [BRC-116](https://github.com/bsv-blockchain/BRCs/blob/master/wallet/0116.md) Wallet Permissions and Counterparty Trust (0.91)
 - [`src/wallet/collectables.ts`](../src/wallet/collectables.ts) — implements [BRC-147](https://github.com/bsv-blockchain/BRCs/blob/master/tokens/0147.md) 1Sat Ordinals Basket Profile for BRC-46 / BRC-100 (0.96)
 - [`src/wallet/httpEtag.ts`](../src/wallet/httpEtag.ts) — implements [BRC-5](https://github.com/bsv-blockchain/BRCs/blob/master/wallet/0005.md) HTTP Wallet Communications Substrate (0.92)
@@ -408,7 +391,6 @@ Jev judged these to follow a BRC their source never names (≥ 0.9), or to have 
 - [`src/wallet/spvFinality.ts`](../src/wallet/spvFinality.ts) — implements [BRC-9](https://github.com/bsv-blockchain/BRCs/blob/master/transactions/0009.md) Simplified Payment Verification (0.94); [BRC-67](https://github.com/bsv-blockchain/BRCs/blob/master/transactions/0067.md) Simplified Payment Verification (0.90)
 - [`src/wallet/vaultAccountHolding.ts`](../src/wallet/vaultAccountHolding.ts) — implements BRC-249 (draft) Vault Account Holding Across Devices (1.00)
 - [`src/wallet/paymentNotice.ts`](../src/wallet/paymentNotice.ts) — interoperable part already covered by BRC-249 (draft) Vault Account Holding Across Devices (full-text check)
-- [`src/wallet/brc250/crypto.ts`](../src/wallet/brc250/crypto.ts) — interoperable part already covered by BRC-250 (draft) Device Login and Recovery (full-text check)
 - [`src/wallet/deviceSync.ts`](../src/wallet/deviceSync.ts) — interoperable part already covered by [BRC-40](https://github.com/bsv-blockchain/BRCs/blob/master/outpoints/0040.md) User Wallet Data Synchronization
 - [`src/wallet/identityLink.ts`](../src/wallet/identityLink.ts) — interoperable part already covered by BRC-248 Offline Issuer Identity Packages (full-text check)
 - [`src/wallet/bapRecords.ts`](../src/wallet/bapRecords.ts) — interoperable part already covered by BRC-248 Offline Issuer Identity Packages (full-text check)
@@ -422,7 +404,6 @@ Jev judged these to follow a BRC their source never names (≥ 0.9), or to have 
 The file text names these BRCs, but the module neither implements nor uses them. Usually a stale comment or a cross-reference; worth a look when touching the file.
 
 - [`src/wallet/brc100Handler.ts`](../src/wallet/brc100Handler.ts): [BRC-39](https://github.com/bsv-blockchain/BRCs/blob/master/outpoints/0039.md), [BRC-208](https://github.com/bsv-blockchain/BRCs/blob/master/wallet/0208.md)
-- [`src/wallet/brc250/enrollment.ts`](../src/wallet/brc250/enrollment.ts): [BRC-157](https://github.com/bsv-blockchain/BRCs/blob/master/key-derivation/0157.md)
 - [`src/wallet/collectables.ts`](../src/wallet/collectables.ts): BRC-156, 
 - [`src/wallet/friends.ts`](../src/wallet/friends.ts): BRC-156
 - [`src/wallet/import/pathCatalog.ts`](../src/wallet/import/pathCatalog.ts): [BRC-100](https://github.com/bsv-blockchain/BRCs/blob/master/wallet/0100.md)
