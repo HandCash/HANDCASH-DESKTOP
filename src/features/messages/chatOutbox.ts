@@ -3,7 +3,6 @@ import type { Friend } from '../../wallet/friends'
 import { getFriendById } from '../../wallet/friends'
 import { appendMessage, updateMessage, type ChatMessage } from '../../wallet/messageStore'
 import { deliverOutbound, encodeMessageBody, uploadChatFile } from '../../wallet/messageTransport'
-import { playPaymentSuccessSound } from '../../wallet/paymentSuccessSound'
 import { sendBrc29ToIdentityKey } from '../../wallet/sendBrc29Payment'
 import { sendSatsToAddress } from '../../wallet/sendPayment'
 import { getActiveWallet } from '../../wallet/session'
@@ -147,7 +146,7 @@ export async function confirmChatPayment(
         }
       }
     }
-    playPaymentSuccessSound()
+    playWalletSound('success')
     ctx.onSent?.(balanceSats)
   } catch (err) {
     const error = errorText(err)

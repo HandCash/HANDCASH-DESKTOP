@@ -1446,7 +1446,7 @@ pub fn format_token_amount_str(raw_amt: &str, dec: u32, symbol: Option<&str>) ->
     if digits.is_empty() {
         return symbol.map(ToString::to_string).unwrap_or_default();
     }
-    let d = dec as usize;
+    let d = (dec as usize).min(18);
     let (int_part, frac_part) = if d == 0 {
         (digits.trim_start_matches('0').to_string(), String::new())
     } else if digits.len() <= d {
@@ -13024,10 +13024,13 @@ pub fn format_bsv(sats: u64) -> String {
 }
 
 pub fn truncate_mid(s: &str, keep: usize) -> String {
-    if s.len() <= keep * 2 + 3 {
+    let chars: Vec<char> = s.chars().collect();
+    if chars.len() <= keep * 2 + 3 {
         return s.to_string();
     }
-    format!("{}…{}", &s[..keep], &s[s.len() - keep..])
+    let head: String = chars[..keep].iter().collect();
+    let tail: String = chars[chars.len() - keep..].iter().collect();
+    format!("{head}…{tail}")
 }
 
 pub fn open_external_url(url: &str) -> Result<(), String> {

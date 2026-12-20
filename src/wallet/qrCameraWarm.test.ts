@@ -12,13 +12,6 @@ describe('qrCameraWarm', () => {
     vi.resetModules()
   })
 
-  it('does not open the camera on warm (Scan not visible)', async () => {
-    const { warmQrCamera } = await import('./qrCameraWarm')
-    warmQrCamera()
-    warmQrCamera()
-    expect(openQrCamera).not.toHaveBeenCalled()
-  })
-
   it('opens getUserMedia only when a scanner takes the stream', async () => {
     const stream = { getTracks: () => [{ stop: vi.fn() }] }
     openQrCamera.mockResolvedValue(stream)

@@ -28,8 +28,6 @@ type Props = {
   peerId?: string
   /** Friends → Chat nav child: route peers via navStore inside the nav panel. */
   nestedInNav?: boolean
-  /** @deprecated Use nestedInNav — immersive breakout chrome (unused). */
-  fullscreen?: boolean
   onSent?: (balanceSats: number) => void
 }
 
@@ -38,10 +36,9 @@ export function MessagesPanel({
   identityKey,
   peerId,
   nestedInNav = false,
-  fullscreen = false,
   onSent,
 }: Props) {
-  const navRouted = nestedInNav || fullscreen
+  const navRouted = nestedInNav
   const threadOnly = Boolean(peerId) && !navRouted
   const peers = useMessagePeers()
   const [query, setQuery] = useState('')
@@ -72,7 +69,7 @@ export function MessagesPanel({
 
   return (
     <div
-      className={chatShellClass(nestedInNav, fullscreen)}
+      className={chatShellClass(nestedInNav, false)}
       data-aeon-scope="messages"
       data-aeon-state={stateToAttr(chatShellState({ navRouted, threadOnly, activePeerId }))}
     >
@@ -151,6 +148,3 @@ export function MessagesPanel({
     </div>
   )
 }
-
-/** @deprecated */
-export const ChatPanel = MessagesPanel

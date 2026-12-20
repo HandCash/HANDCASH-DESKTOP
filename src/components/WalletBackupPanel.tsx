@@ -193,7 +193,7 @@ export function WalletBackupPanel() {
   const copySingle = async (text: string, label: string) => {
     const ok = await copyText(text, { label })
     if (!ok) return
-    noteKeysBackupHandoff()
+    noteKeysBackupHandoff(undefined, kind === 'key' ? 'key' : 'phrase')
   }
 
   const confirmKeys = () => {

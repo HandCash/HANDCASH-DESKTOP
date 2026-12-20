@@ -465,11 +465,6 @@ export function CollectablesIcon(props: IconProps) {
 }
 
 /** @deprecated use CollectablesIcon */
-export function GemIcon(props: IconProps) {
-  return <CollectablesIcon {...props} />
-}
-
-/** @deprecated use CollectablesIcon */
 export function InventoryIcon(props: IconProps) {
   return <CollectablesIcon {...props} />
 }
@@ -501,8 +496,6 @@ export function PhoneIcon(props: IconProps) {
   )
 }
 
-/** @deprecated */
-export const ChatIcon = MessagesIcon
 
 /** Material Icons — `person_add` */
 export function PersonAddIcon(props: IconProps) {

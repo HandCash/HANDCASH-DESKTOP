@@ -59,7 +59,7 @@ export type VaultMigrationMetaResult = {
 
 function deepClone<T>(value: T): T {
   if (value === undefined || value === null) return value
-  return JSON.parse(JSON.stringify(value)) as T
+  return structuredClone(value)
 }
 
 function cloneTombstones(source: AccountMetaTombstones | undefined): AccountMetaTombstones {

@@ -46,7 +46,6 @@ import {
   createPinnedHandleResolveDebouncer,
   type Friend,
 } from '../wallet/friends'
-import { playPaymentSuccessSound } from '../wallet/paymentSuccessSound'
 import { playWalletSound } from '../wallet/soundService'
 import { AmountPad, amountInputProps, useAmountPad } from './AmountPad'
 import {
@@ -503,7 +502,7 @@ export function SendPanel({
           const result = await claimBrc29SettlementUri(value)
           if (result.accepted) {
             if (result.balanceSats != null) onSent(result.balanceSats)
-            playPaymentSuccessSound()
+            playWalletSound('success')
             toastSuccess('Payment claimed', 'The BRC-29 payment is in your wallet.')
             setRecipientQuery('')
             return
@@ -607,7 +606,7 @@ export function SendPanel({
                     { toLabel },
                   )
                 : await coinWallet!.send(args, { toLabel })
-          playPaymentSuccessSound()
+          playWalletSound('success')
           toastSuccess(
             paid.status === 'sent' ? 'Sent' : 'Signed',
             paid.status === 'sent'
@@ -661,7 +660,7 @@ export function SendPanel({
           const next = await sendSatsToAddress({ to, satoshis, friendLabel })
           balanceSats = next.balanceSats
         }
-        playPaymentSuccessSound()
+        playWalletSound('success')
         toastSuccess(
           'Sent',
           selfReceived

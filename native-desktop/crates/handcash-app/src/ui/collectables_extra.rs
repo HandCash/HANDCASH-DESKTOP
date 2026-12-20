@@ -102,7 +102,7 @@ impl PartialEq for CachedModelFrame {
 
 fn render_model_frame(bytes: &[u8], yaw_deg: i32, alt: &str) -> CachedModelFrame {
     let key = (handcash_primitives::encoding::sha256(bytes), yaw_deg);
-    let rendered = crate::handle_card_3d::render_glb_to_rgba(bytes, 420, 320, yaw_deg as f32, -12.0);
+    let rendered = crate::handle_card_3d::render_glb_to_rgba(bytes, 560, 420, yaw_deg as f32, -14.0);
     if let Ok((w, h, rgba)) = rendered {
         let shaded_uri = crate::handle_card_3d::encode_rgba_png(w, h, &rgba).ok().map(|png| {
             use base64::Engine as _;
@@ -236,7 +236,7 @@ pub fn DeferredModelViewer(
                         img {
                             src: "{png_uri}",
                             alt: "{alt}",
-                            style: "width:100%;height:100%;object-fit:contain;border-radius:12px;",
+                            style: "width:100%;height:100%;max-height:260px;object-fit:contain;border-radius:12px;display:block;",
                             "aeon-image": {
                                 #[cfg(feature = "aeon")]
                                 { f.shaded_image.clone().map(|img| img.into_attr_value()) }
@@ -245,8 +245,7 @@ pub fn DeferredModelViewer(
                             },
                         }
                     }
-                    div { class: "collectable-model-fallback", role: "status",
-                        div { class: "actions",
+                    div { class: "collectable-model-controls", role: "toolbar",
                             button::Root {
                                 variant: button::ButtonVariant::Ghost,
                                 class: "btn btn-ghost",
@@ -278,7 +277,6 @@ pub fn DeferredModelViewer(
                                 }
                             }
                         }
-                    }
                 } else if let (Some(ref svg_uri), Some(ref summary)) = (f.wireframe_svg_uri.as_ref(), f.wireframe_summary.as_ref()) {
                     div { class: "collectable-model-preview",
                         img {

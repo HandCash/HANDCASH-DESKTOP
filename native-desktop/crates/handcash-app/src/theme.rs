@@ -2794,7 +2794,7 @@ textarea,
   display: flex;
   flex-direction: column;
   width: 100%;
-  min-height: 280px;
+  min-height: 320px;
   border: 1px solid color-mix(in srgb, var(--hc-accent) 24%, var(--hc-border));
   border-radius: var(--hc-radius);
   background: var(--hc-sunken-strong);
@@ -2804,9 +2804,8 @@ textarea,
   display: flex;
   flex-direction: column;
   align-items: stretch;
-  justify-content: center;
+  justify-content: flex-start;
   width: 100%;
-  min-height: 280px;
   gap: 10px;
   padding: 12px;
   box-sizing: border-box;
@@ -2815,10 +2814,26 @@ textarea,
   display: flex;
   align-items: center;
   justify-content: center;
+  flex: 0 0 260px;
   width: 100%;
-  height: 240px;
-  min-height: 200px;
+  height: 260px;
+  min-height: 220px;
+  border-radius: 12px;
+  background: radial-gradient(circle at 50% 42%, rgba(28, 62, 48, 0.42), rgba(8, 16, 13, 0.92));
   overflow: hidden;
+}}
+.collectable-model-controls {{
+  display: flex;
+  flex-direction: row;
+  flex-wrap: wrap;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  width: 100%;
+  padding-top: 2px;
+  position: relative;
+  z-index: 1;
 }}
 .collectable-model-fallback {{
   display: flex;

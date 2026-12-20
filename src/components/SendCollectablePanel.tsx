@@ -43,7 +43,6 @@ import {
   setPaymentProgress,
 } from '../wallet/paymentProgress'
 import { tryParsePeerPayUri } from '../wallet/peerPayUri'
-import { playPaymentSuccessSound } from '../wallet/paymentSuccessSound'
 import { playWalletSound } from '../wallet/soundService'
 import { toastError, toastSuccess } from '../wallet/toast'
 import { fetchBalanceSats} from '../wallet/session'
@@ -337,7 +336,7 @@ export function SendCollectablePanel({
             toastError('Send failed', summary)
             return
           }
-          playPaymentSuccessSound()
+          playWalletSound('success')
           if (run.stopped || run.failed.length > 0) {
             toastError(
               `Sent ${collectableSendRunItemCount(run).sent} of ${total} collectables`,
@@ -355,7 +354,7 @@ export function SendCollectablePanel({
           return
         }
         await sendCollectable(send)
-        playPaymentSuccessSound()
+        playWalletSound('success')
         toastSuccess('Sent', `${send.name} on the way to ${label}.`)
         void listCollectables().catch(() => {})
         // Local state is authoritative for the spend; Dashboard poll reconciles after.

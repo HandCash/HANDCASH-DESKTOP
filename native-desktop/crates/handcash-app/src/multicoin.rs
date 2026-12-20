@@ -373,12 +373,44 @@ pub fn validate_coin_address(coin: MarketCoin, raw: &str) -> Result<String, Stri
     }
 }
 
-/// Parse a human decimal amount string into base units for `coin` (8 dec for UTXO, 6 dec for USDC).
-pub fn parse_coin_decimal(coin: MarketCoin, raw: &str) -> Option<u64> {
-    let text = raw.trim().replace(',', ".");
-    if text.is_empty() {
+/// Normalize a numeric amount string with thousands-vs-decimal comma handling.
+/// Rejects any characters other than ASCII digits, `.`, and `,`.
+pub fn normalize_decimal_input(raw: &str) -> Option<String> {
+    let cleaned = raw.trim();
+    if cleaned.is_empty() {
         return None;
     }
+    if !cleaned
+        .bytes()
+        .all(|b| b.is_ascii_digit() || b == b'.' || b == b',')
+    {
+        return None;
+    }
+    if cleaned.contains('.') && cleaned.contains(',') {
+        // e.g. "1,234.56" — commas are thousands separators.
+        Some(cleaned.replace(',', ""))
+    } else if cleaned.contains(',') {
+        let parts: Vec<&str> = cleaned.split(',').collect();
+        let looks_like_grouping = parts.len() > 1
+            && !parts[0].is_empty()
+            && parts[1..]
+                .iter()
+                .all(|p| p.len() == 3 && p.bytes().all(|b| b.is_ascii_digit()));
+        if looks_like_grouping {
+            Some(cleaned.replace(',', ""))
+        } else if parts.len() == 2 {
+            Some(cleaned.replace(',', "."))
+        } else {
+            None
+        }
+    } else {
+        Some(cleaned.to_string())
+    }
+}
+
+/// Parse a human decimal amount string into base units for `coin` (8 dec for UTXO, 6 dec for USDC).
+pub fn parse_coin_decimal(coin: MarketCoin, raw: &str) -> Option<u64> {
+    let text = normalize_decimal_input(raw)?;
     let mut parts = text.split('.');
     let whole_str = parts.next()?;
     let frac_str = parts.next();
@@ -396,6 +428,9 @@ pub fn parse_coin_decimal(coin: MarketCoin, raw: &str) -> Option<u64> {
         return None;
     }
     let decimals = coin.decimals() as usize;
+    if frac_s.len() > decimals {
+        return None;
+    }
     let scale = 10u128.pow(decimals as u32);
     let whole: u128 = if whole_str.is_empty() {
         0
@@ -403,7 +438,7 @@ pub fn parse_coin_decimal(coin: MarketCoin, raw: &str) -> Option<u64> {
         whole_str.parse().ok()?
     };
     let mut frac_padded = String::with_capacity(decimals);
-    for ch in frac_s.chars().take(decimals) {
+    for ch in frac_s.chars() {
         frac_padded.push(ch);
     }
     while frac_padded.len() < decimals {

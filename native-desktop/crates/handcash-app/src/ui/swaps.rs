@@ -531,15 +531,7 @@ pub fn SwapPanel(
     let fiat_mode = d.fiat_mode;
     let from_fiat_rate = fx_rates.coin_fiat_rate(from, fiat_code);
     let pay_units = if fiat_mode {
-        let cleaned = amount
-            .trim()
-            .replace(',', ".")
-            .trim_start_matches(|c: char| !c.is_ascii_digit() && c != '.')
-            .to_string();
-        cleaned
-            .parse::<f64>()
-            .ok()
-            .filter(|v| v.is_finite() && *v > 0.0)
+        crate::ui::send::parse_positive_fiat(&amount)
             .and_then(|f| fx_rates.fiat_to_coin_units(from, f, fiat_code))
             .unwrap_or(0) as u128
     } else {
@@ -1104,7 +1096,7 @@ pub fn SwapPanel(
                                 },
                                 value: "{amount}",
                                 oninput: move |e| {
-                                    let val = e.value().replace(',', ".");
+                                    let val = e.value();
                                     {
                                         let mut w = draft.write();
                                         w.amount = val;

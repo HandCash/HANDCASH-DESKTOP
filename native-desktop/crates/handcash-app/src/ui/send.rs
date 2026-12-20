@@ -22,31 +22,17 @@ use handcash_machines::send::{
 };
 use std::sync::Arc;
 
-fn parse_positive_fiat(raw: &str) -> Option<f64> {
-    let cleaned = raw
-        .trim()
-        .trim_start_matches(|c: char| !c.is_ascii_digit() && c != '.' && c != ',');
-    if cleaned.is_empty() {
-        return None;
-    }
-    let normalized = if cleaned.contains('.') && cleaned.contains(',') {
-        // e.g. "1,234.56" — commas are thousands separators.
-        cleaned.replace(',', "")
-    } else if cleaned.contains(',') {
-        let parts: Vec<&str> = cleaned.split(',').collect();
-        let looks_like_grouping = parts.len() > 1
-            && !parts[0].is_empty()
-            && parts[1..].iter().all(|p| p.len() == 3 && p.bytes().all(|b| b.is_ascii_digit()));
-        if looks_like_grouping {
-            cleaned.replace(',', "")
-        } else if parts.len() == 2 {
-            cleaned.replace(',', ".")
-        } else {
-            return None;
+pub(crate) fn parse_positive_fiat(raw: &str) -> Option<f64> {
+    let mut s = raw.trim();
+    if let Some(first) = s.chars().next() {
+        if matches!(
+            first,
+            '$' | '€' | '£' | '¥' | '₹' | '₩' | '₽' | '₺' | '₴' | '₫' | '฿' | '₱' | '₦' | '₪' | '¢'
+        ) {
+            s = s[first.len_utf8()..].trim_start();
         }
-    } else {
-        cleaned.to_string()
-    };
+    }
+    let normalized = crate::multicoin::normalize_decimal_input(s)?;
     normalized
         .parse::<f64>()
         .ok()
@@ -152,6 +138,7 @@ pub fn SendPanel(
         };
         (start_coin, SendUnit::Fiat, 0u64, 0u64, dock_trigger.peek().seq)
     });
+    let mut exact_units: Signal<Option<u64>> = use_signal(|| None);
     let initial_rec = initial_recipient.unwrap_or_default();
     let initial_chain = services
         .current_session_summary()
@@ -657,6 +644,7 @@ pub fn SendPanel(
                             if w.1 == SendUnit::Sats && next_coin != MarketCoin::Bsv {
                                 w.1 = SendUnit::Fiat;
                             }
+                            exact_units.set(None);
                             send_chart.send(SendEvent::Reset);
                         }
                     },
@@ -731,10 +719,17 @@ pub fn SendPanel(
                                         class: "send-amount-input",
                                         placeholder: "0",
                                         value: "{raw_amount}",
-                                        oninput: move |e| send_chart.send(SendEvent::Edit(SendEdit {
-                                            amount: Some(e.value()),
-                                            ..Default::default()
-                                        })),
+                                        oninput: {
+                                            let fx_in = fx_rates.clone();
+                                            move |e: FormEvent| {
+                                                let v = e.value();
+                                                exact_units.set(parse_amount_to_units(&v, coin, current_unit, fiat_code, &fx_in));
+                                                send_chart.send(SendEvent::Edit(SendEdit {
+                                                    amount: Some(v),
+                                                    ..Default::default()
+                                                }));
+                                            }
+                                        },
                                     }
                                 }
                                 {
@@ -751,7 +746,9 @@ pub fn SendPanel(
                                                 onclick: move |_| {
                                                     if current_unit != SendUnit::Fiat {
                                                         let cur_val = send_chart.peek_snapshot().context.amount;
-                                                        if let Some(u) = parse_amount_to_units(&cur_val, coin, current_unit, fiat_code, &fx_to_fiat) {
+                                                        let u_opt = (*exact_units.peek()).or_else(|| parse_amount_to_units(&cur_val, coin, current_unit, fiat_code, &fx_to_fiat));
+                                                        if let Some(u) = u_opt {
+                                                            exact_units.set(Some(u));
                                                             if let Some(formatted) = format_units_for_unit(u, coin, SendUnit::Fiat, fiat_code, &fx_to_fiat) {
                                                                 send_chart.send(SendEvent::Edit(SendEdit {
                                                                     amount: Some(formatted),
@@ -772,7 +769,9 @@ pub fn SendPanel(
                                                 onclick: move |_| {
                                                     if current_unit != SendUnit::Bsv {
                                                         let cur_val = send_chart.peek_snapshot().context.amount;
-                                                        if let Some(u) = parse_amount_to_units(&cur_val, coin, current_unit, fiat_code, &fx_to_coin) {
+                                                        let u_opt = (*exact_units.peek()).or_else(|| parse_amount_to_units(&cur_val, coin, current_unit, fiat_code, &fx_to_coin));
+                                                        if let Some(u) = u_opt {
+                                                            exact_units.set(Some(u));
                                                             if let Some(formatted) = format_units_for_unit(u, coin, SendUnit::Bsv, fiat_code, &fx_to_coin) {
                                                                 send_chart.send(SendEvent::Edit(SendEdit {
                                                                     amount: Some(formatted),
@@ -794,7 +793,9 @@ pub fn SendPanel(
                                                     onclick: move |_| {
                                                         if current_unit != SendUnit::Sats {
                                                             let cur_val = send_chart.peek_snapshot().context.amount;
-                                                            if let Some(u) = parse_amount_to_units(&cur_val, coin, current_unit, fiat_code, &fx_to_sats) {
+                                                            let u_opt = (*exact_units.peek()).or_else(|| parse_amount_to_units(&cur_val, coin, current_unit, fiat_code, &fx_to_sats));
+                                                            if let Some(u) = u_opt {
+                                                                exact_units.set(Some(u));
                                                                 if let Some(formatted) = format_units_for_unit(u, coin, SendUnit::Sats, fiat_code, &fx_to_sats) {
                                                                     send_chart.send(SendEvent::Edit(SendEdit {
                                                                         amount: Some(formatted),

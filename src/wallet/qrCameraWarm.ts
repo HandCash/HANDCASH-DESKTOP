@@ -17,11 +17,6 @@ function stopStream(stream: MediaStream | null): void {
   stream?.getTracks().forEach((t) => t.stop())
 }
 
-/** @deprecated No-op — camera opens only while Scan is visible. */
-export function warmQrCamera(): void {
-  // Intentionally empty. Hover-warm left the LED on after leaving Scan.
-}
-
 /** Open (or reuse) a stream. Caller must be the visible QrScanner. */
 export async function takeQrCameraStream(): Promise<MediaStream> {
   if (liveStream != null) {

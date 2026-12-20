@@ -17,8 +17,9 @@ const listeners = new Set<Listener>()
 let keysHandoffs = 0
 /** Distinct BRC-140 slice indices handed off this session (split backup). */
 const keysHandoffSliceIndices = new Set<number>()
-/** Phrase / emergency key copied once. */
-let keysSingleHandoff = false
+/** Phrase / emergency key copied once (tracked per format). */
+let keysPhraseHandoff = false
+let keysKeyHandoff = false
 let historyExported = false
 /** Vault whose session evidence the counters above hold. */
 let evidenceVault: string | null = null
@@ -83,9 +84,14 @@ export function getMissingBackupStep(): BackupStep | null {
  * Handoff actions must not call this automatically. For split backup, pass the
  * slice index so progress tracks two separately confirmed slices.
  */
-export function noteKeysBackupHandoff(sliceIndex?: number): void {
+export function noteKeysBackupHandoff(sliceIndex?: number, format?: 'phrase' | 'key'): void {
   if (sliceIndex === undefined || sliceIndex < 0) {
-    keysSingleHandoff = true
+    if (format === 'phrase') keysPhraseHandoff = true
+    else if (format === 'key') keysKeyHandoff = true
+    else {
+      keysPhraseHandoff = true
+      keysKeyHandoff = true
+    }
     keysHandoffs += 1
   } else {
     if (!keysHandoffSliceIndices.has(sliceIndex)) {
@@ -100,7 +106,8 @@ export function noteKeysBackupHandoff(sliceIndex?: number): void {
 export function clearKeysHandoffEvidence(): void {
   keysHandoffs = 0
   keysHandoffSliceIndices.clear()
-  keysSingleHandoff = false
+  keysPhraseHandoff = false
+  keysKeyHandoff = false
   notify()
 }
 
@@ -124,7 +131,8 @@ export function getKeysSplitHandoffProgress(need = 2): {
 /** Split needs ≥2 distinct slices; phrase/key needs ≥1 handoff. */
 export function canConfirmKeysBackup(kind: 'split' | 'phrase' | 'key'): boolean {
   if (kind === 'split') return keysHandoffSliceIndices.size >= 2
-  return keysSingleHandoff
+  if (kind === 'phrase') return keysPhraseHandoff
+  return keysKeyHandoff
 }
 
 export function markKeysBackupConfirmed(kind: 'split' | 'phrase' | 'key'): boolean {
@@ -169,7 +177,8 @@ export function clearBackupConfirmed(): void {
   durableRemoveItem(vaultKey(BACKUP_LATER_KEY))
   keysHandoffs = 0
   keysHandoffSliceIndices.clear()
-  keysSingleHandoff = false
+  keysPhraseHandoff = false
+  keysKeyHandoff = false
   historyExported = false
   notify()
 }
@@ -184,7 +193,8 @@ export function rebindBackupStatusForAccount(): void {
     evidenceVault = vault
     keysHandoffs = 0
     keysHandoffSliceIndices.clear()
-    keysSingleHandoff = false
+    keysPhraseHandoff = false
+    keysKeyHandoff = false
     historyExported = false
   }
   notify()

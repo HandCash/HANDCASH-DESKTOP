@@ -37,7 +37,7 @@ handcash-shell = { path = "." }
 # Aeon UI & Dioxus
 aeon-core = "0.5.0"
 aeon-dioxus = "0.6.0"
-aeon-native = { version = "0.3.7", features = ["dioxus"] }
+aeon-native = { version = "0.3.8", features = ["dioxus"] }
 aeon-primitives = "0.5.0"
 aeon-servo = "0.2.0"
 aeon-ui = { version = "0.6.0", features = ["dioxus"] }
@@ -169,5 +169,4 @@ strip = true
 # Make yeslogic-fontconfig-sys's `dlopen` feature additive so `aeon-native` (fontique -> dlopen)
 # and `aeon-servo` (servo-fonts -> direct root Fc* symbols) coexist in the same dependency graph.
 [patch.crates-io]
-aeon-native = { git = "https://github.com/genericcpu/aeon-ui", rev = "0410236448658b918855a269d08e729365259a80" }
 yeslogic-fontconfig-sys = { path = "patches/yeslogic-fontconfig-sys" }

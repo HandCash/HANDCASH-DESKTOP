@@ -74,10 +74,13 @@ describe('backupStatus evidence gates', () => {
     expect(getKeysSplitHandoffProgress().saved).toBe(0)
   })
 
-  it('phrase/key confirm needs a single handoff without slice index', () => {
+  it('phrase/key confirm tracks handoff evidence per format', () => {
     expect(canConfirmKeysBackup('phrase')).toBe(false)
-    noteKeysBackupHandoff()
+    expect(canConfirmKeysBackup('key')).toBe(false)
+    noteKeysBackupHandoff(undefined, 'phrase')
     expect(canConfirmKeysBackup('phrase')).toBe(true)
+    expect(canConfirmKeysBackup('key')).toBe(false)
+    noteKeysBackupHandoff(undefined, 'key')
     expect(canConfirmKeysBackup('key')).toBe(true)
   })
 

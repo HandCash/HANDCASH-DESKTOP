@@ -88,10 +88,13 @@ pub fn update_toast_copy(
             sticky: false,
         }),
         "not-available" if from_check => Some(UpdateToastCopy {
-            title: "Up to date".to_string(),
+            title: "Updater unavailable in this beta build".to_string(),
             body: error
                 .map(str::to_string)
-                .unwrap_or_else(|| format!("You're on the latest {product_name}.")),
+                .unwrap_or_else(|| {
+                    "Signed update manifests are not yet published for this beta build."
+                        .to_string()
+                }),
             action: None,
             dismissable: true,
             sticky: false,

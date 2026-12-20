@@ -190,7 +190,7 @@ export function CreateKeysBackupPanel({ mnemonic, rootKeyHex, onDone }: Props) {
             onClick={() => {
               void copyText(mnemonic, { label: 'phrase' }).then((ok) => {
                 if (!ok) return
-                noteKeysBackupHandoff()
+                noteKeysBackupHandoff(undefined, 'phrase')
                 setTick((n) => n + 1)
               })
             }}

@@ -11,7 +11,6 @@ import { useDisplayBalanceSats } from '../hooks/useDisplayBalanceSats'
 import { getCachedBsvMarket, refreshMarketBoard } from '../wallet/bsvMarket'
 import { isLabEnabled, subscribeLabs } from '../wallet/labs'
 import { openSwapDetails, openSwapOffers } from '../wallet/navStore'
-import { playPaymentSuccessSound } from '../wallet/paymentSuccessSound'
 import { playWalletSound } from '../wallet/soundService'
 import { toastSuccess } from '../wallet/toast'
 import { decimalToUnits, SWAP_ASSET_INFO, SWAP_ASSETS, unitsToDecimal, type SwapAsset } from '../wallet/swap/assets'
@@ -178,12 +177,12 @@ export function SwapPanel({ address, identityKey, chain, onFail }: Props) {
 
   useEffect(() => {
     if (snap.matches('done') && started) {
-      playPaymentSuccessSound()
+      playWalletSound('success')
       toastSuccess('Swap started', startedText(started))
       setAmount('')
     }
     if (snap.matches('published')) {
-      playPaymentSuccessSound()
+      playWalletSound('success')
       setAmount('')
     }
     if (snap.matches('failed') && failure) {

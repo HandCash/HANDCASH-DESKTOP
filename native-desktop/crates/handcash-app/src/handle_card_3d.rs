@@ -416,8 +416,19 @@ fn rotate_yx(p: [f32; 3], cy: f32, sy: f32, cp: f32, sp: f32) -> [f32; 3] {
 }
 
 #[inline]
+fn aces_tonemap(x: f32) -> f32 {
+    let v = x.max(0.0);
+    let a = 2.51;
+    let b = 0.03;
+    let c = 2.43;
+    let d = 0.59;
+    let e = 0.14;
+    ((v * (a * v + b)) / (v * (c * v + d) + e)).clamp(0.0, 1.0)
+}
+
+#[inline]
 fn to_srgb_u8(linear: f32) -> u8 {
-    let c = linear.clamp(0.0, 1.0);
+    let c = aces_tonemap(linear);
     let s = if c <= 0.003_130_8 {
         12.92 * c
     } else {
@@ -460,18 +471,21 @@ pub fn render_glb_to_rgba(
     let radius = 0.5 * (ext_x * ext_x + ext_y * ext_y + ext_z * ext_z).sqrt();
     let inv_scale = 1.0 / radius.max(0.001);
 
-    // Studio dark-emerald backdrop.
+    // Studio dark-emerald backdrop with subtle vignette and soft ground contact shadow.
     let mut rgba = vec![0u8; w * h * 4];
     for y in 0..h {
         let fy = (y as f32 / h as f32) - 0.44;
+        let sy_shadow = (y as f32 / h as f32) - 0.78;
         for x in 0..w {
             let fx = (x as f32 / w as f32) - 0.5;
-            let r2 = fx * fx * 1.4 + fy * fy * 1.8;
-            let glow = (1.0 - r2 * 2.2).clamp(0.0, 1.0);
+            let r2 = fx * fx * 1.35 + fy * fy * 1.75;
+            let glow = (1.0 - r2 * 2.05).clamp(0.0, 1.0);
+            let sr2 = fx * fx * 7.5 + sy_shadow * sy_shadow * 42.0;
+            let shadow = 1.0 - 0.45 * (1.0 - sr2).clamp(0.0, 1.0);
             let base = (y * w + x) * 4;
-            rgba[base] = (8.0 + glow * 16.0) as u8;
-            rgba[base + 1] = (18.0 + glow * 44.0) as u8;
-            rgba[base + 2] = (14.0 + glow * 28.0) as u8;
+            rgba[base] = ((10.0 + glow * 19.0) * shadow) as u8;
+            rgba[base + 1] = ((20.0 + glow * 46.0) * shadow) as u8;
+            rgba[base + 2] = ((16.0 + glow * 30.0) * shadow) as u8;
             rgba[base + 3] = 255;
         }
     }
@@ -482,8 +496,8 @@ pub fn render_glb_to_rgba(
     let (cy, sy) = (yaw.cos(), yaw.sin());
     let (cp, sp) = (pitch.cos(), pitch.sin());
 
-    let cam_dist = 2.85f32;
-    let focal = (w.min(h) as f32) * 1.28;
+    let cam_dist = 2.72f32;
+    let focal = (w.min(h) as f32) * 1.32;
     let half_w = w as f32 * 0.5;
     let half_h = h as f32 * 0.5;
 
@@ -582,17 +596,20 @@ pub fn render_glb_to_rgba(
                     let spec_r = vec3_dot(n, half_rim).max(0.0).powf(spec_pow * 0.7);
                     let fresnel = (1.0 - n[2].clamp(0.0, 1.0)).powf(3.0);
 
-                    let diffuse_scale = 0.24 + n_key * 0.88 + n_rim * 0.34 + n_fill * 0.22;
-                    let spec_strength = (0.18 + 0.82 * mat.metallic) * (1.0 - 0.55 * mat.roughness);
+                    let hemi = 0.5 * (n[1] + 1.0);
+                    let ambient = 0.16 + 0.14 * hemi;
+                    let diffuse_scale = ambient + n_key * 0.96 + n_rim * 0.36 + n_fill * 0.24;
+                    let spec_strength = (0.20 + 0.85 * mat.metallic) * (1.0 - 0.52 * mat.roughness);
 
                     let mut rgb = [0.0f32; 3];
                     for c in 0..3 {
                         let spec_tint = 0.25 + 0.75 * (mat.base_color[c] * mat.metallic + (1.0 - mat.metallic));
-                        let rim_tint = if c == 1 { 0.42 } else if c == 2 { 0.24 } else { 0.14 };
-                        rgb[c] = mat.base_color[c] * diffuse_scale
-                            + spec_tint * (spec_k * 0.95 + spec_r * 0.45) * spec_strength
-                            + fresnel * rim_tint * (0.35 + 0.65 * mat.metallic)
-                            + mat.emissive[c] * 1.1;
+                        let key_tint = if c == 0 { 1.05 } else if c == 1 { 1.00 } else { 0.93 };
+                        let rim_tint = if c == 1 { 0.44 } else if c == 2 { 0.28 } else { 0.18 };
+                        rgb[c] = mat.base_color[c] * diffuse_scale * key_tint
+                            + spec_tint * (spec_k * 1.15 + spec_r * 0.48) * spec_strength
+                            + fresnel * rim_tint * (0.38 + 0.62 * mat.metallic)
+                            + mat.emissive[c] * 1.15;
                     }
                     let base = buf_idx * 4;
                     rgba[base] = to_srgb_u8(rgb[0]);
