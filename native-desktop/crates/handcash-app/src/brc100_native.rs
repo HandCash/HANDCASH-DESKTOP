@@ -190,10 +190,6 @@ pub fn handle_brc100_request(
             };
             let _ = services.save_connected_app(record.clone());
             persisted_app = Some(record);
-            connection_grants()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(session_grant_key);
         }
         services.record_wallet_event(
             &owner,
@@ -1445,11 +1441,27 @@ fn validate_wallet_identity_proof_request(
     expected_origin: &str,
     now_ms: i64,
 ) -> Option<String> {
-    let arr = body.get("protocolID").and_then(Value::as_array)?;
-    if arr.len() != 2
-        || arr[0].as_u64() != Some(2)
-        || arr[1].as_str() != Some("wallet identity proof")
-    {
+    let is_identity_proof_protocol = body
+        .get("protocolID")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| {
+            arr.len() == 2
+                && arr[0].as_u64() == Some(2)
+                && arr[1]
+                    .as_str()
+                    .is_some_and(|s| s.trim().to_ascii_lowercase() == "wallet identity proof")
+        });
+    if !is_identity_proof_protocol {
+        if body
+            .get("keyID")
+            .and_then(Value::as_str)
+            .is_some_and(|k| k.starts_with("identity-proof:"))
+        {
+            return Some(
+                "Identity proof keyID may only be used with protocolID [2, \"wallet identity proof\"]."
+                    .into(),
+            );
+        }
         return None;
     }
     let expected_origin = expected_origin.trim();
@@ -1527,10 +1539,16 @@ fn validate_wallet_identity_proof_request(
     {
         return Some("Identity proof purpose must be 1-120 printable characters.".into());
     }
+    if issued_at < 0 {
+        return Some("Identity proof issuedAt must be non-negative.".into());
+    }
     if expires_at <= issued_at {
         return Some("Identity proof expiry must be after issuance.".into());
     }
-    if expires_at - issued_at > 5 * 60_000 {
+    let Some(lifetime_ms) = expires_at.checked_sub(issued_at) else {
+        return Some("Identity proof lifetime exceeds five minutes.".into());
+    };
+    if lifetime_ms > 5 * 60_000 {
         return Some("Identity proof lifetime exceeds five minutes.".into());
     }
     if issued_at > now_ms + 60_000 {
