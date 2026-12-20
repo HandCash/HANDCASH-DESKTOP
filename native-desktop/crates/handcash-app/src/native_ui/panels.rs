@@ -1765,6 +1765,7 @@ pub fn project_settings_section(
         SettingSubpage::Backup,
         SettingSubpage::HistoryBackup,
         SettingSubpage::DeviceHandoff,
+        SettingSubpage::VaultRotation,
         SettingSubpage::Import,
         SettingSubpage::HandCashRecovery,
         SettingSubpage::Unlock,
@@ -1963,6 +1964,161 @@ pub fn project_setting_subpage(
                 .text("Lock wallet now")
                 .finish();
             actions.on_click(lock_btn, TreeAction::LockWallet);
+        }
+        SettingSubpage::VaultRotation => {
+            builder
+                .h2(panel)
+                .inline_style("margin:0;font-size:16px;")
+                .text("Vault rotation & transfers");
+            builder
+                .p(panel)
+                .text("Rotate your vault root key with mandatory backup, holding, and chain-confirmation gates. Incoming account transfers never auto-activate and always require explicit approval.");
+
+            builder
+                .h3(panel)
+                .inline_style("margin:8px 0 4px;font-size:13px;")
+                .text("Root key rotation");
+            if let Some(journal) = crate::vault_rotation::read_vault_migration_journal(vm.services) {
+                let phase_line = if let Some(reason) = journal.state.pause_reason {
+                    format!(
+                        "Status: {} (paused: {}) · {} journaled sweep item(s)",
+                        journal.state.phase.label(),
+                        reason.as_str(),
+                        journal.items.len()
+                    )
+                } else {
+                    format!(
+                        "Status: {} · {} journaled sweep item(s)",
+                        journal.state.phase.label(),
+                        journal.items.len()
+                    )
+                };
+                builder.p(panel).text(phase_line);
+                if let Some(err) = journal.state.error.as_deref() {
+                    builder.p(panel).text(format!("Note: {err}"));
+                }
+                if !journal.uneconomical_outpoints.is_empty() {
+                    builder.p(panel).text(format!(
+                        "Dust / uneconomical UTXOs left on retired vault: {}",
+                        journal.uneconomical_outpoints.len()
+                    ));
+                }
+                if journal.state.phase != handcash_machines::vault_migration::VaultRotationPhase::Idle
+                    && !journal.state.is_terminal()
+                {
+                    builder
+                        .div(panel)
+                        .inline_style("display:flex;gap:8px;flex-wrap:wrap;")
+                        .children(|b, row| {
+                            if journal.state.is_paused() {
+                                let resume_btn = b
+                                    .button(row)
+                                    .class("btn btn-primary")
+                                    .clickable()
+                                    .text("Resume")
+                                    .finish();
+                                actions.on_click(resume_btn, TreeAction::VaultRotationResume);
+                            } else if journal.state.phase.is_pausable() {
+                                let pause_btn = b
+                                    .button(row)
+                                    .class("btn btn-ghost")
+                                    .clickable()
+                                    .text("Pause")
+                                    .finish();
+                                actions.on_click(pause_btn, TreeAction::VaultRotationPause);
+                            }
+                            let abort_btn = b
+                                .button(row)
+                                .class("btn btn-ghost")
+                                .clickable()
+                                .text("Abort rotation")
+                                .finish();
+                            actions.on_click(abort_btn, TreeAction::VaultRotationAbort);
+                        });
+                }
+            } else {
+                builder
+                    .p(panel)
+                    .text("No vault root key rotation in progress. Sweep execution and wizard promotion run in Rust once your backup and holding checks pass.");
+            }
+
+            builder
+                .h3(panel)
+                .inline_style("margin:12px 0 4px;font-size:13px;")
+                .text("Retired vaults (read-only)");
+            let retired = crate::vault_rotation::list_retired_vault_keys(vm.services);
+            if retired.is_empty() {
+                builder.p(panel).text("No retired vaults on this device.");
+            } else {
+                for ik in retired {
+                    let short: String = ik.chars().take(16).collect();
+                    builder
+                        .p(panel)
+                        .text(format!("{short}… — read-only (cannot spend or sign)"));
+                }
+            }
+
+            builder
+                .h3(panel)
+                .inline_style("margin:12px 0 4px;font-size:13px;")
+                .text("Pending incoming account transfers");
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            let pending = crate::vault_rotation::list_pending_incoming_transfers(vm.services, now_ms);
+            if pending.is_empty() {
+                builder
+                    .p(panel)
+                    .text("No pending incoming account transfers.");
+            } else {
+                for offer in pending {
+                    let from_short: String = offer.from_identity_key.chars().take(16).collect();
+                    let summary = offer
+                        .asset_summary
+                        .as_deref()
+                        .unwrap_or("No asset summary provided");
+                    builder
+                        .div(panel)
+                        .inline_style("display:flex;flex-direction:column;gap:6px;padding:10px;border-radius:10px;border:1px solid var(--border);")
+                        .children(|b, card| {
+                            b.p(card).text(format!(
+                                "{} · from {from_short}… ({summary})",
+                                offer.account_name
+                            ));
+                            b.div(card)
+                                .inline_style("display:flex;gap:8px;")
+                                .children(|b2, row| {
+                                    let accept_id = b2
+                                        .button(row)
+                                        .class("btn btn-primary")
+                                        .clickable()
+                                        .text("Accept")
+                                        .finish();
+                                    actions.on_click(
+                                        accept_id,
+                                        TreeAction::DecideIncomingTransfer {
+                                            transfer_id: offer.transfer_id.clone(),
+                                            accept: true,
+                                        },
+                                    );
+                                    let decline_id = b2
+                                        .button(row)
+                                        .class("btn btn-ghost")
+                                        .clickable()
+                                        .text("Decline")
+                                        .finish();
+                                    actions.on_click(
+                                        decline_id,
+                                        TreeAction::DecideIncomingTransfer {
+                                            transfer_id: offer.transfer_id.clone(),
+                                            accept: false,
+                                        },
+                                    );
+                                });
+                        });
+                }
+            }
         }
         SettingSubpage::WalletHealth => {
             let health = vm.services.dependency_health();

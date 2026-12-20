@@ -3108,6 +3108,8 @@ html[data-aeon-mode='light'] .permission-backdrop {
   display: flex;
   flex-direction: column;
   align-items: flex-start;
+  flex: 1 1 auto;
+  min-width: 0;
 }
 
 .connect-app-hero h2 {
@@ -3347,6 +3349,11 @@ html[data-aeon-mode='light'] .permission-backdrop {
 .auto-pay-toggle strong {
   font-weight: 700;
   color: var(--hc-accent);
+}
+
+.auto-pay-toggle > span {
+  flex: 1 1 auto;
+  min-width: 0;
 }
 
 /* Wraps because this panel also renders in the narrow dashboard side column,
@@ -9280,6 +9287,7 @@ html[data-aeon-mode='light']
 .permission-details-head {
   display: grid;
   gap: 2px;
+  flex: 1 1 auto;
   min-width: 0;
 }
 
@@ -10798,13 +10806,20 @@ html[data-aeon-mode='light'] .shortcut-key {
 }
 
 .add-friend-intro {
-  display: flex;
-  align-items: flex-start;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: start;
   gap: 11px;
   padding: 13px;
   border: var(--hc-border-w) solid hsl(var(--border));
   border-radius: var(--hc-radius);
   background: var(--hc-surface);
+}
+
+.add-friend-intro > div {
+  display: grid;
+  gap: 3px;
+  min-width: 0;
 }
 
 .add-friend-intro-icon {
@@ -10828,7 +10843,6 @@ html[data-aeon-mode='light'] .shortcut-key {
 }
 
 .add-friend-intro p {
-  margin-top: 3px;
   color: var(--hc-muted);
   font-size: var(--hc-text-xs);
   line-height: 1.4;
@@ -10841,7 +10855,8 @@ html[data-aeon-mode='light'] .shortcut-key {
 }
 
 .add-friend-preview {
-  display: flex;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
   align-items: center;
   gap: 10px;
   margin-top: 9px;

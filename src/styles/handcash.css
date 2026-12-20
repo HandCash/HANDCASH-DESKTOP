@@ -3120,6 +3120,8 @@ html[data-aeon-mode='light'] .permission-backdrop {
   display: flex;
   flex-direction: column;
   align-items: flex-start;
+  flex: 1 1 auto;
+  min-width: 0;
 }
 
 .connect-app-hero h2 {
@@ -3359,6 +3361,11 @@ html[data-aeon-mode='light'] .permission-backdrop {
 .auto-pay-toggle strong {
   font-weight: 700;
   color: var(--hc-accent);
+}
+
+.auto-pay-toggle > span {
+  flex: 1 1 auto;
+  min-width: 0;
 }
 
 /* Wraps because this panel also renders in the narrow dashboard side column,
@@ -9305,6 +9312,7 @@ html[data-aeon-mode='light']
 .permission-details-head {
   display: grid;
   gap: 2px;
+  flex: 1 1 auto;
   min-width: 0;
 }
 
@@ -10823,13 +10831,20 @@ html[data-aeon-mode='light'] .shortcut-key {
 }
 
 .add-friend-intro {
-  display: flex;
-  align-items: flex-start;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: start;
   gap: 11px;
   padding: 13px;
   border: var(--hc-border-w) solid hsl(var(--border));
   border-radius: var(--hc-radius);
   background: var(--hc-surface);
+}
+
+.add-friend-intro > div {
+  display: grid;
+  gap: 3px;
+  min-width: 0;
 }
 
 .add-friend-intro-icon {
@@ -10853,7 +10868,6 @@ html[data-aeon-mode='light'] .shortcut-key {
 }
 
 .add-friend-intro p {
-  margin-top: 3px;
   color: var(--hc-muted);
   font-size: var(--hc-text-xs);
   line-height: 1.4;
@@ -10866,7 +10880,8 @@ html[data-aeon-mode='light'] .shortcut-key {
 }
 
 .add-friend-preview {
-  display: flex;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
   align-items: center;
   gap: 10px;
   margin-top: 9px;
@@ -12828,12 +12843,13 @@ button.payment-tx-id {
   padding: 5px 10px;
   border: var(--hc-border-w) solid color-mix(in srgb, var(--hc-border) 72%, transparent);
   border-radius: 999px;
-  background: color-mix(in srgb, var(--hc-panel) 78%, transparent);
+  background: color-mix(in srgb, var(--hc-panel) 74%, transparent);
   box-shadow: 0 4px 14px color-mix(in srgb, black 16%, transparent);
   color: var(--hc-muted);
   font-size: var(--hc-text-2xs);
   font-weight: 600;
   line-height: 1;
+  letter-spacing: 0.01em;
   backdrop-filter: blur(10px);
 }
 
@@ -12883,20 +12899,25 @@ html:is(.platform-mobile, .layout-compact) .collectable-model-loading-pill {
 .handle-card-preview-stage {
   position: relative;
   width: 100%;
-  height: 204px;
-  border: var(--hc-border-w) solid color-mix(in srgb, var(--hc-border) 72%, transparent);
+  height: 216px;
+  border: var(--hc-border-w) solid color-mix(in srgb, var(--hc-border) 76%, transparent);
   border-radius: calc(var(--hc-radius) - 2px);
   overflow: hidden;
   background:
     radial-gradient(
-      ellipse 70% 58% at 50% 36%,
-      color-mix(in srgb, var(--hc-accent) 12%, transparent),
-      transparent 70%
+      ellipse 72% 60% at 50% 38%,
+      color-mix(in srgb, var(--hc-accent) 14%, transparent),
+      transparent 68%
+    ),
+    radial-gradient(
+      ellipse 52% 16% at 50% 90%,
+      color-mix(in srgb, black 26%, transparent),
+      transparent 72%
     ),
     linear-gradient(
       180deg,
       color-mix(in srgb, var(--hc-panel) 96%, white 4%),
-      color-mix(in srgb, var(--hc-sunken-strong) 92%, black 8%)
+      color-mix(in srgb, var(--hc-sunken-strong) 94%, black 6%)
     );
 }
 

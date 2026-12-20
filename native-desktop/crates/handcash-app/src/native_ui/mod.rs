@@ -206,7 +206,7 @@ pub enum TreeAction {
     OpenHandleMarket,
     BuyHandleSubmit,
     ResumeHandlePurchases,
-    RotateHandleCardPreview(i16),
+    ResetHandleCardPreview,
     // Swaps
     SetSwapFrom(MarketCoin),
     SetSwapTo(MarketCoin),
@@ -247,6 +247,13 @@ pub enum TreeAction {
     ToggleLab(LabFeature),
     ToggleWipeRecoveryAck,
     CheckWipeReadiness,
+    VaultRotationPause,
+    VaultRotationResume,
+    VaultRotationAbort,
+    DecideIncomingTransfer {
+        transfer_id: String,
+        accept: bool,
+    },
     // Developer keys
     DevKeyCreate,
     DevKeyCopyPubkey(String),
@@ -273,6 +280,7 @@ pub struct ActionRegistry {
     clicks: HashMap<NodeId, TreeAction>,
     inputs: HashMap<NodeId, InputField>,
     submits: HashMap<NodeId, TreeAction>,
+    orbit_nodes: Vec<NodeId>,
 }
 
 impl ActionRegistry {
@@ -280,6 +288,7 @@ impl ActionRegistry {
         self.clicks.clear();
         self.inputs.clear();
         self.submits.clear();
+        self.orbit_nodes.clear();
     }
 
     pub fn on_click(&mut self, node: NodeId, action: TreeAction) {
@@ -292,6 +301,14 @@ impl ActionRegistry {
 
     pub fn on_submit(&mut self, node: NodeId, action: TreeAction) {
         self.submits.insert(node, action);
+    }
+
+    pub fn on_orbit(&mut self, node: NodeId) {
+        self.orbit_nodes.push(node);
+    }
+
+    pub fn is_orbit_node(&self, node: NodeId) -> bool {
+        self.orbit_nodes.contains(&node)
     }
 }
 
@@ -1477,12 +1494,13 @@ impl HandCashTreeApp {
             .preview_glb
             .clone()
             .unwrap_or_else(crate::handle_card_3d::build_minimal_card_glb);
-        if let Ok((w, h, rgba)) = crate::handle_card_3d::render_glb_to_rgba(
+        if let Ok((w, h, rgba)) = crate::handle_card_3d::render_glb_to_rgba_orbit(
             &glb,
             320,
             200,
             self.identity_handle.preview_yaw_deg,
             self.identity_handle.preview_pitch_deg,
+            self.identity_handle.preview_zoom,
         ) {
             if let Ok(pixels) = ImagePixels::rgba8(w, h, rgba) {
                 self.identity_handle.preview_image = Some(ImageAttr::new(pixels));
@@ -2974,9 +2992,12 @@ impl HandCashTreeApp {
                 });
                 true
             }
-            TreeAction::RotateHandleCardPreview(delta_deg) => {
-                self.identity_handle.preview_yaw_deg =
-                    (self.identity_handle.preview_yaw_deg + delta_deg as f32).rem_euclid(360.0);
+            TreeAction::ResetHandleCardPreview => {
+                self.identity_handle.preview_yaw_deg = crate::handle_card_3d::DEFAULT_ORBIT_YAW_DEG;
+                self.identity_handle.preview_pitch_deg = crate::handle_card_3d::DEFAULT_ORBIT_PITCH_DEG;
+                self.identity_handle.preview_zoom = crate::handle_card_3d::DEFAULT_ORBIT_ZOOM;
+                self.identity_handle.preview_dragging = false;
+                self.identity_handle.preview_drag_last_xy = None;
                 self.rerender_handle_card_preview();
                 true
             }
@@ -3404,6 +3425,136 @@ impl HandCashTreeApp {
                         Ok(gate) => Some(format!("Wipe gate passed ({:?}, verified decryptable backup).", gate.kind)),
                         Err(err) => Some(format!("Wipe blocked: {err}")),
                     };
+                }
+                true
+            }
+            TreeAction::VaultRotationPause => {
+                let Some(ref svc) = self.services else {
+                    return false;
+                };
+                if let Some(mut journal) = crate::vault_rotation::read_vault_migration_journal(svc) {
+                    match handcash_machines::vault_migration::transition_vault_rotation(
+                        &journal.state,
+                        handcash_machines::vault_migration::VaultRotationEvent::Pause {
+                            reason: handcash_machines::vault_migration::VaultRotationPauseReason::User,
+                            error: None,
+                        },
+                    ) {
+                        Ok(next) => {
+                            journal.state = next;
+                            let _ = crate::vault_rotation::write_vault_migration_journal(svc, &journal);
+                            self.toast = Some(ToastNotice {
+                                title: "Vault rotation paused".into(),
+                                body: None,
+                                tone: "info",
+                            });
+                        }
+                        Err(err) => {
+                            self.toast = Some(ToastNotice {
+                                title: "Cannot pause rotation".into(),
+                                body: Some(err),
+                                tone: "error",
+                            });
+                        }
+                    }
+                }
+                true
+            }
+            TreeAction::VaultRotationResume => {
+                let Some(ref svc) = self.services else {
+                    return false;
+                };
+                if let Some(mut journal) = crate::vault_rotation::read_vault_migration_journal(svc) {
+                    match handcash_machines::vault_migration::transition_vault_rotation(
+                        &journal.state,
+                        handcash_machines::vault_migration::VaultRotationEvent::Resume,
+                    ) {
+                        Ok(next) => {
+                            journal.state = next;
+                            let _ = crate::vault_rotation::write_vault_migration_journal(svc, &journal);
+                            self.toast = Some(ToastNotice {
+                                title: "Vault rotation resumed".into(),
+                                body: None,
+                                tone: "info",
+                            });
+                        }
+                        Err(err) => {
+                            self.toast = Some(ToastNotice {
+                                title: "Cannot resume rotation".into(),
+                                body: Some(err),
+                                tone: "error",
+                            });
+                        }
+                    }
+                }
+                true
+            }
+            TreeAction::VaultRotationAbort => {
+                let Some(ref svc) = self.services else {
+                    return false;
+                };
+                if let Some(mut journal) = crate::vault_rotation::read_vault_migration_journal(svc) {
+                    match handcash_machines::vault_migration::transition_vault_rotation(
+                        &journal.state,
+                        handcash_machines::vault_migration::VaultRotationEvent::Abort {
+                            reason: Some("Aborted by user".into()),
+                        },
+                    ) {
+                        Ok(next) => {
+                            journal.state = next;
+                            let _ = crate::vault_rotation::write_vault_migration_journal(svc, &journal);
+                            self.toast = Some(ToastNotice {
+                                title: "Vault rotation aborted".into(),
+                                body: Some("Your existing vault remains active.".into()),
+                                tone: "info",
+                            });
+                        }
+                        Err(err) => {
+                            self.toast = Some(ToastNotice {
+                                title: "Cannot abort rotation".into(),
+                                body: Some(err),
+                                tone: "error",
+                            });
+                        }
+                    }
+                }
+                true
+            }
+            TreeAction::DecideIncomingTransfer { transfer_id, accept } => {
+                let Some(ref svc) = self.services else {
+                    return false;
+                };
+                match crate::vault_rotation::decide_incoming_transfer(
+                    svc,
+                    &transfer_id,
+                    accept,
+                    true,
+                    None,
+                ) {
+                    Ok(updated) => {
+                        let title = if accept {
+                            format!("Accepted {}", updated.account_name)
+                        } else {
+                            format!("Declined {}", updated.account_name)
+                        };
+                        let body = if accept {
+                            Some("Approved for import. It will not activate automatically until import completes.".into())
+                        } else {
+                            None
+                        };
+                        self.toast = Some(ToastNotice {
+                            title,
+                            body,
+                            tone: if accept { "success" } else { "info" },
+                        });
+                    }
+                    Err(err) => {
+                        self.toast = Some(ToastNotice {
+                            title: "Transfer decision failed".into(),
+                            body: Some(err),
+                            tone: "error",
+                        });
+                    }
                 }
                 true
             }
@@ -4181,9 +4332,77 @@ impl AeonTreeApp for HandCashTreeApp {
                 }
                 EventResponse::ignored()
             }
-            NativeEvent::PointerDown { .. }
-            | NativeEvent::KeyDown { .. }
-            | NativeEvent::Wheel { .. } => {
+            NativeEvent::PointerDown {
+                target, button, x, y,
+            } => {
+                if self.check_auto_lock_at(now) {
+                    return EventResponse::rebuild();
+                }
+                self.auto_lock.record_activity(now);
+                if matches!(button, aeon_native::PointerButton::Primary)
+                    && target.is_some_and(|t| self.actions.is_orbit_node(t))
+                {
+                    let is_double_click = self
+                        .identity_handle
+                        .preview_last_click_ms
+                        .is_some_and(|prev| now.saturating_sub(prev) <= 340);
+                    self.identity_handle.preview_last_click_ms = Some(now);
+                    if is_double_click {
+                        self.identity_handle.preview_last_click_ms = None;
+                        self.apply_action(TreeAction::ResetHandleCardPreview);
+                        return EventResponse::rebuild().with_prevent_default();
+                    }
+                    self.identity_handle.preview_dragging = true;
+                    self.identity_handle.preview_drag_last_xy = Some((x, y));
+                    return EventResponse::rebuild().with_prevent_default();
+                }
+                EventResponse::ignored()
+            }
+            NativeEvent::PointerMove { x, y, .. } => {
+                if self.identity_handle.preview_dragging {
+                    if let Some((lx, ly)) = self.identity_handle.preview_drag_last_xy {
+                        let dx = x - lx;
+                        let dy = y - ly;
+                        if dx.abs() > 0.25 || dy.abs() > 0.25 {
+                            self.identity_handle.preview_drag_last_xy = Some((x, y));
+                            self.identity_handle.preview_yaw_deg =
+                                (self.identity_handle.preview_yaw_deg + dx * 0.72).rem_euclid(360.0);
+                            self.identity_handle.preview_pitch_deg =
+                                crate::handle_card_3d::clamp_orbit_pitch(
+                                    self.identity_handle.preview_pitch_deg + dy * 0.55,
+                                );
+                            self.rerender_handle_card_preview();
+                            return EventResponse::rebuild().with_prevent_default();
+                        }
+                    } else {
+                        self.identity_handle.preview_drag_last_xy = Some((x, y));
+                    }
+                }
+                EventResponse::ignored()
+            }
+            NativeEvent::PointerUp { .. } => {
+                if self.identity_handle.preview_dragging {
+                    self.identity_handle.preview_dragging = false;
+                    self.identity_handle.preview_drag_last_xy = None;
+                    return EventResponse::rebuild();
+                }
+                EventResponse::ignored()
+            }
+            NativeEvent::Wheel { target, dy, .. } => {
+                if self.check_auto_lock_at(now) {
+                    return EventResponse::rebuild();
+                }
+                self.auto_lock.record_activity(now);
+                if self.actions.is_orbit_node(target) && dy.abs() > 0.01 {
+                    let step = (-dy * 0.0018).clamp(-0.18, 0.18);
+                    self.identity_handle.preview_zoom =
+                        crate::handle_card_3d::clamp_orbit_zoom(self.identity_handle.preview_zoom * (1.0 + step));
+                    self.rerender_handle_card_preview();
+                    return EventResponse::rebuild().with_prevent_default();
+                }
+                EventResponse::ignored()
+            }
+            NativeEvent::KeyDown { .. } => {
                 if self.check_auto_lock_at(now) {
                     EventResponse::rebuild()
                 } else {

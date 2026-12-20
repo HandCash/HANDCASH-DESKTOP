@@ -80,3 +80,102 @@ export function activityActionMark(entry: ActivityEntry): ActivityActionMark | n
   if (isMintTokenActivity(entry) || isMintCollectableActivity(entry)) return 'mint'
   return entry.kind === 'spent' ? 'send' : 'receive'
 }
+
+const EVENT_STATUS_LABELS: Record<string, string> = {
+  'utxo-heal': 'Heal',
+  connect: 'Connected',
+  approve: 'Approved',
+  'connect-deny': 'Denied',
+  deny: 'Denied',
+  disconnect: 'Removed',
+  'add-friend': 'Friend',
+  'forget-collectable': 'Forgot',
+  'market-list': 'Listed',
+  'market-cancel': 'Cancelled',
+  'direct-offer-list': 'Listed',
+  'direct-offer-cancel': 'Cancelled',
+  'device-added': 'Added',
+  'device-removed': 'Removed',
+  'account-send': 'Sent',
+  'account-receive': 'Received',
+  'index-install': 'Installed',
+  'index-sync': 'Synced',
+  'wltc-proven': 'Verified',
+  'bnt-transfer': 'Transferred',
+  swap: 'Swap',
+  'payment request': 'Request',
+  createaction: 'Created',
+  signaction: 'Signed',
+  abortaction: 'Aborted',
+  internalizeaction: 'Accepted',
+  createsignature: 'Signed',
+  signmessage: 'Signed',
+  createhmac: 'HMAC',
+  encrypt: 'Encrypted',
+  decrypt: 'Decrypted',
+  acquirecertificate: 'Certificate',
+  provecertificate: 'Proof',
+  relinquishcertificate: 'Removed',
+  revealcounterpartykeylinkage: 'Revealed',
+  revealspecifickeylinkage: 'Revealed',
+  listoutputs: 'Viewed',
+  relinquishoutput: 'Released',
+  getbalance: 'Viewed',
+  listactions: 'Viewed',
+  listcertificates: 'Viewed',
+  discoverbyidentitykey: 'Discovery',
+  discoverbyattributes: 'Discovery',
+  createmarketpurchaseintent: 'Purchase',
+  createcancelmarketlistingadvert: 'Cancelled',
+  createdirectoffer: 'Offer',
+  buydirectoffer: 'Purchased',
+  canceldirectoffer: 'Cancelled',
+  collectdirectofferproceeds: 'Proceeds',
+  completehandcashimport: 'Imported',
+  claimcloudhandle: 'Handle',
+  clearclaimedcloudhandle: 'Removed',
+  issuehandle: 'Handle',
+  createadminidentityproof: 'Proof',
+  listcoins: 'Viewed',
+  listltcdeposits: 'Viewed',
+  listarcusd: 'Viewed',
+  sendcoins: 'Sent',
+  withdrawltc: 'Withdrawal',
+  sendarcusd: 'Sent',
+  'arc-usd-send': 'Sent',
+  executearcusdcfractionalize: 'Wrapped',
+  executearcusdcredeem: 'Redeemed',
+}
+
+function normalizeEventMethod(raw: string): string {
+  const canonical = canonicalActivityMethod(raw.trim()).toLowerCase()
+  return canonical.startsWith('solana:') ? canonical.slice('solana:'.length) : canonical
+}
+
+/** Short status label for an event row (details panel and feed badge). */
+export function eventStatusLabel(recorded: string): string {
+  const m = normalizeEventMethod(recorded)
+  const known = EVENT_STATUS_LABELS[m]
+  if (known) return known
+  if (m.endsWith('-receive')) return 'Received'
+  if (m.endsWith('-send')) return 'Sent'
+  return 'Done'
+}
+
+/** Short right-column label for an event row in Activity. */
+export function eventAmountLabel(entry: Pick<ActivityEntry, 'method' | 'note'>): string {
+  const m = normalizeEventMethod(entry.method)
+  if (m === 'wltc-credit') {
+    const credited = entry.note?.match(/Credited ([\d.]+) wLTC/)?.[1]
+    return credited ? `+${credited} wLTC` : 'Deposit'
+  }
+  if (m === 'wltc-withdraw') {
+    const withdrew = entry.note?.match(/Withdrew ([\d.]+) LTC/)?.[1]
+    return withdrew ? `−${withdrew} LTC` : 'Withdrawal'
+  }
+  const known = EVENT_STATUS_LABELS[m]
+  if (known) return known
+  if (m.endsWith('-receive')) return 'Received'
+  if (m.endsWith('-send')) return 'Sent'
+  return 'Action'
+}

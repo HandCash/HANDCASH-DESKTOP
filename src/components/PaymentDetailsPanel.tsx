@@ -57,7 +57,7 @@ import {
 } from '../wallet/activityRecords'
 import {
   activityActionMark,
-  canonicalActivityMethod,
+  eventStatusLabel,
 } from '../wallet/activityActionMark'
 import {
   formatPrimaryFromSats,
@@ -145,20 +145,6 @@ function itemLinkOutpoint(item: ActivityItem | undefined): string | null {
     )
   })
   return held?.outpoint ?? null
-}
-
-function eventStatusLabel(recorded: string): string {
-  const method = canonicalActivityMethod(recorded)
-  if (method === 'connect' || method === 'approve') return 'Approved'
-  if (method === 'connect-deny' || method === 'deny') return 'Cancelled'
-  if (method === 'disconnect') return 'Removed'
-  if (method === 'market-list') return 'Listed'
-  if (method === 'market-cancel') return 'Cancelled'
-  if (method === 'direct-offer-list') return 'Listed (direct offer)'
-  if (method === 'direct-offer-cancel') return 'Cancelled'
-  if (method === 'add-friend') return 'Added'
-  if (method === 'forget-collectable') return 'Forgot'
-  return 'Done'
 }
 
 function activityRecordForEntry(

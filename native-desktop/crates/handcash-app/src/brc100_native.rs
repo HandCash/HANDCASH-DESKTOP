@@ -417,7 +417,7 @@ pub fn normalize_origin_host(raw: &str) -> String {
         .to_ascii_lowercase()
 }
 
-fn app_display_name(origin: &str) -> String {
+pub(crate) fn app_display_name(origin: &str) -> String {
     if let Some(app_key) = crate::app_identity_auth::parse_app_principal_key(origin) {
         if let Some((name, trusted)) = crate::app_identity_auth::lookup_remembered_app_name(origin) {
             let folded: String = name

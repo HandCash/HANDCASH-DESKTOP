@@ -361,6 +361,7 @@ fn assert_list_aligned(label: &str, session: &AeonNativeSession, min_lists: usiz
             assert!((icon_r.width - 36.0).abs() <= 0.5 && (icon_r.height - 36.0).abs() <= 0.5, "{label} row {r_idx} icon size drifted: {icon_r:?}");
             let min_title_h = if is_side { 17.5 } else { 18.5 };
             assert!(title_r.height >= min_title_h, "{label} ({parent_cls}) row {r_idx} title vertically crushed: {:.1} < {min_title_h}", title_r.height);
+            assert!(body_r.width >= 50.0, "{label} ({parent_cls}) row {r_idx} history-body collapsed to {:.1}px (row={:.1}, icon={:.1}, amt={:.1})", body_r.width, br.width, icon_r.width, amt_r.width);
             if !is_side {
                 assert!(ir.height >= 53.5, "{label} ({parent_cls}) row {r_idx} vertically crushed to {:.1}px", ir.height);
             }

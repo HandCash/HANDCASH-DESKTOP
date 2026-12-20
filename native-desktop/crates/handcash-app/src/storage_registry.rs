@@ -148,6 +148,11 @@ pub const RUST_STORAGE_REGISTRY: &[RustStorageEntry] = &[
 
     // Device-only (keys, holding freshness, caches, UI prefs, native files)
     entry("handcash.brc100.vault.v1", Device, Custody, DeviceOnly("Device-encrypted local vault keystore; seed backed up only via explicit custody backup")),
+    entry("handcash.brc100.vault.migration-target.v1", Device, Custody, DeviceOnly("Staged new vault master during root key rotation; never replaces active vault until promoted")),
+    entry("handcash.brc100.vault.retired.v1:", Device, Custody, DeviceOnly("Retired read-only vault snapshot kept indefinitely for audit and recovery")),
+    entry("handcash.brc100.vault.retired.index.v1", Device, Custody, DeviceOnly("Ordered index of retired read-only vault identity keys")),
+    entry("handcash.vault.migrationJournal.v1", Device, Custody, DeviceOnly("Device-local vault root key rotation progress journal for crash resume")),
+    entry("handcash.vault.pendingTransfers.v1", Device, Custody, DeviceOnly("Device-local pending approval-gated incoming and outgoing account transfers")),
     entry("handcash.brc100.vault.backup.v1", Device, Custody, DeviceOnly("Device-local shadow backup of encrypted vault keystore for atomic recovery")),
     entry("handcash.brc100.vault.history.", Device, Custody, DeviceOnly("Device-local rolling shadow history of encrypted vault files")),
     entry("handcash.brc100.vault.openSecret.v1", Device, Custody, DeviceOnly("OS-sealed open-unlock secret bound to this device keychain")),

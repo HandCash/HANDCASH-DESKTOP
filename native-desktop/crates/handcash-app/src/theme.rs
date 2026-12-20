@@ -2409,8 +2409,8 @@ textarea,
   padding: 10px 12px;
 }}
 .history-row {{
-  display: flex;
-  flex-direction: row;
+  display: grid;
+  grid-template-columns: 36px minmax(0, 1fr) auto;
   align-items: center;
   gap: var(--hc-space-3);
   width: 100%;
@@ -2419,6 +2419,9 @@ textarea,
   box-sizing: border-box;
 }}
 .history-row > .history-icon-wrap {{
+  width: 36px;
+  height: 36px;
+  min-width: 36px;
   flex: 0 0 36px;
   flex-shrink: 0;
 }}
@@ -2426,6 +2429,7 @@ textarea,
   display: flex;
   flex-direction: column;
   flex: 1 1 0;
+  width: 100%;
   min-width: 0;
   gap: 2px;
 }}
@@ -2456,8 +2460,8 @@ textarea,
   white-space: nowrap;
 }}
 .dashboard-side > .history-panel .history-row {{
-  display: flex;
-  flex-direction: row;
+  display: grid;
+  grid-template-columns: 36px minmax(0, 1fr) auto;
   align-items: center;
   gap: 10px;
   width: 100%;
@@ -2467,12 +2471,16 @@ textarea,
   overflow: hidden;
 }}
 .dashboard-side > .history-panel .history-row > .history-icon-wrap {{
+  width: 36px;
+  height: 36px;
+  min-width: 36px;
   flex-shrink: 0;
 }}
 .dashboard-side > .history-panel .history-row > .history-body {{
   display: flex;
   flex-direction: column;
   flex: 1 1 0;
+  width: 100%;
   min-width: 0;
   gap: 2px;
 }}
@@ -4909,6 +4917,8 @@ mod tests {
         assert!(css.contains(".collectable-media-fallback {\n  position: absolute;"));
         // Collectables issuer shelf triggers keep all 3 columns (avatar/facepile, body, indicator)
         assert!(css.contains(".collect-collection-trigger {\n  display: grid;\n  width: 100%;\n  align-items: center;\n  grid-template-columns: auto minmax(0, 1fr) auto;"));
+        assert!(css.contains(".history-row {\n  display: grid;\n  grid-template-columns: 36px minmax(0, 1fr) auto;"));
+        assert!(css.contains(".dashboard-side > .history-panel .history-row {\n  display: grid;\n  grid-template-columns: 36px minmax(0, 1fr) auto;"));
         assert!(css.contains(".collect-issuer-icon {\n  display: block;\n  width: 40px;\n  height: 40px;"));
         assert!(css.contains(".collect-facepile-face > img {\n  display: block;\n  width: 36px;\n  height: 36px;"));
         assert!(css.contains("[data-aeon-scope=\"collectables\"] .collection-grid.collectables-grid,"));

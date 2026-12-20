@@ -79,7 +79,7 @@ export function DeferredModelViewer({ src, alt }: Props) {
       jumpCameraToGoal?: () => void
     }) | null
     if (!model) return
-    model.cameraOrbit = '28deg 72deg auto'
+    model.cameraOrbit = '26deg 74deg auto'
     model.cameraTarget = 'auto auto auto'
     model.fieldOfView = '30deg'
     model.resetTurntableRotation?.(0)
@@ -127,29 +127,29 @@ export function DeferredModelViewer({ src, alt }: Props) {
         reveal: 'auto',
         'camera-controls': '',
         'auto-rotate': '',
-        'auto-rotate-delay': '1200',
-        'rotation-per-second': '14deg',
-        'interaction-prompt': 'auto',
-        'interaction-prompt-threshold': '2000',
+        'auto-rotate-delay': '1400',
+        'rotation-per-second': '12deg',
+        'interaction-prompt': 'none',
         'environment-image': 'neutral',
-        exposure: '1.1',
-        'shadow-intensity': '0.9',
-        'shadow-softness': '0.95',
+        exposure: '1.15',
+        'shadow-intensity': '1.05',
+        'shadow-softness': '0.85',
         'tone-mapping': 'aces',
         autoplay: '',
-        'interpolation-decay': '180',
+        'interpolation-decay': '220',
         'field-of-view': '30deg',
-        'min-field-of-view': '18deg',
-        'max-field-of-view': '45deg',
-        'camera-orbit': '28deg 72deg auto',
-        'min-camera-orbit': 'auto auto 45%',
-        'max-camera-orbit': 'auto auto 220%',
+        'min-field-of-view': '16deg',
+        'max-field-of-view': '48deg',
+        'camera-orbit': '26deg 74deg auto',
+        'min-camera-orbit': 'auto auto 40%',
+        'max-camera-orbit': 'auto auto 240%',
+        onDoubleClick: resetView,
         tabIndex: snapshot.matches('ready') ? 0 : -1,
         'aria-hidden': snapshot.matches('ready') ? undefined : 'true',
       })}
       {snapshot.matches('ready') ? (
         <div className="collectable-model-hud">
-          <span className="collectable-model-hint">Drag · Scroll</span>
+          <span className="collectable-model-hint">Drag · Scroll · 2× click reset</span>
           <button
             type="button"
             className="collectable-model-reset"

@@ -83,7 +83,7 @@ pub fn FungibleTokenFace(
 
 #[derive(Clone)]
 struct CachedModelFrame {
-    key: ([u8; 32], i32),
+    key: ([u8; 32], i32, i32, u16),
     shaded_uri: Option<String>,
     #[cfg(feature = "aeon")]
     shaded_image: Option<aeon_native::ImageAttr>,
@@ -100,9 +100,27 @@ impl PartialEq for CachedModelFrame {
     }
 }
 
-fn render_model_frame(bytes: &[u8], yaw_deg: i32, alt: &str) -> CachedModelFrame {
-    let key = (handcash_primitives::encoding::sha256(bytes), yaw_deg);
-    let rendered = crate::handle_card_3d::render_glb_to_rgba(bytes, 560, 420, yaw_deg as f32, -14.0);
+fn render_model_frame(
+    bytes: &[u8],
+    yaw_deg: i32,
+    pitch_deg: i32,
+    zoom_pct: u16,
+    alt: &str,
+) -> CachedModelFrame {
+    let key = (
+        handcash_primitives::encoding::sha256(bytes),
+        yaw_deg,
+        pitch_deg,
+        zoom_pct,
+    );
+    let rendered = crate::handle_card_3d::render_glb_to_rgba_orbit(
+        bytes,
+        560,
+        420,
+        yaw_deg as f32,
+        pitch_deg as f32,
+        zoom_pct as f32 / 100.0,
+    );
     if let Ok((w, h, rgba)) = rendered {
         let shaded_uri = crate::handle_card_3d::encode_rgba_png(w, h, &rgba).ok().map(|png| {
             use base64::Engine as _;
@@ -171,6 +189,10 @@ pub fn DeferredModelViewer(
     let viewer = use_aeon_machine::<ModelViewerMachine>();
     let attempt = viewer.context().attempt;
     let cur_yaw = viewer.context().yaw_deg;
+    let cur_pitch = viewer.context().pitch_deg;
+    let cur_zoom = viewer.context().zoom_pct;
+    let mut drag_state = use_signal(|| Option::<(f64, f64, f64, f64)>::None);
+    let is_moved = cur_yaw != 24 || cur_pitch != -12 || cur_zoom != 100;
     let is_remote = src.starts_with("http://") || src.starts_with("https://");
     let is_allowed_remote =
         is_remote && handcash_shell::bridge_protocol::is_allowed_https_or_loopback_url(&src);
@@ -192,11 +214,14 @@ pub fn DeferredModelViewer(
         }
         Some(bytes.to_vec())
     }));
-    let frame_memo = use_memo(use_reactive((&src, &alt, &cur_yaw), move |(s, a, yaw)| {
-        let inline_bytes = crate::native_media_auth::decode_glb_data_uri(&s);
-        let bytes = inline_bytes.or_else(|| remote_glb.read().clone().flatten());
-        bytes.map(|b| render_model_frame(&b, yaw, &a))
-    }));
+    let frame_memo = use_memo(use_reactive(
+        (&src, &alt, &cur_yaw, &cur_pitch, &cur_zoom),
+        move |(s, a, yaw, pitch, zoom)| {
+            let inline_bytes = crate::native_media_auth::decode_glb_data_uri(&s);
+            let bytes = inline_bytes.or_else(|| remote_glb.read().clone().flatten());
+            bytes.map(|b| render_model_frame(&b, yaw, pitch, zoom, &a))
+        },
+    ));
     let frame = frame_memo.read().clone();
     let has_valid_glb = frame.as_ref().is_some_and(|f| {
         f.shaded_uri.is_some() || f.wireframe_svg_uri.is_some()
@@ -232,11 +257,53 @@ pub fn DeferredModelViewer(
             "data-aeon-state": "{viewer_state_attr}",
             if let Some(ref f) = frame {
                 if let Some(ref png_uri) = f.shaded_uri {
-                    div { class: "collectable-model-preview",
+                    div {
+                        class: "collectable-model-preview",
+                        style: if drag_state.read().is_some() { "cursor:grabbing;user-select:none;" } else { "cursor:grab;user-select:none;" },
+                        onpointerdown: move |e| {
+                            let c = e.client_coordinates();
+                            drag_state.set(Some((c.x, c.y, 0.0, 0.0)));
+                        },
+                        onpointermove: move |e| {
+                            let mut st = drag_state.write();
+                            if let Some((lx, ly, acc_x, acc_y)) = *st {
+                                let c = e.client_coordinates();
+                                let nx = acc_x + (c.x - lx) * 0.72;
+                                let ny = acc_y + (c.y - ly) * 0.55;
+                                let dyaw = nx.trunc() as i32;
+                                let dpitch = ny.trunc() as i32;
+                                *st = Some((c.x, c.y, nx - dyaw as f64, ny - dpitch as f64));
+                                if dyaw != 0 || dpitch != 0 {
+                                    viewer.send(ModelViewerEvent::Orbit {
+                                        delta_yaw_deg: dyaw,
+                                        delta_pitch_deg: dpitch,
+                                    });
+                                }
+                            }
+                        },
+                        onpointerup: move |_| drag_state.set(None),
+                        onpointerleave: move |_| drag_state.set(None),
+                        onpointercancel: move |_| drag_state.set(None),
+                        onwheel: move |e| {
+                            let dy = match e.delta() {
+                                dioxus_elements::geometry::WheelDelta::Pixels(p) => p.y,
+                                dioxus_elements::geometry::WheelDelta::Lines(l) => l.y * 28.0,
+                                dioxus_elements::geometry::WheelDelta::Pages(p) => p.y * 240.0,
+                            };
+                            let step = (-dy * 0.16).round().clamp(-18.0, 18.0) as i32;
+                            if step != 0 {
+                                viewer.send(ModelViewerEvent::Zoom { delta_pct: step });
+                            }
+                        },
+                        ondoubleclick: move |_| {
+                            drag_state.set(None);
+                            viewer.send(ModelViewerEvent::ResetView);
+                        },
                         img {
                             src: "{png_uri}",
                             alt: "{alt}",
-                            style: "width:100%;height:100%;max-height:260px;object-fit:contain;border-radius:12px;display:block;",
+                            draggable: "false",
+                            style: "width:100%;height:100%;max-height:260px;object-fit:contain;border-radius:12px;display:block;pointer-events:none;",
                             "aeon-image": {
                                 #[cfg(feature = "aeon")]
                                 { f.shaded_image.clone().map(|img| img.into_attr_value()) }
@@ -245,38 +312,25 @@ pub fn DeferredModelViewer(
                             },
                         }
                     }
-                    div { class: "collectable-model-controls", role: "toolbar",
+                    div { class: "collectable-model-hud",
+                        span { class: "collectable-model-hint", "Drag · Scroll · 2× click reset" }
+                        if is_moved {
                             button::Root {
                                 variant: button::ButtonVariant::Ghost,
-                                class: "btn btn-ghost",
-                                onclick: move |_| {
-                                    viewer.send(ModelViewerEvent::Rotate { delta_deg: -35 });
-                                },
-                                button::Label { "Rotate left" }
-                            }
-                            button::Root {
-                                variant: button::ButtonVariant::Ghost,
-                                class: "btn btn-ghost",
-                                onclick: move |_| viewer.send(ModelViewerEvent::ResetYaw),
+                                class: "btn btn-ghost collectable-model-reset",
+                                onclick: move |_| viewer.send(ModelViewerEvent::ResetView),
                                 button::Label { "Reset" }
                             }
+                        }
+                        if let Some(cb) = on_open_external {
                             button::Root {
                                 variant: button::ButtonVariant::Ghost,
-                                class: "btn btn-ghost",
-                                onclick: move |_| {
-                                    viewer.send(ModelViewerEvent::Rotate { delta_deg: 35 });
-                                },
-                                button::Label { "Rotate right" }
-                            }
-                            if let Some(cb) = on_open_external {
-                                button::Root {
-                                    variant: button::ButtonVariant::Ghost,
-                                    class: "btn btn-ghost",
-                                    onclick: move |_| cb.call(open_src.clone()),
-                                    button::Label { "Open externally" }
-                                }
+                                class: "btn btn-ghost collectable-model-reset",
+                                onclick: move |_| cb.call(open_src.clone()),
+                                button::Label { "Open externally" }
                             }
                         }
+                    }
                 } else if let (Some(ref svg_uri), Some(ref summary)) = (f.wireframe_svg_uri.as_ref(), f.wireframe_summary.as_ref()) {
                     div { class: "collectable-model-preview",
                         img {
@@ -2706,8 +2760,10 @@ mod tests {
         assert!(html.contains("data-aeon-scope=\"model-viewer\""));
         assert!(html.contains("collectable-model-preview"));
         assert!(html.contains("data:image/png;base64,"));
-        assert!(html.contains("Rotate left"));
-        assert!(html.contains("Rotate right"));
+        assert!(html.contains("collectable-model-hud"));
+        assert!(html.contains("Drag"));
+        assert!(!html.contains("Rotate left"));
+        assert!(!html.contains("Rotate right"));
 
         let mut bad_dom = VirtualDom::new_with_props(
             |(src, alt): (String, String)| rsx! { DeferredModelViewer { src, alt } },

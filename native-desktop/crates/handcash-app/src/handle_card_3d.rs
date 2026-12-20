@@ -437,7 +437,31 @@ fn to_srgb_u8(linear: f32) -> u8 {
     (s.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
 }
 
-/// Render any glTF 2.0 `.glb` binary into a studio-lit RGBA8 3D preview.
+/// Default studio hero camera framing for 3D previews.
+pub const DEFAULT_ORBIT_YAW_DEG: f32 = 24.0;
+pub const DEFAULT_ORBIT_PITCH_DEG: f32 = -12.0;
+pub const DEFAULT_ORBIT_ZOOM: f32 = 1.0;
+pub const MIN_ORBIT_PITCH_DEG: f32 = -78.0;
+pub const MAX_ORBIT_PITCH_DEG: f32 = 78.0;
+pub const MIN_ORBIT_ZOOM: f32 = 0.55;
+pub const MAX_ORBIT_ZOOM: f32 = 2.60;
+
+/// Clamp pitch angle (in degrees) to prevent gimbal flip.
+#[inline]
+pub fn clamp_orbit_pitch(pitch_deg: f32) -> f32 {
+    pitch_deg.clamp(MIN_ORBIT_PITCH_DEG, MAX_ORBIT_PITCH_DEG)
+}
+
+/// Clamp zoom factor into a comfortable inspection range.
+#[inline]
+pub fn clamp_orbit_zoom(zoom: f32) -> f32 {
+    if !zoom.is_finite() {
+        return DEFAULT_ORBIT_ZOOM;
+    }
+    zoom.clamp(MIN_ORBIT_ZOOM, MAX_ORBIT_ZOOM)
+}
+
+/// Render any glTF 2.0 `.glb` binary into a studio-lit RGBA8 3D preview at default zoom.
 pub fn render_glb_to_rgba(
     glb: &[u8],
     width: u32,
@@ -445,8 +469,22 @@ pub fn render_glb_to_rgba(
     yaw_deg: f32,
     pitch_deg: f32,
 ) -> Result<(u32, u32, Vec<u8>), String> {
+    render_glb_to_rgba_orbit(glb, width, height, yaw_deg, pitch_deg, DEFAULT_ORBIT_ZOOM)
+}
+
+/// Render any glTF 2.0 `.glb` binary into a studio-lit RGBA8 3D preview with free orbit + zoom.
+pub fn render_glb_to_rgba_orbit(
+    glb: &[u8],
+    width: u32,
+    height: u32,
+    yaw_deg: f32,
+    pitch_deg: f32,
+    zoom: f32,
+) -> Result<(u32, u32, Vec<u8>), String> {
     let w = width.clamp(64, 1024) as usize;
     let h = height.clamp(64, 1024) as usize;
+    let zoom = clamp_orbit_zoom(zoom);
+    let pitch_deg = clamp_orbit_pitch(pitch_deg);
     let primitives = parse_glb_primitives(glb)?;
 
     // Compute mesh bounding box to frame any GLB cleanly.
@@ -471,21 +509,33 @@ pub fn render_glb_to_rgba(
     let radius = 0.5 * (ext_x * ext_x + ext_y * ext_y + ext_z * ext_z).sqrt();
     let inv_scale = 1.0 / radius.max(0.001);
 
-    // Studio dark-emerald backdrop with subtle vignette and soft ground contact shadow.
+    // Studio dark-emerald backdrop with subtle horizon glow, vignette, dither, and zoom-reactive contact shadow.
     let mut rgba = vec![0u8; w * h * 4];
+    let shadow_scale = (0.72 + 0.34 * zoom).clamp(0.65, 1.45);
+    let shadow_strength = (0.50 / (0.65 + 0.35 * zoom)).clamp(0.24, 0.56);
     for y in 0..h {
-        let fy = (y as f32 / h as f32) - 0.44;
-        let sy_shadow = (y as f32 / h as f32) - 0.78;
+        let v = y as f32 / h as f32;
+        let fy = v - 0.42;
+        let sy_shadow = v - 0.80;
+        let horizon = (1.0 - ((v - 0.72) * 3.4).abs()).clamp(0.0, 1.0);
+        let horizon_glow = horizon * horizon * 0.28;
         for x in 0..w {
             let fx = (x as f32 / w as f32) - 0.5;
-            let r2 = fx * fx * 1.35 + fy * fy * 1.75;
-            let glow = (1.0 - r2 * 2.05).clamp(0.0, 1.0);
-            let sr2 = fx * fx * 7.5 + sy_shadow * sy_shadow * 42.0;
-            let shadow = 1.0 - 0.45 * (1.0 - sr2).clamp(0.0, 1.0);
+            let r2 = fx * fx * 1.25 + fy * fy * 1.85;
+            let glow = (1.0 - r2 * 1.90).clamp(0.0, 1.0);
+            let glow_soft = glow * glow;
+            let vignette = (1.0 - (fx * fx * 1.5 + (v - 0.5) * (v - 0.5) * 1.35) * 0.85).clamp(0.55, 1.0);
+            let sr2 = (fx * fx * 6.8 + sy_shadow * sy_shadow * 46.0) / (shadow_scale * shadow_scale);
+            let shadow = 1.0 - shadow_strength * (1.0 - sr2).clamp(0.0, 1.0).powi(2);
+            // Tiny deterministic hash dither (+/-0.45 LSB) to eliminate dark gradient banding.
+            let hash = ((x.wrapping_mul(374_761_393) ^ y.wrapping_mul(668_265_263)) & 255) as f32 / 255.0 - 0.5;
             let base = (y * w + x) * 4;
-            rgba[base] = ((10.0 + glow * 19.0) * shadow) as u8;
-            rgba[base + 1] = ((20.0 + glow * 46.0) * shadow) as u8;
-            rgba[base + 2] = ((16.0 + glow * 30.0) * shadow) as u8;
+            let r = (8.0 + glow_soft * 18.0 + horizon_glow * 12.0) * shadow * vignette + hash * 0.9;
+            let g = (16.0 + glow_soft * 46.0 + horizon_glow * 26.0) * shadow * vignette + hash * 0.9;
+            let b = (13.0 + glow_soft * 31.0 + horizon_glow * 19.0) * shadow * vignette + hash * 0.9;
+            rgba[base] = r.clamp(0.0, 255.0) as u8;
+            rgba[base + 1] = g.clamp(0.0, 255.0) as u8;
+            rgba[base + 2] = b.clamp(0.0, 255.0) as u8;
             rgba[base + 3] = 255;
         }
     }
@@ -496,21 +546,23 @@ pub fn render_glb_to_rgba(
     let (cy, sy) = (yaw.cos(), yaw.sin());
     let (cp, sp) = (pitch.cos(), pitch.sin());
 
-    let cam_dist = 2.72f32;
-    let focal = (w.min(h) as f32) * 1.32;
+    // Calibrated perspective framing so cards and cubic collectables fill the viewport cleanly.
+    let cam_dist = 2.58f32 / zoom;
+    let focal = (w.min(h) as f32) * 1.46;
     let half_w = w as f32 * 0.5;
     let half_h = h as f32 * 0.5;
 
-    let key_dir = vec3_norm([0.52, 0.62, 0.78]);
-    let rim_dir = vec3_norm([-0.68, 0.35, 0.55]);
-    let fill_dir = vec3_norm([0.0, -0.55, 0.84]);
+    // Studio 3-point lighting: warm key, cool-emerald rim/back, soft under-fill bounce.
+    let key_dir = vec3_norm([0.48, 0.65, 0.76]);
+    let rim_dir = vec3_norm([-0.72, 0.42, 0.48]);
+    let fill_dir = vec3_norm([0.12, -0.62, 0.76]);
     let view_dir = [0.0f32, 0.0, 1.0];
     let half_key = vec3_norm([key_dir[0] + view_dir[0], key_dir[1] + view_dir[1], key_dir[2] + view_dir[2]]);
     let half_rim = vec3_norm([rim_dir[0] + view_dir[0], rim_dir[1] + view_dir[1], rim_dir[2] + view_dir[2]]);
 
     for prim in &primitives {
         let mat = prim.material;
-        let spec_pow = (2.0 / (mat.roughness * mat.roughness + 0.04)).clamp(8.0, 96.0);
+        let spec_pow = (2.0 / (mat.roughness * mat.roughness + 0.035)).clamp(10.0, 128.0);
         for tri in prim.indices.chunks_exact(3) {
             let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
             if i0 >= prim.positions.len() || i1 >= prim.positions.len() || i2 >= prim.positions.len() {
@@ -589,27 +641,31 @@ pub fn render_glb_to_rgba(
                         n = [-n[0], -n[1], -n[2]];
                     }
 
+                    let n_dot_v = n[2].clamp(0.0, 1.0);
                     let n_key = vec3_dot(n, key_dir).max(0.0);
                     let n_rim = vec3_dot(n, rim_dir).max(0.0);
                     let n_fill = vec3_dot(n, fill_dir).max(0.0);
                     let spec_k = vec3_dot(n, half_key).max(0.0).powf(spec_pow);
-                    let spec_r = vec3_dot(n, half_rim).max(0.0).powf(spec_pow * 0.7);
-                    let fresnel = (1.0 - n[2].clamp(0.0, 1.0)).powf(3.0);
+                    let spec_r = vec3_dot(n, half_rim).max(0.0).powf(spec_pow * 0.65);
+                    let fresnel = (1.0 - n_dot_v).powf(3.2);
 
                     let hemi = 0.5 * (n[1] + 1.0);
-                    let ambient = 0.16 + 0.14 * hemi;
-                    let diffuse_scale = ambient + n_key * 0.96 + n_rim * 0.36 + n_fill * 0.24;
-                    let spec_strength = (0.20 + 0.85 * mat.metallic) * (1.0 - 0.52 * mat.roughness);
+                    let ambient = 0.13 + 0.19 * hemi;
+                    let diffuse_scale = ambient + n_key * 1.06 + n_rim * 0.44 + n_fill * 0.30;
+                    let spec_strength = (0.26 + 0.94 * mat.metallic) * (1.0 - 0.48 * mat.roughness);
 
                     let mut rgb = [0.0f32; 3];
                     for c in 0..3 {
-                        let spec_tint = 0.25 + 0.75 * (mat.base_color[c] * mat.metallic + (1.0 - mat.metallic));
-                        let key_tint = if c == 0 { 1.05 } else if c == 1 { 1.00 } else { 0.93 };
-                        let rim_tint = if c == 1 { 0.44 } else if c == 2 { 0.28 } else { 0.18 };
-                        rgb[c] = mat.base_color[c] * diffuse_scale * key_tint
-                            + spec_tint * (spec_k * 1.15 + spec_r * 0.48) * spec_strength
-                            + fresnel * rim_tint * (0.38 + 0.62 * mat.metallic)
-                            + mat.emissive[c] * 1.15;
+                        let spec_tint = 0.20 + 0.80 * (mat.base_color[c] * mat.metallic + (1.0 - mat.metallic));
+                        let key_tint = if c == 0 { 1.07 } else if c == 1 { 1.01 } else { 0.93 };
+                        let rim_tint = if c == 1 { 0.62 } else if c == 2 { 0.46 } else { 0.22 };
+                        let fill_tint = if c == 2 { 1.08 } else if c == 1 { 1.02 } else { 0.90 };
+                        let lin = mat.base_color[c] * diffuse_scale * key_tint * (0.92 + 0.08 * fill_tint)
+                            + spec_tint * (spec_k * 1.32 + spec_r * 0.62) * spec_strength
+                            + fresnel * rim_tint * (0.44 + 0.64 * mat.metallic)
+                            + mat.emissive[c] * 1.24;
+                        // Soft filmic shoulder rolloff so specular highlights stay crisp without harsh clipping.
+                        rgb[c] = (lin * (2.51 * lin + 0.03)) / (lin * (2.43 * lin + 0.59) + 0.14);
                     }
                     let base = buf_idx * 4;
                     rgba[base] = to_srgb_u8(rgb[0]);
@@ -861,6 +917,9 @@ mod tests {
         assert_eq!(front.len(), 240 * 150 * 4);
         let (_, _, rotated) = render_glb_to_rgba(&glb, 240, 150, -35.0, 14.0).unwrap();
         assert_ne!(front, rotated, "3D orbit rotation must change rendered pixels");
+
+        let (_, _, zoomed_in) = render_glb_to_rgba_orbit(&glb, 240, 150, 22.0, -10.0, 1.8).unwrap();
+        assert_ne!(front, zoomed_in, "3D zoom must change rendered pixels");
 
         let uri = render_glb_to_png_data_uri(&glb, 240, 150, 22.0, -10.0).unwrap();
         assert!(uri.starts_with("data:image/png;base64,"));

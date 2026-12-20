@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest'
-import { activityActionMark, canonicalActivityMethod } from './activityActionMark'
+import {
+  activityActionMark,
+  canonicalActivityMethod,
+  eventAmountLabel,
+  eventStatusLabel,
+} from './activityActionMark'
 import type { ActivityEntry } from './appActivity'
 
 function entry(overrides: Partial<ActivityEntry> & { method: string }): ActivityEntry {
@@ -95,5 +100,34 @@ describe('activityActionMark', () => {
     expect(
       activityActionMark(entry({ method: 'index-install', kind: 'event', sats: 0 })),
     ).toBeNull()
+  })
+})
+
+describe('eventAmountLabel and eventStatusLabel', () => {
+  it('uses specific labels for connection, approval, and BRC-100 event methods', () => {
+    expect(eventAmountLabel({ method: 'connect' })).toBe('Connected')
+    expect(eventAmountLabel({ method: 'approve' })).toBe('Approved')
+    expect(eventAmountLabel({ method: 'connect-deny' })).toBe('Denied')
+    expect(eventAmountLabel({ method: 'deny' })).toBe('Denied')
+    expect(eventAmountLabel({ method: 'disconnect' })).toBe('Removed')
+    expect(eventAmountLabel({ method: 'proveCertificate' })).toBe('Proof')
+    expect(eventAmountLabel({ method: 'createSignature' })).toBe('Signed')
+    expect(eventAmountLabel({ method: 'signAction' })).toBe('Signed')
+    expect(eventAmountLabel({ method: 'createAction' })).toBe('Created')
+    expect(eventAmountLabel({ method: 'encrypt' })).toBe('Encrypted')
+    expect(eventAmountLabel({ method: 'decrypt' })).toBe('Decrypted')
+    expect(eventAmountLabel({ method: 'device-added' })).toBe('Added')
+    expect(eventAmountLabel({ method: 'device-removed' })).toBe('Removed')
+    expect(eventAmountLabel({ method: 'solana:signMessage' })).toBe('Signed')
+    expect(eventAmountLabel({ method: 'ltc-receive' })).toBe('Received')
+    expect(eventAmountLabel({ method: 'btc-send' })).toBe('Sent')
+    expect(eventStatusLabel('connect')).toBe('Connected')
+    expect(eventStatusLabel('proveCertificate')).toBe('Proof')
+    expect(eventStatusLabel('unknown-custom-event')).toBe('Done')
+  })
+
+  it('preserves explicit deposit and withdrawal amounts', () => {
+    expect(eventAmountLabel({ method: 'wltc-credit', note: 'Credited 0.5 wLTC' })).toBe('+0.5 wLTC')
+    expect(eventAmountLabel({ method: 'wltc-withdraw', note: 'Withdrew 0.25 LTC' })).toBe('−0.25 LTC')
   })
 })

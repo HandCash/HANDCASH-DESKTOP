@@ -99,6 +99,7 @@ import { viewActivityItem } from "../wallet/activityItemView";
 import {
   activityActionMark,
   canonicalActivityMethod,
+  eventAmountLabel,
   type ActivityActionMark,
 } from "../wallet/activityActionMark";
 import {
@@ -673,8 +674,8 @@ function HistoryRow({
       : deposit
       ? describeDeposit(receivedCoin!, deposit.phase).status
       : event
-      ? entry.origin !== WALLET_ACTIVITY_ORIGIN
-        ? entry.origin
+      ? entry.origin && entry.origin !== WALLET_ACTIVITY_ORIGIN && entry.origin !== "wallet"
+        ? appDisplayName(entry.origin)
         : null
       : item && shown?.app
       ? shown.app
@@ -852,29 +853,6 @@ export function HistoryAppBadge({ entry }: { entry: ActivityEntry }) {
       <AppAvatar origin={entry.origin} name={name} size="sm" embedded />
     </span>
   );
-}
-
-function eventAmountLabel(entry: ActivityEntry): string {
-  const m = canonicalActivityMethod(entry.method);
-  if (m === "utxo-heal") return "Heal";
-  if (m === "connect" || m === "approve") return "Allowed";
-  if (m === "connect-deny" || m === "deny") return "Denied";
-  if (m === "disconnect") return "Removed";
-  if (m === "add-friend") return "Friend";
-  if (m === "forget-collectable") return "Forgot";
-  if (m === "market-list") return "Listed";
-  if (m === "market-cancel") return "Cancelled";
-  if (m === "direct-offer-list") return "Listed";
-  if (m === "direct-offer-cancel") return "Cancelled";
-  if (m === "wltc-credit") {
-    const credited = entry.note?.match(/Credited ([\d.]+) wLTC/)?.[1];
-    return credited ? `+${credited} wLTC` : "Deposit";
-  }
-  if (m === "wltc-withdraw") {
-    const withdrew = entry.note?.match(/Withdrew ([\d.]+) LTC/)?.[1];
-    return withdrew ? `−${withdrew} LTC` : "Withdrawal";
-  }
-  return "Action";
 }
 
 function eventIcon(entry: ActivityEntry, size = 18) {

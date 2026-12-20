@@ -52,6 +52,7 @@ pub mod storage_registry;
 pub mod support;
 pub mod theme;
 pub mod ui;
+pub mod vault_rotation;
 pub mod wrap_backing;
 #[cfg(feature = "aeon")]
 pub mod ux_simulator;

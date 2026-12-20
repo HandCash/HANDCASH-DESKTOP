@@ -914,30 +914,143 @@ fn extract_unit_after<'a>(note: &'a str, prefix: &str, suffix: &str) -> Option<&
     }
 }
 
-/// 1:1 port of TS `eventAmountLabel(entry)` (`src/components/RecentActivity.tsx:838-860`).
+/// 1:1 port of TS `eventAmountLabel(entry)` (`src/wallet/activityActionMark.ts`).
 pub fn event_amount_label(row: &ActivityRow, meta: Option<&ActivityDisplayMeta>) -> String {
-    let method = meta
+    let raw_method = meta
         .and_then(|m| m.method.as_deref())
         .unwrap_or(row.kind.as_str())
         .trim()
         .to_ascii_lowercase();
+    let method = raw_method.strip_prefix("solana:").unwrap_or(&raw_method);
     let note = meta.and_then(|m| m.note.as_deref()).unwrap_or("");
-    match method.as_str() {
+    match method {
         "utxo-heal" => "Heal".into(),
-        "connect" | "approve" => "Allowed".into(),
+        "connect" => "Connected".into(),
+        "approve" => "Approved".into(),
         "connect-deny" | "deny" => "Denied".into(),
-        "disconnect" => "Removed".into(),
+        "disconnect" | "device-removed" | "relinquishcertificate" | "clearclaimedcloudhandle" => "Removed".into(),
         "add-friend" => "Friend".into(),
         "forget-collectable" => "Forgot".into(),
         "market-list" | "direct-offer-list" => "Listed".into(),
-        "market-cancel" | "direct-offer-cancel" => "Cancelled".into(),
+        "market-cancel" | "direct-offer-cancel" | "createcancelmarketlistingadvert" | "canceldirectoffer" => "Cancelled".into(),
+        "device-added" => "Added".into(),
+        "account-send" | "sendcoins" | "sendarcusd" | "arc-usd-send" => "Sent".into(),
+        "account-receive" => "Received".into(),
+        "index-install" => "Installed".into(),
+        "index-sync" => "Synced".into(),
+        "wltc-proven" => "Verified".into(),
+        "bnt-transfer" => "Transferred".into(),
+        "swap" => "Swap".into(),
+        "payment request" => "Request".into(),
+        "createaction" => "Created".into(),
+        "signaction" | "createsignature" | "signmessage" => "Signed".into(),
+        "abortaction" => "Aborted".into(),
+        "internalizeaction" => "Accepted".into(),
+        "createhmac" => "HMAC".into(),
+        "encrypt" => "Encrypted".into(),
+        "decrypt" => "Decrypted".into(),
+        "acquirecertificate" => "Certificate".into(),
+        "provecertificate" | "createadminidentityproof" => "Proof".into(),
+        "revealcounterpartykeylinkage" | "revealspecifickeylinkage" => "Revealed".into(),
+        "listoutputs" | "getbalance" | "listactions" | "listcertificates" | "listcoins" | "listltcdeposits" | "listarcusd" => "Viewed".into(),
+        "relinquishoutput" => "Released".into(),
+        "discoverbyidentitykey" | "discoverbyattributes" => "Discovery".into(),
+        "createmarketpurchaseintent" => "Purchase".into(),
+        "createdirectoffer" => "Offer".into(),
+        "buydirectoffer" => "Purchased".into(),
+        "collectdirectofferproceeds" => "Proceeds".into(),
+        "completehandcashimport" => "Imported".into(),
+        "claimcloudhandle" | "issuehandle" => "Handle".into(),
+        "withdrawltc" => "Withdrawal".into(),
+        "executearcusdcfractionalize" => "Wrapped".into(),
+        "executearcusdcredeem" => "Redeemed".into(),
         "wltc-credit" => extract_unit_after(note, "Credited ", " wLTC")
             .map(|n| format!("+{n} wLTC"))
             .unwrap_or_else(|| "Deposit".into()),
         "wltc-withdraw" => extract_unit_after(note, "Withdrew ", " LTC")
             .map(|n| format!("−{n} LTC"))
             .unwrap_or_else(|| "Withdrawal".into()),
+        other if other.ends_with("-receive") => "Received".into(),
+        other if other.ends_with("-send") => "Sent".into(),
         _ => "Action".into(),
+    }
+}
+
+fn is_generic_event_note(note: &str) -> bool {
+    matches!(
+        note.trim().to_ascii_lowercase().as_str(),
+        "" | "action" | "activity" | "allowed" | "approved" | "request" | "event"
+    )
+}
+
+fn event_fallback_title(method: &str, origin: Option<&str>) -> String {
+    let raw = method.trim().to_ascii_lowercase();
+    let stripped = raw.strip_prefix("solana:").unwrap_or(&raw);
+    let app_name = origin
+        .map(str::trim)
+        .filter(|o| !o.is_empty() && *o != "wallet" && *o != "handcash")
+        .map(crate::brc100_native::app_display_name);
+    match stripped {
+        "connect" => app_name
+            .map(|n| format!("Connected {n}"))
+            .unwrap_or_else(|| "Connected app".into()),
+        "connect-deny" => app_name
+            .map(|n| format!("Denied {n}"))
+            .unwrap_or_else(|| "Denied connection".into()),
+        "disconnect" => app_name
+            .map(|n| format!("Disconnected {n}"))
+            .unwrap_or_else(|| "Disconnected app".into()),
+        "approve" => app_name
+            .map(|n| format!("Approved {n} request"))
+            .unwrap_or_else(|| "Approved request".into()),
+        "deny" => app_name
+            .map(|n| format!("Denied {n} request"))
+            .unwrap_or_else(|| "Denied request".into()),
+        "add-friend" => "Added friend".into(),
+        "forget-collectable" => "Forgot collectable".into(),
+        "market-list" | "direct-offer-list" => "Listed item".into(),
+        "market-cancel" | "direct-offer-cancel" => "Cancelled listing".into(),
+        "device-added" => "Added device".into(),
+        "device-removed" => "Removed device".into(),
+        "account-send" => "Sent wallet account".into(),
+        "account-receive" => "Received wallet account".into(),
+        "createaction" => "Created transaction".into(),
+        "signaction" => "Signed transaction".into(),
+        "abortaction" => "Aborted transaction".into(),
+        "internalizeaction" => "Accepted incoming funds".into(),
+        "createsignature" | "signmessage" => "Signed data".into(),
+        "createhmac" => "Created HMAC".into(),
+        "encrypt" => "Encrypted data".into(),
+        "decrypt" => "Decrypted data".into(),
+        "acquirecertificate" => "Acquired certificate".into(),
+        "provecertificate" => "Proved certificate".into(),
+        "relinquishcertificate" => "Released certificate".into(),
+        "revealcounterpartykeylinkage" | "revealspecifickeylinkage" => "Revealed key linkage".into(),
+        "listoutputs" => "Viewed outputs".into(),
+        "relinquishoutput" => "Released item".into(),
+        "getbalance" => "Viewed balance".into(),
+        "listactions" => "Viewed activity history".into(),
+        "listcertificates" => "Viewed certificates".into(),
+        "discoverbyidentitykey" | "discoverbyattributes" => "Discovered identity certificates".into(),
+        "createmarketpurchaseintent" => "Signed purchase intent".into(),
+        "createcancelmarketlistingadvert" => "Cancelled market listing".into(),
+        "createdirectoffer" => "Created direct offer".into(),
+        "buydirectoffer" => "Bought direct offer".into(),
+        "canceldirectoffer" => "Cancelled direct offer".into(),
+        "collectdirectofferproceeds" => "Collected direct offer proceeds".into(),
+        "completehandcashimport" => "Imported HandCash legacy keys".into(),
+        "claimcloudhandle" => "Claimed handle".into(),
+        "clearclaimedcloudhandle" => "Cleared claimed handle".into(),
+        "issuehandle" => "Issued handle certificate".into(),
+        "createadminidentityproof" => "Opened transaction operations".into(),
+        "payment request" => "Payment request".into(),
+        "wltc-proven" => "Verified wLTC".into(),
+        "bnt-transfer" => "Transferred token".into(),
+        "swap" => "Swap".into(),
+        "index-install" => "Installed catalog".into(),
+        "index-sync" => "Synced catalog".into(),
+        other if !other.is_empty() && other != "event" => method.trim().to_string(),
+        _ => "Activity".into(),
     }
 }
 
@@ -1086,16 +1199,13 @@ pub fn activity_row_title(row: &ActivityRow, meta: Option<&ActivityDisplayMeta>)
         if method == "wltc-credit" {
             return "Litecoin deposit".into();
         }
-        if let Some(n) = note {
+        if let Some(n) = note.filter(|s| !is_generic_event_note(s)) {
             return n.to_string();
         }
-        if !is_generic_title_text(&row.title) {
+        if !is_generic_title_text(&row.title) && !is_generic_event_note(&row.title) {
             return row.title.trim().to_string();
         }
-        if !method.is_empty() && method != "event" {
-            return method;
-        }
-        return "Activity".into();
+        return event_fallback_title(&method, row.app_origin.as_deref());
     }
 
     if is_token {
@@ -3837,10 +3947,17 @@ mod activity_subcomponent_tests {
         assert_eq!(signed_amount_label(&row("item", "out", -1, "confirmed", "Pixel Fox #1", None, None), Some(&item_meta), DisplayCurrency::Usd, FiatCode::Usd, &FxRates::default()), "Item");
 
         // Event amount labels match TS eventAmountLabel
-        assert_eq!(signed_amount_label(&row("connect", "event", 0, "confirmed", "Connected", None, Some("app.io")), None, DisplayCurrency::Usd, FiatCode::Usd, &FxRates::default()), "Allowed");
+        assert_eq!(signed_amount_label(&row("connect", "event", 0, "confirmed", "Connected", None, Some("app.io")), None, DisplayCurrency::Usd, FiatCode::Usd, &FxRates::default()), "Connected");
+        assert_eq!(signed_amount_label(&row("approve", "event", 0, "confirmed", "Approved", None, Some("app.io")), None, DisplayCurrency::Usd, FiatCode::Usd, &FxRates::default()), "Approved");
         assert_eq!(signed_amount_label(&row("deny", "event", 0, "confirmed", "Denied", None, Some("app.io")), None, DisplayCurrency::Usd, FiatCode::Usd, &FxRates::default()), "Denied");
         assert_eq!(signed_amount_label(&row("market-list", "event", 0, "confirmed", "Listed", None, None), None, DisplayCurrency::Usd, FiatCode::Usd, &FxRates::default()), "Listed");
         assert_eq!(signed_amount_label(&row("utxo-heal", "event", 0, "confirmed", "Heal", None, None), None, DisplayCurrency::Usd, FiatCode::Usd, &FxRates::default()), "Heal");
+        assert_eq!(signed_amount_label(&row("proveCertificate", "event", 0, "confirmed", "", None, Some("app.io")), None, DisplayCurrency::Usd, FiatCode::Usd, &FxRates::default()), "Proof");
+        assert_eq!(signed_amount_label(&row("createSignature", "event", 0, "confirmed", "", None, Some("app.io")), None, DisplayCurrency::Usd, FiatCode::Usd, &FxRates::default()), "Signed");
+        assert_eq!(signed_amount_label(&row("solana:signMessage", "event", 0, "confirmed", "", None, Some("app.io")), None, DisplayCurrency::Usd, FiatCode::Usd, &FxRates::default()), "Signed");
+        assert_eq!(activity_row_title(&row("connect", "event", 0, "confirmed", "", None, Some("https://market.example")), None), "Connected market.example");
+        assert_eq!(activity_row_title(&row("proveCertificate", "event", 0, "confirmed", "Action", None, Some("https://market.example")), None), "Proved certificate");
+        assert_eq!(activity_row_title(&row("device-added", "event", 0, "confirmed", "", None, None), None), "Added device");
 
         // Invalidated overrides amount slot
         assert_eq!(signed_amount_label(&row("payment", "out", -5000, "invalidated", "Sent BSV", None, None), None, DisplayCurrency::Usd, FiatCode::Usd, &FxRates::default()), "Invalidated");

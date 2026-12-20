@@ -67,6 +67,7 @@ pub mod tx_lifecycle;
 pub mod ui_helpers;
 pub mod unlock;
 pub mod update;
+pub mod vault_migration;
 pub mod wallet_account_menu;
 pub mod wallet_coordinator;
 pub mod wallet_job;

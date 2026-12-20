@@ -25,6 +25,8 @@ pub struct ModelViewerContext {
     pub attempt: u32,
     pub error: Option<String>,
     pub yaw_deg: i32,
+    pub pitch_deg: i32,
+    pub zoom_pct: u16,
 }
 
 impl Default for ModelViewerContext {
@@ -32,7 +34,9 @@ impl Default for ModelViewerContext {
         Self {
             attempt: 0,
             error: None,
-            yaw_deg: 25,
+            yaw_deg: 24,
+            pitch_deg: -12,
+            zoom_pct: 100,
         }
     }
 }
@@ -43,7 +47,10 @@ pub enum ModelViewerEvent {
     Fail { error: String },
     Retry,
     Rotate { delta_deg: i32 },
+    Orbit { delta_yaw_deg: i32, delta_pitch_deg: i32 },
+    Zoom { delta_pct: i32 },
     ResetYaw,
+    ResetView,
 }
 
 pub struct ModelViewerMachine;
@@ -94,11 +101,22 @@ impl HandCashChart for ModelViewerMachine {
                 ModelViewerState::Loading
             }
             (state, ModelViewerEvent::Rotate { delta_deg }) => {
-                ctx.yaw_deg = (ctx.yaw_deg + delta_deg) % 360;
+                ctx.yaw_deg = (ctx.yaw_deg + delta_deg).rem_euclid(360);
                 state
             }
-            (state, ModelViewerEvent::ResetYaw) => {
-                ctx.yaw_deg = 25;
+            (state, ModelViewerEvent::Orbit { delta_yaw_deg, delta_pitch_deg }) => {
+                ctx.yaw_deg = (ctx.yaw_deg + delta_yaw_deg).rem_euclid(360);
+                ctx.pitch_deg = (ctx.pitch_deg + delta_pitch_deg).clamp(-78, 78);
+                state
+            }
+            (state, ModelViewerEvent::Zoom { delta_pct }) => {
+                ctx.zoom_pct = (ctx.zoom_pct as i32 + delta_pct).clamp(55, 260) as u16;
+                state
+            }
+            (state, ModelViewerEvent::ResetYaw) | (state, ModelViewerEvent::ResetView) => {
+                ctx.yaw_deg = 24;
+                ctx.pitch_deg = -12;
+                ctx.zoom_pct = 100;
                 state
             }
             _ => return (snapshot.clone(), Vec::new()),
@@ -132,5 +150,24 @@ mod tests {
         assert_eq!(*actor.state(), ModelViewerState::Loading);
         assert_eq!(actor.context().attempt, 1);
         assert!(actor.context().error.is_none());
+    }
+
+    #[test]
+    fn clamps_orbit_and_zoom_and_resets_cleanly() {
+        let mut actor = EffectActor::<ModelViewerMachine>::default();
+        actor.send(ModelViewerEvent::Orbit {
+            delta_yaw_deg: -50,
+            delta_pitch_deg: 200,
+        });
+        assert_eq!(actor.context().yaw_deg, 334);
+        assert_eq!(actor.context().pitch_deg, 78);
+        actor.send(ModelViewerEvent::Zoom { delta_pct: 500 });
+        assert_eq!(actor.context().zoom_pct, 260);
+        actor.send(ModelViewerEvent::Zoom { delta_pct: -500 });
+        assert_eq!(actor.context().zoom_pct, 55);
+        actor.send(ModelViewerEvent::ResetView);
+        assert_eq!(actor.context().yaw_deg, 24);
+        assert_eq!(actor.context().pitch_deg, -12);
+        assert_eq!(actor.context().zoom_pct, 100);
     }
 }

@@ -2874,6 +2874,135 @@ export function activityEntryContinues(
   return false;
 }
 
+const GENERIC_EVENT_NOTES = new Set([
+  "",
+  "action",
+  "activity",
+  "allowed",
+  "approved",
+  "request",
+  "event",
+]);
+
+function eventFallbackTitle(method: string, origin?: string): string {
+  const trimmed = method.trim();
+  const normalized = trimmed.toLowerCase();
+  const stripped = normalized.startsWith("solana:")
+    ? normalized.slice("solana:".length)
+    : normalized;
+  const isAppOrigin =
+    Boolean(origin?.trim()) &&
+    origin !== WALLET_ACTIVITY_ORIGIN &&
+    origin !== "wallet";
+  const appName = isAppOrigin ? appDisplayName(origin) : "";
+  switch (stripped) {
+    case "connect":
+      return appName ? `Connected ${appName}` : "Connected app";
+    case "connect-deny":
+      return appName ? `Denied ${appName}` : "Denied connection";
+    case "disconnect":
+      return appName ? `Disconnected ${appName}` : "Disconnected app";
+    case "approve":
+      return appName ? `Approved ${appName} request` : "Approved request";
+    case "deny":
+      return appName ? `Denied ${appName} request` : "Denied request";
+    case "add-friend":
+      return "Added friend";
+    case "forget-collectable":
+      return "Forgot collectable";
+    case "market-list":
+    case "direct-offer-list":
+      return "Listed item";
+    case "market-cancel":
+    case 
+    "direct-offer-cancel":
+      return "Cancelled listing";
+    case "device-added":
+      return "Added device";
+    case "device-removed":
+      return "Removed device";
+    case "account-send":
+      return "Sent wallet account";
+    case "account-receive":
+      return "Received wallet account";
+    case "createaction":
+      return "Created transaction";
+    case "signaction":
+      return "Signed transaction";
+    case "abortaction":
+      return "Aborted transaction";
+    case "internalizeaction":
+      return "Accepted incoming funds";
+    case "createsignature":
+    case "signmessage":
+      return "Signed data";
+    case "createhmac":
+      return "Created HMAC";
+    case "encrypt":
+      return "Encrypted data";
+    case "decrypt":
+      return "Decrypted data";
+    case "acquirecertificate":
+      return "Acquired certificate";
+    case "provecertificate":
+      return "Proved certificate";
+    case "relinquishcertificate":
+      return "Released certificate";
+    case "revealcounterpartykeylinkage":
+    case "revealspecifickeylinkage":
+      return "Revealed key linkage";
+    case "listoutputs":
+      return "Viewed outputs";
+    case "relinquishoutput":
+      return "Released item";
+    case "getbalance":
+      return "Viewed balance";
+    case "listactions":
+      return "Viewed activity history";
+    case "listcertificates":
+      return "Viewed certificates";
+    case "discoverbyidentitykey":
+    case "discoverbyattributes":
+      return "Discovered identity certificates";
+    case "createmarketpurchaseintent":
+      return "Signed purchase intent";
+    case "createcancelmarketlistingadvert":
+      return "Cancelled market listing";
+    case "createdirectoffer":
+      return "Created direct offer";
+    case "buydirectoffer":
+      return "Bought direct offer";
+    case "canceldirectoffer":
+      return "Cancelled direct offer";
+    case "collectdirectofferproceeds":
+      return "Collected direct offer proceeds";
+    case "completehandcashimport":
+      return "Imported HandCash legacy keys";
+    case "claimcloudhandle":
+      return "Claimed handle";
+    case "clearclaimedcloudhandle":
+      return "Cleared claimed handle";
+    case "issuehandle":
+      return "Issued handle certificate";
+    case "createadminidentityproof":
+      return "Opened transaction operations";
+    case "payment request":
+      return "Payment request";
+    case "wltc-proven":
+      return "Verified wLTC";
+    case "bnt-transfer":
+      return "Transferred token";
+    case "swap":
+      return "Swap";
+    case "index-install":
+      return "Installed catalog";
+    case "index-sync":
+      return "Synced catalog";
+    default:
+      return trimmed && trimmed.toLowerCase() !== "event" ? trimmed : "Activity";
+  }
+}
+
 /** Human title for an activity row (payment, collectable, or event). */
 export function activityEntryTitle(entry: ActivityEntry): string {
   if (entry.status === "failed") {
@@ -2955,7 +3084,11 @@ export function activityEntryTitle(entry: ActivityEntry): string {
     }
     // The deposit's amount and confirmations ride the amount and state slots.
     if (entry.method === "wltc-credit") return "Litecoin deposit";
-    return entry.note?.trim() || entry.method || "Activity";
+    const note = entry.note?.trim() ?? "";
+    if (note && !GENERIC_EVENT_NOTES.has(note.toLowerCase())) {
+      return note;
+    }
+    return eventFallbackTitle(entry.method, entry.origin);
   }
   if (entry.item?.tokenId || isTokenActivity(entry)) {
     const name = entry.item?.name?.trim() || "Token";

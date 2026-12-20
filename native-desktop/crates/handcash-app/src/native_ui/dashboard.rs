@@ -39,6 +39,10 @@ pub struct IdentityHandleDraft {
     pub preview_image: Option<ImageAttr>,
     pub preview_yaw_deg: f32,
     pub preview_pitch_deg: f32,
+    pub preview_zoom: f32,
+    pub preview_dragging: bool,
+    pub preview_drag_last_xy: Option<(f32, f32)>,
+    pub preview_last_click_ms: Option<u64>,
     pub preview_loading: bool,
     pub preview_gen: u64,
 }
@@ -53,8 +57,12 @@ impl Default for IdentityHandleDraft {
             preview_handle: None,
             preview_glb: None,
             preview_image: None,
-            preview_yaw_deg: 22.0,
-            preview_pitch_deg: -10.0,
+            preview_yaw_deg: crate::handle_card_3d::DEFAULT_ORBIT_YAW_DEG,
+            preview_pitch_deg: crate::handle_card_3d::DEFAULT_ORBIT_PITCH_DEG,
+            preview_zoom: crate::handle_card_3d::DEFAULT_ORBIT_ZOOM,
+            preview_dragging: false,
+            preview_drag_last_xy: None,
+            preview_last_click_ms: None,
             preview_loading: false,
             preview_gen: 0,
         }
@@ -828,37 +836,61 @@ fn project_section(
                                         };
                                         b.span(hdr).inline_style("font-size:12px;font-weight:600;").text(title);
                                     });
-                                if let Some(ref img) = vm.identity_handle.preview_image {
-                                    b.img(box_3d)
-                                        .class("handle-card-preview-img")
-                                        .attr("alt", format!("{preview_label} 3D identity key card"))
-                                        .inline_style("width:320px;height:200px;border-radius:10px;align-self:center;")
-                                        .image(img.clone());
-                                }
+                                let cursor = if vm.identity_handle.preview_dragging {
+                                    "grabbing"
+                                } else {
+                                    "grab"
+                                };
+                                let stage_id = b
+                                    .div(box_3d)
+                                    .class("handle-card-preview-stage")
+                                    .attr("data-aeon-part", "handle-card-3d-stage")
+                                    .inline_style(format!(
+                                        "display:flex;justify-content:center;align-items:center;border-radius:10px;overflow:hidden;cursor:{cursor};user-select:none;"
+                                    ))
+                                    .children(|b, stage| {
+                                        if let Some(ref img) = vm.identity_handle.preview_image {
+                                            let img_id = b
+                                                .img(stage)
+                                                .class("handle-card-preview-img")
+                                                .attr("alt", format!("{preview_label} 3D identity key card"))
+                                                .inline_style("width:320px;height:200px;border-radius:10px;display:block;pointer-events:auto;")
+                                                .image(img.clone())
+                                                .finish();
+                                            actions.on_orbit(img_id);
+                                        }
+                                    })
+                                    .finish();
+                                actions.on_orbit(stage_id);
+                                let moved = (vm.identity_handle.preview_yaw_deg
+                                    - crate::handle_card_3d::DEFAULT_ORBIT_YAW_DEG)
+                                    .abs()
+                                    > 0.5
+                                    || (vm.identity_handle.preview_pitch_deg
+                                        - crate::handle_card_3d::DEFAULT_ORBIT_PITCH_DEG)
+                                        .abs()
+                                        > 0.5
+                                    || (vm.identity_handle.preview_zoom
+                                        - crate::handle_card_3d::DEFAULT_ORBIT_ZOOM)
+                                        .abs()
+                                        > 0.02;
                                 b.div(box_3d)
-                                    .inline_style("display:flex;gap:6px;justify-content:center;flex-wrap:wrap;")
-                                    .children(|b, controls| {
-                                        let left_id = b
-                                            .button(controls)
-                                            .class("btn btn-ghost")
-                                            .clickable()
-                                            .text("Rotate left")
-                                            .finish();
-                                        actions.on_click(left_id, TreeAction::RotateHandleCardPreview(-35));
-                                        let flip_id = b
-                                            .button(controls)
-                                            .class("btn btn-ghost")
-                                            .clickable()
-                                            .text("Flip card")
-                                            .finish();
-                                        actions.on_click(flip_id, TreeAction::RotateHandleCardPreview(180));
-                                        let right_id = b
-                                            .button(controls)
-                                            .class("btn btn-ghost")
-                                            .clickable()
-                                            .text("Rotate right")
-                                            .finish();
-                                        actions.on_click(right_id, TreeAction::RotateHandleCardPreview(35));
+                                    .inline_style("display:flex;gap:8px;justify-content:space-between;align-items:center;padding:0 2px;")
+                                    .children(|b, hud| {
+                                        b.span(hud)
+                                            .class("collectable-model-hint")
+                                            .inline_style("font-size:11px;opacity:0.78;")
+                                            .text("Drag to orbit · Scroll to zoom · 2× click reset");
+                                        if moved {
+                                            let reset_id = b
+                                                .button(hud)
+                                                .class("btn btn-ghost collectable-model-reset")
+                                                .clickable()
+                                                .inline_style("padding:2px 8px;font-size:11px;min-height:22px;")
+                                                .text("Reset")
+                                                .finish();
+                                            actions.on_click(reset_id, TreeAction::ResetHandleCardPreview);
+                                        }
                                     });
                             });
                         b.div(card)

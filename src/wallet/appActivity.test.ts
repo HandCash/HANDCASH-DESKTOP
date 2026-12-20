@@ -308,6 +308,29 @@ describe("activityDetailLabel", () => {
     });
     expect(activityNavLabel(row)).toBe("List item for sale");
   });
+
+  it("replaces missing or generic event notes with human-readable titles", () => {
+    expect(
+      activityEntryTitle(
+        entry({ kind: "event", sats: 0, method: "connect", note: "", origin: "https://market.example" }),
+      ),
+    ).toBe("Connected Market");
+    expect(
+      activityEntryTitle(
+        entry({ kind: "event", sats: 0, method: "proveCertificate", note: "Action", origin: "market.example" }),
+      ),
+    ).toBe("Proved certificate");
+    expect(
+      activityEntryTitle(
+        entry({ kind: "event", sats: 0, method: "createSignature", note: "Allowed", origin: "market.example" }),
+      ),
+    ).toBe("Signed data");
+    expect(
+      activityEntryTitle(
+        entry({ kind: "event", sats: 0, method: "device-added", note: "", origin: "wallet" }),
+      ),
+    ).toBe("Added device");
+  });
 });
 
 describe("activityEntryKey", () => {

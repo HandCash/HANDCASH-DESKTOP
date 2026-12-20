@@ -890,14 +890,19 @@ struct BuyHandleUiState {
     #[cfg(feature = "aeon")]
     preview_rgba: Option<(u32, u32, Vec<u8>)>,
     preview_yaw_deg: f32,
+    preview_pitch_deg: f32,
+    preview_zoom: f32,
+    preview_drag_last_xy: Option<(f64, f64)>,
     preview_gen: u64,
 }
 
 fn render_handle_card_preview_buffers(
     glb: &[u8],
     yaw_deg: f32,
+    pitch_deg: f32,
+    zoom: f32,
 ) -> (Option<String>, Option<(u32, u32, Vec<u8>)>) {
-    match crate::handle_card_3d::render_glb_to_rgba(glb, 320, 200, yaw_deg, -10.0) {
+    match crate::handle_card_3d::render_glb_to_rgba_orbit(glb, 320, 200, yaw_deg, pitch_deg, zoom) {
         Ok((w, h, rgba)) => {
             let uri = crate::handle_card_3d::encode_rgba_png(w, h, &rgba).ok().map(|png| {
                 use base64::Engine as _;
@@ -915,7 +920,12 @@ fn render_handle_card_preview_buffers(
 impl Default for BuyHandleUiState {
     fn default() -> Self {
         let fallback_glb = crate::handle_card_3d::build_minimal_card_glb();
-        let (preview_uri, _preview_rgba) = render_handle_card_preview_buffers(&fallback_glb, 22.0);
+        let (preview_uri, _preview_rgba) = render_handle_card_preview_buffers(
+            &fallback_glb,
+            crate::handle_card_3d::DEFAULT_ORBIT_YAW_DEG,
+            crate::handle_card_3d::DEFAULT_ORBIT_PITCH_DEG,
+            crate::handle_card_3d::DEFAULT_ORBIT_ZOOM,
+        );
         Self {
             input: String::new(),
             busy: false,
@@ -925,7 +935,10 @@ impl Default for BuyHandleUiState {
             preview_uri,
             #[cfg(feature = "aeon")]
             preview_rgba: _preview_rgba,
-            preview_yaw_deg: 22.0,
+            preview_yaw_deg: crate::handle_card_3d::DEFAULT_ORBIT_YAW_DEG,
+            preview_pitch_deg: crate::handle_card_3d::DEFAULT_ORBIT_PITCH_DEG,
+            preview_zoom: crate::handle_card_3d::DEFAULT_ORBIT_ZOOM,
+            preview_drag_last_xy: None,
             preview_gen: 0,
         }
     }
@@ -1070,72 +1083,113 @@ pub fn IdentityPanel(profile: SessionSummary, mut toast: Signal<Option<ToastNoti
                                     if normalized_input.is_empty() { "$yourhandle" } else { "${normalized_input}" }
                                 }
                             }
-                            if let Some(ref uri) = buy_state.preview_uri {
-                                img {
-                                    src: "{uri}",
-                                    alt: "3D handle identity key card preview",
-                                    width: "320",
-                                    height: "200",
-                                    style: "width:100%;max-width:320px;height:auto;border-radius:10px;display:block;margin:0 auto;",
-                                    "aeon-image": {
-                                        #[cfg(feature = "aeon")]
-                                        {
-                                            buy_state.preview_rgba.as_ref().and_then(|(w, h, rgba)| {
-                                                crate::handle_card_3d::rgba_to_image_attr(*w, *h, rgba.clone())
-                                                    .map(|img| img.into_attr_value())
-                                            })
+                            div {
+                                class: "handle-card-preview-stage",
+                                style: if buy_state.preview_drag_last_xy.is_some() { "display:flex;justify-content:center;align-items:center;cursor:grabbing;user-select:none;" } else { "display:flex;justify-content:center;align-items:center;cursor:grab;user-select:none;" },
+                                onpointerdown: move |e| {
+                                    let c = e.client_coordinates();
+                                    buy_ui.write().preview_drag_last_xy = Some((c.x, c.y));
+                                },
+                                onpointermove: move |e| {
+                                    let mut st = buy_ui.write();
+                                    if let Some((lx, ly)) = st.preview_drag_last_xy {
+                                        let c = e.client_coordinates();
+                                        let dx = (c.x - lx) as f32;
+                                        let dy = (c.y - ly) as f32;
+                                        st.preview_drag_last_xy = Some((c.x, c.y));
+                                        if dx.abs() > 0.25 || dy.abs() > 0.25 {
+                                            st.preview_yaw_deg = (st.preview_yaw_deg + dx * 0.72).rem_euclid(360.0);
+                                            st.preview_pitch_deg = crate::handle_card_3d::clamp_orbit_pitch(st.preview_pitch_deg + dy * 0.55);
+                                            if let Some(glb) = st.preview_glb.clone() {
+                                                let (uri, _rgba) = render_handle_card_preview_buffers(&glb, st.preview_yaw_deg, st.preview_pitch_deg, st.preview_zoom);
+                                                st.preview_uri = uri;
+                                                #[cfg(feature = "aeon")]
+                                                { st.preview_rgba = _rgba; }
+                                            }
                                         }
-                                        #[cfg(not(feature = "aeon"))]
-                                        { None::<String> }
-                                    },
+                                    }
+                                },
+                                onpointerup: move |_| buy_ui.write().preview_drag_last_xy = None,
+                                onpointerleave: move |_| buy_ui.write().preview_drag_last_xy = None,
+                                onpointercancel: move |_| buy_ui.write().preview_drag_last_xy = None,
+                                onwheel: move |e| {
+                                    let dy = match e.delta() {
+                                        dioxus_elements::geometry::WheelDelta::Pixels(p) => p.y,
+                                        dioxus_elements::geometry::WheelDelta::Lines(l) => l.y * 28.0,
+                                        dioxus_elements::geometry::WheelDelta::Pages(p) => p.y * 240.0,
+                                    };
+                                    let step = (-dy as f32 * 0.0018).clamp(-0.18, 0.18);
+                                    if step.abs() > 0.001 {
+                                        let mut st = buy_ui.write();
+                                        st.preview_zoom = crate::handle_card_3d::clamp_orbit_zoom(st.preview_zoom * (1.0 + step));
+                                        if let Some(glb) = st.preview_glb.clone() {
+                                            let (uri, _rgba) = render_handle_card_preview_buffers(&glb, st.preview_yaw_deg, st.preview_pitch_deg, st.preview_zoom);
+                                            st.preview_uri = uri;
+                                            #[cfg(feature = "aeon")]
+                                            { st.preview_rgba = _rgba; }
+                                        }
+                                    }
+                                },
+                                ondoubleclick: move |_| {
+                                    let mut st = buy_ui.write();
+                                    st.preview_drag_last_xy = None;
+                                    st.preview_yaw_deg = crate::handle_card_3d::DEFAULT_ORBIT_YAW_DEG;
+                                    st.preview_pitch_deg = crate::handle_card_3d::DEFAULT_ORBIT_PITCH_DEG;
+                                    st.preview_zoom = crate::handle_card_3d::DEFAULT_ORBIT_ZOOM;
+                                    if let Some(glb) = st.preview_glb.clone() {
+                                        let (uri, _rgba) = render_handle_card_preview_buffers(&glb, st.preview_yaw_deg, st.preview_pitch_deg, st.preview_zoom);
+                                        st.preview_uri = uri;
+                                        #[cfg(feature = "aeon")]
+                                        { st.preview_rgba = _rgba; }
+                                    }
+                                },
+                                if let Some(ref uri) = buy_state.preview_uri {
+                                    img {
+                                        src: "{uri}",
+                                        alt: "3D handle identity key card preview",
+                                        width: "320",
+                                        height: "200",
+                                        draggable: "false",
+                                        style: "width:100%;max-width:320px;height:auto;border-radius:10px;display:block;margin:0 auto;pointer-events:none;",
+                                        "aeon-image": {
+                                            #[cfg(feature = "aeon")]
+                                            {
+                                                buy_state.preview_rgba.as_ref().and_then(|(w, h, rgba)| {
+                                                    crate::handle_card_3d::rgba_to_image_attr(*w, *h, rgba.clone())
+                                                        .map(|img| img.into_attr_value())
+                                                })
+                                            }
+                                            #[cfg(not(feature = "aeon"))]
+                                            { None::<String> }
+                                        },
+                                    }
                                 }
                             }
                             div {
-                                style: "display:flex;gap:6px;justify-content:center;flex-wrap:wrap;",
-                                button::Root {
-                                    variant: button::ButtonVariant::Ghost,
-                                    class: "btn btn-ghost",
-                                    onclick: move |_| {
-                                        let mut st = buy_ui.write();
-                                        st.preview_yaw_deg = (st.preview_yaw_deg - 35.0).rem_euclid(360.0);
-                                        if let Some(ref glb) = st.preview_glb.clone() {
-                                            let (uri, _rgba) = render_handle_card_preview_buffers(glb, st.preview_yaw_deg);
-                                            st.preview_uri = uri;
-                                            #[cfg(feature = "aeon")]
-                                            { st.preview_rgba = _rgba; }
-                                        }
-                                    },
-                                    button::Label { "Rotate left" }
-                                }
-                                button::Root {
-                                    variant: button::ButtonVariant::Ghost,
-                                    class: "btn btn-ghost",
-                                    onclick: move |_| {
-                                        let mut st = buy_ui.write();
-                                        st.preview_yaw_deg = (st.preview_yaw_deg + 180.0).rem_euclid(360.0);
-                                        if let Some(ref glb) = st.preview_glb.clone() {
-                                            let (uri, _rgba) = render_handle_card_preview_buffers(glb, st.preview_yaw_deg);
-                                            st.preview_uri = uri;
-                                            #[cfg(feature = "aeon")]
-                                            { st.preview_rgba = _rgba; }
-                                        }
-                                    },
-                                    button::Label { "Flip card" }
-                                }
-                                button::Root {
-                                    variant: button::ButtonVariant::Ghost,
-                                    class: "btn btn-ghost",
-                                    onclick: move |_| {
-                                        let mut st = buy_ui.write();
-                                        st.preview_yaw_deg = (st.preview_yaw_deg + 35.0).rem_euclid(360.0);
-                                        if let Some(ref glb) = st.preview_glb.clone() {
-                                            let (uri, _rgba) = render_handle_card_preview_buffers(glb, st.preview_yaw_deg);
-                                            st.preview_uri = uri;
-                                            #[cfg(feature = "aeon")]
-                                            { st.preview_rgba = _rgba; }
-                                        }
-                                    },
-                                    button::Label { "Rotate right" }
+                                class: "collectable-model-hud",
+                                style: "position:static;justify-content:space-between;padding:0 2px;",
+                                span { class: "collectable-model-hint", "Drag · Scroll · 2× click reset" }
+                                if (buy_state.preview_yaw_deg - crate::handle_card_3d::DEFAULT_ORBIT_YAW_DEG).abs() > 0.5
+                                    || (buy_state.preview_pitch_deg - crate::handle_card_3d::DEFAULT_ORBIT_PITCH_DEG).abs() > 0.5
+                                    || (buy_state.preview_zoom - crate::handle_card_3d::DEFAULT_ORBIT_ZOOM).abs() > 0.02
+                                {
+                                    button::Root {
+                                        variant: button::ButtonVariant::Ghost,
+                                        class: "btn btn-ghost collectable-model-reset",
+                                        onclick: move |_| {
+                                            let mut st = buy_ui.write();
+                                            st.preview_yaw_deg = crate::handle_card_3d::DEFAULT_ORBIT_YAW_DEG;
+                                            st.preview_pitch_deg = crate::handle_card_3d::DEFAULT_ORBIT_PITCH_DEG;
+                                            st.preview_zoom = crate::handle_card_3d::DEFAULT_ORBIT_ZOOM;
+                                            if let Some(glb) = st.preview_glb.clone() {
+                                                let (uri, _rgba) = render_handle_card_preview_buffers(&glb, st.preview_yaw_deg, st.preview_pitch_deg, st.preview_zoom);
+                                                st.preview_uri = uri;
+                                                #[cfg(feature = "aeon")]
+                                                { st.preview_rgba = _rgba; }
+                                            }
+                                        },
+                                        button::Label { "Reset" }
+                                    }
                                 }
                             }
                         }
@@ -1173,7 +1227,9 @@ pub fn IdentityPanel(profile: SessionSummary, mut toast: Signal<Option<ToastNoti
                                                     let mut st = buy_ui.write();
                                                     if st.preview_gen == next_gen {
                                                         let yaw = st.preview_yaw_deg;
-                                                        let (uri, _rgba) = render_handle_card_preview_buffers(&glb, yaw);
+                                                        let pitch = st.preview_pitch_deg;
+                                                        let zoom = st.preview_zoom;
+                                                        let (uri, _rgba) = render_handle_card_preview_buffers(&glb, yaw, pitch, zoom);
                                                         st.preview_uri = uri;
                                                         #[cfg(feature = "aeon")]
                                                         { st.preview_rgba = _rgba; }
@@ -2914,7 +2970,7 @@ const CHART_APPS_DESCRIPTION: &str =
     "Small single-purpose apps your wallet runs itself. Not a replacement for websites.";
 
 /// 1:1 port of `SECURITY_ITEMS` in `src/components/SettingsPanel.tsx`.
-const SECURITY_ITEMS: [(SettingSubpage, &str, &str); 6] = [
+const SECURITY_ITEMS: [(SettingSubpage, &str, &str); 7] = [
     (
         SettingSubpage::Backup,
         "Recovery backup",
@@ -2929,6 +2985,11 @@ const SECURITY_ITEMS: [(SettingSubpage, &str, &str); 6] = [
         SettingSubpage::DeviceHandoff,
         "Device backup",
         "Keep a copy on your other device",
+    ),
+    (
+        SettingSubpage::VaultRotation,
+        "Vault rotation & transfers",
+        "Rotate root keys or review pending account transfers",
     ),
     (
         SettingSubpage::Import,
@@ -2965,6 +3026,7 @@ fn setting_icon(sub: SettingSubpage) -> Element {
         SettingSubpage::DeviceHandoff => {
             rsx! { DevicesIcon { size: 20 } }
         }
+        SettingSubpage::VaultRotation => rsx! { RefreshIcon { size: 20 } },
         SettingSubpage::Import | SettingSubpage::RecoverTx => rsx! { RefreshIcon { size: 20 } },
         SettingSubpage::Unlock => rsx! { LockIcon { size: 20 } },
         SettingSubpage::WipeWallet => rsx! { WarningIcon { size: 20 } },
@@ -4130,6 +4192,11 @@ pub fn SettingSubpagePanel(
         },
         SettingSubpage::DeviceHandoff => rsx! {
             DeviceHandoffPanel { nav_child, toast }
+        },
+        SettingSubpage::VaultRotation => rsx! {
+            div { class: "settings-panel",
+                p { "Vault root key rotation and approval-gated account transfers are available in handcash-aeon." }
+            }
         },
         SettingSubpage::WipeWallet => rsx! {
             WipeWalletPanel {
