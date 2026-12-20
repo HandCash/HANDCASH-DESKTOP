@@ -1,4 +1,5 @@
 import { getActiveWallet } from '../wallet/session'
+import { subscribeFiatCurrency } from '../wallet/fiatCurrency'
 import {
   activityFeedCache,
   composeActivityFeed,
@@ -931,6 +932,7 @@ function useActivityFeed(limit: number) {
 
   useEffect(() => subscribeUsdRate(setUsdPerBsv), []);
   useEffect(() => subscribeDisplayCurrency(setCurrency), []);
+  useEffect(() => subscribeFiatCurrency(() => setRepaint((n) => n + 1)), []);
   useEffect(
     () => subscribeLiveActions(() => setLive(listAccountLiveActions())),
     []

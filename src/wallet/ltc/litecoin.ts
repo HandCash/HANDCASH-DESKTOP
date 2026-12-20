@@ -155,7 +155,8 @@ export function ltcOutputScript(address: string): Bytes {
     const decoded = decodeSegwitAddress(LTC_HRP, trimmed)
     if (!decoded) fail('not a valid ltc1 address')
     const { version, program } = decoded!
-    return concat(Uint8Array.of(version === 0 ? 0 : 0x50 + version, program.length), program)
+    if (version > 1 || (version === 1 && program.length !== 32)) return fail(`segwit version ${version} is not paid by this wallet`)
+    return concat(Uint8Array.of(version === 0 ? 0 : 0x51, program.length), program)
   }
   let parsed: { prefix: number[]; data: number[] }
   try {

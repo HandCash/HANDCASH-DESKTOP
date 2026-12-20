@@ -75,6 +75,18 @@ unzip HandCash-<version>-<arch>-linux.zip
 ./HandCash/HandCash
 ```
 
+## Windows install (prebuilt beta ZIP)
+
+> **BETA — unsigned portable ZIP.** Windows SmartScreen may show "Windows protected your PC" on first launch — choose **More info → Run anyway** only if you downloaded from GitHub Releases.
+
+1. Download **HandCash-<version>-x64-win.zip** from [GitHub Releases](https://github.com/HandCash/HANDCASH-DESKTOP/releases) (arm64 builds are not currently published on every release).
+2. Extract the ZIP to a folder of your choice.
+3. Launch `HandCash.cmd` (or `handcash-aeon.exe` directly).
+
+## Mobile / quick start
+
+HandCash Desktop beta builds target **macOS, Linux, and Windows**. There is no iOS App Store build or browser-hosted preview in this repository — if you are browsing from a phone, bookmark [GitHub Releases](https://github.com/HandCash/HANDCASH-DESKTOP/releases) for desktop downloads or start with [`docs/handcash-three-parts.md`](docs/handcash-three-parts.md) for how Desktop and Mobile share `@handcash/wallet-ui`.
+
 ## Develop
 
 ```bash
