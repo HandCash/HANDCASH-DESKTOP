@@ -936,9 +936,6 @@ export async function dispatchWalletMethod(
   args: unknown,
   originator?: string,
 ): Promise<unknown> {
-  const runtime = getWalletRuntime()
-  if (originator && runtime?.instance.wallet === wallet) await authorizeActionLabels(runtime, method, args, normalizeOrigin(originator))
-
   if (isEcpmRequest(method, args)) return dispatchEcpm(wallet, args, normalizeOrigin(originator))
 
   const refusal = reservedKeyRefusal(method, args, getWalletRuntime()?.instance?.identityKey)
@@ -949,6 +946,9 @@ export async function dispatchWalletMethod(
     )
     throw new Error(reservedKeyRefusalDescription(refusal))
   }
+
+  const runtime = getWalletRuntime()
+  if (originator && runtime?.instance.wallet === wallet) await authorizeActionLabels(runtime, method, args, normalizeOrigin(originator))
 
   switch (method) {
     case 'createAdminIdentityProof': {

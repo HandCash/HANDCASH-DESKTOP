@@ -5798,10 +5798,24 @@ public listSessionPermissions(): Array<{ request: PermissionRequest; expiresAt: 
       request: this.copySessionRequest(grant.request)
     }))
   }
-public revokeSessionPermissions(originator?: string): void {
-    this.permissionCache.clear()
-    this.recentGrants.clear()
+  private keyMatchesOriginator(key: string, origin: string): boolean {
+    const first = key.indexOf(':')
+    if (first === -1) return false
+    return key.slice(first + 1).startsWith(`${origin}:`)
+  }
+  public revokeSessionPermissions(originator?: string): void {
     const origin = originator === undefined ? undefined : this.normalizeOriginator(originator)
+    if (origin === undefined) {
+      this.permissionCache.clear()
+      this.recentGrants.clear()
+    } else {
+      for (const key of this.permissionCache.keys()) {
+        if (this.keyMatchesOriginator(key, origin)) this.permissionCache.delete(key)
+      }
+      for (const key of this.recentGrants.keys()) {
+        if (this.keyMatchesOriginator(key, origin)) this.recentGrants.delete(key)
+      }
+    }
     for (const [key, grant] of this.sessionPermissions) {
       if (origin === undefined || grant.request.originator === origin) this.sessionPermissions.delete(key)
     }

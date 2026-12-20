@@ -15,8 +15,9 @@ export function isEcpmRequest(method: string, args: unknown): boolean {
 }
 
 /** Revoking app/session permissions must also revoke these memory-only grants. */
-export function clearEcpmPermissions(): void {
-  clearFeaturePermissions()
+export function clearEcpmPermissions(origin?: string): void {
+  clearFeaturePermissions(origin)
+  if (origin !== undefined) return
   for (const entry of modules.values()) {
     entry.abort.abort()
     entry.module.dispose()

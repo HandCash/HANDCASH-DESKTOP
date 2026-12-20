@@ -169,4 +169,60 @@ describe('HandCash shared Desktop/Mobile ECPM path', () => {
     vi.restoreAllMocks(); off(); off = () => {}
     await expect(dispatchEcpm(wallet, args(), 'other.example')).rejects.toThrow(/denied/)
   })
+
+  it('keeps other origins active when clearing one origin session', async () => {
+    await approve(dispatchEcpm(wallet, args(), 'game.example'))
+    await approve(dispatchEcpm(wallet, args(), 'other.example'))
+    clearPermissionSession('game.example')
+    await expect(dispatchEcpm(wallet, args('apply', point, { seekPermission: false }), 'game.example')).rejects.toThrow(/permission/)
+    await expect(dispatchEcpm(wallet, args('apply', point, { seekPermission: false }), 'other.example')).resolves.toHaveProperty('publicKey')
+  })
+
+  it('scopes permissionCache and recentGrants clearing to the revoked originator', () => {
+    const manager = new WalletPermissionsManager(wallet, 'handcash.wallet')
+    const cache = (manager as unknown as { permissionCache: Map<string, { expiry: number; cachedAt: number }> }).permissionCache
+    const recent = (manager as unknown as { recentGrants: Map<string, number> }).recentGrants
+    const now = Date.now()
+    cache.set('proto:a.example:false:2,p ecpm deal:self', { expiry: 0, cachedAt: now })
+    cache.set('proto:b.example:false:2,p ecpm deal:self', { expiry: 0, cachedAt: now })
+    cache.set('proto:a.example.evil:false:2,p ecpm deal:self', { expiry: 0, cachedAt: now })
+    recent.set('proto:a.example:false:2,p ecpm deal:self', now + 60_000)
+    recent.set('proto:b.example:false:2,p ecpm deal:self', now + 60_000)
+    manager.revokeSessionPermissions('a.example')
+    expect(cache.has('proto:a.example:false:2,p ecpm deal:self')).toBe(false)
+    expect(cache.has('proto:b.example:false:2,p ecpm deal:self')).toBe(true)
+    expect(cache.has('proto:a.example.evil:false:2,p ecpm deal:self')).toBe(true)
+    expect(recent.has('proto:a.example:false:2,p ecpm deal:self')).toBe(false)
+    expect(recent.has('proto:b.example:false:2,p ecpm deal:self')).toBe(true)
+  })
+
+  it('refuses reserved protocol requests carrying labels before prompting for label access', async () => {
+    let prompted = false
+    const unbind = subscribePermissionRequests(value => { if (value) prompted = true })
+    try {
+      await expect(
+        dispatchWalletMethod(wallet, 'createAction', { labels: ['papertrade'], protocolID: [2, 'admin secret'] }, 'evil.example')
+      ).rejects.toThrow()
+      expect(prompted).toBe(false)
+    } finally { unbind() }
+  })
+
+  it('denies grouped feature permissions resolved with an unsupported lifetime instead of falling back to a session', async () => {
+    const manifest = { metanet: { schemaVersion: 1, groupPermissions: { protocolPermissions: [
+      { protocolID: [2, 'p ecpm mental poker deal'], counterparty: 'self', description: 'Protect the deck' }
+    ] } } }
+    vi.stubGlobal('fetch', async () => new Response(JSON.stringify(manifest), { status: 200 }))
+    vi.spyOn(WalletPermissionsManager.prototype as any, 'fetchManifestGroupPermissions').mockResolvedValue(manifest.metanet.groupPermissions)
+    rememberFeatureManifest('once.example', manifest)
+    const unbind = subscribePermissionRequests(value => {
+      if (value?.kind === 'action') {
+        expect(value.featureAccess?.grouped).toBe(true)
+        resolvePermission(value.id, 'allow', 'once')
+      }
+    })
+    try {
+      await expect(dispatchEcpm(wallet, args(), 'once.example')).rejects.toThrow(/denied/)
+      expect(await listFeatureAccess()).toHaveLength(0)
+    } finally { unbind() }
+  })
 })

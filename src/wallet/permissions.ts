@@ -467,13 +467,14 @@ function markRecentlyConnected(origin: string): void {
 }
 
 export function clearPermissionSession(origin?: string): void {
-  clearEcpmPermissions()
   if (!origin) {
+    clearEcpmPermissions()
     recentlyConnectedAt.clear()
     sessionApprovedProofs.clear()
     return
   }
   const key = normalizeOrigin(origin)
+  clearEcpmPermissions(key)
   recentlyConnectedAt.delete(key)
   for (const grant of [...sessionApprovedProofs]) {
     if (grant.startsWith(`${key}::`)) sessionApprovedProofs.delete(grant)

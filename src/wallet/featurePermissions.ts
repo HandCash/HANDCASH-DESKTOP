@@ -32,7 +32,13 @@ async function grant(runtime: WalletRuntime, lifetime: PermissionLifetime, work:
   }
   assertCurrent(runtime)
 }
-export function clearFeaturePermissions(): void {
+export function clearFeaturePermissions(origin?: string): void {
+  if (origin !== undefined) {
+    for (const entry of entries.values()) {
+      entry.manager.revokeSessionPermissions(origin)
+    }
+    return
+  }
   for (const entry of entries.values()) { entry.abort.abort(); entry.manager.revokeSessionPermissions(); entry.unregister() }
   entries.clear()
 }
@@ -64,7 +70,8 @@ function managerFor(runtime: WalletRuntime): WalletPermissionsManager {
       }, abort.signal)
       assertCurrent(runtime)
       if (lifetime === null) { await manager.denyGroupedPermission(request.requestID); return }
-      await grant(runtime, lifetime, () => manager.grantGroupedPermission({ requestID: request.requestID, granted, ...(lifetime === 'remember' ? {} : { sessionDurationMs: 1_800_000 }) }))
+      if (lifetime !== 'session' && lifetime !== 'remember') { await manager.denyGroupedPermission(request.requestID); return }
+      await grant(runtime, lifetime, () => manager.grantGroupedPermission({ requestID: request.requestID, granted, ...(lifetime === 'session' ? { sessionDurationMs: 1_800_000 } : {}) }))
     })().catch(() => { void manager.denyGroupedPermission(request.requestID).catch(() => {}) })
   })
   const unregister = registerWalletRuntimeLifecycle({ name: `feature-permissions:${runtime.runtimeId}`, dispose: disposed => {
