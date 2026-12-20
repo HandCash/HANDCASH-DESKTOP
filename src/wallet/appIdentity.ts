@@ -341,6 +341,9 @@ export function humanActionCopy(
     case 'listArcUsd':
       return { eyebrow: 'View USDC balance', verb: 'wants to see your USDC balance' }
     case 'listCoins': {
+      if (title === 'Approve Solana payment') {
+        return { eyebrow: 'View Solana balance', verb: 'wants to see your Solana balance' }
+      }
       const chain = coinChainOfApprovalTitle(title)
       const label = chain ? COIN_INFO[chain].label : 'coin'
       return { eyebrow: `View ${label} balance`, verb: `wants to see your ${label} balance` }
@@ -348,6 +351,9 @@ export function humanActionCopy(
     case 'createAction':
       return { eyebrow: 'Payment request', verb: 'wants to make a payment' }
     case 'sendCoins': {
+      if (title === 'Approve Solana payment') {
+        return { eyebrow: 'Payment request', verb: 'wants to make a Solana payment' }
+      }
       const chain = coinChainOfApprovalTitle(title)
       return { eyebrow: 'Payment request', verb: chain ? `wants to make a ${COIN_INFO[chain].label} payment` : 'wants to make a payment' }
     }

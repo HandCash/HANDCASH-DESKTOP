@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { listAssetProfiles } from './assetProfiles'
 import type { CoinWalletReport } from './coins/coinWallet'
-import { coinChainOf, coinPaymentArgs, listCoinsFromReport, sendCoinsChain, sendCoinsResponseAsWithdrawLtc, sendCoinsResult, withdrawLtcAsSendCoins } from './coinMethods'
+import { bridgeCoinChainOf, coinChainOf, coinPaymentArgs, listCoinsFromReport, listSolCoinsFromReport, sendCoinsChain, sendCoinsResponseAsWithdrawLtc, sendCoinsResult, solSendCoinsResult, withdrawLtcAsSendCoins } from './coinMethods'
 import { depositCount } from './coins/depositPhase'
 
 describe('BRC-213 coin methods', () => {
@@ -85,6 +85,26 @@ describe('BRC-213 coin methods', () => {
       payments: [{ txid: '02'.repeat(32), address: 'ltc1qx', amount: '300000', fee: '282', status: 'sent', confirmed: false }],
     })
   })
+  it('routes sol through the unified bridge methods', () => {
+    expect(bridgeCoinChainOf({ chain: 'sol' })).toBe('sol')
+    expect(sendCoinsChain({ chain: 'sol' })).toEqual({ ok: true, chain: 'sol' })
+    expect(listSolCoinsFromReport({ address: '11111111111111111111111111111111', lamports: '500000000' })).toEqual({
+      chain: 'sol',
+      address: '11111111111111111111111111111111',
+      spendable: '500000000',
+      confirming: '0',
+      coins: [],
+      payments: [],
+    })
+    expect(solSendCoinsResult({ signature: 'sig123', amount: '100000000', feeLamports: '5000', status: 'sent' }, { reference: ' ord-1 ' })).toEqual({
+      chain: 'sol',
+      txid: 'sig123',
+      amount: '100000000',
+      fee: '5000',
+      status: 'sent',
+      reference: 'ord-1',
+    })
+  })
 })
 
 describe('BRC-214 asset profiles', () => {
@@ -96,6 +116,7 @@ describe('BRC-214 asset profiles', () => {
       'coin:bch',
       'coin:btc',
       'coin:doge',
+      'coin:sol',
       'arc-usd',
       '1sat',
       'bntft',
@@ -109,8 +130,16 @@ describe('BRC-214 asset profiles', () => {
       'coin:bch',
       'coin:btc',
       'coin:doge',
+      'coin:sol',
       'arc-usd',
     ])
+    const sol = profiles.find((p) => p.id === 'coin:sol')
+    expect(sol).toMatchObject({
+      chain: 'sol',
+      decimals: 9,
+      minConfirmations: 1,
+      methods: ['getCoinAddress', 'listCoins', 'sendCoins'],
+    })
     const arcUsd = profiles.find((p) => p.id === 'arc-usd')
     expect(arcUsd).toMatchObject({
       chain: 'arc',

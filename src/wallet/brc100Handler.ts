@@ -85,15 +85,17 @@ import { scheduleHistoryBackupPush } from './deviceSync'
 import { extractTxid } from './txExplorer'
 import { COIN_INFO } from './coins/coinChains'
 import {
-  coinChainOf,
+  bridgeCoinChainOf,
   coinPaymentArgs,
   coinWalletOf,
   listCoinsFromReport,
+  listSolCoinsFromReport,
   sendCoinsChain,
   sendCoinsResponseAsWithdrawLtc,
   sendCoinsResult,
+  solSendCoinsResult,
   withdrawLtcAsSendCoins,
-  type CoinChain,
+  type BridgeCoinChain,
 } from './coinMethods'
 import { cacheCreateActionBeef } from './beefCache'
 import {
@@ -841,15 +843,16 @@ function reservedKeyRefusalDescription(refusal: ReservedKeyRefusal): string {
 }
 
 /** Sats-equivalent an approved coin payment counts against the app's budget; null when no price can count it. */
-async function coinApprovedBudgetSats(chain: CoinChain, args: unknown): Promise<number | null> {
+async function coinApprovedBudgetSats(chain: BridgeCoinChain, args: unknown): Promise<number | null> {
   const raw = String((args as { amount?: unknown } | null)?.amount ?? '')
   if (!/^\d+$/.test(raw) || BigInt(raw) <= 0n) return 0
-  const { coinBudgetSats } = await import('./coins/budget')
+  const { coinBudgetSats, solBudgetSats } = await import('./coins/budget')
   const units = BigInt(raw)
-  const counted = coinBudgetSats(chain, units)
+  const budgetOf = chain === 'sol' ? () => solBudgetSats(units) : () => coinBudgetSats(chain, units)
+  const counted = budgetOf()
   if (counted != null) return counted
   await refreshCoinPrices(chain)
-  return coinBudgetSats(chain, units)
+  return budgetOf()
 }
 
 /** Sats-equivalent an approved USDC payment counts against the app's budget; null without a BSV price. */
@@ -865,8 +868,8 @@ async function usdcApprovedBudgetSats(args: unknown): Promise<number | null> {
   return usdcBudgetSats(atoms)
 }
 
-/** What an approved app payment counts against its budget, whatever it pays in (BSV, a native coin or USDC). */
-function approvedBudgetSats(method: string, coinChain: CoinChain | null, args: unknown): Promise<number | null> {
+/** What an approved app payment counts against its budget, whatever it pays in (BSV, a native coin, SOL or USDC). */
+function approvedBudgetSats(method: string, coinChain: BridgeCoinChain | null, args: unknown): Promise<number | null> {
   if (coinChain) return coinApprovedBudgetSats(coinChain, args)
   if (method === 'sendArcUsd') return usdcApprovedBudgetSats(args)
   return Promise.resolve(extractSatsFromArgs(method, args))
@@ -878,7 +881,7 @@ async function refreshBsvPrice(): Promise<void> {
 }
 
 /** Both prices a coin payment is valued with; cached results return at once. */
-async function refreshCoinPrices(chain: CoinChain): Promise<void> {
+async function refreshCoinPrices(chain: BridgeCoinChain): Promise<void> {
   const [{ refreshBsvMarket }, { refreshUsdPerBsv }] = await Promise.all([import('./bsvMarket'), import('./fx')])
   await Promise.all([refreshUsdPerBsv(), refreshBsvMarket(false, chain)].map(p => p.catch(() => null)))
 }
@@ -1078,18 +1081,35 @@ export async function dispatchWalletMethod(
     case 'listLtcDeposits':
       return (await import('./ltc/ltcWallet')).listLtcForApp()
     case 'getCoinAddress': {
-      const chain = coinChainOf(args)
+      const chain = bridgeCoinChainOf(args)
+      if (chain === 'sol') {
+        const { solanaWallet } = await import('./solana')
+        return { chain: 'sol', address: solanaWallet.getAddress() }
+      }
       return { chain, ...(await coinWalletOf(chain)).addressForApp() }
     }
     case 'listCoins': {
-      const chain = coinChainOf(args)
+      const chain = bridgeCoinChainOf(args)
+      if (chain === 'sol') {
+        const { solanaWallet } = await import('./solana')
+        return listSolCoinsFromReport(await solanaWallet.refresh())
+      }
       const [coins, { depositCount }] = await Promise.all([coinWalletOf(chain), import('./coins/depositPhase')])
       return listCoinsFromReport(chain, await coins.refresh(), (phase) => depositCount(chain, phase))
     }
     case 'listAssetProfiles':
       return (await import('./assetProfiles')).listAssetProfiles()
     case 'sendCoins': {
-      const chain = coinChainOf(args)
+      const chain = bridgeCoinChainOf(args)
+      if (chain === 'sol') {
+        const { solanaWallet } = await import('./solana')
+        const body = args && typeof args === 'object' && !Array.isArray(args) ? (args as Record<string, unknown>) : {}
+        const sent = await solanaWallet.sendSol(
+          { address: body.address, amount: body.amount, identityKey: body.identityKey },
+          { origin: originator },
+        )
+        return solSendCoinsResult(sent, args)
+      }
       return sendCoinsResult(chain, await (await coinWalletOf(chain)).send(coinPaymentArgs(args), { origin: originator }), args)
     }
     case 'getArcUsdAddress': {
@@ -2077,7 +2097,7 @@ async function handleBrc100RequestInner(
         }
       }
     }
-    let coinChain: CoinChain | null = null
+    let coinChain: BridgeCoinChain | null = null
     if (method === 'sendCoins') {
       const chosen = sendCoinsChain(args)
       if (!chosen.ok) return { status: chosen.status, body: chosen.body }
@@ -2124,19 +2144,29 @@ async function handleBrc100RequestInner(
       }
     }
     if (method === 'transferBntAsset' || method === 'mintBntAsset' || coinChain) {
-      const [bnt, { CoinRefusalError }] = await Promise.all([import('./bnt/wallet'), import('./coins/coinWallet')])
+      const [bnt, { CoinRefusalError }, solana] = await Promise.all([
+        import('./bnt/wallet'),
+        import('./coins/coinWallet'),
+        coinChain === 'sol' ? import('./solana') : Promise.resolve(null),
+      ])
       try {
         if (method === 'transferBntAsset') await bnt.preflightBntTransfer((args ?? {}) as Parameters<typeof bnt.preflightBntTransfer>[0])
         else if (method === 'mintBntAsset') await bnt.preflightBntMint((args ?? {}) as Parameters<typeof bnt.preflightBntMint>[0])
-        else if (coinChain) await (await coinWalletOf(coinChain)).preflightRecipient(coinPaymentArgs(args))
+        else if (coinChain === 'sol' && solana) {
+          const body = args && typeof args === 'object' && !Array.isArray(args) ? (args as Record<string, unknown>) : {}
+          solana.solanaWallet.preflightSendSol({ address: body.address, amount: body.amount, identityKey: body.identityKey })
+        }
+        else if (coinChain && coinChain !== 'sol') await (await coinWalletOf(coinChain)).preflightRecipient(coinPaymentArgs(args))
       } catch (err) {
-        if (!(err instanceof bnt.BntRefusal) && !(err instanceof CoinRefusalError)) throw err
+        const isSolRefusal = solana !== null && err instanceof solana.SolanaRefusalError
+        if (!(err instanceof bnt.BntRefusal) && !(err instanceof CoinRefusalError) && !isSolRefusal) throw err
         const prefix = err instanceof bnt.BntRefusal ? 'BNT' : 'COIN'
+        const reason = (err as { reason: string }).reason
         return {
           status: 400,
           body: JSON.stringify({
             status: 'error',
-            code: `${prefix}_${err.reason.toUpperCase().replace(/-/g, '_')}`,
+            code: `${prefix}_${reason.toUpperCase().replace(/-/g, '_')}`,
             description: err.message,
           }),
         }
@@ -2193,7 +2223,7 @@ async function handleBrc100RequestInner(
       if (approvedSats == null) return {
         status: 503,
         body: JSON.stringify({ status: 'error', code: 'SPENDING_BUDGET_UNAVAILABLE',
-          description: `This app's Auto-pay limit is counted in dollars and no ${coinChain ? COIN_INFO[coinChain].label : 'BSV'} price is available yet. Retry in a moment.` }),
+          description: `This app's Auto-pay limit is counted in dollars and no ${coinChain === 'sol' ? 'Solana' : coinChain ? COIN_INFO[coinChain].label : 'BSV'} price is available yet. Retry in a moment.` }),
       }
       if (approvedSats > 0) {
         automaticReservation = reserveApprovedPayment(originator, approvedSats)

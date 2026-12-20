@@ -54,8 +54,9 @@ import { walletIdentityProofPurpose } from './walletIdentityProof'
 import { marketListingPreviewFromArgs } from './marketListing'
 import type { IssuanceAttestation } from './identityIssuance'
 import { formatUsd } from './fx'
-import { coinBudgetSats, coinUsdValue, usdcBudgetSats } from './coins/budget'
+import { coinBudgetSats, coinUsdValue, solBudgetSats, solUsdValue, usdcBudgetSats } from './coins/budget'
 import { coinApprovalTitle, COIN_INFO, coinReferenceOf, formatCoin, isCoinChain } from './coins/coinChains'
+import { formatLamports } from './solana/tokens'
 import { bntAmountLabel, bntBackingOf } from './bnt/assetLabel'
 
 const STORAGE_KEY_BASE = storageRegistry.connectedApps.key
@@ -1544,6 +1545,29 @@ export function summarizeAction(method: string, args: unknown): {
         ...(backing
           ? [`Backed by ${isCoinChain(backing.chain) ? COIN_INFO[backing.chain].label : backing.chain === 'arc' ? 'USDC on Arc' : backing.chain}; only its issuer (${redeemers}) redeems it, from a reserve the issuer keeps`]
           : []),
+      ],
+    }
+  }
+
+  if (method === 'sendCoins' && body.chain === 'sol') {
+    const raw = String(body.amount ?? '')
+    const units = /^\d+$/.test(raw) ? BigInt(raw) : null
+    const address = typeof body.address === 'string' ? body.address : ''
+    const usd = units ? solUsdValue(units) : null
+    return {
+      title: 'Approve Solana payment',
+      summary:
+        typeof body.description === 'string' && body.description.trim()
+          ? body.description.trim()
+          : 'Payment from a connected app',
+      amountLabel: units ? `${formatLamports(units)} SOL` : undefined,
+      amountNote: usd != null ? formatUsd(usd) : undefined,
+      budgetSats: units ? solBudgetSats(units) ?? undefined : undefined,
+      details: [
+        address ? `To: ${address}` : 'Unknown address',
+        ...(coinReferenceOf(body.reference) ? [`Reference: ${coinReferenceOf(body.reference)}`] : []),
+        'Paid on Solana from this wallet; the Solana network fee is added on top',
+        'Counts toward this app\'s Auto-pay limit at its dollar value',
       ],
     }
   }

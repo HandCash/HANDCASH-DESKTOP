@@ -32,3 +32,21 @@ export function coinUsdValue(chain: CoinChain, units: bigint): number | null {
   const usdPerCoin = getCachedBsvMarket(chain)?.priceUsd
   return usdPerCoin && usdPerCoin > 0 ? (Number(units) / 1e8) * usdPerCoin : null
 }
+
+/** Lamports per SOL (9 decimals). */
+const LAMPORTS_PER_SOL_NUM = 1_000_000_000
+
+/** The same budget count for a Solana (SOL) payment: its dollar value in satoshis. Null without both prices (fail closed). */
+export function solBudgetSats(lamports: bigint): number | null {
+  const usdPerSol = getCachedBsvMarket('sol')?.priceUsd
+  const usdPerBsv = getCachedUsdPerBsv()
+  if (!usdPerSol || !usdPerBsv || !(usdPerSol > 0) || !(usdPerBsv > 0)) return null
+  const sats = Math.ceil(((Number(lamports) / LAMPORTS_PER_SOL_NUM) * usdPerSol / usdPerBsv) * 1e8)
+  return Number.isSafeInteger(sats) && sats > 0 ? sats : null
+}
+
+/** USD value of `lamports` at the last known SOL price; null without one. */
+export function solUsdValue(lamports: bigint): number | null {
+  const usdPerSol = getCachedBsvMarket('sol')?.priceUsd
+  return usdPerSol && usdPerSol > 0 ? (Number(lamports) / LAMPORTS_PER_SOL_NUM) * usdPerSol : null
+}

@@ -6,6 +6,7 @@
 import { COIN_CHAINS, COIN_INFO } from './coins/coinChains'
 import { arcUsdcLabEnabled } from './arcUsdc'
 import { ARC_USDC_DECIMALS } from './arcUsdc/chain'
+import { SOL_DECIMALS } from './solana/tokens'
 
 export type AssetProfile = {
   id: string
@@ -57,6 +58,15 @@ export const ASSET_PROFILES: readonly AssetProfile[] = Object.freeze([
     minConfirmations: COIN_INFO[chain].confirmations,
     methods: ['getCoinAddress', 'listCoins', 'sendCoins'],
   })),
+  {
+    id: 'coin:sol',
+    scope: 'payment' as const,
+    spec: ['BRC-213'],
+    chain: 'sol',
+    decimals: SOL_DECIMALS,
+    minConfirmations: 1,
+    methods: ['getCoinAddress', 'listCoins', 'sendCoins'],
+  },
   ARC_USD_PROFILE,
   { id: '1sat', scope: 'per-action', spec: ['BRC-147', 'BRC-150', 'BRC-165'], basket: 'p 1sat', spendLabel: 'p 1sat input id' },
   { id: 'bntft', scope: 'per-action', spec: ['BRC-251', 'BRC-255'], basket: 'p bntft', bnt: true },

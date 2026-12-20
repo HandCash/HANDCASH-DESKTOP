@@ -10,16 +10,24 @@
  */
 import type { CoinWallet, CoinWalletReport, SendCoinArgs, SendCoinResult } from './coins/coinWallet'
 import { COIN_CHAINS, coinReferenceOf, isCoinChain, type CoinChain } from './coins/coinChains'
+import type { SendSolanaResult } from './solana/solanaWallet'
 
 export { COIN_CHAINS, type CoinChain }
 
+/** All chains served by the unified BRC-213 bridge methods (`getCoinAddress`, `listCoins`, `sendCoins`). */
+export const BRIDGE_COIN_CHAINS = [...COIN_CHAINS, 'sol'] as const
+export type BridgeCoinChain = (typeof BRIDGE_COIN_CHAINS)[number]
+
+export const isBridgeCoinChain = (value: unknown): value is BridgeCoinChain =>
+  BRIDGE_COIN_CHAINS.includes(value as BridgeCoinChain)
+
 export class CoinRefusal extends Error {
   readonly code = 'COIN_UNSUPPORTED_CHAIN'
-  constructor(chain: unknown) {
+  constructor(chain: unknown, supported: readonly string[] = BRIDGE_COIN_CHAINS) {
     super(
       typeof chain === 'string' && chain
-        ? `This wallet holds no coins on chain "${chain}". Supported: ${COIN_CHAINS.join(', ')}.`
-        : `chain is required. Supported: ${COIN_CHAINS.join(', ')}.`,
+        ? `This wallet holds no coins on chain "${chain}". Supported: ${supported.join(', ')}.`
+        : `chain is required. Supported: ${supported.join(', ')}.`,
     )
     this.name = 'CoinRefusal'
   }
@@ -31,7 +39,13 @@ function record(args: unknown): Record<string, unknown> {
 
 export function coinChainOf(args: unknown): CoinChain {
   const chain = record(args).chain
-  if (!isCoinChain(chain)) throw new CoinRefusal(chain)
+  if (!isCoinChain(chain)) throw new CoinRefusal(chain, COIN_CHAINS)
+  return chain
+}
+
+export function bridgeCoinChainOf(args: unknown): BridgeCoinChain {
+  const chain = record(args).chain
+  if (!isBridgeCoinChain(chain)) throw new CoinRefusal(chain, BRIDGE_COIN_CHAINS)
   return chain
 }
 
@@ -61,9 +75,9 @@ export function coinPaymentArgs(args: unknown): SendCoinArgs {
 }
 
 /** A `sendCoins` call's chain, or the 400 to answer with. */
-export function sendCoinsChain(args: unknown): { ok: true; chain: CoinChain } | { ok: false; status: number; body: string } {
+export function sendCoinsChain(args: unknown): { ok: true; chain: BridgeCoinChain } | { ok: false; status: number; body: string } {
   try {
-    return { ok: true, chain: coinChainOf(args) }
+    return { ok: true, chain: bridgeCoinChainOf(args) }
   } catch (err) {
     const refusal = err as CoinRefusal
     return { ok: false, status: 400, body: JSON.stringify({ status: 'error', code: refusal.code, description: refusal.message }) }
@@ -103,6 +117,24 @@ export function sendCoinsResponseAsWithdrawLtc(response: { status: number; body:
 export function sendCoinsResult(chain: CoinChain, sent: SendCoinResult, args?: unknown) {
   const reference = coinReferenceOf(record(args).reference)
   return { chain, txid: sent.ltcTxid, amount: sent.litoshi, fee: sent.fee, status: sent.status, rawTx: sent.rawTx, ...(reference ? { reference } : {}) }
+}
+
+/** BRC-213 §9 `sendCoins` result for Solana (`chain: 'sol'`). */
+export function solSendCoinsResult(sent: SendSolanaResult, args?: unknown) {
+  const reference = coinReferenceOf(record(args).reference)
+  return { chain: 'sol' as const, txid: sent.signature, amount: sent.amount, fee: sent.feeLamports, status: sent.status, ...(reference ? { reference } : {}) }
+}
+
+/** BRC-213 §9 `listCoins` result for Solana (`chain: 'sol'`). */
+export function listSolCoinsFromReport(report: { address: string; lamports: string }) {
+  return {
+    chain: 'sol' as const,
+    address: report.address,
+    spendable: report.lamports,
+    confirming: '0',
+    coins: [],
+    payments: [],
+  }
 }
 
 export type CoinState = 'unconfirmed' | 'confirming' | 'spendable' | 'unchecked' | 'missing' | 'abandoned'
