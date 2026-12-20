@@ -23,12 +23,34 @@ use handcash_machines::send::{
 use std::sync::Arc;
 
 fn parse_positive_fiat(raw: &str) -> Option<f64> {
-    let trimmed = raw.trim().replace(',', ".");
-    let cleaned = trimmed.trim_start_matches(|c: char| !c.is_ascii_digit() && c != '.');
+    let cleaned = raw
+        .trim()
+        .trim_start_matches(|c: char| !c.is_ascii_digit() && c != '.' && c != ',');
     if cleaned.is_empty() {
         return None;
     }
-    cleaned.parse::<f64>().ok().filter(|v| v.is_finite() && *v > 0.0)
+    let normalized = if cleaned.contains('.') && cleaned.contains(',') {
+        // e.g. "1,234.56" — commas are thousands separators.
+        cleaned.replace(',', "")
+    } else if cleaned.contains(',') {
+        let parts: Vec<&str> = cleaned.split(',').collect();
+        let looks_like_grouping = parts.len() > 1
+            && !parts[0].is_empty()
+            && parts[1..].iter().all(|p| p.len() == 3 && p.bytes().all(|b| b.is_ascii_digit()));
+        if looks_like_grouping {
+            cleaned.replace(',', "")
+        } else if parts.len() == 2 {
+            cleaned.replace(',', ".")
+        } else {
+            return None;
+        }
+    } else {
+        cleaned.to_string()
+    };
+    normalized
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite() && *v > 0.0)
 }
 
 fn format_fiat_input(value: f64, code: FiatCode) -> String {
@@ -60,7 +82,7 @@ fn parse_amount_to_units(
     }
     match unit {
         SendUnit::Fiat => {
-            let fiat = parse_positive_fiat(&trimmed)?;
+            let fiat = parse_positive_fiat(raw)?;
             fx_rates.fiat_to_coin_units(coin, fiat, fiat_code)
         }
         SendUnit::Sats if coin == MarketCoin::Bsv => trimmed.parse::<u64>().ok().filter(|&v| v > 0),

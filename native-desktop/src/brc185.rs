@@ -1117,6 +1117,29 @@ impl Brc185State {
             )));
         }
         let account_context = guard.current_account_context.clone();
+        const MAX_LIVE_BINDINGS: usize = 256;
+        const MAX_LIVE_BINDINGS_PER_ORIGIN: usize = 16;
+        let origin_count = guard
+            .live_bindings
+            .values()
+            .filter(|b| b.origin == origin)
+            .count();
+        if origin_count >= MAX_LIVE_BINDINGS_PER_ORIGIN {
+            if let Some(evict) = guard
+                .live_bindings
+                .iter()
+                .find(|(_, b)| b.origin == origin)
+                .map(|(k, _)| k.clone())
+            {
+                guard.live_bindings.remove(&evict);
+            }
+        }
+        while guard.live_bindings.len() >= MAX_LIVE_BINDINGS {
+            let Some(evict) = guard.live_bindings.keys().next().cloned() else {
+                break;
+            };
+            guard.live_bindings.remove(&evict);
+        }
         guard.live_bindings.insert(
             epoch.to_string(),
             LiveBinding {

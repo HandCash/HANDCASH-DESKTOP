@@ -26,7 +26,6 @@ import {
   fiatPerUnit,
   formatUsd,
   getCachedUsdPerBsv,
-  satsToFiat,
   satsToUsd,
   subscribeUsdRate,
 } from '../wallet/fx'
@@ -125,15 +124,17 @@ function amountInputFromSats(
   sats: number,
   currency: DisplayCurrency,
   usdPerBsv: number | null,
+  decimals = 8,
 ): string {
   if (!(sats > 0)) return ''
+  const scale = 10 ** decimals
   const raw =
     currency === 'usd'
       ? (() => {
-          const perBsv = fiatPerUnit(usdPerBsv)
-          return perBsv != null ? satsToFiat(sats, undefined, perBsv) : null
+          const perUnit = fiatPerUnit(usdPerBsv)
+          return perUnit != null ? (sats / scale) * perUnit : null
         })()
-      : sats / 1e8
+      : sats / scale
   if (raw == null || !Number.isFinite(raw) || raw <= 0) return ''
   return trimAmountInput(raw)
 }
@@ -320,8 +321,9 @@ export function SendPanel({
     }
     if (payableDecimals != null && currency === 'usd') {
       const parsed = Number(draft.trim())
-      if (!Number.isFinite(parsed) || parsed <= 0 || coinUsd == null || coinUsd <= 0) return 0n
-      const units = Math.round((parsed / coinUsd) * 10 ** payableDecimals)
+      const perUnit = fiatPerUnit(coinUsd)
+      if (!Number.isFinite(parsed) || parsed <= 0 || perUnit == null || perUnit <= 0) return 0n
+      const units = Math.round((parsed / perUnit) * 10 ** payableDecimals)
       return Number.isFinite(units) && units > 0 ? BigInt(units) : 0n
     }
     return BigInt(amountToSats(draft, currency, coinUsd))
@@ -470,7 +472,7 @@ export function SendPanel({
     const sats = amountUnits(amountDraft)
     playWalletSound('soft')
     if (sats > 0) {
-      const converted = amountInputFromSats(sats, next, coinUsd)
+      const converted = amountInputFromSats(sats, next, coinUsd, payableDecimals ?? 8)
       if (converted) {
         setAmountDraft(converted)
         syncAmountToMachine(converted)

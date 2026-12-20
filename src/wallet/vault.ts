@@ -1232,18 +1232,11 @@ export async function changeVaultPassword(
   const unlocked = await unlockVault(currentPassword)
   const secret = serializeVaultSecret(unlocked.master, unlocked.mnemonic)
 
-  // Prefer re-wrapping the existing DEK when already on v3.
-  let dek: Uint8Array
-  let ciphertext = unlocked.record.ciphertext
-  let iv = unlocked.record.iv
-  if (unlocked.record.version === 3 && unlocked.record.wraps?.password) {
-    dek = await unwrapDekWithPassword(currentPassword, unlocked.record.wraps.password)
-  } else {
-    dek = newDek()
-    const enc = await encryptSecretWithDek(dek, secret)
-    ciphertext = enc.ciphertext
-    iv = enc.iv
-  }
+  // Always rotate the DEK on password change so the old password + any prior wrap cannot decrypt the current secret.
+  const dek = newDek()
+  const enc = await encryptSecretWithDek(dek, secret)
+  const ciphertext = enc.ciphertext
+  const iv = enc.iv
 
   const wraps: VaultWraps = {
     ...(unlocked.record.wraps ?? {}),
@@ -1267,6 +1260,7 @@ export async function changeVaultPassword(
     wraps,
   }
   persistVault(updated, 'password')
+  durableRemoveItem(VAULT_BACKUP_KEY)
   syncDeviceLockModeFromVault()
 }
 
@@ -1370,8 +1364,10 @@ export async function disableVaultPassword(password: string): Promise<void> {
   if (unlocked.record.version !== 3 || !unlocked.record.wraps?.password) {
     throw new Error('Password wrap missing')
   }
-  // Ensure device seal still holds this DEK.
-  const dek = await unwrapDekWithPassword(password, unlocked.record.wraps.password)
+  // Rotate the DEK so the removed password cannot decrypt the current secret via any prior wrap.
+  const secret = serializeVaultSecret(unlocked.master, unlocked.mnemonic)
+  const dek = newDek()
+  const enc = await encryptSecretWithDek(dek, secret)
   const reenroll = await deviceAuthEnroll(dekToB64(dek))
   if (!reenroll.ok) throw new Error(reenroll.error)
 
@@ -1383,10 +1379,13 @@ export async function disableVaultPassword(password: string): Promise<void> {
     {
       ...unlocked.record,
       version: 3,
+      ciphertext: enc.ciphertext,
+      iv: enc.iv,
       salt: undefined,
       wraps,
     },
     'password',
   )
+  durableRemoveItem(VAULT_BACKUP_KEY)
   syncDeviceLockModeFromVault()
 }
