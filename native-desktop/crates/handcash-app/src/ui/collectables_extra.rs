@@ -81,10 +81,87 @@ pub fn FungibleTokenFace(
     }
 }
 
+#[derive(Clone)]
+struct CachedModelFrame {
+    key: ([u8; 32], i32),
+    shaded_uri: Option<String>,
+    #[cfg(feature = "aeon")]
+    shaded_image: Option<aeon_native::ImageAttr>,
+    wireframe_svg_uri: Option<String>,
+    wireframe_summary: Option<crate::native_media_auth::GlbSummary>,
+    #[cfg(feature = "aeon")]
+    wireframe_image: Option<aeon_native::ImageAttr>,
+    wireframe_error: Option<String>,
+}
+
+impl PartialEq for CachedModelFrame {
+    fn eq(&self, other: &Self) -> bool {
+        self.key == other.key
+    }
+}
+
+fn render_model_frame(bytes: &[u8], yaw_deg: i32, alt: &str) -> CachedModelFrame {
+    let key = (handcash_primitives::encoding::sha256(bytes), yaw_deg);
+    let rendered = crate::handle_card_3d::render_glb_to_rgba(bytes, 420, 320, yaw_deg as f32, -12.0);
+    if let Ok((w, h, rgba)) = rendered {
+        let shaded_uri = crate::handle_card_3d::encode_rgba_png(w, h, &rgba).ok().map(|png| {
+            use base64::Engine as _;
+            format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(png))
+        });
+        #[cfg(feature = "aeon")]
+        let shaded_image = crate::handle_card_3d::rgba_to_image_attr(w, h, rgba);
+        return CachedModelFrame {
+            key,
+            shaded_uri,
+            #[cfg(feature = "aeon")]
+            shaded_image,
+            wireframe_svg_uri: None,
+            wireframe_summary: None,
+            #[cfg(feature = "aeon")]
+            wireframe_image: None,
+            wireframe_error: None,
+        };
+    }
+    match crate::native_media_auth::render_glb_wireframe_svg(bytes, alt) {
+        Ok((summary, svg)) => {
+            use base64::Engine as _;
+            let svg_uri = format!(
+                "data:image/svg+xml;base64,{}",
+                base64::engine::general_purpose::STANDARD.encode(svg.as_bytes())
+            );
+            #[cfg(feature = "aeon")]
+            let wireframe_image = crate::handle_card_3d::render_svg_to_image_attr(&svg, 420);
+            CachedModelFrame {
+                key,
+                shaded_uri: None,
+                #[cfg(feature = "aeon")]
+                shaded_image: None,
+                wireframe_svg_uri: Some(svg_uri),
+                wireframe_summary: Some(summary),
+                #[cfg(feature = "aeon")]
+                wireframe_image,
+                wireframe_error: None,
+            }
+        }
+        Err(err) => CachedModelFrame {
+            key,
+            shaded_uri: None,
+            #[cfg(feature = "aeon")]
+            shaded_image: None,
+            wireframe_svg_uri: None,
+            wireframe_summary: None,
+            #[cfg(feature = "aeon")]
+            wireframe_image: None,
+            wireframe_error: Some(err),
+        },
+    }
+}
+
 /// 1:1 port of `src/components/DeferredModelViewer.tsx`.
-/// Renders a shaded native 3D PNG preview with yaw rotation controls (reusing
-/// `handle_card_3d::render_glb_to_png_data_uri`), supporting both inline `data:`
-/// URIs and remote `http(s)://` GLB URLs. Falls back to the SVG wireframe when needed.
+/// Renders a shaded native 3D preview with yaw rotation controls (reusing
+/// `handle_card_3d::render_glb_to_rgba` + direct `aeon-image` pixels on `aeon-native`
+/// and PNG `data:` URI on WebView), supporting inline `data:` URIs and safe `http(s)://`
+/// GLB URLs. Falls back to an SVG wireframe rendered via `resvg`/`aeon-image` when needed.
 #[component]
 pub fn DeferredModelViewer(
     src: String,
@@ -92,101 +169,133 @@ pub fn DeferredModelViewer(
     #[props(default)] on_open_external: Option<EventHandler<String>>,
 ) -> Element {
     let viewer = use_aeon_machine::<ModelViewerMachine>();
-    let inline_bytes = crate::native_media_auth::decode_glb_data_uri(&src);
+    let attempt = viewer.context().attempt;
+    let cur_yaw = viewer.context().yaw_deg;
     let is_remote = src.starts_with("http://") || src.starts_with("https://");
-    let fetch_src = src.clone();
-    let remote_glb = use_resource(move || {
-        let url = fetch_src.clone();
-        async move {
-            if !(url.starts_with("http://") || url.starts_with("https://")) {
-                return None;
-            }
-            let client = reqwest::Client::builder()
-                .timeout(std::time::Duration::from_secs(15))
-                .build()
-                .ok()?;
-            let resp = client.get(&url).send().await.ok()?;
-            if !resp.status().is_success() {
-                return None;
-            }
-            let bytes = resp.bytes().await.ok()?;
-            if bytes.is_empty() || bytes.len() > 20 * 1024 * 1024 {
-                return None;
-            }
-            Some(bytes.to_vec())
+    let is_allowed_remote =
+        is_remote && handcash_shell::bridge_protocol::is_allowed_https_or_loopback_url(&src);
+    let remote_glb = use_resource(use_reactive((&src, &attempt), move |(url, _attempt)| async move {
+        if !handcash_shell::bridge_protocol::is_allowed_https_or_loopback_url(&url) {
+            return None;
         }
-    });
-    let glb_bytes: Option<Vec<u8>> = inline_bytes
-        .clone()
-        .or_else(|| remote_glb.read().clone().flatten());
-    let cur_yaw = viewer.context().yaw_deg as f32;
-    let shaded_uri = glb_bytes.as_deref().and_then(|bytes| {
-        crate::handle_card_3d::render_glb_to_png_data_uri(bytes, 420, 320, cur_yaw, -12.0).ok()
-    });
-    let wireframe = glb_bytes
-        .as_deref()
-        .map(|bytes| crate::native_media_auth::render_glb_wireframe_svg(bytes, &alt));
-    let has_valid_glb = shaded_uri.is_some() || matches!(&wireframe, Some(Ok(_)));
-    let still_fetching = is_remote && glb_bytes.is_none() && remote_glb.read().is_none();
-    let err_msg = match &wireframe {
-        Some(Err(e)) => Some(e.clone()),
-        None if !still_fetching => {
-            Some("Couldn't load GLB model data; try opening externally.".to_string())
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(15))
+            .build()
+            .ok()?;
+        let resp = client.get(&url).send().await.ok()?;
+        if !resp.status().is_success() {
+            return None;
         }
+        let bytes = resp.bytes().await.ok()?;
+        if bytes.is_empty() || bytes.len() > 20 * 1024 * 1024 {
+            return None;
+        }
+        Some(bytes.to_vec())
+    }));
+    let frame_memo = use_memo(use_reactive((&src, &alt, &cur_yaw), move |(s, a, yaw)| {
+        let inline_bytes = crate::native_media_auth::decode_glb_data_uri(&s);
+        let bytes = inline_bytes.or_else(|| remote_glb.read().clone().flatten());
+        bytes.map(|b| render_model_frame(&b, yaw, &a))
+    }));
+    let frame = frame_memo.read().clone();
+    let has_valid_glb = frame.as_ref().is_some_and(|f| {
+        f.shaded_uri.is_some() || f.wireframe_svg_uri.is_some()
+    });
+    let still_fetching = is_allowed_remote && frame.is_none() && remote_glb.read().is_none();
+    let err_msg = if is_remote && !is_allowed_remote {
+        Some("Model URL must use https:// or loopback http://".to_string())
+    } else {
+        match frame.as_ref().and_then(|f| f.wireframe_error.clone()) {
+            Some(e) => Some(e),
+            None if !still_fetching && !has_valid_glb => {
+                Some("Couldn't load GLB model data; try opening externally.".to_string())
+            }
+            _ => None,
+        }
+    };
+    let pending_transition = match (viewer.state(), has_valid_glb, err_msg.clone()) {
+        (ModelViewerState::Loading, true, _) => Some(ModelViewerEvent::Ready),
+        (ModelViewerState::Loading, false, Some(error)) => Some(ModelViewerEvent::Fail { error }),
         _ => None,
     };
-    if matches!(viewer.state(), ModelViewerState::Loading) {
-        if has_valid_glb {
-            viewer.send(ModelViewerEvent::Ready);
-        } else if let Some(error) = err_msg.clone() {
-            viewer.send(ModelViewerEvent::Fail { error });
+    use_effect(use_reactive((&pending_transition,), move |(ev,)| {
+        if let Some(event) = ev {
+            viewer.send(event);
         }
-    }
+    }));
     let open_src = src.clone();
-    let viewer_state_attr = if has_valid_glb {
-        "ready"
-    } else if still_fetching {
-        "loading"
-    } else {
-        "failed"
-    };
+    let viewer_state_attr = viewer.state().as_str();
     rsx! {
         div {
             class: "collectable-model-viewer",
             "data-aeon-scope": "model-viewer",
             "data-aeon-state": "{viewer_state_attr}",
-            if let Some(png_uri) = shaded_uri {
-                div { class: "collectable-model-preview",
-                    img {
-                        src: "{png_uri}",
-                        alt: "{alt}",
-                        style: "width:100%;height:100%;object-fit:contain;border-radius:12px;",
+            if let Some(ref f) = frame {
+                if let Some(ref png_uri) = f.shaded_uri {
+                    div { class: "collectable-model-preview",
+                        img {
+                            src: "{png_uri}",
+                            alt: "{alt}",
+                            style: "width:100%;height:100%;object-fit:contain;border-radius:12px;",
+                            "aeon-image": {
+                                #[cfg(feature = "aeon")]
+                                { f.shaded_image.clone().map(|img| img.into_attr_value()) }
+                                #[cfg(not(feature = "aeon"))]
+                                { None::<String> }
+                            },
+                        }
                     }
-                }
-                div { class: "collectable-model-fallback", role: "status",
-                    div { class: "actions",
-                        button::Root {
-                            variant: button::ButtonVariant::Ghost,
-                            class: "btn btn-ghost",
-                            onclick: move |_| {
-                                viewer.send(ModelViewerEvent::Rotate { delta_deg: -35 });
+                    div { class: "collectable-model-fallback", role: "status",
+                        div { class: "actions",
+                            button::Root {
+                                variant: button::ButtonVariant::Ghost,
+                                class: "btn btn-ghost",
+                                onclick: move |_| {
+                                    viewer.send(ModelViewerEvent::Rotate { delta_deg: -35 });
+                                },
+                                button::Label { "Rotate left" }
+                            }
+                            button::Root {
+                                variant: button::ButtonVariant::Ghost,
+                                class: "btn btn-ghost",
+                                onclick: move |_| viewer.send(ModelViewerEvent::ResetYaw),
+                                button::Label { "Reset" }
+                            }
+                            button::Root {
+                                variant: button::ButtonVariant::Ghost,
+                                class: "btn btn-ghost",
+                                onclick: move |_| {
+                                    viewer.send(ModelViewerEvent::Rotate { delta_deg: 35 });
+                                },
+                                button::Label { "Rotate right" }
+                            }
+                            if let Some(cb) = on_open_external {
+                                button::Root {
+                                    variant: button::ButtonVariant::Ghost,
+                                    class: "btn btn-ghost",
+                                    onclick: move |_| cb.call(open_src.clone()),
+                                    button::Label { "Open externally" }
+                                }
+                            }
+                        }
+                    }
+                } else if let (Some(ref svg_uri), Some(ref summary)) = (f.wireframe_svg_uri.as_ref(), f.wireframe_summary.as_ref()) {
+                    div { class: "collectable-model-preview",
+                        img {
+                            src: "{svg_uri}",
+                            alt: "{alt}",
+                            style: "width:100%;height:100%;object-fit:contain;border-radius:12px;",
+                            "aeon-image": {
+                                #[cfg(feature = "aeon")]
+                                { f.wireframe_image.clone().map(|img| img.into_attr_value()) }
+                                #[cfg(not(feature = "aeon"))]
+                                { None::<String> }
                             },
-                            button::Label { "Rotate left" }
                         }
-                        button::Root {
-                            variant: button::ButtonVariant::Ghost,
-                            class: "btn btn-ghost",
-                            onclick: move |_| viewer.send(ModelViewerEvent::ResetYaw),
-                            button::Label { "Reset" }
-                        }
-                        button::Root {
-                            variant: button::ButtonVariant::Ghost,
-                            class: "btn btn-ghost",
-                            onclick: move |_| {
-                                viewer.send(ModelViewerEvent::Rotate { delta_deg: 35 });
-                            },
-                            button::Label { "Rotate right" }
-                        }
+                    }
+                    div { class: "collectable-model-fallback", role: "status",
+                        strong { "{alt}" }
+                        span { "glTF v{summary.version} · {summary.mesh_count} meshes · {summary.vertex_count} vertices" }
                         if let Some(cb) = on_open_external {
                             button::Root {
                                 variant: button::ButtonVariant::Ghost,
@@ -196,18 +305,30 @@ pub fn DeferredModelViewer(
                             }
                         }
                     }
-                }
-            } else if let Some(Ok((summary, preview_svg))) = wireframe {
-                div { class: "collectable-model-preview", dangerous_inner_html: "{preview_svg}" }
-                div { class: "collectable-model-fallback", role: "status",
-                    strong { "{alt}" }
-                    span { "glTF v{summary.version} · {summary.mesh_count} meshes · {summary.vertex_count} vertices" }
-                    if let Some(cb) = on_open_external {
-                        button::Root {
-                            variant: button::ButtonVariant::Ghost,
-                            class: "btn btn-ghost",
-                            onclick: move |_| cb.call(open_src.clone()),
-                            button::Label { "Open externally" }
+                } else if still_fetching {
+                    div { class: "collectable-model-fallback", role: "status",
+                        LoadingSpinner { size: 22 }
+                        span { "Loading 3D model…" }
+                    }
+                } else {
+                    div { class: "collectable-model-fallback", role: "alert",
+                        strong { "3D preview unavailable" }
+                        span { "{viewer.context().error.clone().or_else(|| err_msg.clone()).unwrap_or_default()}" }
+                        div { class: "actions",
+                            button::Root {
+                                variant: button::ButtonVariant::Ghost,
+                                class: "btn btn-ghost",
+                                onclick: move |_| viewer.send(ModelViewerEvent::Retry),
+                                button::Label { "Try again" }
+                            }
+                            if let Some(cb) = on_open_external {
+                                button::Root {
+                                    variant: button::ButtonVariant::Ghost,
+                                    class: "btn btn-ghost",
+                                    onclick: move |_| cb.call(open_src.clone()),
+                                    button::Label { "Open externally" }
+                                }
+                            }
                         }
                     }
                 }
@@ -1268,13 +1389,11 @@ pub fn BntAssetDetailsPanel(
                 return img_glb.clone();
             }
             let summary = svc_glb.current_session_summary()?;
-            let token = crate::bnt_native::read_handle_card_token(&svc_glb, &summary, &aid_glb)?;
-            if token.glb.is_empty() {
-                return None;
-            }
+            let (media_type, model_bytes) =
+                crate::bnt_native::read_bnt_model_bytes(&svc_glb, &summary, &aid_glb)?;
             use base64::Engine as _;
-            let b64 = base64::engine::general_purpose::STANDARD.encode(&token.glb);
-            Some(format!("data:model/gltf-binary;base64,{b64}"))
+            let b64 = base64::engine::general_purpose::STANDARD.encode(&model_bytes);
+            Some(format!("data:{media_type};base64,{b64}"))
         })
     };
     let is_glb_model = is_item && inline_glb_src.is_some();
@@ -2570,5 +2689,44 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deferred_model_viewer_renders_inline_glb_and_rejects_invalid_or_disallowed_src() {
+        use base64::Engine as _;
+        let glb = crate::handle_card_3d::build_minimal_card_glb();
+        let data_uri = format!(
+            "data:model/gltf-binary;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(&glb)
+        );
+        let mut dom = VirtualDom::new_with_props(
+            |(src, alt): (String, String)| rsx! { DeferredModelViewer { src, alt } },
+            (data_uri, "Test Card 3D".to_string()),
+        );
+        dom.rebuild_in_place();
+        let html = dioxus_ssr::render(&dom);
+        assert!(html.contains("data-aeon-scope=\"model-viewer\""));
+        assert!(html.contains("collectable-model-preview"));
+        assert!(html.contains("data:image/png;base64,"));
+        assert!(html.contains("Rotate left"));
+        assert!(html.contains("Rotate right"));
+
+        let mut bad_dom = VirtualDom::new_with_props(
+            |(src, alt): (String, String)| rsx! { DeferredModelViewer { src, alt } },
+            ("data:model/gltf-binary;base64,bm90Z2xi".to_string(), "Bad".to_string()),
+        );
+        bad_dom.rebuild_in_place();
+        let bad_html = dioxus_ssr::render(&bad_dom);
+        assert!(bad_html.contains("3D preview unavailable"));
+        assert!(bad_html.contains("Try again"));
+
+        let mut unsafe_dom = VirtualDom::new_with_props(
+            |(src, alt): (String, String)| rsx! { DeferredModelViewer { src, alt } },
+            ("http://169.254.169.254/latest/meta-data/".to_string(), "Unsafe".to_string()),
+        );
+        unsafe_dom.rebuild_in_place();
+        let unsafe_html = dioxus_ssr::render(&unsafe_dom);
+        assert!(unsafe_html.contains("3D preview unavailable"));
+        assert!(unsafe_html.contains("https:// or loopback http://"));
     }
 }

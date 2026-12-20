@@ -887,14 +887,35 @@ struct BuyHandleUiState {
     error: Option<String>,
     preview_glb: Option<Vec<u8>>,
     preview_uri: Option<String>,
+    #[cfg(feature = "aeon")]
+    preview_rgba: Option<(u32, u32, Vec<u8>)>,
     preview_yaw_deg: f32,
     preview_gen: u64,
+}
+
+fn render_handle_card_preview_buffers(
+    glb: &[u8],
+    yaw_deg: f32,
+) -> (Option<String>, Option<(u32, u32, Vec<u8>)>) {
+    match crate::handle_card_3d::render_glb_to_rgba(glb, 320, 200, yaw_deg, -10.0) {
+        Ok((w, h, rgba)) => {
+            let uri = crate::handle_card_3d::encode_rgba_png(w, h, &rgba).ok().map(|png| {
+                use base64::Engine as _;
+                format!(
+                    "data:image/png;base64,{}",
+                    base64::engine::general_purpose::STANDARD.encode(png)
+                )
+            });
+            (uri, Some((w, h, rgba)))
+        }
+        Err(_) => (None, None),
+    }
 }
 
 impl Default for BuyHandleUiState {
     fn default() -> Self {
         let fallback_glb = crate::handle_card_3d::build_minimal_card_glb();
-        let preview_uri = crate::handle_card_3d::render_glb_to_png_data_uri(&fallback_glb, 320, 200, 22.0, -10.0).ok();
+        let (preview_uri, _preview_rgba) = render_handle_card_preview_buffers(&fallback_glb, 22.0);
         Self {
             input: String::new(),
             busy: false,
@@ -902,6 +923,8 @@ impl Default for BuyHandleUiState {
             error: None,
             preview_glb: Some(fallback_glb),
             preview_uri,
+            #[cfg(feature = "aeon")]
+            preview_rgba: _preview_rgba,
             preview_yaw_deg: 22.0,
             preview_gen: 0,
         }
@@ -1054,6 +1077,17 @@ pub fn IdentityPanel(profile: SessionSummary, mut toast: Signal<Option<ToastNoti
                                     width: "320",
                                     height: "200",
                                     style: "width:100%;max-width:320px;height:auto;border-radius:10px;display:block;margin:0 auto;",
+                                    "aeon-image": {
+                                        #[cfg(feature = "aeon")]
+                                        {
+                                            buy_state.preview_rgba.as_ref().and_then(|(w, h, rgba)| {
+                                                crate::handle_card_3d::rgba_to_image_attr(*w, *h, rgba.clone())
+                                                    .map(|img| img.into_attr_value())
+                                            })
+                                        }
+                                        #[cfg(not(feature = "aeon"))]
+                                        { None::<String> }
+                                    },
                                 }
                             }
                             div {
@@ -1064,8 +1098,11 @@ pub fn IdentityPanel(profile: SessionSummary, mut toast: Signal<Option<ToastNoti
                                     onclick: move |_| {
                                         let mut st = buy_ui.write();
                                         st.preview_yaw_deg = (st.preview_yaw_deg - 35.0).rem_euclid(360.0);
-                                        if let Some(ref glb) = st.preview_glb {
-                                            st.preview_uri = crate::handle_card_3d::render_glb_to_png_data_uri(glb, 320, 200, st.preview_yaw_deg, -10.0).ok();
+                                        if let Some(ref glb) = st.preview_glb.clone() {
+                                            let (uri, _rgba) = render_handle_card_preview_buffers(glb, st.preview_yaw_deg);
+                                            st.preview_uri = uri;
+                                            #[cfg(feature = "aeon")]
+                                            { st.preview_rgba = _rgba; }
                                         }
                                     },
                                     button::Label { "Rotate left" }
@@ -1076,8 +1113,11 @@ pub fn IdentityPanel(profile: SessionSummary, mut toast: Signal<Option<ToastNoti
                                     onclick: move |_| {
                                         let mut st = buy_ui.write();
                                         st.preview_yaw_deg = (st.preview_yaw_deg + 180.0).rem_euclid(360.0);
-                                        if let Some(ref glb) = st.preview_glb {
-                                            st.preview_uri = crate::handle_card_3d::render_glb_to_png_data_uri(glb, 320, 200, st.preview_yaw_deg, -10.0).ok();
+                                        if let Some(ref glb) = st.preview_glb.clone() {
+                                            let (uri, _rgba) = render_handle_card_preview_buffers(glb, st.preview_yaw_deg);
+                                            st.preview_uri = uri;
+                                            #[cfg(feature = "aeon")]
+                                            { st.preview_rgba = _rgba; }
                                         }
                                     },
                                     button::Label { "Flip card" }
@@ -1088,8 +1128,11 @@ pub fn IdentityPanel(profile: SessionSummary, mut toast: Signal<Option<ToastNoti
                                     onclick: move |_| {
                                         let mut st = buy_ui.write();
                                         st.preview_yaw_deg = (st.preview_yaw_deg + 35.0).rem_euclid(360.0);
-                                        if let Some(ref glb) = st.preview_glb {
-                                            st.preview_uri = crate::handle_card_3d::render_glb_to_png_data_uri(glb, 320, 200, st.preview_yaw_deg, -10.0).ok();
+                                        if let Some(ref glb) = st.preview_glb.clone() {
+                                            let (uri, _rgba) = render_handle_card_preview_buffers(glb, st.preview_yaw_deg);
+                                            st.preview_uri = uri;
+                                            #[cfg(feature = "aeon")]
+                                            { st.preview_rgba = _rgba; }
                                         }
                                     },
                                     button::Label { "Rotate right" }
@@ -1130,7 +1173,10 @@ pub fn IdentityPanel(profile: SessionSummary, mut toast: Signal<Option<ToastNoti
                                                     let mut st = buy_ui.write();
                                                     if st.preview_gen == next_gen {
                                                         let yaw = st.preview_yaw_deg;
-                                                        st.preview_uri = crate::handle_card_3d::render_glb_to_png_data_uri(&glb, 320, 200, yaw, -10.0).ok();
+                                                        let (uri, _rgba) = render_handle_card_preview_buffers(&glb, yaw);
+                                                        st.preview_uri = uri;
+                                                        #[cfg(feature = "aeon")]
+                                                        { st.preview_rgba = _rgba; }
                                                         st.preview_glb = Some(glb);
                                                     }
                                                 }

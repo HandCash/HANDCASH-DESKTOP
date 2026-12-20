@@ -1136,6 +1136,27 @@ pub fn read_handle_card_token(
     read_handle_card_from_deploy_script(&script)
 }
 
+/// Read back any embedded 3D model (model/gltf-binary or model/gltf+json) from a BNT/IPT item deploy script.
+pub fn read_bnt_model_from_deploy_script(script: &[u8]) -> Option<(String, Vec<u8>)> {
+    let ParsedBntScript::Deploy { fields, .. } = parse_bnt_script_output(script)? else { return None; };
+    if fields.kind != BntKind::Item { return None; }
+    let ctype = fields.ctype?;
+    let bytes = fields.c?;
+    let base_ct = ctype.trim().to_ascii_lowercase();
+    let base_ct = base_ct.split(';').next().unwrap_or(&base_ct).trim().to_string();
+    if bytes.is_empty() || !matches!(base_ct.as_str(), "model/gltf-binary" | "model/gltf+json") { return None; }
+    if base_ct == "model/gltf-binary" && !bytes.starts_with(&GLB_MAGIC) { return None; }
+    Some((base_ct, bytes))
+}
+
+/// Read back any embedded 3D model from the account BNT ledger by asset ID.
+pub fn read_bnt_model_bytes(services: &AppServices, summary: &SessionSummary, asset_id: &str) -> Option<(String, Vec<u8>)> {
+    let ledger = load_ledger(services, summary);
+    let row = ledger.rows.iter().find(|r| r.form == "deploy" && r.asset_id.eq_ignore_ascii_case(asset_id))?;
+    let script = decode_hex(&row.locking_script_hex).ok()?;
+    read_bnt_model_from_deploy_script(&script)
+}
+
 /// Pack the fetched GLB model and card image via `handle_card_ipt_fields` and mint the
 /// countersigned handle IPT token on-chain via `issue_countersigned_asset`.
 pub fn issue_handle_card_ipt(
@@ -13513,6 +13534,9 @@ pub(crate) mod tests {
         let from_tx = read_handle_card_from_deploy_script(&deploy_tx.outputs[0].locking_script)
             .expect("decode embedded GLB + image from deploy output 0");
         assert_eq!(from_tx, from_ledger);
+        let (bnt_mime, bnt_glb) = read_bnt_model_bytes(&services, &summary, &minted.asset_id).expect("read_bnt_model_bytes");
+        assert_eq!(bnt_mime, HANDLE_CARD_MODEL_TYPE);
+        assert_eq!(bnt_glb, glb);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -1,6 +1,9 @@
 import { describe, expect, it, vi } from 'vitest'
 import { createActor, fromPromise, waitFor } from 'xstate'
 import { BigNumber, ECDSA, KeyDeriver, PrivateKey, Utils } from '@bsv/sdk'
+import { storageRegistry } from '../../storage/registry'
+import { accountLocalKey } from '../accountLocalKeys'
+import { durableRemoveItem } from '../durableStorage'
 import { swapMachine } from '../../machines/swapMachine'
 import { createChartCache } from '@aeon-ui/primitives'
 import { swapOffersMachine } from '../../machines/swapOffersMachine'
@@ -361,16 +364,20 @@ describe('runSwap', () => {
   })
 
   it('asks a finished exchange for its payout for two days, then stops', async () => {
-    await runSwap(exolixRoute(), fakeWallet(), { fetch: exchangeFetch({ id: 'ex-payout' }), now: () => NOW })
-    const status = vi.fn(async (url: string) => new Response(JSON.stringify({ id: url.split('/').pop(), provider: 'exolix', status: 'success' })))
-    await refreshSwapRecords({ fetch: status as unknown as typeof fetch, now: () => NOW + 1 })
-    const asked = () => status.mock.calls.some(([url]) => String(url).endsWith('/ex-payout'))
-    status.mockClear()
-    await refreshSwapRecords({ fetch: status as unknown as typeof fetch, now: () => NOW + 3600_000 })
-    expect(asked()).toBe(true)
-    status.mockClear()
-    await refreshSwapRecords({ fetch: status as unknown as typeof fetch, now: () => NOW + 3 * 24 * 3600_000 })
-    expect(asked()).toBe(false)
+    try {
+      await runSwap(exolixRoute(), fakeWallet(), { fetch: exchangeFetch({ id: 'ex-payout' }), now: () => NOW })
+      const status = vi.fn(async (url: string) => new Response(JSON.stringify({ id: url.split('/').pop(), provider: 'exolix', status: 'success' })))
+      await refreshSwapRecords({ fetch: status as unknown as typeof fetch, now: () => NOW + 1 })
+      const asked = () => status.mock.calls.some(([url]) => String(url).endsWith('/ex-payout'))
+      status.mockClear()
+      await refreshSwapRecords({ fetch: status as unknown as typeof fetch, now: () => NOW + 3600_000 })
+      expect(asked()).toBe(true)
+      status.mockClear()
+      await refreshSwapRecords({ fetch: status as unknown as typeof fetch, now: () => NOW + 3 * 24 * 3600_000 })
+      expect(asked()).toBe(false)
+    } finally {
+      durableRemoveItem(accountLocalKey(storageRegistry.swaps.key))
+    }
   })
 })
 

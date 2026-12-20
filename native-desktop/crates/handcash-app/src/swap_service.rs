@@ -1258,12 +1258,47 @@ pub async fn create_exolix_exchange_at(
     own_refund: &str,
     now_ms: i64,
 ) -> Result<SwapRecord, String> {
+    create_custodial_exchange_at(
+        cloud_base,
+        from,
+        to,
+        pay,
+        quoted_receive,
+        own_withdrawal,
+        own_refund,
+        None,
+        None,
+        now_ms,
+    )
+    .await
+}
+
+/// Create a fixed-rate custodial exchange (`exolix` or `changenow`) via BRC-CLOUD `POST /v1/swaps`,
+/// forwarding the quoted `provider` and optional `rateId` lock token (parity with TS `exolixSwap.ts`).
+#[allow(clippy::too_many_arguments)]
+pub async fn create_custodial_exchange_at(
+    cloud_base: &str,
+    from: MarketCoin,
+    to: MarketCoin,
+    pay: u128,
+    quoted_receive: u128,
+    own_withdrawal: &str,
+    own_refund: &str,
+    provider_hint: Option<&str>,
+    rate_id: Option<&str>,
+    now_ms: i64,
+) -> Result<SwapRecord, String> {
     if exolix_codes(from).is_none() || exolix_codes(to).is_none() {
         return Err("This coin pair has no custodial route.".into());
     }
     let client = http_client()?;
-    let payload = json!({
-        "provider": "auto",
+    let requested_provider = match provider_hint {
+        Some("exolix") => "exolix",
+        Some("changenow") => "changenow",
+        _ => "auto",
+    };
+    let mut payload = json!({
+        "provider": requested_provider,
         "from": from.as_str(),
         "to": to.as_str(),
         "amount": units_to_decimal(from, pay),
@@ -1272,6 +1307,11 @@ pub async fn create_exolix_exchange_at(
         "rateType": "fixed",
         "minReceiveAmount": units_to_decimal(to, quoted_receive),
     });
+    if let Some(rid) = rate_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("rateId".into(), json!(rid));
+        }
+    }
     let url = format!("{}{SWAP_CREATE_PATH}", cloud_base.trim_end_matches('/'));
     let res = client
         .post(&url)
@@ -1521,7 +1561,44 @@ pub async fn execute_exolix_swap(
     pay_units: u128,
     quoted_receive: u128,
 ) -> Result<SwapRecord, String> {
-    execute_exolix_swap_with(services, from, to, pay_units, quoted_receive, None, None).await
+    execute_custodial_swap_with(
+        services,
+        from,
+        to,
+        pay_units,
+        quoted_receive,
+        None,
+        None,
+        None,
+        None,
+    )
+    .await
+}
+
+/// Execute a custodial swap (`exolix` or `changenow`), forwarding the confirmed quote's
+/// `provider` and optional `rate_id` lock token to BRC-CLOUD `POST /v1/swaps`.
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_custodial_swap(
+    services: &std::sync::Arc<crate::state::AppServices>,
+    from: MarketCoin,
+    to: MarketCoin,
+    pay_units: u128,
+    quoted_receive: u128,
+    provider_hint: Option<&str>,
+    rate_id: Option<&str>,
+) -> Result<SwapRecord, String> {
+    execute_custodial_swap_with(
+        services,
+        from,
+        to,
+        pay_units,
+        quoted_receive,
+        provider_hint,
+        rate_id,
+        None,
+        None,
+    )
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1531,6 +1608,32 @@ pub async fn execute_exolix_swap_with(
     to: MarketCoin,
     pay_units: u128,
     quoted_receive: u128,
+    exolix_tx_url: Option<&str>,
+    coin_explorer_base: Option<&str>,
+) -> Result<SwapRecord, String> {
+    execute_custodial_swap_with(
+        services,
+        from,
+        to,
+        pay_units,
+        quoted_receive,
+        None,
+        None,
+        exolix_tx_url,
+        coin_explorer_base,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_custodial_swap_with(
+    services: &std::sync::Arc<crate::state::AppServices>,
+    from: MarketCoin,
+    to: MarketCoin,
+    pay_units: u128,
+    quoted_receive: u128,
+    provider_hint: Option<&str>,
+    rate_id: Option<&str>,
     exolix_tx_url: Option<&str>,
     coin_explorer_base: Option<&str>,
 ) -> Result<SwapRecord, String> {
@@ -1587,7 +1690,7 @@ pub async fn execute_exolix_swap_with(
     let own_withdrawal = services.derive_account_coin_address(to)?;
     let own_refund = services.derive_account_coin_address(from)?;
     let now = crate::state::now_ms();
-    let mut rec = create_exolix_exchange_at(
+    let mut rec = create_custodial_exchange_at(
         exolix_tx_url.unwrap_or(PUBLIC_BRC_CLOUD_ORIGIN),
         from,
         to,
@@ -1595,6 +1698,8 @@ pub async fn execute_exolix_swap_with(
         quoted_receive,
         &own_withdrawal,
         &own_refund,
+        provider_hint,
+        rate_id,
         now,
     )
     .await?;
@@ -1607,8 +1712,13 @@ pub async fn execute_exolix_swap_with(
         rec.stage = "paying".into();
         rec.updated_at = crate::state::now_ms();
         save_swap_record_atomic(services, rec.clone())?;
+        let swap_memo = if rec.via == "changenow" {
+            "ChangeNOW swap"
+        } else {
+            "Exolix swap"
+        };
         services
-            .send_bsv_async(&rec.deposit_address, pay_units as u64, "Exolix swap")
+            .send_bsv_async(&rec.deposit_address, pay_units as u64, swap_memo)
             .await
     } else {
         let client = match coin_explorer_base {
@@ -1644,7 +1754,7 @@ pub async fn execute_exolix_swap_with(
             pay_units as u64,
             fee,
             change_vout,
-            Some(format!("exolix:{}", rec.id)),
+            Some(format!("{}:{}", rec.via, rec.id)),
         )?;
         // Persist paying intent + locally computed txid BEFORE broadcast (`HC-S23-03`, `HC-S26-02`).
         rec.stage = "paying".into();

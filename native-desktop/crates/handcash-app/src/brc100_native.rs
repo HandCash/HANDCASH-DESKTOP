@@ -4012,11 +4012,11 @@ fn resolve_brc100_storage_basket(raw: &str) -> String {
     let lower = trimmed.to_ascii_lowercase();
     if let Some(rest) = lower.strip_prefix("p ") {
         let scheme = rest.split_whitespace().next().unwrap_or("");
-        if matches!(scheme, "1sat" | "bntft" | "bntnft" | "iptft" | "iptnft" | "bsv21") {
+        if matches!(scheme, "1sat" | "bntft" | "bntnft" | "iptft" | "iptnft") {
             return scheme.to_string();
         }
     }
-    if matches!(lower.as_str(), "1sat" | "bntft" | "bntnft" | "iptft" | "iptnft" | "bsv21") {
+    if matches!(lower.as_str(), "1sat" | "bntft" | "bntnft" | "iptft" | "iptnft") {
         return lower;
     }
     trimmed.to_string()

@@ -5055,7 +5055,7 @@ impl AppServices {
         // 3. Proven collectables already applied in step 2b before art lookup.
 
         // 4. Merge rich appActivity entries from durable store (`handcash.brc100.appActivity:*`)
-        //    and enrich all loaded ledger rows (including older history items & BSV-21 tokens)
+        //    and enrich all loaded ledger rows (including older history items & BNT/IPT tokens)
         //    from SQLite `utxos`/`items` + inscription/art caches.
         snap.own_profile =
             self.account_profile_for(&summary.chain, summary.account_index, &summary.identity_key);
@@ -6897,7 +6897,7 @@ impl AppServices {
             .map_err(|e| e.to_string())
     }
 
-    /// `1sat` NFT and `bsv21`/`bnt` token metadata, images, batch counts, and asset
+    /// `1sat` NFT and `bnt`/`ipt` (plus legacy read-only `bsv21`) token metadata, images, batch counts, and asset
     /// breakdowns from SQLite `utxos`/`items` and local inscription/art caches.
     fn enrich_activity_from_ledger_assets(
         &self,
@@ -6993,7 +6993,7 @@ impl AppServices {
                 meta.note = Some(row.title.clone());
             }
 
-            // Partition into token (`bsv21`/`bnt`/`bntft`/`iptft`) vs NFT (`1sat`/`bntnft`/`iptnft`) assets.
+            // Partition into token (`bnt`/`bntft`/`iptft`, plus legacy read-only `bsv21`) vs NFT (`1sat`/`bntnft`/`iptnft`) assets.
             let token_assets: Vec<&handcash_storage::ActivityTxAsset> = tx_assets
                 .iter()
                 .filter(|a| matches!(a.basket.as_str(), "bsv21" | "bnt" | "bntft" | "iptft"))
@@ -7004,7 +7004,7 @@ impl AppServices {
                 .collect();
 
             if !token_assets.is_empty() {
-                // Aggregate token movement from derivation_json (`{"p":"bsv-20","op":...,"id":...,"amt":...,"sym":...,"dec":...,"icon":...}`).
+                // Aggregate token movement from derivation_json (`op`, `id`/`tokenId`, `amt`/`amount`, `sym`/`symbol`, `dec`/`decimals`, `icon`).
                 let mut primary_token_id: Option<String> = meta.token_id.clone();
                 let mut primary_symbol: Option<String> = meta.token_symbol.clone();
                 let mut primary_dec: u32 = 0;
@@ -7072,12 +7072,17 @@ impl AppServices {
                     } else {
                         None
                     };
+                    let token_app = match a.basket.as_str() {
+                        "iptft" => "IPT",
+                        "bnt" | "bntft" => "BNT",
+                        _ => "Token",
+                    };
                     tok_details.push(ActivityAssetDetail {
                         name: sym.clone().unwrap_or_else(|| "Token".into()),
                         outpoint: Some(a.outpoint.clone()),
                         origin: Some(tid.clone()),
                         image: img,
-                        app: Some("BSV-21".into()),
+                        app: Some(token_app.into()),
                         is_token: true,
                         token_id: Some(tid),
                         token_symbol: sym,

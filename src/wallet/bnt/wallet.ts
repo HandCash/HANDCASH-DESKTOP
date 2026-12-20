@@ -5,7 +5,7 @@ import { buildIptProposal } from './iptProposal'
 import { revealIptRecipients, type IptRecipient } from './iptRecipients'
 import { checkIptRelease } from './release'
 import { rememberHeldBntAssets } from './heldAssets'
-import { bntDeployArt } from './art'
+import { bntDeployArt, bntDeployModel } from './art'
 import { createActor } from 'xstate'
 import { bntMachine } from '../../machines/bntMachine'
 import { recordAppActivity, WALLET_ACTIVITY_ORIGIN, type ActivityItem } from '../appActivity'
@@ -553,6 +553,9 @@ export type BntAssetSummary = {
   deploy: string
   /** Token icon, or an image item's content, from the deploy. */
   imageUrl?: string
+  /** Embedded 3D GLB/GLTF model URL from a BNT item deploy, when present. */
+  modelUrl?: string
+  modelMimeType?: string
   supply: BntSupplySummary
 }
 
@@ -593,6 +596,7 @@ export async function listBntAssets(): Promise<{ assets: BntAssetSummary[] }> {
     if (!deploy) continue
     if (list.some((r) => r.basket !== bntFilingOf(deploy.fields.kind, deploy.fields.mode))) continue
     const image = bntDeployArt(assetId, deploy.fields)
+    const model = bntDeployModel(assetId, deploy.fields)
     const locked = list.reduce((sum, r) => sum + (r.locked && r.read.form !== 'authority' ? r.amount : 0n), 0n)
     assets.push({
       assetId,
@@ -610,6 +614,7 @@ export async function listBntAssets(): Promise<{ assets: BntAssetSummary[] }> {
       authority: list.some((r) => r.authority),
       deploy: `${deploy.txid}_${deploy.vout}`,
       ...(image ? { imageUrl: image } : {}),
+      ...(model ? { modelUrl: model.url, modelMimeType: model.mimeType } : {}),
       supply: supplySummary(deploy, list),
     })
   }

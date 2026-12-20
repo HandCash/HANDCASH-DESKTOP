@@ -16,7 +16,7 @@ use crate::state::{
     format_coin_short, now_ms, AcceptedCoins, AppServices, FxRates, LabFeature, WalletSnapshot,
 };
 use crate::swap_service::{
-    browse_swap_offer_book, draft_offer_at_market, execute_exolix_swap, fetch_exolix_quote,
+    browse_swap_offer_book, draft_offer_at_market, execute_custodial_swap, fetch_exolix_quote,
     format_maker_track_compact, format_maker_track_detail, parse_swap_asset,
     route_swap_with_records, swap_record_status_label, swap_record_tone, units_to_decimal,
     ExolixRefusal, MakerTrackRecord, RankedSwapRoute, SignedSwapOffer, SwapRecord,
@@ -967,20 +967,33 @@ pub fn SwapPanel(
                 let chosen_opt = ranked_act.clone();
                 spawn(async move {
                     match chosen_opt {
-                        Some(RankedSwapRoute::Exolix { .. }) => {
+                        Some(RankedSwapRoute::Exolix { quote, .. }) => {
                             let svc_run = Arc::clone(&svc);
+                            let provider_hint = quote.provider.clone();
+                            let rate_id = quote.rate_id.clone();
                             let ex_res = svc
                                 .engine
                                 .runtime_handle()
                                 .spawn(async move {
-                                    execute_exolix_swap(&svc_run, from, to, pay_units, route_recv).await
+                                    execute_custodial_swap(
+                                        &svc_run,
+                                        from,
+                                        to,
+                                        pay_units,
+                                        route_recv,
+                                        Some(provider_hint.as_str()),
+                                        rate_id.as_deref(),
+                                    )
+                                    .await
                                 })
                                 .await
                                 .unwrap_or_else(|e| Err(e.to_string()));
                             match ex_res {
                                 Ok(rec) => {
+                                    let via = rec.via.clone();
+                                    let id = format!("{via}:{}", rec.id);
                                     swap_chart.send(SwapEvent::ExecuteDone {
-                                        started: SwapStart { via: "exolix".into(), id: format!("exolix:{}", rec.id) },
+                                        started: SwapStart { via, id },
                                     });
                                 }
                                 Err(message) => {

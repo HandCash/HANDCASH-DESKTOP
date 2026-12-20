@@ -24,10 +24,7 @@ export function useDisplayBalanceSats(profile: {
         event as CustomEvent<{ balanceSats?: number; identityKey?: string | null }>
       ).detail
       if (typeof detail?.balanceSats !== 'number') return
-      if (
-        detail.identityKey &&
-        detail.identityKey !== profile.identityKey
-      ) {
+      if (!detail.identityKey || detail.identityKey !== profile.identityKey) {
         return
       }
       setSats(detail.balanceSats)

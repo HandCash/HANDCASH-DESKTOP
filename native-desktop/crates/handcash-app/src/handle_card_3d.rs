@@ -334,7 +334,9 @@ fn parse_glb_primitives(glb: &[u8]) -> Result<Vec<GlbPrimitive>, String> {
             CHUNK_BIN => bin_slice = Some(&glb[data_start..data_end]),
             _ => {}
         }
-        off = data_end;
+        let padded_len = chunk_len.saturating_add(3) & !3;
+        let next_off = data_start.saturating_add(padded_len);
+        off = if next_off <= total_len { next_off } else { data_end };
     }
     let json_bytes = json_slice.ok_or_else(|| "GLB missing JSON chunk".to_string())?;
     let bin = bin_slice.unwrap_or(&[]);
@@ -674,6 +676,49 @@ pub fn render_glb_to_png_data_uri(
     let png = encode_rgba_png(w, h, &rgba)?;
     let b64 = base64::engine::general_purpose::STANDARD.encode(png);
     Ok(format!("data:image/png;base64,{b64}"))
+}
+
+#[cfg(feature = "aeon")]
+pub fn rgba_to_image_attr(width: u32, height: u32, rgba: Vec<u8>) -> Option<aeon_native::ImageAttr> {
+    let pixels = aeon_native::ImagePixels::rgba8(width, height, rgba).ok()?;
+    Some(aeon_native::ImageAttr::new(pixels))
+}
+
+#[cfg(feature = "aeon")]
+pub fn render_glb_to_image_attr(
+    glb: &[u8],
+    width: u32,
+    height: u32,
+    yaw_deg: f32,
+    pitch_deg: f32,
+) -> Result<aeon_native::ImageAttr, String> {
+    let (w, h, rgba) = render_glb_to_rgba(glb, width, height, yaw_deg, pitch_deg)?;
+    rgba_to_image_attr(w, h, rgba).ok_or_else(|| "Invalid rendered RGBA buffer".into())
+}
+
+#[cfg(feature = "aeon")]
+pub fn render_svg_to_image_attr(svg: &str, max_dim: u32) -> Option<aeon_native::ImageAttr> {
+    let max_dim = max_dim.clamp(64, 512);
+    let mut options = resvg::usvg::Options::default();
+    options.image_href_resolver.resolve_string = Box::new(|_, _| None);
+    options.image_href_resolver.resolve_data = Box::new(|_, _, _| None);
+    let tree = resvg::usvg::Tree::from_data(svg.as_bytes(), &options).ok()?;
+    let size = tree.size();
+    let scale = (max_dim as f32 / size.width().max(size.height())).min(1.0);
+    let width = (size.width() * scale).ceil().max(1.0) as u32;
+    let height = (size.height() * scale).ceil().max(1.0) as u32;
+    let mut pixmap = resvg::tiny_skia::Pixmap::new(width, height)?;
+    resvg::render(
+        &tree,
+        resvg::tiny_skia::Transform::from_scale(scale, scale),
+        &mut pixmap.as_mut(),
+    );
+    let mut rgba = Vec::with_capacity(width as usize * height as usize * 4);
+    for pixel in pixmap.pixels() {
+        let p = pixel.demultiply();
+        rgba.extend_from_slice(&[p.red(), p.green(), p.blue(), p.alpha()]);
+    }
+    rgba_to_image_attr(width, height, rgba)
 }
 
 #[cfg(feature = "aeon")]

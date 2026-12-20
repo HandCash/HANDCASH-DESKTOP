@@ -41,7 +41,7 @@ afterEach(() => {
 })
 
 describe('wallet protocols record (BRC-213 §7.2)', () => {
-  it('names BSV-21 and a coin protocol for every chain the wallet holds', () => {
+  it('names a coin protocol for every chain the wallet holds', () => {
     expect(WALLET_PROTOCOLS).toEqual(['coin:ltc', 'coin:bch', 'coin:btc', 'coin:doge'])
   })
 

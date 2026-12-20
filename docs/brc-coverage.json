@@ -2252,9 +2252,7 @@
         }
       ],
       "uses": [],
-      "mentions": [
-        162
-      ],
+      "mentions": [],
       "gap": {
         "uncovered": 0.44,
         "needs": 0.4,
@@ -2527,8 +2525,7 @@
         39,
         100,
         150,
-        156,
-        162
+        156
       ],
       "gap": {
         "uncovered": 0.55,
@@ -3466,7 +3463,6 @@
         37,
         100,
         160,
-        163,
         247
       ],
       "gap": {
@@ -3846,37 +3842,6 @@
       "gap": null
     },
     {
-      "name": "Token sweep",
-      "path": "src/wallet/import/tokenSweep.ts",
-      "kind": "module",
-      "area": "tokens",
-      "isFeature": 0.67,
-      "interop": 0.67,
-      "implements": [
-        {
-          "n": 161,
-          "p": 0.98,
-          "cited": false
-        },
-        {
-          "n": 163,
-          "p": 0.96,
-          "cited": false
-        }
-      ],
-      "uses": [],
-      "mentions": [],
-      "gap": {
-        "uncovered": 0.36,
-        "needs": 0.27,
-        "kind": "covered",
-        "kindP": 0.58,
-        "closest": 163,
-        "closestP": 0.76,
-        "priority": 2.74
-      }
-    },
-    {
       "name": "Import P2PKH funding",
       "path": "src/wallet/importP2pkhFunding.ts",
       "kind": "module",
@@ -3952,9 +3917,7 @@
           "p": 0.5
         }
       ],
-      "mentions": [
-        162
-      ],
+      "mentions": [],
       "gap": null
     },
     {
@@ -4067,8 +4030,7 @@
       ],
       "uses": [],
       "mentions": [
-        100,
-        162
+        100
       ],
       "gap": {
         "uncovered": 0.35,
@@ -4139,7 +4101,6 @@
         }
       ],
       "mentions": [
-        162,
         247
       ],
       "gap": {
@@ -4260,7 +4221,6 @@
       "uses": [],
       "mentions": [
         77,
-        162,
         247
       ],
       "gap": {
@@ -4310,7 +4270,6 @@
         99,
         100,
         150,
-        162,
         164,
         165
       ],
@@ -4539,10 +4498,7 @@
         150,
         156,
         157,
-        162,
-        163,
         169,
-        176,
         208,
         246,
         247,
@@ -4721,9 +4677,7 @@
         48,
         147,
         150,
-        159,
-        163,
-        176
+        159
       ],
       "gap": {
         "uncovered": 0.78,
@@ -4752,9 +4706,7 @@
         }
       ],
       "uses": [],
-      "mentions": [
-        162
-      ],
+      "mentions": [],
       "gap": {
         "uncovered": 0.61,
         "needs": 0.3,
@@ -5055,7 +5007,6 @@
         103,
         150,
         169,
-        176,
         246,
         249,
         251
@@ -5176,59 +5127,6 @@
       }
     },
     {
-      "name": "MNEE",
-      "path": "src/wallet/mnee.ts",
-      "kind": "module",
-      "area": "tokens",
-      "isFeature": 0.86,
-      "interop": 0.95,
-      "implements": [],
-      "uses": [
-        {
-          "n": 46,
-          "p": 0.51
-        }
-      ],
-      "mentions": [],
-      "gap": {
-        "uncovered": 0.9,
-        "needs": 0.34,
-        "kind": "covered",
-        "kindP": 0.44,
-        "closest": 100,
-        "closestP": 0.72,
-        "priority": 2.37
-      }
-    },
-    {
-      "name": "MNEE tip",
-      "path": "src/wallet/mneeTip.ts",
-      "kind": "module",
-      "area": "tokens",
-      "isFeature": 0.61,
-      "interop": 0.95,
-      "implements": [
-        {
-          "n": 160,
-          "p": 0.92,
-          "cited": false
-        }
-      ],
-      "uses": [],
-      "mentions": [],
-      "gap": {
-        "uncovered": 0.91,
-        "needs": 0.58,
-        "kind": "new_brc",
-        "kindP": 0.38,
-        "closest": 160,
-        "closestP": 0.66,
-        "priority": 2.23,
-        "specified": 0.16,
-        "specifiedBy": null
-      }
-    },
-    {
       "name": "Notice journal",
       "path": "src/wallet/noticeJournal.ts",
       "kind": "module",
@@ -5260,44 +5158,6 @@
         "closest": 29,
         "closestP": 0.85,
         "priority": 2.82
-      }
-    },
-    {
-      "name": "One sat as bsv21",
-      "path": "src/wallet/oneSatAsBsv21.ts",
-      "kind": "module",
-      "area": "tokens",
-      "isFeature": 0.34,
-      "interop": 0.84,
-      "implements": [
-        {
-          "n": 161,
-          "p": 0.95,
-          "cited": false
-        },
-        {
-          "n": 163,
-          "p": 0.94,
-          "cited": false
-        },
-        {
-          "n": 162,
-          "p": 0.87,
-          "cited": true
-        }
-      ],
-      "uses": [],
-      "mentions": [
-        162
-      ],
-      "gap": {
-        "uncovered": 0.46,
-        "needs": 0.4,
-        "kind": "extend_existing",
-        "kindP": 0.59,
-        "closest": 163,
-        "closestP": 0.75,
-        "priority": 2.86
       }
     },
     {
@@ -5349,8 +5209,7 @@
       ],
       "uses": [],
       "mentions": [
-        150,
-        162
+        150
       ],
       "gap": null
     },
@@ -5415,8 +5274,7 @@
       "mentions": [
         99,
         100,
-        150,
-        162
+        150
       ],
       "gap": {
         "uncovered": 0.53,
@@ -5547,8 +5405,7 @@
       ],
       "uses": [],
       "mentions": [
-        160,
-        162
+        160
       ],
       "gap": {
         "uncovered": 0.35,
@@ -5720,28 +5577,6 @@
         39
       ],
       "gap": null
-    },
-    {
-      "name": "Peer token capability",
-      "path": "src/wallet/peerTokenCapability.ts",
-      "kind": "module",
-      "area": "tokens",
-      "isFeature": 0.77,
-      "interop": 0.74,
-      "implements": [],
-      "uses": [],
-      "mentions": [
-        162
-      ],
-      "gap": {
-        "uncovered": 0.87,
-        "needs": 0.45,
-        "kind": "extend_existing",
-        "kindP": 0.41,
-        "closest": 251,
-        "closestP": 0.57,
-        "priority": 2.64
-      }
     },
     {
       "name": "Permissions",
@@ -5986,10 +5821,7 @@
         }
       ],
       "uses": [],
-      "mentions": [
-        162,
-        176
-      ],
+      "mentions": [],
       "gap": {
         "uncovered": 0.69,
         "needs": 0.45,
@@ -6270,956 +6102,6 @@
       ],
       "mentions": [],
       "gap": null
-    },
-    {
-      "name": "Broadcast validity",
-      "path": "src/wallet/token/broadcastValidity.ts",
-      "kind": "module",
-      "area": "tokens",
-      "isFeature": 0.39,
-      "interop": 0.3,
-      "implements": [
-        {
-          "n": 176,
-          "p": 0.69,
-          "cited": true
-        }
-      ],
-      "uses": [],
-      "mentions": [
-        176
-      ],
-      "gap": null
-    },
-    {
-      "name": "Burn",
-      "path": "src/wallet/token/burn.ts",
-      "kind": "module",
-      "area": "tokens",
-      "isFeature": 0.76,
-      "interop": 0.72,
-      "implements": [
-        {
-          "n": 162,
-          "p": 1,
-          "cited": true
-        }
-      ],
-      "uses": [],
-      "mentions": [
-        162
-      ],
-      "gap": {
-        "uncovered": 0.33,
-        "needs": 0.31,
-        "kind": "extend_existing",
-        "kindP": 0.52,
-        "closest": 162,
-        "closestP": 0.6,
-        "priority": 2.69
-      }
-    },
-    {
-      "name": "Decode162",
-      "path": "src/wallet/token/decode162.ts",
-      "kind": "module",
-      "area": "tokens",
-      "isFeature": 0.66,
-      "interop": 0.96,
-      "implements": [
-        {
-          "n": 162,
-          "p": 1,
-          "cited": true
-        }
-      ],
-      "uses": [],
-      "mentions": [
-        162,
-        251
-      ],
-      "gap": {
-        "uncovered": 0.49,
-        "needs": 0.49,
-        "kind": "extend_existing",
-        "kindP": 0.69,
-        "closest": 162,
-        "closestP": 0.49,
-        "priority": 3.17
-      }
-    },
-    {
-      "name": "Deploy display",
-      "path": "src/wallet/token/deployDisplay.ts",
-      "kind": "module",
-      "area": "tokens",
-      "isFeature": 0.18,
-      "interop": 0.82,
-      "implements": [
-        {
-          "n": 161,
-          "p": 0.95,
-          "cited": true
-        },
-        {
-          "n": 162,
-          "p": 0.95,
-          "cited": true
-        }
-      ],
-      "uses": [],
-      "mentions": [
-        161,
-        162,
-        251
-      ],
-      "gap": {
-        "uncovered": 0.51,
-        "needs": 0.44,
-        "kind": "covered",
-        "kindP": 0.34,
-        "closest": 251,
-        "closestP": 0.34,
-        "priority": 2.56
-      }
-    },
-    {
-      "name": "Filing",
-      "path": "src/wallet/token/filing.ts",
-      "kind": "module",
-      "area": "tokens",
-      "isFeature": 0.43,
-      "interop": 0.81,
-      "implements": [
-        {
-          "n": 46,
-          "p": 0.98,
-          "cited": false
-        },
-        {
-          "n": 251,
-          "p": 0.98,
-          "cited": false
-        },
-        {
-          "n": 163,
-          "p": 0.95,
-          "cited": true
-        }
-      ],
-      "uses": [],
-      "mentions": [
-        163
-      ],
-      "gap": {
-        "uncovered": 0.32,
-        "needs": 0.33,
-        "kind": "extend_existing",
-        "kindP": 0.55,
-        "closest": 46,
-        "closestP": 0.47,
-        "priority": 2.81
-      }
-    },
-    {
-      "name": "Filing store",
-      "path": "src/wallet/token/filingStore.ts",
-      "kind": "module",
-      "area": "tokens",
-      "isFeature": 0.52,
-      "interop": 0.28,
-      "implements": [
-        {
-          "n": 251,
-          "p": 0.98,
-          "cited": false
-        }
-      ],
-      "uses": [],
-      "mentions": [],
-      "gap": null
-    },
-    {
-      "name": "Genesis store",
-      "path": "src/wallet/token/genesisStore.ts",
-      "kind": "module",
-      "area": "tokens",
-      "isFeature": 0.6,
-      "interop": 0.34,
-      "implements": [
-        {
-          "n": 161,
-          "p": 0.9,
-          "cited": false
-        }
-      ],
-      "uses": [],
-      "mentions": [],
-      "gap": null
-    },
-    {
-      "name": "Resolve (token/icons)",
-      "path": "src/wallet/token/icons/resolve.ts",
-      "kind": "module",
-      "area": "tokens",
-      "isFeature": 0.33,
-      "interop": 0.91,
-      "implements": [
-        {
-          "n": 163,
-          "p": 0.98,
-          "cited": false
-        },
-        {
-          "n": 162,
-          "p": 0.91,
-          "cited": true
-        },
-        {
-          "n": 161,
-          "p": 0.9,
-          "cited": false
-        }
-      ],
-      "uses": [],
-      "mentions": [
-        162
-      ],
-      "gap": {
-        "uncovered": 0.28,
-        "needs": 0.33,
-        "kind": "extend_existing",
-        "kindP": 0.51,
-        "closest": 162,
-        "closestP": 0.49,
-        "priority": 2.81
-      }
-    },
-    {
-      "name": "Import proof",
-      "path": "src/wallet/token/importProof.ts",
-      "kind": "module",
-      "area": "tokens",
-      "isFeature": 0.57,
-      "interop": 0.79,
-      "implements": [
-        {
-          "n": 176,
-          "p": 0.96,
-          "cited": true
-        }
-      ],
-      "uses": [],
-      "mentions": [
-        176
-      ],
-      "gap": {
-        "uncovered": 0.5,
-        "needs": 0.35,
-        "kind": "covered",
-        "kindP": 0.68,
-        "closest": 176,
-        "closestP": 0.95,
-        "priority": 2.87
-      }
-    },
-    {
-      "name": "token",
-      "path": "src/wallet/token/index.ts",
-      "kind": "module",
-      "area": "tokens",
-      "isFeature": 0.83,
-      "interop": 0.9,
-      "implements": [
-        {
-          "n": 162,
-          "p": 1,
-          "cited": true
-        },
-        {
-          "n": 163,
-          "p": 1,
-          "cited": true
-        },
-        {
-          "n": 161,
-          "p": 0.94,
-          "cited": false
-        },
-        {
-          "n": 251,
-          "p": 0.91,
-          "cited": false
-        },
-        {
-          "n": 176,
-          "p": 0.72,
-          "cited": true
-        },
-        {
-          "n": 100,
-          "p": 0.68,
-          "cited": true
-        }
-      ],
-      "uses": [],
-      "mentions": [
-        100,
-        162,
-        163,
-        176
-      ],
-      "gap": {
-        "uncovered": 0.34,
-        "needs": 0.47,
-        "kind": "extend_existing",
-        "kindP": 0.47,
-        "closest": 100,
-        "closestP": 0.65,
-        "priority": 3.11
-      }
-    },
-    {
-      "name": "Issuer",
-      "path": "src/wallet/token/issuer.ts",
-      "kind": "module",
-      "area": "tokens",
-      "isFeature": 0.74,
-      "interop": 0.94,
-      "implements": [
-        {
-          "n": 163,
-          "p": 1,
-          "cited": true
-        },
-        {
-          "n": 247,
-          "p": 0.97,
-          "cited": true
-        },
-        {
-          "n": 162,
-          "p": 0.73,
-          "cited": true
-        },
-        {
-          "n": 77,
-          "p": 0.69,
-          "cited": true
-        }
-      ],
-      "uses": [],
-      "mentions": [
-        77,
-        100,
-        150,
-        162,
-        163,
-        176,
-        207,
-        247,
-        251
-      ],
-      "gap": {
-        "uncovered": 0.37,
-        "needs": 0.45,
-        "kind": "extend_existing",
-        "kindP": 0.59,
-        "closest": 247,
-        "closestP": 0.43,
-        "priority": 2.98
-      }
-    },
-    {
-      "name": "Ledger",
-      "path": "src/wallet/token/ledger.ts",
-      "kind": "module",
-      "area": "tokens",
-      "isFeature": 0.17,
-      "interop": 0.31,
-      "implements": [
-        {
-          "n": 162,
-          "p": 0.95,
-          "cited": true
-        }
-      ],
-      "uses": [],
-      "mentions": [
-        162
-      ],
-      "gap": null
-    },
-    {
-      "name": "Legacy inscribe",
-      "path": "src/wallet/token/legacyInscribe.ts",
-      "kind": "module",
-      "area": "tokens",
-      "isFeature": 0.77,
-      "interop": 0.96,
-      "implements": [
-        {
-          "n": 161,
-          "p": 0.99,
-          "cited": false
-        },
-        {
-          "n": 160,
-          "p": 0.92,
-          "cited": true
-        }
-      ],
-      "uses": [],
-      "mentions": [
-        160
-      ],
-      "gap": {
-        "uncovered": 0.29,
-        "needs": 0.38,
-        "kind": "covered",
-        "kindP": 0.6,
-        "closest": 161,
-        "closestP": 0.46,
-        "priority": 2.93
-      }
-    },
-    {
-      "name": "Lineage",
-      "path": "src/wallet/token/lineage.ts",
-      "kind": "module",
-      "area": "tokens",
-      "isFeature": 0.73,
-      "interop": 0.89,
-      "implements": [
-        {
-          "n": 176,
-          "p": 0.99,
-          "cited": true
-        }
-      ],
-      "uses": [],
-      "mentions": [
-        150,
-        176,
-        252
-      ],
-      "gap": {
-        "uncovered": 0.61,
-        "needs": 0.53,
-        "kind": "extend_existing",
-        "kindP": 0.54,
-        "closest": 176,
-        "closestP": 0.48,
-        "priority": 3.08,
-        "specified": 0.6,
-        "specifiedBy": 176
-      }
-    },
-    {
-      "name": "List",
-      "path": "src/wallet/token/list.ts",
-      "kind": "module",
-      "area": "tokens",
-      "isFeature": 0.47,
-      "interop": 0.81,
-      "implements": [
-        {
-          "n": 251,
-          "p": 0.98,
-          "cited": true
-        },
-        {
-          "n": 162,
-          "p": 0.98,
-          "cited": true
-        },
-        {
-          "n": 163,
-          "p": 0.93,
-          "cited": true
-        },
-        {
-          "n": 176,
-          "p": 0.69,
-          "cited": true
-        }
-      ],
-      "uses": [],
-      "mentions": [
-        150,
-        162,
-        163,
-        176,
-        251
-      ],
-      "gap": {
-        "uncovered": 0.52,
-        "needs": 0.41,
-        "kind": "covered",
-        "kindP": 0.38,
-        "closest": 163,
-        "closestP": 0.44,
-        "priority": 2.89
-      }
-    },
-    {
-      "name": "List tips",
-      "path": "src/wallet/token/listTips.ts",
-      "kind": "module",
-      "area": "tokens",
-      "isFeature": 0.55,
-      "interop": 0.85,
-      "implements": [
-        {
-          "n": 162,
-          "p": 0.98,
-          "cited": true
-        },
-        {
-          "n": 163,
-          "p": 0.96,
-          "cited": true
-        },
-        {
-          "n": 161,
-          "p": 0.9,
-          "cited": true
-        }
-      ],
-      "uses": [],
-      "mentions": [
-        161,
-        162,
-        163,
-        176
-      ],
-      "gap": {
-        "uncovered": 0.57,
-        "needs": 0.43,
-        "kind": "covered",
-        "kindP": 0.47,
-        "closest": 251,
-        "closestP": 0.49,
-        "priority": 2.86
-      }
-    },
-    {
-      "name": "Mint wire",
-      "path": "src/wallet/token/mintWire.ts",
-      "kind": "module",
-      "area": "tokens",
-      "isFeature": 0.61,
-      "interop": 0.9,
-      "implements": [
-        {
-          "n": 162,
-          "p": 0.99,
-          "cited": true
-        },
-        {
-          "n": 161,
-          "p": 0.83,
-          "cited": true
-        }
-      ],
-      "uses": [],
-      "mentions": [
-        161,
-        162,
-        176,
-        251
-      ],
-      "gap": {
-        "uncovered": 0.49,
-        "needs": 0.41,
-        "kind": "extend_existing",
-        "kindP": 0.51,
-        "closest": 162,
-        "closestP": 0.57,
-        "priority": 3.14
-      }
-    },
-    {
-      "name": "Prove176",
-      "path": "src/wallet/token/prove176.ts",
-      "kind": "module",
-      "area": "tokens",
-      "isFeature": 0.79,
-      "interop": 0.92,
-      "implements": [
-        {
-          "n": 176,
-          "p": 1,
-          "cited": true
-        },
-        {
-          "n": 161,
-          "p": 1,
-          "cited": true
-        },
-        {
-          "n": 162,
-          "p": 1,
-          "cited": true
-        },
-        {
-          "n": 251,
-          "p": 0.89,
-          "cited": true
-        }
-      ],
-      "uses": [],
-      "mentions": [
-        150,
-        161,
-        162,
-        176,
-        251,
-        252
-      ],
-      "gap": {
-        "uncovered": 0.41,
-        "needs": 0.32,
-        "kind": "covered",
-        "kindP": 0.66,
-        "closest": 176,
-        "closestP": 0.63,
-        "priority": 2.94
-      }
-    },
-    {
-      "name": "Required processing",
-      "path": "src/wallet/token/requiredProcessing.ts",
-      "kind": "module",
-      "area": "tokens",
-      "isFeature": 0.22,
-      "interop": 0.63,
-      "implements": [
-        {
-          "n": 251,
-          "p": 1,
-          "cited": true
-        }
-      ],
-      "uses": [],
-      "mentions": [
-        251
-      ],
-      "gap": {
-        "uncovered": 0.2,
-        "needs": 0.23,
-        "kind": "covered",
-        "kindP": 0.62,
-        "closest": 251,
-        "closestP": 0.91,
-        "priority": 2.11
-      }
-    },
-    {
-      "name": "Send",
-      "path": "src/wallet/token/send.ts",
-      "kind": "module",
-      "area": "tokens",
-      "isFeature": 0.87,
-      "interop": 0.92,
-      "implements": [
-        {
-          "n": 162,
-          "p": 0.99,
-          "cited": true
-        },
-        {
-          "n": 163,
-          "p": 0.99,
-          "cited": true
-        },
-        {
-          "n": 176,
-          "p": 0.93,
-          "cited": true
-        }
-      ],
-      "uses": [],
-      "mentions": [
-        162,
-        163,
-        176
-      ],
-      "gap": {
-        "uncovered": 0.33,
-        "needs": 0.34,
-        "kind": "covered",
-        "kindP": 0.45999999999999996,
-        "closest": 163,
-        "closestP": 0.83,
-        "priority": 3.15
-      }
-    },
-    {
-      "name": "Send entry",
-      "path": "src/wallet/token/sendEntry.ts",
-      "kind": "module",
-      "area": "tokens",
-      "isFeature": 0.72,
-      "interop": 0.62,
-      "implements": [
-        {
-          "n": 162,
-          "p": 1,
-          "cited": true
-        }
-      ],
-      "uses": [],
-      "mentions": [
-        162
-      ],
-      "gap": {
-        "uncovered": 0.26,
-        "needs": 0.29,
-        "kind": "extend_existing",
-        "kindP": 0.44,
-        "closest": 162,
-        "closestP": 0.65,
-        "priority": 2.61
-      }
-    },
-    {
-      "name": "Send machine",
-      "path": "src/wallet/token/sendMachine.ts",
-      "kind": "module",
-      "area": "tokens",
-      "isFeature": 0.82,
-      "interop": 0.22,
-      "implements": [
-        {
-          "n": 161,
-          "p": 0.93,
-          "cited": false
-        }
-      ],
-      "uses": [],
-      "mentions": [],
-      "gap": null
-    },
-    {
-      "name": "Send plan",
-      "path": "src/wallet/token/sendPlan.ts",
-      "kind": "module",
-      "area": "tokens",
-      "isFeature": 0.77,
-      "interop": 0.95,
-      "implements": [
-        {
-          "n": 162,
-          "p": 1,
-          "cited": true
-        },
-        {
-          "n": 163,
-          "p": 1,
-          "cited": true
-        },
-        {
-          "n": 251,
-          "p": 0.99,
-          "cited": true
-        },
-        {
-          "n": 176,
-          "p": 0.51,
-          "cited": true
-        }
-      ],
-      "uses": [],
-      "mentions": [
-        162,
-        163,
-        176,
-        251,
-        252
-      ],
-      "gap": {
-        "uncovered": 0.57,
-        "needs": 0.49,
-        "kind": "extend_existing",
-        "kindP": 0.6900000000000001,
-        "closest": 163,
-        "closestP": 0.54,
-        "priority": 3.32
-      }
-    },
-    {
-      "name": "Settle",
-      "path": "src/wallet/token/settle.ts",
-      "kind": "module",
-      "area": "tokens",
-      "isFeature": 0.83,
-      "interop": 0.89,
-      "implements": [
-        {
-          "n": 251,
-          "p": 1,
-          "cited": true
-        },
-        {
-          "n": 161,
-          "p": 0.97,
-          "cited": false
-        },
-        {
-          "n": 162,
-          "p": 0.96,
-          "cited": true
-        },
-        {
-          "n": 176,
-          "p": 0.72,
-          "cited": true
-        }
-      ],
-      "uses": [],
-      "mentions": [
-        162,
-        176,
-        251
-      ],
-      "gap": {
-        "uncovered": 0.43,
-        "needs": 0.4,
-        "kind": "extend_existing",
-        "kindP": 0.52,
-        "closest": 251,
-        "closestP": 0.58,
-        "priority": 3.18
-      }
-    },
-    {
-      "name": "Tip kind",
-      "path": "src/wallet/token/tipKind.ts",
-      "kind": "module",
-      "area": "tokens",
-      "isFeature": 0.48,
-      "interop": 0.75,
-      "implements": [
-        {
-          "n": 163,
-          "p": 0.99,
-          "cited": true
-        }
-      ],
-      "uses": [],
-      "mentions": [
-        163
-      ],
-      "gap": {
-        "uncovered": 0.75,
-        "needs": 0.41,
-        "kind": "extend_existing",
-        "kindP": 0.51,
-        "closest": 163,
-        "closestP": 0.94,
-        "priority": 2.92
-      }
-    },
-    {
-      "name": "Types",
-      "path": "src/wallet/token/types.ts",
-      "kind": "module",
-      "area": "tokens",
-      "isFeature": 0.32,
-      "interop": 0.94,
-      "implements": [
-        {
-          "n": 161,
-          "p": 1,
-          "cited": true
-        },
-        {
-          "n": 163,
-          "p": 0.98,
-          "cited": true
-        },
-        {
-          "n": 251,
-          "p": 0.89,
-          "cited": true
-        },
-        {
-          "n": 162,
-          "p": 0.63,
-          "cited": true
-        }
-      ],
-      "uses": [],
-      "mentions": [
-        48,
-        161,
-        162,
-        163,
-        176,
-        251
-      ],
-      "gap": {
-        "uncovered": 0.53,
-        "needs": 0.42,
-        "kind": "covered",
-        "kindP": 0.49,
-        "closest": 163,
-        "closestP": 0.5599999999999999,
-        "priority": 3.09
-      }
-    },
-    {
-      "name": "Verifiable input BEEF",
-      "path": "src/wallet/token/verifiableInputBeef.ts",
-      "kind": "module",
-      "area": "chain",
-      "isFeature": 0.39,
-      "interop": 0.76,
-      "implements": [
-        {
-          "n": 62,
-          "p": 0.95,
-          "cited": false
-        }
-      ],
-      "uses": [],
-      "mentions": [],
-      "gap": {
-        "uncovered": 0.57,
-        "needs": 0.47,
-        "kind": "extend_existing",
-        "kindP": 0.33,
-        "closest": 62,
-        "closestP": 0.48,
-        "priority": 2.39
-      }
-    },
-    {
-      "name": "Token address scan",
-      "path": "src/wallet/tokenAddressScan.ts",
-      "kind": "module",
-      "area": "items",
-      "isFeature": 0.78,
-      "interop": 0.85,
-      "implements": [
-        {
-          "n": 159,
-          "p": 0.9,
-          "cited": false
-        }
-      ],
-      "uses": [],
-      "mentions": [],
-      "gap": {
-        "uncovered": 0.72,
-        "needs": 0.38,
-        "kind": "extend_existing",
-        "kindP": 0.41,
-        "closest": 46,
-        "closestP": 0.53,
-        "priority": 2.56
-      }
     },
     {
       "name": "Tx lifecycle machine",
@@ -7944,7 +6826,6 @@
     "src/wallet/monitorSpendGate.ts",
     "src/wallet/navStore.ts",
     "src/wallet/omarchyTheme.ts",
-    "src/wallet/oneSatAsBsv21.ts",
     "src/wallet/oneSatCollectableGuard.ts",
     "src/wallet/oneSatImportGuard.ts",
     "src/wallet/openAppInWalletBrowser.ts",
@@ -8000,20 +6881,6 @@
     "src/wallet/themePrefs.ts",
     "src/wallet/tipHeaderFailover.ts",
     "src/wallet/toast.ts",
-    "src/wallet/token/broadcastValidity.ts",
-    "src/wallet/token/deployDisplay.ts",
-    "src/wallet/token/filing.ts",
-    "src/wallet/token/icons/cache.ts",
-    "src/wallet/token/icons/resolve.ts",
-    "src/wallet/token/inboundLineage.ts",
-    "src/wallet/token/ledger.ts",
-    "src/wallet/token/list.ts",
-    "src/wallet/token/marketView.ts",
-    "src/wallet/token/preSignDeadline.ts",
-    "src/wallet/token/requiredProcessing.ts",
-    "src/wallet/token/tipKind.ts",
-    "src/wallet/token/types.ts",
-    "src/wallet/token/verifiableInputBeef.ts",
     "src/wallet/toolboxActionBatch.ts",
     "src/wallet/toolboxTelemetry.ts",
     "src/wallet/transactionTelemetry.ts",
@@ -8053,5 +6920,9 @@
     "src/wallet/writtenOffCoinReconcile.ts",
     "src/wallet/writtenOffItemReconcile.ts",
     "src/wallet/yieldToUi.ts"
-  ]
+  ],
+  "pruned": {
+    "at": "2026-12-19",
+    "note": "Removed deleted BSV-21 / BRC-161/162/163/176 / MNEE module entries pending full npm run brc:map refresh with Jev."
+  }
 }

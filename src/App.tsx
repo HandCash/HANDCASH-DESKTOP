@@ -287,26 +287,27 @@ export function App() {
 
   const walletUnlocked = snapshot.matches('ready')
   useEffect(() => {
-    const { profile, balanceSats, balancePending } = snapshot.context
-    if (!walletUnlocked || !profile || balancePending) return
-    // Persist every balance the session chart actually accepts — refreshes and
-    // sends included. Cold launch can then paint this identity's last confirmed
-    // UI value before IndexedDB/history work finishes.
+    const { profile, balanceSats, balancePending, balanceFreshness } = snapshot.context
+    if (!walletUnlocked || !profile || balancePending || balanceFreshness !== 'read') return
+    // Persist only fresh local-state observations (SENT / REFRESHED). Never
+    // write a cached paint or an invented 0 on an account switch cache miss.
     writeTrustedBalance(profile.identityKey, profile.chain, balanceSats)
   }, [
     walletUnlocked,
     snapshot.context.profile,
     snapshot.context.balanceSats,
     snapshot.context.balancePending,
+    snapshot.context.balanceFreshness,
   ])
 
   useEffect(() => {
-    if (!walletUnlocked || snapshot.context.balancePending) return
+    if (!walletUnlocked || snapshot.context.balancePending || snapshot.context.balanceFreshness !== 'read') return
     const ik = snapshot.context.profile?.identityKey
     publishDisplayBalanceRefresh(snapshot.context.balanceSats, ik)
   }, [
     walletUnlocked,
     snapshot.context.balancePending,
+    snapshot.context.balanceFreshness,
     snapshot.context.balanceSats,
     snapshot.context.profile?.identityKey,
   ])
@@ -361,12 +362,8 @@ export function App() {
       ).detail
       if (typeof detail?.balanceSats !== 'number') return
       const activeIk = snapshot.context.profile?.identityKey
-      if (
-        detail.identityKey &&
-        activeIk &&
-        detail.identityKey !== activeIk
-      ) {
-        // Abandoned ingest for another vault account — ignore.
+      if (!activeIk || !detail.identityKey || detail.identityKey !== activeIk) {
+        // Abandoned or unscoped ingest — ignore so it cannot paint another account.
         return
       }
       handleBalanceRefresh(detail.balanceSats)

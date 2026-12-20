@@ -320,6 +320,21 @@ export function waitForChainIngestIdle(maxWaitMs: number): Promise<boolean> {
 }
 
 /**
+ * Wait only for foreground spends and history-mutating imports (recompose /
+ * historyReplica). Unlike {@link waitForWalletRegionsIdle}, this does not wait
+ * for ordinary background `chainIngest` — account switching disposes the
+ * outgoing runtime immediately after so `chainIngest` aborts instead of
+ * stalling the switch for up to 90 seconds.
+ */
+export function waitForImportRegionsIdle(maxWaitMs: number): Promise<boolean> {
+  const idle = () => {
+    const c = context()
+    return c.spendDepth === 0 && c.historyReplicaDepth === 0 && c.recomposeDepth === 0
+  }
+  return waitFor(actor, idle, maxWaitMs).then(idle)
+}
+
+/**
  * No region holds the wallet and no spend is waiting for it. Only a basket
  * read taken in this state is a complete projection of the wallet's outputs:
  * recompose and history restore rewrite the database, and a spend reserves

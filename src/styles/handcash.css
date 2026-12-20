@@ -12651,47 +12651,57 @@ button.payment-tx-id {
 .collectable-model-stage {
   position: relative;
   width: 100%;
-  height: clamp(280px, 48vh, 560px);
-  min-height: 280px;
+  height: clamp(260px, 42vh, 460px);
+  min-height: 260px;
   overflow: hidden;
-  border: 1px solid color-mix(in srgb, var(--hc-accent) 24%, var(--hc-border));
+  border: var(--hc-border-w) solid color-mix(in srgb, var(--hc-border) 90%, transparent);
   border-radius: var(--hc-radius);
   background:
     radial-gradient(
-      circle at 50% 35%,
-      color-mix(in srgb, var(--hc-accent) 16%, transparent),
-      transparent 42%
+      ellipse 70% 55% at 50% 38%,
+      color-mix(in srgb, var(--hc-accent) 11%, transparent),
+      transparent 68%
+    ),
+    radial-gradient(
+      ellipse 56% 18% at 50% 90%,
+      color-mix(in srgb, black 22%, transparent),
+      transparent 72%
     ),
     linear-gradient(
-      155deg,
-      color-mix(in srgb, var(--hc-panel) 95%, var(--hc-accent) 5%),
-      var(--hc-sunken-strong)
+      180deg,
+      color-mix(in srgb, var(--hc-panel) 96%, white 4%),
+      color-mix(in srgb, var(--hc-sunken-strong) 92%, black 8%)
     );
   box-shadow:
-    inset 0 1px 0 color-mix(in srgb, white 9%, transparent),
-    0 18px 44px color-mix(in srgb, black 24%, transparent);
-}
-
-.collectable-model-stage::after {
-  content: '';
-  position: absolute;
-  z-index: 0;
-  inset: 52% 8% 5%;
-  pointer-events: none;
-  opacity: 0.24;
-  background-image:
-    linear-gradient(color-mix(in srgb, var(--hc-accent) 20%, transparent) 1px, transparent 1px),
-    linear-gradient(90deg, color-mix(in srgb, var(--hc-accent) 20%, transparent) 1px, transparent 1px);
-  background-size: 26px 26px;
-  transform: perspective(360px) rotateX(58deg);
-  transform-origin: center bottom;
-  mask-image: linear-gradient(to bottom, transparent, black 38%, transparent);
+    inset 0 1px 0 color-mix(in srgb, white 7%, transparent),
+    0 12px 32px color-mix(in srgb, black 16%, transparent);
 }
 
 .collectable-model-viewer {
   position: absolute;
   z-index: 1;
   inset: 0;
+}
+
+.bnt-model-preview {
+  position: relative;
+  width: 100%;
+  height: 240px;
+  margin-block: 8px 12px;
+  overflow: hidden;
+  border: var(--hc-border-w) solid color-mix(in srgb, var(--hc-border) 88%, transparent);
+  border-radius: var(--hc-radius);
+  background:
+    radial-gradient(
+      ellipse 68% 54% at 50% 38%,
+      color-mix(in srgb, var(--hc-accent) 10%, transparent),
+      transparent 70%
+    ),
+    linear-gradient(
+      180deg,
+      color-mix(in srgb, var(--hc-panel) 96%, white 4%),
+      color-mix(in srgb, var(--hc-sunken-strong) 92%, black 8%)
+    );
 }
 
 .collectable-model-element {
@@ -12701,7 +12711,7 @@ button.payment-tx-id {
   opacity: 0;
   outline: none;
   cursor: grab;
-  transition: opacity 220ms ease;
+  transition: opacity 260ms ease;
   --poster-color: transparent;
   --progress-bar-color: var(--hc-accent);
   --progress-mask: transparent;
@@ -12715,10 +12725,53 @@ button.payment-tx-id {
   opacity: 1;
 }
 
-.collectable-model-skeleton {
+.collectable-model-loading {
   position: absolute;
   z-index: 2;
   inset: 0;
+  display: grid;
+  place-items: center;
+}
+
+.collectable-model-skeleton {
+  position: absolute;
+  inset: 0;
+}
+
+.collectable-model-loading-pill {
+  position: relative;
+  z-index: 1;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 12px;
+  border: var(--hc-border-w) solid color-mix(in srgb, var(--hc-border) 80%, transparent);
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--hc-panel) 84%, transparent);
+  color: var(--hc-muted);
+  font-size: var(--hc-text-xs);
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  backdrop-filter: blur(8px);
+}
+
+.collectable-model-loading-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--hc-accent);
+  animation: collectable-model-pulse 1.2s ease-in-out infinite;
+}
+
+@keyframes collectable-model-pulse {
+  0%, 100% {
+    opacity: 0.35;
+    transform: scale(0.85);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.1);
+  }
 }
 
 .collectable-model-fallback {
@@ -12726,42 +12779,79 @@ button.payment-tx-id {
   z-index: 3;
   inset: 0;
   display: grid;
-  place-content: center;
-  justify-items: center;
-  gap: 8px;
-  padding: 24px;
-  color: var(--hc-muted);
+  place-items: center;
+  padding: 20px;
   text-align: center;
 }
 
-.collectable-model-fallback strong {
+.collectable-model-fallback-card {
+  display: grid;
+  justify-items: center;
+  gap: 6px;
+  max-width: 22rem;
+  padding: 16px 20px;
+  border: var(--hc-border-w) solid color-mix(in srgb, var(--hc-border) 85%, transparent);
+  border-radius: var(--hc-radius);
+  background: color-mix(in srgb, var(--hc-panel) 88%, transparent);
+  color: var(--hc-muted);
+}
+
+.collectable-model-fallback-card strong {
   color: var(--hc-text);
+  font-size: var(--hc-text-sm);
+  font-weight: 650;
 }
 
-.collectable-model-fallback span {
-  max-width: 32rem;
+.collectable-model-fallback-card span {
   font-size: var(--hc-text-xs);
+  line-height: 1.4;
 }
 
-.collectable-model-hint {
+.collectable-model-retry {
+  margin-top: 6px;
+}
+
+.collectable-model-hud {
   position: absolute;
   z-index: 3;
-  right: 10px;
+  inset-inline: 10px;
   bottom: 10px;
-  padding: 5px 9px;
-  border: 1px solid color-mix(in srgb, var(--hc-border) 70%, transparent);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  pointer-events: none;
+}
+
+.collectable-model-hint,
+.collectable-model-reset {
+  padding: 5px 10px;
+  border: var(--hc-border-w) solid color-mix(in srgb, var(--hc-border) 72%, transparent);
   border-radius: 999px;
   background: color-mix(in srgb, var(--hc-panel) 78%, transparent);
-  box-shadow: 0 4px 14px color-mix(in srgb, black 18%, transparent);
+  box-shadow: 0 4px 14px color-mix(in srgb, black 16%, transparent);
   color: var(--hc-muted);
   font-size: var(--hc-text-2xs);
-  font-weight: 650;
+  font-weight: 600;
   line-height: 1;
-  pointer-events: none;
   backdrop-filter: blur(10px);
 }
 
-html:is(.platform-mobile, .layout-compact) .collectable-model-hint {
+.collectable-model-reset {
+  pointer-events: auto;
+  cursor: pointer;
+  color: var(--hc-text);
+  transition: border-color 140ms ease, background 140ms ease;
+}
+
+.collectable-model-reset:hover {
+  border-color: color-mix(in srgb, var(--hc-accent) 55%, var(--hc-border));
+  background: color-mix(in srgb, var(--hc-panel) 92%, var(--hc-accent) 8%);
+}
+
+html:is(.platform-mobile, .layout-compact) .collectable-model-hint,
+html:is(.platform-mobile, .layout-compact) .collectable-model-reset,
+html:is(.platform-mobile, .layout-compact) .collectable-model-loading-pill {
   backdrop-filter: none;
   -webkit-backdrop-filter: none;
 }
@@ -12769,11 +12859,11 @@ html:is(.platform-mobile, .layout-compact) .collectable-model-hint {
 .handle-card-preview-3d {
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  padding: 10px 12px;
-  border: 1px solid color-mix(in srgb, var(--hc-border) 80%, transparent);
-  border-radius: 14px;
-  background: color-mix(in srgb, var(--hc-panel) 88%, transparent);
+  gap: 10px;
+  padding: 12px;
+  border: var(--hc-border-w) solid color-mix(in srgb, var(--hc-border) 86%, transparent);
+  border-radius: var(--hc-radius);
+  background: color-mix(in srgb, var(--hc-panel) 90%, transparent);
 }
 
 .handle-card-preview-head {
@@ -12787,26 +12877,38 @@ html:is(.platform-mobile, .layout-compact) .collectable-model-hint {
 .handle-card-preview-title {
   color: var(--hc-muted);
   font-weight: 600;
+  letter-spacing: 0.01em;
 }
 
 .handle-card-preview-stage {
   position: relative;
   width: 100%;
-  height: 196px;
-  border-radius: 12px;
+  height: 204px;
+  border: var(--hc-border-w) solid color-mix(in srgb, var(--hc-border) 72%, transparent);
+  border-radius: calc(var(--hc-radius) - 2px);
   overflow: hidden;
-  background: radial-gradient(circle at 50% 35%, color-mix(in srgb, var(--hc-accent) 16%, transparent), color-mix(in srgb, var(--hc-bg) 94%, black));
+  background:
+    radial-gradient(
+      ellipse 70% 58% at 50% 36%,
+      color-mix(in srgb, var(--hc-accent) 12%, transparent),
+      transparent 70%
+    ),
+    linear-gradient(
+      180deg,
+      color-mix(in srgb, var(--hc-panel) 96%, white 4%),
+      color-mix(in srgb, var(--hc-sunken-strong) 92%, black 8%)
+    );
 }
 
 .handle-card-preview-3d-compact .handle-card-preview-stage {
-  height: 164px;
+  height: 168px;
 }
 
 .handle-card-preview-note {
   margin: 0;
   color: var(--hc-muted);
   font-size: var(--hc-text-2xs);
-  line-height: 1.35;
+  line-height: 1.4;
 }
 
 .identity-buy-handle-row {

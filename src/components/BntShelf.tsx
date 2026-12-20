@@ -9,6 +9,7 @@ import { subscribeAppActivity } from '../features/activity'
 import { asyncActionError, useAsyncAction } from '../hooks/useAsyncAction'
 import { AsyncActionPrompt } from './AsyncActionPrompt'
 import { AmountPad, amountInputProps, useAmountPad } from './AmountPad'
+import { DeferredModelViewer } from './DeferredModelViewer'
 import { FungibleTokenFace } from './FungibleTokenFace'
 import { burnBntAsset, preflightBntBurn, transferBntAsset, type BntAssetSummary } from '../wallet/bnt/wallet'
 import { formatTokenAmount, parseTokenAmount } from '../wallet/amounts'
@@ -89,8 +90,14 @@ export function BntChip({ asset, view, actions }: { asset: BntAssetSummary; view
           playWalletSound('soft')
           actions.open(asset.assetId)
         }}
-        title={supply ? `${label(asset)} · BNT · ${supply}` : `${label(asset)} · BNT`}
-        aria-label={`${label(asset)}, ${amount}, BNT. Send`}
+        title={
+          supply
+            ? `${label(asset)} · BNT · ${supply}`
+            : asset.modelUrl
+              ? `${label(asset)} · BNT · 3D model`
+              : `${label(asset)} · BNT`
+        }
+        aria-label={`${label(asset)}, ${amount}${asset.modelUrl ? ', 3D model' : ''}, BNT. Send`}
       >
         <span className="collectable-media collectable-media-sm collectable-media-token token-chip-face">
           <FungibleTokenFace
@@ -295,7 +302,12 @@ function BntSendForm({ asset, onClose }: { asset: BntAssetSummary; onClose: () =
         if (ready && !action.busy) void submit()
       }}
     >
-      <h3 className="collect-section-title">Send {label(asset)}</h3>
+      <h3 className="collect-section-title">{asset.modelUrl ? label(asset) : `Send ${label(asset)}`}</h3>
+      {asset.modelUrl ? (
+        <div className="bnt-model-preview" data-aeon-part="model">
+          <DeferredModelViewer src={asset.modelUrl} alt={label(asset)} />
+        </div>
+      ) : null}
       {supply ? <p className="settings-row-desc" data-aeon-part="supply">{supply}</p> : null}
       <Field.Root className="field">
         <Field.Label htmlFor="bnt-send-recipient">To</Field.Label>

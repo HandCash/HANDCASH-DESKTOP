@@ -1,8 +1,8 @@
 # Rust Statechart & Unit-Test Migration Plan
 
-**Status:** Active — All **62 / 62** statecharts migrated to `handcash-machines`; UI `use_aeon_machine` wiring & TS unit-test porting in progress  
+**Status:** Active — All **57 / 57** manifest statecharts migrated to `handcash-machines`; **36 / 57** unique charts wired in `handcash-app` (`35` in `ui/`, `5` in `native_ui/`); `aeon_adherence.rs` ratchet tightened to **160**  
 **Crate:** `native-desktop/crates/handcash-machines` (pure Rust on `aeon-core` + `aeon-primitives::Statechart`)  
-**Goal:** Migrate all **62** TypeScript XState statecharts (`src/machines/machineManifest.ts`) to pure Rust without behavioral loss, wire `handcash-app` Dioxus UI directly to `aeon_dioxus::use_aeon_machine`, drive ad hoc `use_signal` flow flags down via an automated Rust Aeon adherence ratchet, and port the **609** TypeScript/Vitest unit test files into the Rust workspace crates.
+**Goal:** Migrate all **57** TypeScript XState statecharts (`src/machines/machineManifest.ts`) to pure Rust without behavioral loss, wire `handcash-app` UI (`ui/` via `aeon_dioxus::use_aeon_machine` and `native_ui/` via `MachineHost<M>`) directly to them, drive ad hoc `use_signal` flow flags down via the automated Rust Aeon adherence ratchet, and port the TypeScript/Vitest unit test files into the Rust workspace crates.
 
 ## Architecture
 
@@ -24,12 +24,11 @@
 
 ## Scoreboard
 
-| Metric | Baseline (start) | Current (verified) | Target |
+| Metric | Baseline (start) | Current (verified/audited) | Target |
 |---|---:|---:|---:|
-| Migrated statecharts (`handcash-machines`) | 0 / 62 | **62 / 62 (100%)** | 62 / 62 |
-| Rust workspace tests (`cargo test --workspace`) | 193 | **494 (+301)** | full TS parity |
-| `handcash-app/src/ui/*.rs` `use_signal(` calls | 198 | **164 (-34)** | ratchet down per wave |
-| UI files bound to `use_aeon_machine` | 0 / 20 | **11 / 20 (21 charts wired)** | all flow-bearing UI |
+| Migrated statecharts (`handcash-machines`) | 0 / 57 | **57 / 57 (100%)** | 57 / 57 |
+| Unique manifest charts wired in `handcash-app` (`ui/` + `native_ui/`) | 0 / 57 | **36 / 57 (35 in `ui/`, 5 in `native_ui/`)** | all UI-facing charts |
+| `handcash-app/src/ui/*.rs` prod `use_signal(` calls (fixed skip bug) | 198 | **160 (-38)** | ratchet down per wave |
 | Hand-rolled enums/machines deleted (`SendStage`, `UnlockState`, `AppSessionMachine`) | 0 | **3 deleted** | 0 hand-rolled enums |
 
 ### Per-Crate Rust Test Breakdown (non-UI crates + shell: 453 passing; `handcash-app` owned by Dioxus-removal chat)
@@ -147,26 +146,38 @@ Enforced automatically by `handcash-app/src/aeon_adherence.rs` (`cargo test -p h
 | File | Baseline | Current Ceiling | Wired Charts | Remaining Target Charts |
 |---|---:|---:|---|---|
 | `ui/panels.rs` | 62 | **51** | `FiatCurrencyMenuMachine`, `WipeMachine`, `SettingsPreferencesMachine`, `PublicIdentitiesMachine`, `ChartAppsMachine` | `HistoryRecoveryMachine`, `UpdateMachine`, `AsyncActionMachine` |
-| `ui/auth.rs` | 29 | **28** | `UnlockMachine` (`UnlockState` deleted) | `EntryMeshMachine`, `OnboardEmailMachine`, `EmailRecoveryMachine`, `RelaySigninMachine`, `HistoryRecoveryMachine` |
+| `ui/auth.rs` | 29 | **33** | `UnlockMachine` (`UnlockState` deleted) | Ratchet down after `count_use_signals` fix revealed 33 prod signals past line-30 `#[cfg(test)]` mod; `HistoryRecoveryMachine` (already in `native_ui/auth.rs`) |
 | `ui/friends.rs` | 15 | 15 | — | `AsyncActionMachine` |
 | `ui/mod.rs` | 14 | **12** | `AppMachine` (`AppSessionMachine` deleted), `WalletStatusMachine` | `UpdateMachine` |
-| `ui/apps.rs` | 12 | **7** | `NotesMachine`, `GrantExpiryMachine`, `AppLauncherMachine`, `DevKeysPanelMachine` | — |
-| `ui/collectables.rs` | 10 | **7** | `AssetSendMachine`, `AssetBurnUiMachine` | `CollectableSendMachine`, `AuthenticityMachine`, `ModelViewerMachine` |
-| `ui/dashboard.rs` | 8 | 8 | — | `TickerMachine`, `FiatCurrencyMenuMachine` |
-| `ui/import.rs` | 8 | **5** | `LegacyImportMachine` | `ImportItemBrowserMachine`, `ImportQueueMachine`, `ImportWriteGrantMachine` |
+| `ui/apps.rs` | 12 | **5** | `NotesMachine`, `GrantExpiryMachine`, `AppLauncherMachine`, `DevKeysPanelMachine`, `AsyncActionMachine` | — |
+| `ui/collectables.rs` | 10 | **7** | `AssetSendMachine`, `AssetBurnUiMachine`, `AsyncActionMachine` | `CollectableSendMachine`, `AuthenticityMachine`, `ModelViewerMachine` |
+| `ui/dashboard.rs` | 8 | 8 | `WalletAccountMenuMachine` | `TickerMachine`, `FiatCurrencyMenuMachine` |
+| `ui/import.rs` | 8 | **3** | `LegacyImportMachine`, `ImportItemBrowserMachine` | `ImportQueueMachine`, `ImportWriteGrantMachine` |
 | `ui/primitives.rs` | 7 | 7 | — | `AsyncActionMachine` |
 | `ui/permissions.rs` | 5 | 5 | `PermissionDecisionMachine` | — |
-| `ui/activity.rs` | 4 | **3** | `PairingCodeMachine` | `ActionLifecycleMachine`, `TxLifecycleMachine` |
-| `ui/send.rs` | 7 | **4** | `SendMachine` (`SendStage` deleted) | — |
-| `ui/collectables_extra.rs` | 3 | 3 | — | `BntHoldingsMachine`, `IptAcceptRequestMachine` |
-| `ui/side.rs` | 3 | 3 | — | `CoinMachine` |
-| `ui/devices.rs` | 5 | **2** | `DeviceBackupMachine`, `QrScannerMachine` | `QrRevealMachine` |
+| `ui/activity.rs` | 4 | **3** | `PairingCodeMachine`, `AsyncActionMachine` | `ActionLifecycleMachine`, `TxLifecycleMachine` |
+| `ui/send.rs` | 7 | **2** | `SendMachine` (`SendStage` deleted) | — |
+| `ui/collectables_extra.rs` | 3 | **2** | `ModelViewerMachine`, `BntHoldingsMachine`, `IptAcceptRequestMachine`, `AssetSendMachine`, `AssetBurnUiMachine`, `AsyncActionMachine` | `BntMachine` |
+| `ui/side.rs` | 3 | **2** | `TickerMachine` | `CoinMachine` |
+| `ui/devices.rs` | 5 | **2** | `DeviceBackupMachine`, `QrScannerMachine`, `AsyncActionMachine` | — |
 | `ui/chrome.rs` | 3 | **1** | `WalletAccountMenuMachine` | `FiatCurrencyMenuMachine` |
-| `ui/messages.rs` | 1 | 1 | — | `CallMachine`, `CallViewMachine` |
-| `ui/platform_extras.rs` | 1 | 1 | — | `UpdateMachine`, `RecordingPlayerMachine` |
-| `ui/swaps.rs` | 1 | 1 | — | `SwapMachine`, `SwapOffersMachine`, `SwapSettleMachine` |
-| `ui/app_browser.rs` | 0 | 0 | — | `AppBrowserMachine`, `AppBrowserPageMachine` |
-| **Total** | **198** | **164** | **21 charts wired across 11 files** | **Continue ratcheting per wave** |
+| `ui/messages.rs` | 1 | 1 | — | `CallMachine`, `CallViewMachine` (wired in `platform_extras.rs`) |
+| `ui/platform_extras.rs` | 1 | **0** | `UpdateMachine`, `CallMachine`, `CallViewMachine` | — |
+| `ui/swaps.rs` | 1 | 1 | `SwapMachine`, `SwapOffersMachine`, `MakerTrackRecordMachine` | `SwapSettleMachine` |
+| `ui/app_browser.rs` | 0 | 0 | `AppBrowserMachine`, `AppBrowserPageMachine` | — |
+| **Total** | **198** | **160** | **35 manifest charts in `ui/` + 5 in `native_ui/` (36 unique)** | **Continue ratcheting per wave** |
+
+### Pure-Rust `native_ui/` Coverage (`MachineHost<M>` across 6 files)
+
+- `native_ui/mod.rs`: `AppMachine`, `UnlockMachine`, `HistoryRecoveryMachine`
+- `native_ui/auth.rs`: `HistoryRecoveryMachine`, `UnlockMachine` snapshot rendering
+- `native_ui/panels.rs`: `DevKeysPanelMachine`, `AsyncActionMachine`
+- `native_ui/bootstrap.rs`, `native_ui/dashboard.rs`, `native_ui/permissions.rs`: pure-Rust Aeon Native shells ready for next wiring wave
+
+### Remaining 21 Unwired Manifest Charts (neither `ui/` nor `native_ui/`)
+
+- **UI-facing candidates:** `ActionLifecycleMachine`, `TxLifecycleMachine`, `AuthenticityMachine`, `ImportQueueMachine`, `ImportWriteGrantMachine`, `BntMachine`, `CoinMachine`, `SwapSettleMachine`, `ServerWalletRecoverMachine`
+- **Engine / wallet / market level:** `WalletCoordinatorMachine`, `AccountMoveMachine`, `BsvSendMachine`, `Brc29SendMachine`, `ItemSendMachine`, `CollectableSendMachine`, `CollectableSendRunMachine`, `BurnMachine`, `WalletJobMachine`, `OfferMachine`, `MarketPurchaseMachine`, `MarketSellerSettlementMachine`
 
 ---
 
@@ -191,4 +202,4 @@ Enforced automatically by `handcash-app/src/aeon_adherence.rs` (`cargo test -p h
 - **2026-11-25 (UI Wiring Batch 1 + Core Unit Test Ports):** Wired 10 statecharts directly into 7 `handcash-app` UI files via `aeon_dioxus::use_aeon_machine` (`SendMachine`, `UnlockMachine`, `FiatCurrencyMenuMachine`, `WipeMachine`, `SettingsPreferencesMachine`, `WalletAccountMenuMachine`, `DeviceBackupMachine`, `NotesMachine`, `AssetSendMachine`, `AssetBurnUiMachine`), deleted hand-rolled `SendStage` and `UnlockState` enums, ratcheted `aeon_adherence.rs` from 198 -> 178 `use_signal(` calls, and ported `base58check`, `hashes`, `coinCrypto`, `brc140Backup`, `hexBinary`, `paymentFilters`, `appBrowserUrl`, `handleFormat`, `spendVerdict/classify`, and `burnEconomics` TS unit tests (494 workspace tests passing, zero clippy warnings).
 - **2026-11-25 (UI Wiring Batch 2):** Wired 11 more statecharts across 8 `handcash-app` UI files (`AppMachine`, `WalletStatusMachine`, `PublicIdentitiesMachine`, `ChartAppsMachine`, `LegacyImportMachine`, `PermissionDecisionMachine`, `GrantExpiryMachine`, `AppLauncherMachine`, `DevKeysPanelMachine`, `PairingCodeMachine`, `QrScannerMachine` — now **21 charts wired across 11 / 20 UI files**), deleted hand-rolled `AppSessionMachine`/`AppSessionState`, and ratcheted `aeon_adherence.rs` ceilings from 178 -> **164** `use_signal(` calls (-34 from 198 baseline).
 - **2026-12-01 (Non-UI Waves T1–T4 + `walletAccountMenu` Re-Port):** Re-ported `handcash-machines/src/wallet_account_menu.rs` to match 2026-11-27 TS `VIEW` semantics (`TOP_LEVEL_STATES = ["closed", "open", "switching", "creating"]`, `ViewAccount` effect, `settle_displacement` on `View`, `Move`/`MovePhase`/`Moved` removed) without editing `handcash-app/src/ui/*`. Ported Waves T1–T4 across the non-UI crates: `brc29Uri`, `brc140IssuedSet`, `mnemonicDerivation`, `phraseDerivation` + `Bip32Node::derive_path` (`handcash-primitives`, 32 tests); `chainProofKind`, `burnPlan`, `oneSatAuthenticity` (`handcash-bitcoin`, 26 tests); `historyEmptyGuard`, `historyReplaceGuard` (`handcash-storage`, 10 tests); `chainProbe/classify` & `headers` expansion (`handcash-net`, 5 tests); and 7 kernel fate modules (`spvVerdict`, `txFinality`, `abandonedSpendFate`, `arcadePinFate`, `writtenOffCoinFate`, `landingFate`, `inboundHintFate` in `handcash-engine`, 32 tests).
-- **2026-12-01 (Waves T5–T6 Pure-Logic Parity):** Added Wave T5 `handcash-engine/src/domain_parity.rs` (`coins/{coinChains,budget,depositPhase}`, `swap/{unlockHold,swapView,legChains}`, `bnt/{amounts,assetLabel,phase}`, `import/handcashHandle` -> 38 tests), Wave T6 Meridian strict hex vectors in `handcash-primitives/src/encoding.rs` (33 tests), and Wave T6 `handcash-machines/src/ui_helpers.rs` (`middleEllipsis`, `amountPadKey`, `searchKeyAction`, `batchCountLabel`, `authModes`, `launcherTiles`, `settlementCopy`, `activityRowState` -> 297 tests) without touching `handcash-app/src/ui/*`. Verified: `cargo clippy -p handcash-primitives -p handcash-bitcoin -p handcash-storage -p handcash-net -p handcash-engine -p handcash-machines -p handcash-shell --all-targets -- -D warnings` exit 0; `cargo test` 453/453 passed across those 7 crates (primitives 33, bitcoin 26, storage 10, net 5, engine 38, machines 297, shell 44).
+- **2026-12-19 (`aeon_adherence.rs` Audit & Ratchet Fix):** Audited live statechart wiring across both `ui/` and `native_ui/`: **57 / 57** manifest charts exist in `handcash-machines`, **35 / 57** are wired in `ui/` (plus `SupportAssistantMachine`, `SolanaRpcFormMachine`, `SolanaSendMachine`), and **5 / 57** are wired in `native_ui/` (`AppMachine`, `UnlockMachine`, `HistoryRecoveryMachine`, `DevKeysPanelMachine`, `AsyncActionMachine` -> **36 / 57** unique). Fixed `count_use_signals` in `aeon_adherence.rs` to skip `#[cfg(test)]` blocks by brace depth (previously `split("#[cfg(test)]").next()` stopped at line 30 in `auth.rs`, hiding 33 prod `use_signal(` calls), tightened stale ceilings (`send.rs` 4->2, `import.rs` 5->3, total 162->160; `auth.rs` recorded at actual 33 to ratchet down next), and added missing binding assertions for `SwapMachine`, `SwapOffersMachine`, `IptAcceptRequestMachine`, `AssetSendMachine`/`AssetBurnUiMachine` (`collectables_extra.rs`), `WalletAccountMenuMachine` (`dashboard.rs`), `SolanaRpcFormMachine`/`SolanaSendMachine` (`solana.rs`), and `native_ui/` `MachineHost` bindings.

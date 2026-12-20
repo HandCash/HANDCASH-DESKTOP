@@ -73,26 +73,48 @@ export function DeferredModelViewer({ src, alt }: Props) {
       ? 'failed'
       : 'loading'
 
+  const resetView = () => {
+    const model = modelRef.current as (ModelViewerElement & {
+      resetTurntableRotation?: (theta?: number) => void
+      jumpCameraToGoal?: () => void
+    }) | null
+    if (!model) return
+    model.cameraOrbit = '28deg 72deg auto'
+    model.cameraTarget = 'auto auto auto'
+    model.fieldOfView = '30deg'
+    model.resetTurntableRotation?.(0)
+    model.jumpCameraToGoal?.()
+  }
+
   return (
     <div className="collectable-model-viewer" data-aeon-scope="model-viewer" data-aeon-state={state}>
       {snapshot.matches('loading') ? (
-        <Skeleton
-          className="collectable-model-skeleton"
-          width="100%"
-          height="100%"
-          radius={14}
-        />
+        <div className="collectable-model-loading" role="status" aria-live="polite">
+          <Skeleton
+            className="collectable-model-skeleton"
+            width="100%"
+            height="100%"
+            radius={0}
+          />
+          <span className="collectable-model-loading-pill">
+            <span className="collectable-model-loading-dot" aria-hidden="true" />
+            Loading 3D model…
+          </span>
+        </div>
       ) : null}
       {snapshot.matches('failed') ? (
         <div className="collectable-model-fallback" role="alert">
-          <strong>3D preview unavailable</strong>
-          <span>{snapshot.context.error}</span>
-          <Button.Root variant="ghost"
-            className="btn btn-ghost"
-            onClick={() => send({ type: 'RETRY' })}
-          >
-            <Button.Label>Try again</Button.Label>
-          </Button.Root>
+          <div className="collectable-model-fallback-card">
+            <strong>3D preview unavailable</strong>
+            <span>{snapshot.context.error}</span>
+            <Button.Root
+              variant="ghost"
+              className="btn btn-ghost collectable-model-retry"
+              onClick={() => send({ type: 'RETRY' })}
+            >
+              <Button.Label>Try again</Button.Label>
+            </Button.Root>
+          </div>
         </div>
       ) : null}
       {createElement('model-viewer', {
@@ -105,25 +127,39 @@ export function DeferredModelViewer({ src, alt }: Props) {
         reveal: 'auto',
         'camera-controls': '',
         'auto-rotate': '',
-        'auto-rotate-delay': '900',
-        'rotation-per-second': '18deg',
+        'auto-rotate-delay': '1200',
+        'rotation-per-second': '14deg',
         'interaction-prompt': 'auto',
-        'interaction-prompt-threshold': '1600',
+        'interaction-prompt-threshold': '2000',
         'environment-image': 'neutral',
-        exposure: '1.05',
-        'shadow-intensity': '1.1',
-        'shadow-softness': '0.8',
+        exposure: '1.1',
+        'shadow-intensity': '0.9',
+        'shadow-softness': '0.95',
         'tone-mapping': 'aces',
         autoplay: '',
-        'interpolation-decay': '160',
-        'camera-orbit': '35deg 68deg auto',
-        'min-camera-orbit': 'auto auto 35%',
-        'max-camera-orbit': 'auto auto 250%',
+        'interpolation-decay': '180',
+        'field-of-view': '30deg',
+        'min-field-of-view': '18deg',
+        'max-field-of-view': '45deg',
+        'camera-orbit': '28deg 72deg auto',
+        'min-camera-orbit': 'auto auto 45%',
+        'max-camera-orbit': 'auto auto 220%',
         tabIndex: snapshot.matches('ready') ? 0 : -1,
         'aria-hidden': snapshot.matches('ready') ? undefined : 'true',
       })}
       {snapshot.matches('ready') ? (
-        <span className="collectable-model-hint">Drag to rotate · scroll to zoom</span>
+        <div className="collectable-model-hud">
+          <span className="collectable-model-hint">Drag · Scroll</span>
+          <button
+            type="button"
+            className="collectable-model-reset"
+            onClick={resetView}
+            aria-label="Reset 3D view"
+            title="Reset view"
+          >
+            Reset
+          </button>
+        </div>
       ) : null}
     </div>
   )

@@ -1171,7 +1171,7 @@ export async function switchVaultAccount(args: {
   accountIndex: number
 }): Promise<ActiveWallet> {
   const started = Date.now()
-  const { waitForForegroundSpendIdle, waitForChainIngestIdle, waitForWalletRegionsIdle } = await import(
+  const { waitForForegroundSpendIdle, waitForChainIngestIdle, waitForImportRegionsIdle } = await import(
     './walletCoordinator'
   )
   const {
@@ -1207,7 +1207,7 @@ export async function switchVaultAccount(args: {
   // An import (recompose) or history restore is pinned to the outgoing
   // runtime; disposing it mid-pass would drop what that pass was about to
   // record. Let it finish first, and refuse the switch rather than abandon it.
-  if (active != null && !(await waitForWalletRegionsIdle(ACCOUNT_SWITCH_IMPORT_DRAIN_MS))) {
+  if (active != null && !(await waitForImportRegionsIdle(ACCOUNT_SWITCH_IMPORT_DRAIN_MS))) {
     logDiag('vault-account', 'warn', 'switch-deferred-import-active', {
       waitedMs: ACCOUNT_SWITCH_IMPORT_DRAIN_MS,
     })

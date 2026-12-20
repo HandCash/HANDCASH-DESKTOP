@@ -62,7 +62,7 @@ const POLICY = {
 const AREAS = {
   payments: 'Paying and receiving BSV and coins: BRC-29 payments, BRC-105 HTTP 402 micropayments, P2PKH sends, change consolidation, fees, evidence bundles, payment delivery',
   items: '1Sat ordinals / collectables: inscriptions, provenance, item send and receive, item views, timed capabilities',
-  tokens: 'Fungible tokens (BNT / IPT / legacy BSV-21): balances, sends, issuance, token provenance',
+  tokens: 'Fungible tokens (BNT / IPT): balances, sends, issuance, token provenance',
   market: 'Marketplace: listings, purchases, settlement, adverts',
   identity: 'Identity: identity keys, pairwise app identities, certificates, service directory trust root, issuer identities, public identity publishing, BAP, Sigma',
   handles: 'Handles and resolution: $handles, paymail-style lookup, contact directory',

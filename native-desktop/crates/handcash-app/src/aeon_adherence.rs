@@ -14,16 +14,16 @@ use std::path::Path;
 /// Baseline total was 198; drive ceilings strictly downward as panels adopt `use_aeon_machine`.
 const UI_USE_SIGNAL_CEILINGS: &[(&str, usize)] = &[
     ("panels.rs", 51), // ratcheted down 62 -> 58 -> 51 via FiatCurrencyMenu + Wipe + SettingsPreferences + PublicIdentities + ChartApps
-    ("auth.rs", 28), // ratcheted down 29 -> 28 via UnlockMachine
+    ("auth.rs", 33), // actual prod count after fixing count_use_signals to skip early #[cfg(test)] mod (lines 30..~72)
     ("friends.rs", 15),
     ("mod.rs", 12), // ratcheted down 14 -> 12 via AppMachine + WalletStatusMachine
     ("dashboard.rs", 8),
     ("apps.rs", 5), // ratcheted down 12 -> 8 -> 7 -> 5 via Notes + GrantExpiry + AppLauncher + DevKeysPanel + AsyncActionMachine
     ("collectables.rs", 7), // ratcheted down 10 -> 7 via AssetSendMachine + AssetBurnUiMachine
     ("primitives.rs", 7),
-    ("import.rs", 5), // ratcheted down 8 -> 5 via LegacyImportMachine
+    ("import.rs", 3), // ratcheted down 8 -> 5 -> 3 via LegacyImportMachine + ImportItemBrowserMachine
     ("permissions.rs", 5), // wired to PermissionDecisionMachine
-    ("send.rs", 4), // ratcheted down 7 -> 4 via SendMachine
+    ("send.rs", 2), // ratcheted down 7 -> 4 -> 2 via SendMachine
     ("activity.rs", 3), // ratcheted down 4 -> 3 via PairingCodeMachine
     ("collectables_extra.rs", 2), // ratcheted down 3 -> 2 via ModelViewerMachine + BntHoldingsMachine
     ("side.rs", 2), // ratcheted down 3 -> 2 via TickerMachine
@@ -40,8 +40,35 @@ fn ui_dir() -> std::path::PathBuf {
 }
 
 fn count_use_signals(src: &str) -> usize {
-    let prod = src.split("#[cfg(test)]").next().unwrap_or(src);
-    prod.matches("use_signal(").count()
+    // Skip `#[cfg(test)]` blocks by brace depth so an early test module (like in `auth.rs`)
+    // never hides production `use_signal(` calls appearing later in the file.
+    let mut count = 0usize;
+    let mut skipping_test = false;
+    let mut brace_depth = 0isize;
+    let mut saw_open_brace = false;
+    for line in src.lines() {
+        let trimmed = line.trim();
+        if !skipping_test && trimmed == "#[cfg(test)]" {
+            skipping_test = true;
+            brace_depth = 0;
+            saw_open_brace = false;
+            continue;
+        }
+        if skipping_test {
+            let opens = line.matches('{').count() as isize;
+            let closes = line.matches('}').count() as isize;
+            if opens > 0 {
+                saw_open_brace = true;
+            }
+            brace_depth += opens - closes;
+            if saw_open_brace && brace_depth <= 0 {
+                skipping_test = false;
+            }
+            continue;
+        }
+        count += line.matches("use_signal(").count();
+    }
+    count
 }
 
 #[test]
@@ -86,8 +113,8 @@ fn ui_use_signal_counts_never_exceed_ratchet_ceilings() {
         }
     }
     assert!(
-        total <= 162,
-        "Total UI use_signal( count ({total}) regressed above current ratchet ceiling (162, down from 198 baseline)"
+        total <= 160,
+        "Total UI use_signal( count ({total}) regressed above current ratchet ceiling (160, down from 198 baseline)"
     );
 }
 
@@ -283,8 +310,71 @@ fn migrated_panels_bind_to_handcash_machines_and_aeon_dioxus() {
     );
     let swaps_src = std::fs::read_to_string(dir.join("swaps.rs")).expect("read swaps.rs");
     assert!(
+        swaps_src.contains("use_aeon_machine::<SwapMachine>()"),
+        "ui/swaps.rs must drive SwapPanel from SwapMachine"
+    );
+    assert!(
+        swaps_src.contains("use_aeon_machine_with::<SwapOffersMachine>"),
+        "ui/swaps.rs must drive SwapOffersPanel from SwapOffersMachine"
+    );
+    assert!(
         swaps_src.contains("use_aeon_machine::<MakerTrackRecordMachine>()"),
         "ui/swaps.rs must drive SwapOffersPanel track records from MakerTrackRecordMachine"
+    );
+    assert!(
+        collectables_extra_src.contains("use_aeon_machine::<IptAcceptRequestMachine>()"),
+        "ui/collectables_extra.rs must drive IptAcceptRequestPanel from IptAcceptRequestMachine"
+    );
+    assert!(
+        collectables_extra_src.contains("use_aeon_machine_with::<AssetSendMachine>"),
+        "ui/collectables_extra.rs must drive BntAssetSendPanel from AssetSendMachine"
+    );
+    assert!(
+        collectables_extra_src.contains("use_aeon_machine::<AssetBurnUiMachine>()"),
+        "ui/collectables_extra.rs must drive BntAssetBurnPanel from AssetBurnUiMachine"
+    );
+
+    let dashboard_src =
+        std::fs::read_to_string(dir.join("dashboard.rs")).expect("read dashboard.rs");
+    assert!(
+        dashboard_src.contains("use_aeon_machine::<WalletAccountMenuMachine>()"),
+        "ui/dashboard.rs must drive account menu from WalletAccountMenuMachine"
+    );
+
+    let solana_src = std::fs::read_to_string(dir.join("solana.rs")).expect("read solana.rs");
+    assert!(
+        solana_src.contains("use_aeon_machine_with::<SolanaRpcFormMachine>"),
+        "ui/solana.rs must drive RPC settings form from SolanaRpcFormMachine"
+    );
+    assert!(
+        solana_src.contains("use_aeon_machine::<SolanaSendMachine>()"),
+        "ui/solana.rs must drive Solana send flow from SolanaSendMachine"
+    );
+
+    // Pure-Rust native_ui/ MachineHost bindings
+    let native_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/native_ui");
+    let native_mod = std::fs::read_to_string(native_dir.join("mod.rs")).expect("read native_ui/mod.rs");
+    assert!(
+        native_mod.contains("MachineHost<handcash_machines::app::AppMachine>"),
+        "native_ui/mod.rs must host AppMachine"
+    );
+    assert!(
+        native_mod.contains("MachineHost<handcash_machines::unlock::UnlockMachine>"),
+        "native_ui/mod.rs must host UnlockMachine"
+    );
+    let native_auth = std::fs::read_to_string(native_dir.join("auth.rs")).expect("read native_ui/auth.rs");
+    assert!(
+        native_auth.contains("HistoryRecoveryMachine"),
+        "native_ui/auth.rs must render HistoryRecoveryMachine state"
+    );
+    let native_panels = std::fs::read_to_string(native_dir.join("panels.rs")).expect("read native_ui/panels.rs");
+    assert!(
+        native_panels.contains("MachineHost<DevKeysPanelMachine>"),
+        "native_ui/panels.rs must host DevKeysPanelMachine"
+    );
+    assert!(
+        native_panels.contains("MachineHost<AsyncActionMachine>"),
+        "native_ui/panels.rs must host AsyncActionMachine"
     );
 }
 
