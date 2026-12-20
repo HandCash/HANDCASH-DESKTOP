@@ -1904,7 +1904,9 @@ html[data-aeon-mode='light'] .wallet-actions .btn-primary {
 }
 
 /* Below this the figure and three buttons no longer share a row without crushing the figure. */
-@container wallet-hero (max-width: 760px) {
+/* Use @media instead of @container here: aeon-native's 2-pass container requery collapses
+   Activity .history-body flex items to 0px on startup between 901px and 1096px. */
+@media (max-width: 1096px) {
   .wallet-hero-main {
     flex-wrap: wrap;
     gap: 10px;

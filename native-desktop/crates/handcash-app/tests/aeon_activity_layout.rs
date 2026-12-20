@@ -532,7 +532,7 @@ fn inspect_activity_list_layout_wide_and_compact() {
     handcash_app::theme::register_bundled_fonts();
     let dir = std::env::temp_dir().join(format!("hc-activity-layout-{}", std::process::id()));
     let svc = handcash_app::state::AppServices::open_in(dir.clone(), false).unwrap();
-    for (label, w, h, expected_lists) in [("WIDE 1120x820", 1120u32, 820u32, 2), ("COMPACT 420x820", 420u32, 820u32, 1)] {
+    for (label, w, h, expected_lists) in [("WIDE 1120x820", 1120u32, 820u32, 2), ("MED 984x652", 984u32, 652u32, 2), ("COMPACT 420x820", 420u32, 820u32, 1)] {
         let dom = VirtualDom::new_with_props(
             ActivityLayoutHarness,
             ActivityLayoutHarnessProps { width: w, height: h, start_empty: false },

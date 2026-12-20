@@ -169,4 +169,5 @@ strip = true
 # Make yeslogic-fontconfig-sys's `dlopen` feature additive so `aeon-native` (fontique -> dlopen)
 # and `aeon-servo` (servo-fonts -> direct root Fc* symbols) coexist in the same dependency graph.
 [patch.crates-io]
+aeon-native = { git = "https://github.com/genericcpu/aeon-ui", rev = "0410236448658b918855a269d08e729365259a80" }
 yeslogic-fontconfig-sys = { path = "patches/yeslogic-fontconfig-sys" }

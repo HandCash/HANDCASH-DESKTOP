@@ -3788,9 +3788,10 @@ a.history-row-link:focus-visible,
    per-tab / per-thumbnail container-type so tab switches and Activity scrolling never
    mutate aeon-native's container_sizes map (avoiding full-tree CSS rebuilds). */
 .wallet-nav-stage {{
-  container-type: inline-size;
-  container-name: wallet-nav-stage;
+  container-type: normal;
+  container-name: none;
 }}
+.wallet-hero,
 [data-aeon-scope="connected-apps"],
 .nav-section-body[data-aeon-scope="friends"],
 .identity-nav,
