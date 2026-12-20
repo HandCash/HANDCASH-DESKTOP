@@ -279,6 +279,7 @@ export function QrScanner({
 /** Pull a compressed/uncompressed pubkey out of raw QR text when possible. */
 export function identityKeyFromScan(raw: string): string {
   const text = raw.trim()
+  if (/^(peerpay|brc29):/i.test(text)) return text
   const hex = text.match(/(02|03)[0-9a-fA-F]{64}|04[0-9a-fA-F]{128}/)?.[0]
   return hex ?? text
 }

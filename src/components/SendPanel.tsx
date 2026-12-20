@@ -533,6 +533,7 @@ export function SendPanel({
         } else {
           patch.amount = String(peer.sats / 1e8)
         }
+        setAmountDraft(patch.amount)
       }
       send({ type: 'EDIT', ...patch })
       return
