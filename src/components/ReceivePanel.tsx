@@ -133,7 +133,7 @@ export function ReceivePanel({ address, identityKey }: Props) {
     : splToken
       ? `${splToken.symbol} on Solana · receives SOL and Solana tokens`
       : isSol
-        ? 'Solana address · receives SOL and Solana tokens'
+        ? 'Solana address · send only native SOL'
         : coinInfo
           ? `${coinInfo.ticker} address · send only ${coinInfo.ticker}`
           : mode === 'peerpay'
@@ -334,6 +334,11 @@ export function ReceivePanel({ address, identityKey }: Props) {
             <span className="receive-eta-label">Arrival</span>
             <strong className="receive-eta-value">{viaEta}</strong>
           </p>
+          {isSol ? (
+            <p className="receive-network-warning" role="alert" data-aeon-part="sol-warning">
+              Send only native SOL tokens to this address — only SOL.
+            </p>
+          ) : null}
           {viaIsSwap ? <p className="receive-swap-note">Opening swap for {viaLabel}…</p> : null}
         </div>
 

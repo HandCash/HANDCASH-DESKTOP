@@ -1,5 +1,4 @@
 import { useSyncExternalStore } from 'react'
-import { useLab } from '../hooks/useLab'
 import { STABLE_MARKET_COINS, type MarketCoin } from '../wallet/bsvMarket'
 import type { CoinChain } from '../wallet/coins/coinChains'
 import { getAcceptedCoins, shownCoinChains, subscribeAcceptedCoins, type AcceptedCoins } from '../wallet/acceptedCoins'
@@ -15,22 +14,16 @@ export function useShownCoinChains(): readonly CoinChain[] {
 }
 
 const BSV_ONLY: readonly MarketCoin[] = Object.freeze(['bsv'])
-const BSV_WITH_SOL: readonly MarketCoin[] = Object.freeze(['bsv', 'sol'])
 const ALL_COINS = new Map<string, readonly MarketCoin[]>()
 
-/** Bitcoin SV, then each shown coin + Arc USD when crypto is accepted, plus SOL when Solana lab is on. */
+/** Bitcoin SV, then each shown coin + Arc USD + SOL when crypto is accepted. */
 export function useShownMarketCoins(): readonly MarketCoin[] {
   const chains = useShownCoinChains()
-  const solEnabled = useLab('solana')
-  if (chains.length === 0) return solEnabled ? BSV_WITH_SOL : BSV_ONLY
-  const cacheKey = `${chains.join(',')}|${solEnabled ? 'sol' : ''}`
+  if (chains.length === 0) return BSV_ONLY
+  const cacheKey = chains.join(',')
   let coins = ALL_COINS.get(cacheKey)
   if (!coins) {
-    coins = Object.freeze(
-      solEnabled
-        ? (['bsv', ...chains, ...STABLE_MARKET_COINS, 'sol'] as MarketCoin[])
-        : (['bsv', ...chains, ...STABLE_MARKET_COINS] as MarketCoin[]),
-    )
+    coins = Object.freeze(['bsv', ...chains, ...STABLE_MARKET_COINS, 'sol'] as MarketCoin[])
     ALL_COINS.set(cacheKey, coins)
   }
   return coins
