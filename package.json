@@ -53,10 +53,12 @@
     "ltc:checkpoint": "node scripts/ltc-checkpoint.mjs",
     "ltc:probe": "node scripts/ltc-probe.mjs",
     "coin:checkpoint": "node scripts/coin-checkpoint.mjs",
-    "mock": "vite --open /mock/index.html"
+    "mock": "vite --open /mock/index.html",
+    "test:ecpm": "vitest run src/wallet/ecpm.test.ts"
   },
   "dependencies": {
     "@1sat/templates": "^0.0.2",
+    "@bsv/ecpm-permission-module": "file:vendor/permission-ux/bsv-ecpm-permission-module-0.1.4-session.tgz",
     "@bsv/sdk": "^4.2.2",
     "@bsv/verifast": "^0.3.11",
     "@bsv/webrtpay": "^0.2.4",
