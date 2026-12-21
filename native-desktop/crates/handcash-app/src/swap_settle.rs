@@ -4345,8 +4345,8 @@ pub async fn serve_swap_settle_with(
             advance_one_swap(services, &summary, &root, rec, endpoints).await;
             if let Some(after) = read_settle_state(services).swaps.get(&swap_id) {
                 if after.phase != prev_phase || after.outcome != prev_outcome {
-                    let status_label = if let Some(ref outcome) = after.outcome {
-                        format!("Swap {pair_summary} · {outcome}")
+                    let status_label = if let Some(outcome) = after.outcome {
+                        format!("Swap {pair_summary} · {}", outcome.as_str())
                     } else {
                         let phase_str = after.phase.as_deref().unwrap_or("in progress");
                         format!("Swap {pair_summary} · {phase_str}")
@@ -4355,7 +4355,7 @@ pub async fn serve_swap_settle_with(
                         "swap-{}",
                         after
                             .outcome
-                            .as_deref()
+                            .map(|o| o.as_str())
                             .or(after.phase.as_deref())
                             .unwrap_or("update")
                     );
