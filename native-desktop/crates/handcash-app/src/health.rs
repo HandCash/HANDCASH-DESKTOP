@@ -9,7 +9,35 @@ use std::time::{Duration, Instant};
 /// Must stay on the live reachable BRC-CLOUD host until a custom domain has DNS + Worker routes.
 pub use handcash_primitives::PUBLIC_BRC_CLOUD_ORIGIN;
 
-const PROBE_TIMEOUT: Duration = Duration::from_millis(5_000);
+const PROBE_TIMEOUT: Duration = Duration::from_millis(8_000);
+const PROBE_RETRY_DELAY: Duration = Duration::from_millis(350);
+
+/// Returns true for transient network hiccups/timeouts that merit a single retry
+/// (and warn "Network slow" instead of hard "Sync failed" if a retry also times out).
+pub fn is_transient_sync_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    [
+        "timeout",
+        "timed out",
+        "deadline",
+        "temporarily",
+        "connection reset",
+        "connection refused",
+        "error sending request",
+        "network is unreachable",
+        "broken pipe",
+        "unexpected eof",
+        "429",
+        "502",
+        "503",
+        "504",
+        "bad gateway",
+        "service unavailable",
+        "gateway timeout",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProbeStatus {
@@ -155,7 +183,7 @@ struct HttpOutcome {
     body: Option<String>,
 }
 
-async fn probe_url(
+async fn probe_url_once(
     client: &reqwest::Client,
     url: &str,
     head: bool,
@@ -202,6 +230,21 @@ async fn probe_url(
             body: None,
         },
     }
+}
+
+async fn probe_url(
+    client: &reqwest::Client,
+    url: &str,
+    head: bool,
+    read_body: bool,
+) -> HttpOutcome {
+    let first = probe_url_once(client, url, head, read_body).await;
+    if first.code != 0 {
+        return first;
+    }
+    // Retry once on transient timeout/transport failure before reporting Down.
+    tokio::time::sleep(PROBE_RETRY_DELAY).await;
+    probe_url_once(client, url, head, read_body).await
 }
 
 /// Detail line shared by Arcade V2, Bitails, BananaBlocks.
@@ -448,5 +491,14 @@ mod tests {
     fn brc_cloud_origin_matches_live_wallet_config() {
         assert_eq!(PUBLIC_BRC_CLOUD_ORIGIN, "https://brc-cloud.bcryderman.workers.dev");
         assert!(PUBLIC_BRC_CLOUD_ORIGIN.starts_with("https://"));
+    }
+
+    #[test]
+    fn transient_sync_error_detection() {
+        assert!(is_transient_sync_error("Request timed out after 10s"));
+        assert!(is_transient_sync_error("error sending request for url (...)"));
+        assert!(is_transient_sync_error("HTTP 503 Service Unavailable"));
+        assert!(!is_transient_sync_error("invalid wallet password"));
+        assert!(!is_transient_sync_error("BRC-39 authentication failed"));
     }
 }

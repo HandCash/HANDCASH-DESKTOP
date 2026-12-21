@@ -338,7 +338,23 @@ pub fn HandCashApp() -> Element {
                                         let res = svc_sync
                                             .engine
                                             .runtime_handle()
-                                            .spawn(async move { svc_bg.sync_now_async().await })
+                                            .spawn(async move {
+                                                let first = svc_bg.sync_now_async().await;
+                                                match first {
+                                                    Err(ref err)
+                                                        if crate::health::is_transient_sync_error(
+                                                            err,
+                                                        ) =>
+                                                    {
+                                                        tokio::time::sleep(
+                                                            std::time::Duration::from_millis(600),
+                                                        )
+                                                        .await;
+                                                        svc_bg.sync_now_async().await
+                                                    }
+                                                    other => other,
+                                                }
+                                            })
                                             .await
                                             .unwrap_or_else(|e| Err(format!("Sync task failed: {e}")));
                                         match res {
@@ -369,6 +385,20 @@ pub fn HandCashApp() -> Element {
                                                     title: "Synced".into(),
                                                     body: Some(msg),
                                                     tone: "success",
+                                                }));
+                                            }
+                                            Err(e) if crate::health::is_transient_sync_error(&e) => {
+                                                wallet_status.send(WalletStatusEvent::SyncHealth {
+                                                    health: handcash_machines::wallet_status::SyncHealth {
+                                                        phase: handcash_machines::wallet_status::SyncHealthPhase::Ok,
+                                                        reason: Some(handcash_machines::wallet_status::SyncReason::Timeout),
+                                                        ..Default::default()
+                                                    },
+                                                });
+                                                toast.set(Some(ToastNotice {
+                                                    title: "Network slow".into(),
+                                                    body: Some(e),
+                                                    tone: "warn",
                                                 }));
                                             }
                                             Err(e) => {

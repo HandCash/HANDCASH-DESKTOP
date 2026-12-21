@@ -2412,6 +2412,19 @@ impl ToolboxStorageClient {
 
 // ── Async Refresh, Fund, and Recover ────────────────────────────────────────
 
+fn find_output_index_by_script(
+    atomic_beef: &[u8],
+    txid: &str,
+    locking_script: &[u8],
+) -> Option<u32> {
+    let beef = Beef::from_bytes(atomic_beef).ok()?;
+    let tx = beef.find_tx(txid)?;
+    tx.outputs
+        .iter()
+        .position(|out| out.locking_script == locking_script)
+        .and_then(|idx| u32::try_from(idx).ok())
+}
+
 async fn settle_pending_funds(
     services: &AppServices,
     n: u32,
@@ -2437,27 +2450,62 @@ async fn settle_pending_funds(
                 &fund.txid[..fund.txid.len().min(12)]
             ));
         };
+        // Self-heal legacy pending funds that recorded `output_index: 0` before
+        // `fund_dev_wallet_async` resolved the shuffled BRC-265 output position.
+        let key_id = format!("{} {}", fund.derivation_prefix, fund.derivation_suffix);
+        let resolved_vout = client
+            .deriver
+            .derive_public_key(
+                BRC29_PROTOCOL,
+                &key_id,
+                Counterparty::PublicKeyHex(summary.identity_key.clone()),
+                true,
+            )
+            .ok()
+            .map(|pk| p2pkh_locking_script_from_pubkey(&pk))
+            .and_then(|script| find_output_index_by_script(&beef, &fund.txid, &script))
+            .unwrap_or(fund.output_index);
+        if resolved_vout != fund.output_index {
+            services.host_log.append(
+                "info",
+                "dev-wallet",
+                &format!(
+                    "corrected pending fund {} outputIndex {} -> {} for dev key {n}",
+                    &fund.txid[..fund.txid.len().min(12)],
+                    fund.output_index,
+                    resolved_vout
+                ),
+            );
+        }
         client
             .internalize_brc29(
                 &beef,
-                fund.output_index,
+                resolved_vout,
                 &fund.derivation_prefix,
                 &fund.derivation_suffix,
                 &summary.identity_key,
             )
             .await?;
         let txid_done = fund.txid.clone();
-        let vout_done = fund.output_index;
+        let orig_vout_done = fund.output_index;
+        let now = now_ms();
         let mut ledger = read_dev_key_ledger(services);
         if let Some(k) = ledger.keys.iter_mut().find(|k| k.n == n) {
             if let Some(ref mut w) = k.wallet {
-                w.pending_funds
-                    .retain(|p| !(p.txid == txid_done && p.output_index == vout_done));
+                w.pending_funds.retain(|p| {
+                    !(p.txid == txid_done
+                        && (p.output_index == orig_vout_done || p.output_index == resolved_vout))
+                });
             }
         }
         ledger
             .settled_funds
-            .insert(normalize_fund_key(&txid_done, vout_done), now_ms());
+            .insert(normalize_fund_key(&txid_done, resolved_vout), now);
+        if orig_vout_done != resolved_vout {
+            ledger
+                .settled_funds
+                .insert(normalize_fund_key(&txid_done, orig_vout_done), now);
+        }
         write_dev_key_ledger(services, &ledger)?;
     }
     Ok(())
@@ -2580,7 +2628,7 @@ pub async fn fund_dev_wallet_async(
                 account_id: account_id.clone(),
                 generation,
                 outputs: vec![handcash_engine::SendOutputSpec {
-                    locking_script,
+                    locking_script: locking_script.clone(),
                     satoshis,
                 }],
                 description: "Fund dev wallet".into(),
@@ -2599,9 +2647,16 @@ pub async fn fund_dev_wallet_async(
         .map_err(|e| e.to_string())?;
 
     let txid = send_res.txid.to_ascii_lowercase();
+    let output_index = find_output_index_by_script(&send_res.atomic_beef, &txid, &locking_script)
+        .ok_or_else(|| {
+            format!(
+                "Could not locate funding output in transaction {}",
+                &txid[..txid.len().min(12)]
+            )
+        })?;
     let fund = PendingDevFund {
         txid: txid.clone(),
-        output_index: 0,
+        output_index,
         satoshis,
         derivation_prefix: derivation_prefix.clone(),
         derivation_suffix: derivation_suffix.clone(),
@@ -2613,30 +2668,51 @@ pub async fn fund_dev_wallet_async(
     // Try immediate internalization into the server's Toolbox storage; if unreachable,
     // it stays in `pending_funds` and settles on the next refresh.
     let resolved = resolved_dev_wallet_storage_endpoint(services, &wallet, &summary.chain);
-    if let Ok(mut client) = ToolboxStorageClient::connect_resolved(server_key, &resolved).await {
-        if client
+    match ToolboxStorageClient::connect_resolved(server_key, &resolved).await {
+        Ok(mut client) => match client
             .internalize_brc29(
                 &send_res.atomic_beef,
-                0,
+                output_index,
                 &derivation_prefix,
                 &derivation_suffix,
                 &summary.identity_key,
             )
             .await
-            .is_ok()
         {
-            let txid_done = txid.clone();
-            let mut ledger = read_dev_key_ledger(services);
-            if let Some(k) = ledger.keys.iter_mut().find(|k| k.n == n) {
-                if let Some(ref mut w) = k.wallet {
-                    w.pending_funds
-                        .retain(|p| !(p.txid == txid_done && p.output_index == 0));
+            Ok(()) => {
+                let txid_done = txid.clone();
+                let mut ledger = read_dev_key_ledger(services);
+                if let Some(k) = ledger.keys.iter_mut().find(|k| k.n == n) {
+                    if let Some(ref mut w) = k.wallet {
+                        w.pending_funds
+                            .retain(|p| !(p.txid == txid_done && p.output_index == output_index));
+                    }
                 }
+                ledger
+                    .settled_funds
+                    .insert(normalize_fund_key(&txid_done, output_index), now_ms());
+                let _ = write_dev_key_ledger(services, &ledger);
             }
-            ledger
-                .settled_funds
-                .insert(normalize_fund_key(&txid_done, 0), now_ms());
-            let _ = write_dev_key_ledger(services, &ledger);
+            Err(err) => {
+                services.host_log.append(
+                    "warn",
+                    "dev-wallet",
+                    &format!(
+                        "immediate internalize for dev key {n} tx {} vout {output_index} failed: {err}",
+                        &txid[..txid.len().min(12)]
+                    ),
+                );
+            }
+        },
+        Err(err) => {
+            services.host_log.append(
+                "warn",
+                "dev-wallet",
+                &format!(
+                    "storage connect for dev key {n} fund {} failed: {err}",
+                    &txid[..txid.len().min(12)]
+                ),
+            );
         }
     }
     let _ = refresh_dev_wallet_async(services, n).await;
@@ -3701,5 +3777,47 @@ mod tests {
         assert_eq!(after.next, 4);
 
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn find_output_index_by_script_locates_shuffled_output() {
+        use handcash_bitcoin::tx::TxOutput;
+        let target_script = vec![0x76, 0xa9, 0x14, 0xaa, 0xbb, 0x88, 0xac];
+        let other_script = vec![0x76, 0xa9, 0x14, 0x11, 0x22, 0x88, 0xac];
+        let tx = Transaction {
+            version: 1,
+            inputs: Vec::new(),
+            outputs: vec![
+                TxOutput {
+                    satoshis: 2_000_000,
+                    locking_script: other_script.clone(),
+                },
+                TxOutput {
+                    satoshis: 100_000,
+                    locking_script: other_script.clone(),
+                },
+                TxOutput {
+                    satoshis: 500_000,
+                    locking_script: other_script.clone(),
+                },
+                TxOutput {
+                    satoshis: 10_000_000,
+                    locking_script: target_script.clone(),
+                },
+            ],
+            lock_time: 0,
+        };
+        let txid = tx.txid_hex().unwrap();
+        let mut beef = Beef::default();
+        beef.merge_raw_tx(&tx.to_bytes().unwrap()).unwrap();
+        let atomic = beef.to_atomic_bytes(&txid).unwrap();
+        assert_eq!(
+            find_output_index_by_script(&atomic, &txid, &target_script),
+            Some(3)
+        );
+        assert_eq!(
+            find_output_index_by_script(&atomic, &txid, &[0x6a, 0x01, 0xff]),
+            None
+        );
     }
 }
