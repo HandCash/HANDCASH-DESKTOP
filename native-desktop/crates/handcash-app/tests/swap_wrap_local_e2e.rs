@@ -1510,3 +1510,40 @@ fn local_e2e_arc_usdc_wrap_unwrap_and_utxo_bnt_backing() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn settled_ltc_swap_payout_after_zero_balance_transitions_confirming_to_spendable() {
+    let dir = temp_dir("ltc-swap-payout");
+    let svc = AppServices::open_in(dir.clone(), true).unwrap();
+    let (_summary, _) = svc.create_vault("swapper", "supersecret123", "test").unwrap();
+    let ltc_twin = LocalUtxoChainTwin::start(MarketCoin::Ltc, 1_750_000_000);
+    let rt = tokio::runtime::Runtime::new().unwrap();
+
+    // 1. Initial refresh on an empty wallet records zero balance.
+    let empty_state = rt
+        .block_on(refresh_coin_wallet(&svc, MarketCoin::Ltc, Some(&ltc_twin.base_url)))
+        .expect("initial empty LTC refresh");
+    assert_eq!(compute_coin_balance(&empty_state), (0, 0));
+
+    // 2. External swap settles and pays 27_581_868 litoshis to the wallet's BIP-84 address.
+    let ltc_addr = svc.derive_account_coin_address(MarketCoin::Ltc).unwrap();
+    let ltc_spk = address_to_coin_locking_script(MarketCoin::Ltc, &ltc_addr).unwrap();
+    let payout_sats = 27_581_868u64;
+    let _payout_txid = ltc_twin.fund_script(ltc_spk, payout_sats);
+
+    // 3. Before burial depth (2 of 6 confs), refresh shows the payout as confirming (not lost).
+    ltc_twin.mine_blocks(2);
+    let confirming_state = rt
+        .block_on(refresh_coin_wallet(&svc, MarketCoin::Ltc, Some(&ltc_twin.base_url)))
+        .expect("confirming LTC refresh");
+    assert_eq!(compute_coin_balance(&confirming_state), (0, payout_sats));
+
+    // 4. After burial depth (6 of 6 confs), refresh promotes the payout to spendable.
+    ltc_twin.mine_blocks(4);
+    let spendable_state = rt
+        .block_on(refresh_coin_wallet(&svc, MarketCoin::Ltc, Some(&ltc_twin.base_url)))
+        .expect("spendable LTC refresh");
+    assert_eq!(compute_coin_balance(&spendable_state), (payout_sats, 0));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

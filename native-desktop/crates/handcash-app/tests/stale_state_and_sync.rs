@@ -288,3 +288,70 @@ fn account_store_tracks_wallet_state_and_unpopulates_spent_outpoints() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn failed_rejected_and_void_coin_payments_do_not_hide_spendable_ltc() {
+    use handcash_app::coin_wallet::{compute_coin_balance, StoredCoin, StoredCoinPayment, StoredCoinState};
+
+    let mut state = StoredCoinState::default();
+    let tx_ok = "11".repeat(32);
+    let tx_failed = "22".repeat(32);
+    let tx_rejected = "33".repeat(32);
+    let tx_void = "44".repeat(32);
+    let tx_live = "55".repeat(32);
+
+    // Seed four proven LTC coins (each 100k–400k litoshis).
+    for (tx, amt) in [
+        (&tx_failed, "100000"),
+        (&tx_rejected, "200000"),
+        (&tx_void, "300000"),
+        (&tx_live, "400000"),
+    ] {
+        state.coins.insert(
+            format!("{tx}:0"),
+            StoredCoin {
+                litoshi: amt.to_string(),
+                at: 1_000,
+                source: "received".into(),
+                proven: Some(true),
+                ..Default::default()
+            },
+        );
+    }
+
+    // Payments that failed/rejected/void must NOT hide their inputs from spendable balance.
+    for (idx, (status, inp)) in [
+        ("failed", format!("{tx_failed}:0")),
+        ("rejected", format!("{tx_rejected}:0")),
+        ("void", format!("{tx_void}:0")),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        state.payments.insert(
+            format!("{tx_ok}{idx}"),
+            StoredCoinPayment {
+                status: status.to_string(),
+                inputs: vec![inp],
+                ..Default::default()
+            },
+        );
+    }
+
+    // A broadcasting payment MUST continue to reserve its input.
+    state.payments.insert(
+        format!("{tx_ok}live"),
+        StoredCoinPayment {
+            status: "broadcasting".into(),
+            inputs: vec![format!("{tx_live}:0")],
+            ..Default::default()
+        },
+    );
+
+    let (spendable, confirming) = compute_coin_balance(&state);
+    assert_eq!(
+        spendable, 600_000,
+        "failed/rejected/void inputs must remain spendable while broadcasting stays reserved"
+    );
+    assert_eq!(confirming, 0);
+}
