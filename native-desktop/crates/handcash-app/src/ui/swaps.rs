@@ -532,7 +532,15 @@ pub fn SwapPanel(
     };
     let held_from = held_for_coin(&snap, from) as u128;
     let held_to = held_for_coin(&snap, to) as u128;
-    let over_balance = pay_units > 0 && pay_units > held_from;
+    let est_deposit_fee = if matches!(
+        from,
+        MarketCoin::Ltc | MarketCoin::Btc | MarketCoin::Bch | MarketCoin::Doge
+    ) {
+        crate::swap_service::direct_claim_cost(from) as u128
+    } else {
+        0
+    };
+    let over_balance = pay_units > 0 && pay_units.saturating_add(est_deposit_fee) > held_from;
 
     let held_label = match fx_rates.format_coin_fiat(from, held_from as u64, fiat_code) {
         Some(f) => format!("Held {f} · {} {}", format_coin_units(from, held_from), from.code()),
@@ -1840,6 +1848,14 @@ pub fn SwapOffersPanel(
                             }
                         }
                     }
+                    if let Some(ref err) = ctx.failure {
+                        status_banner::Root { tone: status_banner::StatusTone::Danger, status: Some("error".to_string()),
+                            status_banner::Copy {
+                                status_banner::Title { "Could not confirm swap" }
+                                status_banner::Body { "{err}" }
+                            }
+                        }
+                    }
                     status_banner::Root { tone: status_banner::StatusTone::Info, status: Some("trustless".to_string()),
                         status_banner::Copy {
                             status_banner::Title { "Both sides complete, or both are refunded" }
@@ -2132,7 +2148,16 @@ pub fn SwapDetailPanel(
                             }
                             span { "data-aeon-part": "label", "{label}" }
                             if let Some(txid) = tx {
-                                span { class: "payment-details-woc mono", "{txid}" }
+                                {
+                                    let short = if txid.len() > 12 {
+                                        format!("{}…{}", &txid[..6], &txid[txid.len() - 4..])
+                                    } else {
+                                        txid.clone()
+                                    };
+                                    rsx! {
+                                        span { class: "payment-details-woc mono", title: "{txid}", "{short}" }
+                                    }
+                                }
                             }
                         }
                     }

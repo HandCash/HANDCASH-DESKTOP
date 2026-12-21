@@ -1399,6 +1399,7 @@ pub async fn can_lock(
             r.terms.swap_id != terms.swap_id
                 && r.own.funding.is_none()
                 && r.outcome.is_none()
+                && r.declined.is_none()
         })
         .filter_map(|r| {
             let (tl, ml) = swap_legs(&r.terms).ok()?;
@@ -1420,8 +1421,23 @@ pub async fn can_lock(
             .read_balance(&summary.account_id, summary.generation)
             .await
             .map_err(|e| e.to_string())?;
-        if (bal.spendable_sats as u128) < need {
-            return Err("insufficient".into());
+        let available = (bal.spendable_sats as u128).saturating_add(bal.pending_change_sats as u128);
+        if available < need {
+            let reserved_sats = bal
+                .displayed_sats
+                .saturating_sub(bal.spendable_sats)
+                .saturating_sub(bal.pending_change_sats);
+            return Err(format!(
+                "insufficient (spendable {} sats, pending_change {} sats, reserved {} sats, displayed {} sats; need {} = {} + {} fee + {} promised)",
+                bal.spendable_sats,
+                bal.pending_change_sats,
+                reserved_sats,
+                bal.displayed_sats,
+                need,
+                leg.amount,
+                leg.fee,
+                promised
+            ));
         }
         return Ok(());
     }
@@ -1514,11 +1530,15 @@ pub async fn take_swap_offer(
     .map_err(|r| format!("This offer cannot be taken ({r})."))?;
     can_lock(services, SwapRole::Taker, &terms, &ep)
         .await
-        .map_err(|_| {
+        .map_err(|reason| {
             let coin = parse_swap_asset(&offer.offer.get)
                 .map(|c| c.code())
                 .unwrap_or("coin");
-            format!("Not enough {coin} to lock for this swap.")
+            if reason == "insufficient" {
+                format!("Not enough {coin} to lock for this swap.")
+            } else {
+                format!("Not enough {coin} to lock for this swap: {reason}")
+            }
         })?;
 
     let record = SettleRecord {
@@ -1545,6 +1565,26 @@ pub async fn take_swap_offer(
         updated_at: now,
     };
     put_swap(services, record.clone())?;
+    let pair_label = match (
+        parse_swap_asset(&offer.offer.get),
+        parse_swap_asset(&offer.offer.give),
+    ) {
+        (Some(from), Some(to)) => format!(
+            "Swap {} {} → {} {} · Waiting for maker",
+            crate::multicoin::format_coin_units(from, pay_units),
+            from.code(),
+            crate::multicoin::format_coin_units(to, fill_offer(&offer.offer, pay_units, 0).unwrap_or(0)),
+            to.code()
+        ),
+        _ => "Swap in progress · Waiting for maker".to_string(),
+    };
+    services.record_wallet_event(
+        &summary,
+        None,
+        "swap-negotiating",
+        &pair_label,
+        None,
+    );
     if let Err(err) = send_settle_message(
         services,
         &root,
@@ -4443,11 +4483,21 @@ pub fn exolix_swap_view(rec: &SwapRecord) -> SwapView {
     } else {
         rec.stage.clone()
     };
+    let route = if rec.via == "changenow" {
+        "changenow"
+    } else {
+        "exolix"
+    };
+    let (deposit_label, payout_label) = if route == "changenow" {
+        ("Deposit to ChangeNOW", "Payout from ChangeNOW")
+    } else {
+        ("Deposit to Exolix", "Payout from Exolix")
+    };
     let mut legs = Vec::new();
     if let Some(ref txid) = rec.txid {
         legs.push(SwapLegView {
             role: "deposit",
-            label: "Deposit to Exolix",
+            label: deposit_label,
             asset: from,
             txid: txid.clone(),
         });
@@ -4455,14 +4505,14 @@ pub fn exolix_swap_view(rec: &SwapRecord) -> SwapView {
     if let Some(ref txid) = rec.payout_txid {
         legs.push(SwapLegView {
             role: "payout",
-            label: "Payout from Exolix",
+            label: payout_label,
             asset: to,
             txid: txid.clone(),
         });
     }
     SwapView {
-        id: format!("exolix:{}", rec.id),
-        route: "exolix",
+        id: format!("{route}:{}", rec.id),
+        route,
         role: None,
         from,
         to,
@@ -4615,6 +4665,7 @@ pub fn find_swap_view(services: &AppServices, id: &str) -> Option<SwapView> {
     all.into_iter().find(|v| {
         v.id == id
             || v.id.strip_prefix("exolix:") == Some(id)
+            || v.id.strip_prefix("changenow:") == Some(id)
             || v.id.strip_prefix("direct:") == Some(id)
     })
 }
@@ -5242,5 +5293,53 @@ mod tests {
         assert_eq!(signed.value, val);
         assert_eq!(signed.tx.locktime, locktime);
         assert_eq!(*signed.tx.inputs[0].script_sig.last().unwrap(), 0x00); // OP_0 selects OP_ELSE refund branch
+    }
+
+    #[test]
+    fn changenow_swap_view_and_find_swap_view() {
+        let rec = SwapRecord {
+            id: "3a7ea1b4703eea".into(),
+            via: "changenow".into(),
+            from: "bsv".into(),
+            to: "ltc".into(),
+            pay: "1000000".into(),
+            receive: "500000".into(),
+            deposit_address: "1deposit".into(),
+            payout: "Lpayout".into(),
+            stage: "paid".into(),
+            status: "success".into(),
+            txid: Some("aa".repeat(32)),
+            payout_txid: Some("5801657f76940e8b70250e7291f56963dd46576832bedebb047d5253e7aa3088".into()),
+            error: None,
+            created_at: 1000,
+            updated_at: 2000,
+        };
+        let view = exolix_swap_view(&rec);
+        assert_eq!(view.id, "changenow:3a7ea1b4703eea");
+        assert_eq!(view.route, "changenow");
+        assert_eq!(view.legs.len(), 2);
+        assert_eq!(view.legs[0].label, "Deposit to ChangeNOW");
+        assert_eq!(view.legs[1].label, "Payout from ChangeNOW");
+
+        let dir = std::env::temp_dir().join(format!(
+            "hc-changenow-find-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let svc = AppServices::open_in(dir.clone(), false).unwrap();
+        let _ = svc
+            .restore_vault_root_key_onboard("changenow-test", &"55".repeat(32), "main")
+            .unwrap();
+        crate::swap_service::save_swap_record_atomic(&svc, rec).unwrap();
+        assert_eq!(
+            find_swap_view(&svc, "changenow:3a7ea1b4703eea").map(|v| v.route),
+            Some("changenow")
+        );
+        assert_eq!(
+            find_swap_view(&svc, "3a7ea1b4703eea").map(|v| v.id),
+            Some("changenow:3a7ea1b4703eea".into())
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

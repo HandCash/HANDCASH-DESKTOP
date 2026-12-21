@@ -586,7 +586,7 @@ html:is(.platform-mobile, .layout-compact) .titlebar-end > .status-pill .status-
 .status-dot {
   width: 7px;
   height: 7px;
-  border-radius: 50%;
+  border-radius: 9999px;
   background: #57ff97;
   box-shadow: 0 0 10px rgba(87, 255, 151, 0.8);
   flex-shrink: 0;
@@ -7389,7 +7389,7 @@ a.history-row-link:hover .history-tx-hint {
   place-items: center;
   transform: none;
   border: 2px solid hsl(var(--background));
-  border-radius: 50%;
+  border-radius: 9999px;
   color: #fff;
   line-height: 0;
   box-shadow: 0 1px 4px rgba(0, 0, 0, 0.45);
@@ -7464,7 +7464,7 @@ a.history-row-link:hover .history-tx-hint {
   transform: none;
   overflow: hidden;
   border: 2px solid hsl(var(--background));
-  border-radius: 50%;
+  border-radius: 9999px;
   background: var(--hc-sunken);
   box-shadow: 0 1px 4px rgba(0, 0, 0, 0.45);
 }
@@ -20765,6 +20765,7 @@ html[data-aeon-mode='light']
 [data-aeon-scope='swap-steps'] {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
   margin: 0;
   padding: 0;
   list-style: none;
@@ -20830,6 +20831,10 @@ html[data-aeon-mode='light']
 }
 
 [data-aeon-scope='swap-steps'] .payment-details-woc {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   text-align: center;
 }
 
