@@ -4322,7 +4322,46 @@ pub async fn serve_swap_settle_with(
             .collect();
         active.sort_by_key(|r| std::cmp::Reverse(r.created_at));
         for rec in active {
+            let swap_id = rec.terms.swap_id.clone();
+            let prev_phase = rec.phase.clone();
+            let prev_outcome = rec.outcome.clone();
+            let pair_summary = match swap_legs(&rec.terms) {
+                Ok((tl, ml)) => {
+                    let (own, peer) = if rec.role == SwapRole::Taker {
+                        (tl, ml)
+                    } else {
+                        (ml, tl)
+                    };
+                    format!(
+                        "{} {} → {} {}",
+                        crate::multicoin::format_coin_units(own.chain, own.amount),
+                        own.chain.code(),
+                        crate::multicoin::format_coin_units(peer.chain, peer.amount),
+                        peer.chain.code()
+                    )
+                }
+                Err(_) => "swap".to_string(),
+            };
             advance_one_swap(services, &summary, &root, rec, endpoints).await;
+            if let Some(after) = read_settle_state(services).swaps.get(&swap_id) {
+                if after.phase != prev_phase || after.outcome != prev_outcome {
+                    let status_label = if let Some(ref outcome) = after.outcome {
+                        format!("Swap {pair_summary} · {outcome}")
+                    } else {
+                        let phase_str = after.phase.as_deref().unwrap_or("in progress");
+                        format!("Swap {pair_summary} · {phase_str}")
+                    };
+                    let kind = format!(
+                        "swap-{}",
+                        after
+                            .outcome
+                            .as_deref()
+                            .or(after.phase.as_deref())
+                            .unwrap_or("update")
+                    );
+                    services.record_wallet_event(&summary, None, &kind, &status_label, None);
+                }
+            }
             advanced += 1;
         }
         if endpoints.messagebox_base.is_none() {
