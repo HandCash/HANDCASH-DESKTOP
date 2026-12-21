@@ -2122,7 +2122,17 @@ textarea,
   border-top-color: var(--hc-select-3d-top);
   border-bottom-color: var(--hc-select-3d-bottom);
   box-shadow: var(--hc-select-3d-shadow);
-  color: #fafafa;
+  color: var(--hc-nav-selected-ink, #fafafa);
+}}
+[data-aeon-mode="light"] .wallet-account-option.is-selected,
+[data-aeon-mode="light"] .wallet-account-option[aria-selected="true"],
+[data-aeon-mode="light"] .wallet-account-option[data-aeon-state="selected"],
+[data-aeon-mode="light"] [data-aeon-scope="ticker-coins"] [data-aeon-part="coin"][data-aeon-state="selected"],
+[data-aeon-mode="light"] [data-aeon-scope="ticker-coins"] [data-aeon-part="coin"][aria-selected="true"] {{
+  border-color: var(--hc-border);
+  border-top-color: var(--hc-select-3d-top);
+  border-bottom-color: var(--hc-select-3d-bottom);
+  color: var(--hc-nav-selected-ink, #141814);
 }}
 [data-aeon-scope="ticker-coins"] {{
   width: 100%;
@@ -2398,7 +2408,15 @@ textarea,
   border-bottom-color: var(--hc-select-3d-bottom);
   box-shadow: var(--hc-select-3d-shadow);
   border-radius: var(--hc-radius);
-  color: #fafafa;
+  color: var(--hc-nav-selected-ink, #fafafa);
+}}
+[data-aeon-mode="light"] .wallet-actions [data-aeon-scope="button"][data-aeon-part="root"].btn[aria-pressed="true"],
+[data-aeon-mode="light"] .wallet-actions [data-aeon-scope="button"][data-aeon-part="root"].btn[data-aeon-state="selected"],
+[data-aeon-mode="light"] .wallet-actions [data-aeon-scope="button"][data-aeon-part="root"].btn:active:not([data-disabled]) {{
+  border-color: var(--hc-border);
+  border-top-color: var(--hc-select-3d-top);
+  border-bottom-color: var(--hc-select-3d-bottom);
+  color: var(--hc-nav-selected-ink, #141814);
 }}
 [data-aeon-scope="button"][data-aeon-part="root"].btn.btn-ghost:hover:not([data-disabled]) {{
   background-color: var(--hc-hover);
@@ -3046,7 +3064,7 @@ textarea,
   background-image: var(--hc-select-3d);
   border-top: 1px solid var(--hc-select-3d-top);
   border-bottom: 1px solid var(--hc-select-3d-bottom);
-  color: #fafafa;
+  color: var(--hc-nav-selected-ink, #fafafa);
 }}
 .collectables-toolbar {{
   display: flex;
@@ -5067,6 +5085,9 @@ mod tests {
             assert!(css.contains(rule), "light theme override missing rule: {rule}");
         }
 
+        // No hardcoded white text on light-mode 3D selected surfaces
+        assert!(!css.contains("color: #fafafa;"), "selected surfaces must use var(--hc-nav-selected-ink, #fafafa)");
+        assert!(css.contains("[data-aeon-mode=\"light\"] .wallet-account-option.is-selected,"));
         // No dark-only hover fallback left on collect-collection-trigger
         assert!(!css.contains("rgb(255 255 255 / 4%)"));
         // Shared CSS light-mode parity checks

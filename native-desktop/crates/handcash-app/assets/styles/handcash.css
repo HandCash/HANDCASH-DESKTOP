@@ -1571,7 +1571,16 @@ html[data-aeon-mode='light'] .wallet-actions .btn-primary {
   border-top-color: var(--hc-select-3d-top);
   border-bottom-color: var(--hc-select-3d-bottom);
   box-shadow: var(--hc-select-3d-shadow);
-  color: #fafafa;
+  color: var(--hc-nav-selected-ink, #fafafa);
+}
+
+html[data-aeon-mode='light'] .wallet-actions .btn:active,
+html[data-aeon-mode='light'] .wallet-actions .btn[aria-pressed='true'],
+html[data-aeon-mode='light'] .wallet-actions .btn[data-aeon-state='selected'] {
+  border-color: var(--hc-border);
+  border-top-color: var(--hc-select-3d-top);
+  border-bottom-color: var(--hc-select-3d-bottom);
+  color: var(--hc-nav-selected-ink, #141814);
 }
 
 .btn-danger {
@@ -2673,7 +2682,15 @@ html[data-aeon-mode='light'] .bsv-toast-cover::after {
   border-top-color: var(--hc-select-3d-top);
   border-bottom-color: var(--hc-select-3d-bottom);
   box-shadow: var(--hc-select-3d-shadow);
-  color: #fafafa;
+  color: var(--hc-nav-selected-ink, #fafafa);
+}
+
+html[data-aeon-mode='light'] [data-aeon-scope='ticker-coins'] [data-aeon-part='coin'][data-aeon-state='selected'],
+html[data-aeon-mode='light'] [data-aeon-scope='ticker-coins'] [data-aeon-part='coin'][aria-selected='true'] {
+  border-color: var(--hc-border);
+  border-top-color: var(--hc-select-3d-top);
+  border-bottom-color: var(--hc-select-3d-bottom);
+  color: var(--hc-nav-selected-ink, #141814);
 }
 
 html:not([data-aeon-mode='light']) [data-aeon-scope='ticker-coins'] {
@@ -4744,7 +4761,16 @@ html:not(.platform-mobile):not(.layout-compact) .wallet-hero .wallet-nav-actions
   border-top-color: var(--hc-select-3d-top);
   border-bottom-color: var(--hc-select-3d-bottom);
   box-shadow: var(--hc-select-3d-shadow);
-  color: #fafafa;
+  color: var(--hc-nav-selected-ink, #fafafa);
+}
+
+html[data-aeon-mode='light'] .fiat-currency-panel .fiat-currency-option[data-aeon-state='selected'],
+html[data-aeon-mode='light'] .fiat-currency-dropdown .fiat-currency-option[data-aeon-state='selected'],
+html[data-aeon-mode='light'] .fiat-currency-option[aria-selected='true'] {
+  border-color: var(--hc-border);
+  border-top-color: var(--hc-select-3d-top);
+  border-bottom-color: var(--hc-select-3d-bottom);
+  color: var(--hc-nav-selected-ink, #141814);
 }
 
 html:not([data-aeon-mode='light']) .fiat-currency-panel,
@@ -5179,7 +5205,16 @@ html[data-aeon-mode='light'] .wallet-account-option:hover {
   border-top-color: var(--hc-select-3d-top);
   border-bottom-color: var(--hc-select-3d-bottom);
   box-shadow: var(--hc-select-3d-shadow);
-  color: #fafafa;
+  color: var(--hc-nav-selected-ink, #fafafa);
+}
+
+html[data-aeon-mode='light'] .wallet-account-option.is-selected,
+html[data-aeon-mode='light'] .wallet-account-option[aria-selected='true'],
+html[data-aeon-mode='light'] .wallet-account-option[data-aeon-state='selected'] {
+  border-color: var(--hc-border);
+  border-top-color: var(--hc-select-3d-top);
+  border-bottom-color: var(--hc-select-3d-bottom);
+  color: var(--hc-nav-selected-ink, #141814);
 }
 
 .wallet-account-option-copy {
@@ -5773,7 +5808,7 @@ html:not(.platform-mobile):not(.layout-compact) .wallet-nav-titlebar .wallet-nav
 .wallet-nav-titlebar-pill .wallet-nav-tab[aria-selected='true'],
 .wallet-nav-titlebar-pill .wallet-nav-tab[data-selected]:hover,
 .wallet-nav-titlebar-pill .wallet-nav-tab[aria-selected='true']:hover {
-  color: #fafafa;
+  color: var(--hc-nav-selected-ink, #fafafa);
   background: transparent;
   box-shadow: none;
 }
