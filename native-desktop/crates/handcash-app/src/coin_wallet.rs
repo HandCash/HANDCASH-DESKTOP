@@ -503,6 +503,9 @@ pub fn mark_coin_payment_status(
 pub fn compute_coin_balance(state: &StoredCoinState) -> (u64, u64) {
     let mut spent = std::collections::HashSet::<&str>::new();
     for p in state.payments.values() {
+        if matches!(p.status.as_str(), "failed" | "rejected" | "void") {
+            continue;
+        }
         for inp in &p.inputs {
             spent.insert(inp.as_str());
         }
@@ -564,19 +567,39 @@ pub async fn refresh_coin_wallet(
     let tip_height = client.tip_height(coin).await.unwrap_or(0);
     let needed = coin_confirmations(coin);
     // Refresh unconfirmed payment confirmation statuses without holding the store lock across .await.
-    let unconfirmed_txids: Vec<String> = read_coin_state(services, &summary, coin)
+    let unconfirmed_payments: Vec<(String, String, String)> = read_coin_state(services, &summary, coin)
         .payments
         .iter()
         .filter(|(_, p)| p.confirmed != Some(true))
-        .map(|(k, _)| k.clone())
+        .map(|(k, p)| (k.clone(), p.status.clone(), p.hex.clone()))
         .collect();
     let mut confirmed_txids = Vec::<String>::new();
-    for txid in unconfirmed_txids {
-        if let Ok(st) = client.tx_status(coin, &txid).await {
-            if st.confirmed {
-                confirmed_txids.push(txid);
+    let mut sent_txids = Vec::<String>::new();
+    let mut rebroadcast_errors = Vec::<(String, String)>::new();
+    for (txid, status, raw_hex) in unconfirmed_payments {
+        match client.tx_status(coin, &txid).await {
+            Ok(st) if st.confirmed => confirmed_txids.push(txid),
+            Ok(_) if status == "broadcasting" => sent_txids.push(txid),
+            Ok(_) => {}
+            Err(_) if status == "broadcasting" && !raw_hex.is_empty() => {
+                match client.broadcast(coin, &raw_hex).await {
+                    Ok(_) => sent_txids.push(txid),
+                    Err(e) => rebroadcast_errors.push((txid, e)),
+                }
             }
+            Err(_) => {}
         }
+    }
+
+    // Abort if the active account changed while awaiting network calls, so we never
+    // write stale UTXOs or record events under a mismatched session.
+    let still_same_account = services.current_session_summary().is_some_and(|cur| {
+        cur.account_index == summary.account_index
+            && cur.chain.eq_ignore_ascii_case(&summary.chain)
+            && cur.identity_key.eq_ignore_ascii_case(&summary.identity_key)
+    });
+    if !still_same_account {
+        return Err("Active account changed during coin refresh.".into());
     }
 
     let now = now_ms();
@@ -669,20 +692,38 @@ pub async fn refresh_coin_wallet(
             if let Some(p) = state.payments.get_mut(txid) {
                 p.confirmed = Some(true);
                 p.status = "sent".into();
+                p.last_error = None;
+            }
+        }
+        for txid in &sent_txids {
+            if let Some(p) = state.payments.get_mut(txid) {
+                p.status = "sent".into();
+                p.last_error = None;
+            }
+        }
+        for (txid, err) in &rebroadcast_errors {
+            if let Some(p) = state.payments.get_mut(txid) {
+                p.attempts = p.attempts.saturating_add(1);
+                p.last_error = Some(err.clone());
             }
         }
         Ok(state.clone())
     })?;
     for (txid, value) in newly_received {
+        let short_tx = if txid.len() > 12 {
+            format!("{}…{}", &txid[..6], &txid[txid.len() - 4..])
+        } else {
+            txid.clone()
+        };
         services.record_wallet_event(
             &summary,
             None,
             &format!("{}-receive", coin.as_str()),
             &format!(
-                "Received {} {} · {}",
+                "Received {} {} · On-chain deposit · {}",
                 format_coin_units(coin, value as u128),
                 coin.code(),
-                txid
+                short_tx
             ),
             None,
         );
@@ -1034,7 +1075,7 @@ pub async fn poll_coin_payment_box(
                     .and_then(|b| <[u8; 33]>::try_from(b).ok())
                     .is_some_and(|arr| recover_coin_stealth_key(&root, coin, &arr, None).is_ok())
             });
-        let key = format!("{txid}:{vout}");
+        let key = format!("{}:{vout}", txid.to_ascii_lowercase());
         let _ = update_coin_state(services, &summary, coin, |state| {
             let entry = state.coins.entry(key).or_insert_with(|| StoredCoin {
                 litoshi: amount,
@@ -1105,6 +1146,9 @@ pub fn list_coins_payload(
     let (spendable, confirming) = compute_coin_balance(state);
     let mut spent_keys = std::collections::HashSet::<&str>::new();
     for p in state.payments.values() {
+        if matches!(p.status.as_str(), "failed" | "rejected" | "void") {
+            continue;
+        }
         for inp in &p.inputs {
             spent_keys.insert(inp.as_str());
         }
