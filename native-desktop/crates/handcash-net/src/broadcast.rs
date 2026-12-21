@@ -124,10 +124,15 @@ impl Broadcaster {
                     ref provider,
                     status_code,
                     ref reason,
-                    ..
+                    ref conflict_txid,
+                    ref conflict_outpoints,
                 } = anc_verdict
                 {
-                    if !is_transient_arcade_reason(reason) {
+                    let confirmed_ds = conflict_txid.is_some()
+                        || !conflict_outpoints.is_empty()
+                        || is_explicit_double_spend_reason(reason);
+                    let permanent_consensus = is_definite_permanent_consensus_rejection(reason);
+                    if (confirmed_ds || permanent_consensus) && !is_transient_arcade_reason(reason) {
                         let short = &anc_txid[..anc_txid.len().min(12)];
                         let blocked = BroadcastVerdict::ProvenRejected {
                             provider: provider.clone(),
@@ -138,6 +143,17 @@ impl Broadcaster {
                         };
                         return (blocked, Some((anc_txid.clone(), anc_verdict)));
                     }
+                    // Non-consensus / Arcade-only policy rejection on an unproven ancestor:
+                    // fall through to Bitails/WoC instead of permanently killing the child.
+                    if let Some(fb) = self.broadcast_via_fallbacks(&beef, &subject).await {
+                        return (fb, None);
+                    }
+                    return (
+                        BroadcastVerdict::Retryable {
+                            reason: format!("ancestor {anc_txid} rejected by {provider}: {reason}"),
+                        },
+                        None,
+                    );
                 }
             }
         }
@@ -722,6 +738,7 @@ pub fn is_transient_arcade_reason(text: &str) -> bool {
         "too many requests",
         "rate limit",
         "timeout",
+        "unreachable",
         "timed out",
         "temporarily",
         "backpressure",
