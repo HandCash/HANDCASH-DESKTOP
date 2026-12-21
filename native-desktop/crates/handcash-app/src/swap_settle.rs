@@ -1469,6 +1469,20 @@ pub async fn take_swap_offer(
     endpoints: Option<SettleEndpoints>,
 ) -> Result<SettleRecord, String> {
     let ep = endpoints.unwrap_or_default();
+    // Fail fast on malformed or dust offers before triggering a cross-device account move.
+    {
+        let give = parse_swap_asset(&offer.offer.give)
+            .ok_or_else(|| "This offer cannot be taken (offer).".to_string())?;
+        let get = parse_swap_asset(&offer.offer.get)
+            .ok_or_else(|| "This offer cannot be taken (offer).".to_string())?;
+        let receive = fill_offer(&offer.offer, pay_units, 0)
+            .ok_or_else(|| "This offer cannot be taken (out-of-bounds).".to_string())?;
+        let fee = swap_fee(give, get, pay_units, receive);
+        let (_, net_receive, _) = taker_totals(pay_units, receive, fee);
+        if net_receive <= direct_claim_cost(give) {
+            return Err("This offer cannot be taken (nothing-left).".into());
+        }
+    }
     if let Some(viewed_idx) = services.persisted_viewed_account_index() {
         services.take_viewed_account_for_spend(viewed_idx).await?;
     }

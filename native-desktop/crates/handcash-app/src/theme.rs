@@ -2305,6 +2305,9 @@ textarea,
   overflow-x: hidden;
 }}
 .history-list > li {{
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
   flex: 0 0 auto;
   width: 100%;
   min-width: 0;
@@ -2412,11 +2415,16 @@ textarea,
   display: grid;
   grid-template-columns: 36px minmax(0, 1fr) auto;
   align-items: center;
+  justify-items: stretch;
+  text-align: left;
   gap: var(--hc-space-3);
   width: 100%;
   min-width: 0;
   max-width: 100%;
   box-sizing: border-box;
+}}
+.history-list > li.history-row {{
+  display: grid;
 }}
 .history-row > .history-icon-wrap {{
   width: 36px;
@@ -2428,6 +2436,8 @@ textarea,
 .history-row > .history-body {{
   display: flex;
   flex-direction: column;
+  align-items: flex-start;
+  text-align: left;
   flex: 1 1 0;
   width: 100%;
   min-width: 0;
@@ -2441,6 +2451,8 @@ textarea,
   display: flex;
   flex-direction: column;
   align-items: flex-end;
+  justify-self: end;
+  text-align: right;
   flex-shrink: 0;
   gap: 2px;
 }}
@@ -2448,6 +2460,8 @@ textarea,
 .history-row .history-body > .history-when {{
   display: flex;
   align-items: center;
+  justify-content: flex-start;
+  text-align: left;
   width: 100%;
   min-width: 0;
   max-width: 100%;
@@ -2457,12 +2471,15 @@ textarea,
 }}
 .history-row .history-amount,
 .history-row .history-amount-block > .history-when {{
+  text-align: right;
   white-space: nowrap;
 }}
 .dashboard-side > .history-panel .history-row {{
   display: grid;
   grid-template-columns: 36px minmax(0, 1fr) auto;
   align-items: center;
+  justify-items: stretch;
+  text-align: left;
   gap: 10px;
   width: 100%;
   min-width: 0;
@@ -2479,6 +2496,8 @@ textarea,
 .dashboard-side > .history-panel .history-row > .history-body {{
   display: flex;
   flex-direction: column;
+  align-items: flex-start;
+  text-align: left;
   flex: 1 1 0;
   width: 100%;
   min-width: 0;
@@ -2488,6 +2507,8 @@ textarea,
   display: flex;
   flex-direction: column;
   align-items: flex-end;
+  justify-self: end;
+  text-align: right;
   flex-shrink: 0;
   gap: 2px;
 }}
@@ -4917,7 +4938,9 @@ mod tests {
         assert!(css.contains(".collectable-media-fallback {\n  position: absolute;"));
         // Collectables issuer shelf triggers keep all 3 columns (avatar/facepile, body, indicator)
         assert!(css.contains(".collect-collection-trigger {\n  display: grid;\n  width: 100%;\n  align-items: center;\n  grid-template-columns: auto minmax(0, 1fr) auto;"));
+        assert!(css.contains(".history-list > li {\n  display: flex;\n  flex-direction: column;\n  align-items: stretch;"));
         assert!(css.contains(".history-row {\n  display: grid;\n  grid-template-columns: 36px minmax(0, 1fr) auto;"));
+        assert!(css.contains(".history-list > li.history-row {\n  display: grid;"));
         assert!(css.contains(".dashboard-side > .history-panel .history-row {\n  display: grid;\n  grid-template-columns: 36px minmax(0, 1fr) auto;"));
         assert!(css.contains(".collect-issuer-icon {\n  display: block;\n  width: 40px;\n  height: 40px;"));
         assert!(css.contains(".collect-facepile-face > img {\n  display: block;\n  width: 36px;\n  height: 36px;"));

@@ -3004,7 +3004,17 @@ pub async fn ingest_same_vault_pending_brc29_notices_with_options(
                             );
                         }
                     }
-                    Err(_) => {}
+                    Err(e) => {
+                        services.host_log.append(
+                            "warn",
+                            "brc29-ingest",
+                            &format!(
+                                "same-vault payment notice {} deferred for a{}: {e}",
+                                &notice.txid[..notice.txid.len().min(12)],
+                                summary.account_index
+                            ),
+                        );
+                    }
                 }
             }
         }
@@ -3113,7 +3123,17 @@ pub async fn ingest_same_vault_pending_brc29_notices_with_options(
                         );
                     }
                 }
-                Err(_) => {}
+                Err(e) => {
+                    services.host_log.append(
+                        "warn",
+                        "brc29-ingest",
+                        &format!(
+                            "same-vault owed notice {} deferred for a{}: {e}",
+                            &txid[..txid.len().min(12)],
+                            summary.account_index
+                        ),
+                    );
+                }
             }
         }
 
@@ -3218,6 +3238,7 @@ fn is_permanent_spv_validation_error(err: &str) -> bool {
         || lower.contains("not broadcast")
         || lower.contains("not yet confirmed")
         || lower.contains("stale generation")
+        || lower.contains("stale account generation")
         || lower.contains("no active account")
         || lower.contains("storage error")
         || lower.contains("timeout")
@@ -3621,7 +3642,16 @@ async fn poll_active_account_brc29_inbox_inner(
                             ack_ids.push(id);
                         }
                     }
-                    Err(_) => {
+                    Err(e) => {
+                        services.host_log.append(
+                            "warn",
+                            "brc29-ingest",
+                            &format!(
+                                "inbox payment {} deferred for a{}: {e}",
+                                &payment.txid[..payment.txid.len().min(12)],
+                                summary.account_index
+                            ),
+                        );
                         // Keep un-ACKed so transient network/fetch issues retry on the next tick.
                     }
                 }

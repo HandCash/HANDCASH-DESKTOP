@@ -6,36 +6,10 @@ on:
   pull_request:
 
 jobs:
-  web-checks:
+  rust-desktop:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-          cache: 'npm'
-
-      - name: Install dependencies
-        run: npm ci
-
-      - name: TypeScript build
-        run: npm run build:renderer
-
-      - name: Unit & statechart tests
-        run: npm run test:ci
-
-      - name: BRC-100 conformance tests
-        run: npm run test:brc100
-
-  native-shell:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '22'
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
@@ -51,21 +25,3 @@ jobs:
           cargo test --workspace
           cargo build -p handcash-app --no-default-features --features aeon --bin handcash-aeon
           cargo build -p handcash-webview --bin handcash-webview
-
-      - name: Packaging & SBOM script tests
-        run: >-
-          node --test
-          scripts/desktop-renderer.test.mjs
-          scripts/generate-sbom-notices.test.mjs
-
-      - name: Package Linux zip (smoke)
-        env:
-          CARGO_TARGET_DIR: ${{ github.workspace }}/native-desktop/target
-        run: npm run package:linux
-
-      - name: Upload Linux zip artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: handcash-linux-zip
-          path: release/HandCash-*-linux.zip
-          if-no-files-found: error

@@ -24,13 +24,13 @@ use crate::native_ui::{project_text_overflow, ActionRegistry, InputField, TreeAc
 use crate::p2p_chat_calls::parse_chat_command;
 use crate::state::{format_bsv, AppServices, LabFeature, APP_VERSION};
 use crate::swap_service::{
-    decimal_to_units, fee_leg_of, fill_offer, fills_in_parts, offer_room, parse_swap_asset,
-    swap_fee, taker_totals, units_to_decimal, RankedSwapRoute, SignedSwapOffer, SwapLegId,
-    MAKER_FUND_WITHIN_S, MAKER_LOCK_S, TAKER_LOCK_S,
+    decimal_to_units, direct_claim_cost, fee_leg_of, fill_offer, fills_in_parts, offer_room,
+    parse_swap_asset, swap_fee, taker_totals, units_to_decimal, RankedSwapRoute,
+    SignedSwapOffer, SwapLegId, MAKER_FUND_WITHIN_S, MAKER_LOCK_S, TAKER_LOCK_S,
 };
 use crate::swap_settle::{find_swap_view, list_recent_swap_views};
 use std::collections::HashMap;
-use crate::ui::import::ImportSourceKind;
+use crate::ui_helpers::ImportSourceKind;
 use aeon_native::{NodeId, TreeBuilder};
 use std::collections::BTreeSet;
 
@@ -184,6 +184,8 @@ pub struct SettingsSubState {
     pub wipe_status: Option<String>,
     pub heal_busy: bool,
     pub heal_status: Option<String>,
+    pub solana_rpc_draft: String,
+    pub solana_rpc_status: Option<String>,
 }
 
 impl std::fmt::Debug for SettingsSubState {
@@ -204,6 +206,8 @@ impl std::fmt::Debug for SettingsSubState {
             .field("wipe_status", &self.wipe_status)
             .field("heal_busy", &self.heal_busy)
             .field("heal_status", &self.heal_status)
+            .field("solana_rpc_draft", &self.solana_rpc_draft)
+            .field("solana_rpc_status", &self.solana_rpc_status)
             .finish()
     }
 }
@@ -247,7 +251,7 @@ pub fn read_bnt_holdings(vm: &DashboardViewModel<'_>) -> Vec<BntHoldingSummary> 
             let balance = if a.kind == "item" {
                 "1".to_string()
             } else {
-                crate::ui::collectables_extra::format_token_amount_str(&a.balance, a.dec)
+                crate::ui_helpers::format_token_amount_str(&a.balance, a.dec)
             };
             BntHoldingSummary {
                 asset_id: a.asset_id.clone(),
@@ -1173,6 +1177,9 @@ pub fn project_swap_offers(
             let (pays, net_recv, fee_amt) = gross
                 .map(|g| taker_totals(lock, g, fee))
                 .unwrap_or((lock, 0, 0));
+            let claim_cost = direct_claim_cost(to_c);
+            let too_small = gross.is_some() && net_recv <= claim_cost;
+            let can_confirm = !draft.taking_offer && gross.is_some() && !too_small;
             builder
                 .p(panel)
                 .inline_style("margin:4px 0;font-size:14px;font-weight:600;")
@@ -1192,6 +1199,16 @@ pub fn project_swap_offers(
                         from_c.code()
                     )
                 });
+            if too_small {
+                builder
+                    .p(panel)
+                    .inline_style("margin:0;font-size:12px;opacity:0.9;")
+                    .text(format!(
+                        "Too small — net receive must exceed {} {} claim cost.",
+                        units_to_decimal(to_c, claim_cost),
+                        to_c.code()
+                    ));
+            }
             if partial {
                 builder
                     .p(panel)
@@ -1245,13 +1262,17 @@ pub fn project_swap_offers(
                         .text("Back")
                         .finish();
                     actions.on_click(back, TreeAction::CancelPeerOfferReview);
-                    let confirm = b
+                    let mut confirm_b = b
                         .button(row)
-                        .class("btn btn-primary")
-                        .clickable()
-                        .text(if draft.taking_offer { "Taking…" } else { "Confirm take" })
-                        .finish();
-                    if !draft.taking_offer {
+                        .class(if can_confirm || draft.taking_offer { "btn btn-primary" } else { "btn btn-ghost" })
+                        .text(if draft.taking_offer { "Taking…" } else if too_small { "Too small" } else { "Confirm take" });
+                    if can_confirm {
+                        confirm_b = confirm_b.clickable();
+                    } else {
+                        confirm_b = confirm_b.attr("disabled", "disabled");
+                    }
+                    let confirm = confirm_b.finish();
+                    if can_confirm {
                         actions.on_click(confirm, TreeAction::ConfirmTakePeerOffer(nonce.clone()));
                     }
                 });
@@ -1275,10 +1296,18 @@ pub fn project_swap_offers(
             let filled = draft.offers_filled.get(&offer.offer.nonce).copied().unwrap_or(0);
             let max_g = offer.offer.max_get.parse::<u128>().unwrap_or(0);
             let pay = max_g.saturating_sub(filled);
-            let recv = fill_offer(&offer.offer, pay, filled).unwrap_or(0);
+            let gross = fill_offer(&offer.offer, pay, filled);
+            let fee = gross.and_then(|g| swap_fee(to_c, from_c, pay, g));
+            let (_, net_recv, _) = gross
+                .map(|g| taker_totals(pay, g, fee))
+                .unwrap_or((pay, 0, 0));
+            let recv = gross.unwrap_or(0);
             let is_own = offer.offer.maker.eq_ignore_ascii_case(&self_ik);
+            let too_small = !is_own && net_recv <= direct_claim_cost(to_c);
             let track_note = if is_own {
                 "Your offer (Cancel)".to_string()
+            } else if too_small {
+                "Too small".to_string()
             } else {
                 let compact = crate::swap_service::format_maker_track_compact(
                     draft.maker_records.get(&offer.offer.maker.to_ascii_lowercase()),
@@ -1293,17 +1322,21 @@ pub fn project_swap_offers(
                 to_c.code(),
                 track_note
             );
-            let row = builder
+            let mut row_b = builder
                 .button(panel)
-                .class(if is_own { "btn btn-ghost" } else { "btn btn-primary" })
-                .clickable()
-                .text(label)
-                .finish();
+                .class(if is_own || too_small { "btn btn-ghost" } else { "btn btn-primary" })
+                .text(label);
+            if too_small {
+                row_b = row_b.attr("disabled", "disabled");
+            } else {
+                row_b = row_b.clickable();
+            }
+            let row = row_b.finish();
             if is_own {
                 if !draft.cancelling_offer {
                     actions.on_click(row, TreeAction::CancelOwnSwapOffer(offer.offer.nonce.clone()));
                 }
-            } else {
+            } else if !too_small {
                 actions.on_click(row, TreeAction::ReviewPeerOffer(offer.offer.nonce.clone()));
             }
         }
@@ -2301,6 +2334,10 @@ pub fn project_setting_subpage(
                 .h2(panel)
                 .inline_style("margin:0;font-size:16px;")
                 .text("Labs");
+            builder
+                .p(panel)
+                .inline_style("margin:0;font-size:12px;opacity:0.75;")
+                .text("Experimental features; off by default, on this device only.");
             for feat in LabFeature::ALL {
                 let on = vm.services.lab_enabled(feat);
                 let btn = builder
@@ -2310,6 +2347,86 @@ pub fn project_setting_subpage(
                     .text(format!("{} {}", if on { "[x]" } else { "[ ]" }, feat.title()))
                     .finish();
                 actions.on_click(btn, TreeAction::ToggleLab(feat));
+                builder
+                    .p(panel)
+                    .inline_style("margin:0 0 6px 0;font-size:12px;opacity:0.72;")
+                    .text(feat.description());
+                if on && feat == LabFeature::Solana {
+                    let saved_url = crate::solana::rpc_url(vm.services);
+                    let draft = if vm.settings_sub.solana_rpc_draft.is_empty() {
+                        saved_url.clone()
+                    } else {
+                        vm.settings_sub.solana_rpc_draft.clone()
+                    };
+                    let rpc_input = builder
+                        .input(panel)
+                        .class("field-input")
+                        .inline_style("width:100%;min-width:0;max-width:100%;box-sizing:border-box;")
+                        .attr("type", "url")
+                        .attr("placeholder", crate::solana::DEFAULT_SOLANA_RPC_URL)
+                        .attr("aria-label", "Solana RPC endpoint")
+                        .input_value(draft)
+                        .listener("input")
+                        .finish();
+                    actions.on_input(rpc_input, InputField::SolanaRpcUrl);
+                    let save_btn = builder
+                        .button(panel)
+                        .class("btn btn-primary")
+                        .clickable()
+                        .text("Save Solana RPC")
+                        .finish();
+                    actions.on_click(save_btn, TreeAction::SaveSolanaRpcUrl);
+                    if saved_url != crate::solana::DEFAULT_SOLANA_RPC_URL {
+                        let reset_btn = builder
+                            .button(panel)
+                            .class("btn btn-ghost")
+                            .clickable()
+                            .text("Reset Solana RPC")
+                            .finish();
+                        actions.on_click(reset_btn, TreeAction::ResetSolanaRpcUrl);
+                    }
+                    if let Some(ref status) = vm.settings_sub.solana_rpc_status {
+                        builder
+                            .p(panel)
+                            .inline_style("margin:0;font-size:12px;opacity:0.85;")
+                            .text(status.clone());
+                    }
+                } else if on && feat == LabFeature::ArcUsdc {
+                    let ledger_line = match crate::arc_usd::list_arc_usdc_wrap_claims(vm.services) {
+                        Ok(val) => {
+                            let spendable = val
+                                .get("spendable")
+                                .and_then(|v| v.as_str())
+                                .and_then(|s| s.parse::<u128>().ok())
+                                .unwrap_or(0);
+                            let claims = val
+                                .get("claims")
+                                .and_then(|v| v.as_array())
+                                .map(|a| a.len())
+                                .unwrap_or(0);
+                            format!(
+                                "Arc USDC wrap ledger: {} USDC spendable ({} claim(s))",
+                                crate::arc_usd::format_usdc_atoms(spendable),
+                                claims
+                            )
+                        }
+                        Err(err) => format!("Arc USDC wrap ledger: {err}"),
+                    };
+                    builder
+                        .p(panel)
+                        .inline_style("margin:0 0 6px 0;font-size:12px;opacity:0.82;")
+                        .text(ledger_line);
+                } else if on && feat == LabFeature::LocalHandCashHosts {
+                    let note = if cfg!(debug_assertions) || cfg!(feature = "dev-origins") {
+                        "Localhost origins are active for local testing (debug/dev-origins build)."
+                    } else {
+                        "Localhost origins remain blocked in release builds without dev-origins."
+                    };
+                    builder
+                        .p(panel)
+                        .inline_style("margin:0 0 6px 0;font-size:12px;opacity:0.82;")
+                        .text(note);
+                }
             }
         }
         SettingSubpage::About => {

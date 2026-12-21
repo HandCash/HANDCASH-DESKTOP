@@ -60,7 +60,7 @@ use crate::swap_settle::{
 use crate::theme::{
     cached_theme_override_css, read_resolved_theme, AppearancePreference, HANDCASH_AEON_CSS,
 };
-use crate::ui::import::{ImportSourceKind, SecretFields};
+use crate::ui_helpers::{ImportSourceKind, SecretFields};
 use aeon_native::{
     AeonTreeApp, EventResponse, ImageAttr, ImagePixels, Key, NativeEvent, NodeId, TreeAppContext,
     TreeBuilder,
@@ -139,6 +139,7 @@ pub enum InputField {
     WipeConfirm,
     DevKeyFundAmount,
     BuyHandle,
+    SolanaRpcUrl,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -178,8 +179,11 @@ pub enum TreeAction {
     SelectCoin(MarketCoin),
     CycleAppearance,
     CycleFiatCode,
+    SetFiatCode(FiatCode),
     ToggleSfx,
     ToggleInAppBrowser,
+    RemoveFriend(String),
+    DeleteNote(String),
     ReviewSend,
     LockWallet,
     // BRC-100 permission modals
@@ -245,6 +249,8 @@ pub enum TreeAction {
     RefreshDependencyHealth,
     HealWalletUtxos,
     ToggleLab(LabFeature),
+    SaveSolanaRpcUrl,
+    ResetSolanaRpcUrl,
     ToggleWipeRecoveryAck,
     CheckWipeReadiness,
     VaultRotationPause,
@@ -2561,6 +2567,28 @@ impl HandCashTreeApp {
                 }
                 true
             }
+            TreeAction::SetFiatCode(code) => {
+                self.fiat_code = code;
+                if let Some(ref svc) = self.services {
+                    svc.save_fiat_currency(code);
+                }
+                true
+            }
+            TreeAction::RemoveFriend(id) => {
+                if let Some(ref svc) = self.services {
+                    let _ = svc.remove_friend(&id);
+                    self.nav_child = None;
+                    return true;
+                }
+                false
+            }
+            TreeAction::DeleteNote(id) => {
+                if let Some(ref svc) = self.services {
+                    let _ = svc.delete_note(&id);
+                    return true;
+                }
+                false
+            }
             TreeAction::ToggleSfx => {
                 if let Some(ref svc) = self.services {
                     let cur = svc.sfx_enabled();
@@ -2778,7 +2806,7 @@ impl HandCashTreeApp {
                             let a = guard.as_ref().ok_or_else(|| "Unlock the wallet first.".to_string())?;
                             (a.summary.clone(), a.deriver.clone())
                         };
-                        let recipient_key = crate::ui::collectables_extra::resolve_bnt_recipient_key(&svc_run, &active.0, &rec)?;
+                        let recipient_key = crate::ui_helpers::resolve_bnt_recipient_key(&svc_run, &active.0, &rec)?;
                         let body = serde_json::json!({
                             "assetId": asset_id,
                             "recipient": recipient_key,
@@ -2890,7 +2918,7 @@ impl HandCashTreeApp {
             }
             TreeAction::OpenInMarket => {
                 let _ = crate::state::open_external_url(
-                    crate::ui::collectables_extra::HANDCASH_MARKET_INVENTORY_URL,
+                    crate::ui_helpers::HANDCASH_MARKET_INVENTORY_URL,
                 );
                 false
             }
@@ -3234,7 +3262,7 @@ impl HandCashTreeApp {
                     self.settings_sub.reveal_secret = true;
                     self.settings_sub.reveal_error = None;
                 } else {
-                    match crate::ui::panels::verify_backup_reveal_gate(
+                    match crate::ui_helpers::verify_backup_reveal_gate(
                         svc,
                         &self.settings_sub.reveal_password_draft,
                     ) {
@@ -3400,7 +3428,58 @@ impl HandCashTreeApp {
             TreeAction::ToggleLab(feat) => {
                 if let Some(ref svc) = self.services {
                     let cur = svc.lab_enabled(feat);
-                    svc.set_lab_enabled(feat, !cur);
+                    let next = !cur;
+                    svc.set_lab_enabled(feat, next);
+                    if feat == LabFeature::Solana {
+                        if next {
+                            self.settings_sub.solana_rpc_draft = crate::solana::rpc_url(svc);
+                            self.settings_sub.solana_rpc_status = None;
+                        } else {
+                            if self.selected_coin == MarketCoin::Sol {
+                                self.selected_coin = MarketCoin::Bsv;
+                            }
+                            self.settings_sub.solana_rpc_status = None;
+                        }
+                    }
+                    return true;
+                }
+                false
+            }
+            TreeAction::SaveSolanaRpcUrl => {
+                if let Some(ref svc) = self.services {
+                    let next = self.settings_sub.solana_rpc_draft.trim().to_string();
+                    if !next.is_empty() && !crate::solana::is_valid_solana_rpc_url(&next) {
+                        self.settings_sub.solana_rpc_status = Some(
+                            "Use https:// or http://localhost for a local Solana node.".to_string(),
+                        );
+                        return true;
+                    }
+                    match crate::solana::set_rpc_url(svc, &next) {
+                        Ok(url) => {
+                            self.settings_sub.solana_rpc_draft = url.clone();
+                            self.settings_sub.solana_rpc_status =
+                                Some(format!("Saved Solana RPC: {url}"));
+                        }
+                        Err(err) => {
+                            self.settings_sub.solana_rpc_status = Some(err);
+                        }
+                    }
+                    return true;
+                }
+                false
+            }
+            TreeAction::ResetSolanaRpcUrl => {
+                if let Some(ref svc) = self.services {
+                    match crate::solana::set_rpc_url(svc, "") {
+                        Ok(url) => {
+                            self.settings_sub.solana_rpc_draft = url.clone();
+                            self.settings_sub.solana_rpc_status =
+                                Some(format!("Reset Solana RPC to default: {url}"));
+                        }
+                        Err(err) => {
+                            self.settings_sub.solana_rpc_status = Some(err);
+                        }
+                    }
                     return true;
                 }
                 false
@@ -4294,6 +4373,10 @@ impl AeonTreeApp for HandCashTreeApp {
                             self.spawn_handle_card_preview(&value);
                             return EventResponse::rebuild();
                         }
+                        InputField::SolanaRpcUrl => {
+                            self.settings_sub.solana_rpc_draft = value;
+                            self.settings_sub.solana_rpc_status = None;
+                        }
                     }
                 }
                 EventResponse::ignored()
@@ -4797,7 +4880,7 @@ mod tests {
 
         // 1. Connect permission modal + duration change + Approve
         crate::brc100_native::enqueue_demo_permission(PendingPermissionModal::Connect(
-            crate::ui::permissions::PendingPromptView {
+            crate::ui_helpers::PendingPromptView {
                 id: 9101,
                 kind: "connect".into(),
                 origin: "https://demo.app".into(),
@@ -4829,7 +4912,7 @@ mod tests {
 
         // 2. Action permission modal + Auto-pay toggle + Approve persists auto-pay
         crate::brc100_native::enqueue_demo_permission(PendingPermissionModal::Action(
-            crate::ui::permissions::PendingPromptView {
+            crate::ui_helpers::PendingPromptView {
                 id: 9102,
                 kind: "action".into(),
                 origin: "https://pay.app".into(),
@@ -5445,7 +5528,7 @@ mod tests {
         let imp_addr = imp_sk.p2pkh_address(false).unwrap();
         crate::legacy_import::save_source_for_account(&svc_a, &scope_a, crate::legacy_import::StoredLegacySource {
             id: "aeon-imp-1".into(),
-            kind: crate::ui::import::ImportSourceKind::Wif,
+            kind: crate::ui_helpers::ImportSourceKind::Wif,
             label: "Cloud HandCash Import".into(),
             handle: None,
             testnet: false,

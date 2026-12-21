@@ -149,7 +149,8 @@ fn receive_panel_renders_multi_coin_addresses_and_hides_peerpay_for_non_bsv() {
     let html_bsv = render_coin(MarketCoin::Bsv);
     assert!(html_bsv.contains("Receive BSV"));
     assert!(html_bsv.contains("PeerPay"));
-    assert!(html_bsv.contains(&summary.address));
+    assert!(html_bsv.contains(&format!("peerpay:{}", summary.identity_key)));
+    assert!(html_bsv.contains("Copy PeerPay"));
 
     let html_ltc = render_coin(MarketCoin::Ltc);
     assert!(html_ltc.contains("Receive LTC"));

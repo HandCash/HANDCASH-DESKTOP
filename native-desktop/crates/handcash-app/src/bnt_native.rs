@@ -12690,11 +12690,11 @@ pub(crate) mod tests {
             Some("receive-token")
         );
         assert_eq!(
-            crate::ui::activity::activity_row_title(out_row, snap.activity_meta.get(&out_row.activity_id)),
+            crate::activity_display::activity_row_title(out_row, snap.activity_meta.get(&out_row.activity_id)),
             "Sent 2.5 SELF"
         );
         assert_eq!(
-            crate::ui::activity::activity_row_title(in_row, snap.activity_meta.get(&in_row.activity_id)),
+            crate::activity_display::activity_row_title(in_row, snap.activity_meta.get(&in_row.activity_id)),
             "Received 2.5 SELF"
         );
         assert!(in_row.sort_ts_ms >= out_row.sort_ts_ms);

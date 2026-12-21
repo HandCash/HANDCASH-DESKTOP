@@ -116,7 +116,15 @@ pub fn project_dashboard(
         .fx
         .format_sats(vm.snap.balance.displayed_sats, vm.fiat_code)
         .unwrap_or_else(|| format!("{}0.00", vm.fiat_code.symbol()));
-    let held_other_coins: Vec<(MarketCoin, u64)> = [
+    let solana_enabled = vm.services.lab_enabled(LabFeature::Solana);
+    let sol_lamports = if solana_enabled {
+        crate::solana::read_cached_store(vm.services, vm.profile)
+            .map(|s| s.lamports_u64())
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    let mut held_other_coins: Vec<(MarketCoin, u64)> = [
         MarketCoin::Ltc,
         MarketCoin::Bch,
         MarketCoin::Btc,
@@ -129,6 +137,9 @@ pub fn project_dashboard(
         (u > 0).then_some((c, u))
     })
     .collect();
+    if solana_enabled && sol_lamports > 0 {
+        held_other_coins.push((MarketCoin::Sol, sol_lamports));
+    }
     let portfolio_fiat_label = if held_other_coins.is_empty() {
         bsv_fiat_label.clone()
     } else {
@@ -148,7 +159,11 @@ pub fn project_dashboard(
     let (active_coin_label, active_fiat_label) = if vm.selected_coin == MarketCoin::Bsv {
         (bsv_label.clone(), bsv_fiat_label.clone())
     } else {
-        let units = vm.snap.held_coins.units(vm.selected_coin).unwrap_or(0);
+        let units = if vm.selected_coin == MarketCoin::Sol {
+            sol_lamports
+        } else {
+            vm.snap.held_coins.units(vm.selected_coin).unwrap_or(0)
+        };
         let amt = format!("{} {}", format_coin_units(vm.selected_coin, units as u128), vm.selected_coin.code());
         let fiat = vm
             .fx
@@ -491,10 +506,17 @@ fn project_child(
         .class("wallet-nav-panel nav-child-stage")
         .children(|b, panel| match child {
             NavChild::Receive => {
-                let recv_addr = vm
-                    .services
-                    .derive_account_coin_address(vm.selected_coin)
-                    .unwrap_or_else(|_| vm.profile.address.clone());
+                let recv_addr = if vm.selected_coin == MarketCoin::Sol {
+                    vm.services
+                        .active_root_secret()
+                        .and_then(|root| crate::solana::solana_keypair_from_root(&root).ok())
+                        .map(|kp| kp.address)
+                        .unwrap_or_else(|| "Unlock wallet to derive Solana address.".to_string())
+                } else {
+                    vm.services
+                        .derive_account_coin_address(vm.selected_coin)
+                        .unwrap_or_else(|_| vm.profile.address.clone())
+                };
                 let recv_title = if vm.selected_coin == MarketCoin::Bsv {
                     "Receive".to_string()
                 } else {
@@ -588,6 +610,191 @@ fn project_child(
                         .text("Enable P2P chat & calls in Settings → Labs to use peer messaging.");
                 }
             }
+            NavChild::TickerCoins => {
+                b.h2(panel).inline_style("margin:0;font-size:16px;").text("Coins");
+                let solana_enabled = vm.services.lab_enabled(LabFeature::Solana);
+                let sol_lamports = if solana_enabled {
+                    crate::solana::read_cached_store(vm.services, vm.profile)
+                        .map(|s| s.lamports_u64())
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
+                let mut coins: Vec<MarketCoin> = MarketCoin::ALL.to_vec();
+                if solana_enabled {
+                    coins.push(MarketCoin::Sol);
+                }
+                for coin in coins {
+                    let units = if coin == MarketCoin::Bsv {
+                        vm.snap.balance.displayed_sats
+                    } else if coin == MarketCoin::Sol {
+                        sol_lamports
+                    } else {
+                        vm.snap.held_coins.units(coin).unwrap_or(0)
+                    };
+                    let amt = if coin == MarketCoin::Bsv {
+                        format_bsv(units)
+                    } else {
+                        format!("{} {}", format_coin_units(coin, units as u128), coin.code())
+                    };
+                    let fiat = vm
+                        .fx
+                        .format_coin_fiat(coin, units, vm.fiat_code)
+                        .unwrap_or_else(|| format!("{}0.00", vm.fiat_code.symbol()));
+                    let active = vm.selected_coin == coin;
+                    let btn = b
+                        .button(panel)
+                        .class(if active { "btn btn-primary" } else { "btn btn-ghost" })
+                        .clickable()
+                        .text(format!("{} · {amt} ({fiat})", coin.code()))
+                        .finish();
+                    actions.on_click(btn, TreeAction::SelectCoin(coin));
+                }
+            }
+            NavChild::FiatCurrency => {
+                b.h2(panel)
+                    .inline_style("margin:0;font-size:16px;")
+                    .text("Display currency");
+                for code in FiatCode::ALL {
+                    let active = vm.fiat_code == code;
+                    let btn = b
+                        .button(panel)
+                        .class(if active { "btn btn-primary" } else { "btn btn-ghost" })
+                        .clickable()
+                        .text(format!("{} ({})", code.iso(), code.symbol()))
+                        .finish();
+                    actions.on_click(btn, TreeAction::SetFiatCode(code));
+                }
+            }
+            NavChild::PaymentDetails(activity_id) => {
+                b.h2(panel)
+                    .inline_style("margin:0;font-size:16px;")
+                    .text("Payment details");
+                if let Some(row) = vm.snap.activity.iter().find(|r| r.activity_id == *activity_id) {
+                    let meta = vm.snap.activity_meta.get(&row.activity_id);
+                    let now = now_ms();
+                    let title = crate::activity_display::activity_row_title(row, meta);
+                    let status = crate::activity_display::activity_status_label(row, meta);
+                    let amount = crate::activity_display::signed_amount_label(
+                        row,
+                        meta,
+                        vm.currency,
+                        vm.fiat_code,
+                        vm.fx,
+                    );
+                    let when = crate::activity_display::format_activity_when(row.sort_ts_ms, now);
+                    b.p(panel).text(format!("Title: {title}"));
+                    b.p(panel).text(format!("Status: {status}"));
+                    b.p(panel).text(format!("Amount: {amount}"));
+                    b.p(panel).text(format!("When: {when}"));
+                    b.p(panel).text(format!("Direction: {}", row.direction));
+                    if let Some(sub) = crate::activity_display::activity_row_subtitle(row, meta) {
+                        b.p(panel).text(sub);
+                    }
+                    if let Some(ref txid) = row.txid {
+                        b.p(panel).inline_style("font-size:12px;opacity:0.8;").text(format!("txid: {txid}"));
+                    }
+                } else {
+                    b.p(panel)
+                        .inline_style("opacity:0.75;font-size:13px;")
+                        .text("Activity entry not found.");
+                }
+            }
+            NavChild::FriendDetails(friend_id) => {
+                b.h2(panel)
+                    .inline_style("margin:0;font-size:16px;")
+                    .text("Friend details");
+                if let Some(f) = vm.services.list_friends().into_iter().find(|f| f.id == *friend_id) {
+                    b.p(panel).text(format!("Name: {}", f.label));
+                    if let Some(ref h) = f.handle {
+                        b.p(panel).text(format!("Handle: {h}"));
+                    }
+                    b.p(panel)
+                        .inline_style("font-size:12px;opacity:0.8;")
+                        .text(format!("Identity: {}", f.identity_key));
+                    if let Some(ref mb) = f.messagebox {
+                        b.p(panel)
+                            .inline_style("font-size:12px;opacity:0.8;")
+                            .text(format!("Messagebox: {mb}"));
+                    }
+                    let send_target = f.handle.clone().unwrap_or_else(|| f.identity_key.clone());
+                    let send_btn = b
+                        .button(panel)
+                        .class("btn btn-primary")
+                        .clickable()
+                        .text("Send")
+                        .finish();
+                    actions.on_click(send_btn, TreeAction::OpenChild(NavChild::Send(Some(send_target))));
+                    if vm.services.lab_enabled(LabFeature::P2pChatCalls) {
+                        let msg_btn = b
+                            .button(panel)
+                            .class("btn btn-ghost")
+                            .clickable()
+                            .text("Message")
+                            .finish();
+                        actions.on_click(msg_btn, TreeAction::OpenChild(NavChild::Messages(Some(f.id.clone()))));
+                    }
+                    let rm_btn = b
+                        .button(panel)
+                        .class("btn btn-ghost")
+                        .clickable()
+                        .text("Remove friend")
+                        .finish();
+                    actions.on_click(rm_btn, TreeAction::RemoveFriend(f.id));
+                } else {
+                    b.p(panel)
+                        .inline_style("opacity:0.75;font-size:13px;")
+                        .text("Friend not found.");
+                }
+            }
+            NavChild::AppDetails(origin) => {
+                b.h2(panel)
+                    .inline_style("margin:0;font-size:16px;")
+                    .text("Connected app");
+                if let Some(app) = vm.services.list_connected_apps().into_iter().find(|a| a.origin == *origin) {
+                    let name = if app.name.is_empty() {
+                        app.origin.as_str()
+                    } else {
+                        app.name.as_str()
+                    };
+                    b.p(panel).text(format!("Name: {name}"));
+                    b.p(panel)
+                        .inline_style("font-size:12px;opacity:0.8;")
+                        .text(format!("Origin: {}", app.origin));
+                    let incoming = match app.accept_incoming_funds {
+                        Some(true) => "Allowed",
+                        Some(false) => "Blocked",
+                        None => "Ask",
+                    };
+                    b.p(panel).text(format!("Incoming funds: {incoming}"));
+                } else {
+                    b.p(panel)
+                        .inline_style("opacity:0.75;font-size:13px;")
+                        .text("App not found.");
+                }
+            }
+            NavChild::Notes => {
+                b.h2(panel).inline_style("margin:0;font-size:16px;").text("Notes");
+                let notes = vm.services.list_notes();
+                if notes.is_empty() {
+                    b.p(panel)
+                        .class("empty-state")
+                        .inline_style("opacity:0.75;font-size:13px;")
+                        .text("No notes saved yet.");
+                } else {
+                    for note in notes {
+                        let title = crate::state::note_title(&note.body);
+                        b.p(panel).text(title);
+                        let del_btn = b
+                            .button(panel)
+                            .class("btn btn-ghost")
+                            .clickable()
+                            .text("Delete")
+                            .finish();
+                        actions.on_click(del_btn, TreeAction::DeleteNote(note.id));
+                    }
+                }
+            }
             NavChild::DevKeys => project_dev_keys_panel(b, panel, vm, actions),
             NavChild::Setting(sub) => project_setting_subpage(b, panel, *sub, vm, actions),
             other => {
@@ -617,31 +824,33 @@ fn project_section(
                 b.ul(panel).class("history-list").children(|b, ul| {
                     for row in vm.snap.activity.iter().take(25) {
                         let meta = vm.snap.activity_meta.get(&row.activity_id);
-                        let subtitle = crate::ui::activity::activity_row_subtitle(row, meta);
-                        let title = crate::ui::activity::activity_row_title(row, meta);
-                        let amount_str = crate::ui::activity::signed_amount_label(
+                        let subtitle = crate::activity_display::activity_row_subtitle(row, meta);
+                        let title = crate::activity_display::activity_row_title(row, meta);
+                        let amount_str = crate::activity_display::signed_amount_label(
                             row,
                             meta,
                             vm.currency,
                             vm.fiat_code,
                             vm.fx,
                         );
-                        let when_str = crate::ui::activity::activity_row_state_label(row, meta)
+                        let when_str = crate::activity_display::activity_row_state_label(row, meta)
                             .unwrap_or_else(|| {
-                                let w = crate::ui::activity::format_activity_when(row.sort_ts_ms, now);
+                                let w = crate::activity_display::format_activity_when(row.sort_ts_ms, now);
                                 if w != "—" { w } else { String::new() }
                             });
-                        b.li(ul)
+                        let row_id = b.li(ul)
                             .scope("activity-row")
                             .state(&row.status)
+                            .clickable()
+                            .inline_style("display:flex;flex-direction:column;align-items:stretch;width:100%;min-width:0;box-sizing:border-box;")
                             .children(|b, li| {
                                 b.div(li)
                                     .class("history-row")
-                                    .inline_style("display:flex;flex-direction:row;align-items:center;justify-content:space-between;gap:12px;width:100%;min-width:0;box-sizing:border-box;")
+                                    .inline_style("display:grid;grid-template-columns:minmax(0, 1fr) auto;align-items:center;justify-items:stretch;text-align:left;gap:12px;width:100%;min-width:0;box-sizing:border-box;")
                                     .children(|b, row_el| {
                                         b.div(row_el)
                                             .class("history-body history-progress-body")
-                                            .inline_style("display:flex;flex-direction:column;flex:1 1 0;min-width:0;gap:2px;")
+                                            .inline_style("display:flex;flex-direction:column;align-items:flex-start;text-align:left;width:100%;min-width:0;gap:2px;")
                                             .children(|b, body| {
                                                 project_text_overflow(b, body, "history-title", &title, 28);
                                                 if let Some(ref sub) = subtitle {
@@ -650,7 +859,7 @@ fn project_section(
                                             });
                                         b.div(row_el)
                                             .class("history-amount-block")
-                                            .inline_style("display:flex;flex-direction:column;align-items:flex-end;flex-shrink:0;gap:2px;")
+                                            .inline_style("display:flex;flex-direction:column;align-items:flex-end;justify-self:end;text-align:right;flex-shrink:0;gap:2px;")
                                             .children(|b, right| {
                                                 if !amount_str.is_empty() {
                                                     b.span(right).class("history-amount").text(amount_str);
@@ -661,7 +870,12 @@ fn project_section(
                                                     .text(when_str);
                                             });
                                     });
-                            });
+                            })
+                            .finish();
+                        actions.on_click(
+                            row_id,
+                            TreeAction::OpenChild(NavChild::PaymentDetails(row.activity_id.clone())),
+                        );
                     }
                 });
             }
@@ -702,7 +916,7 @@ fn project_section(
                                 .state("idle")
                                 .inline_style("width:72px;height:72px;aspect-ratio:1 / 1;min-width:0;box-sizing:border-box;")
                                 .children(|b, cell| {
-                                    b.button(cell)
+                                    let tile_btn = b.button(cell)
                                         .attr("data-aeon-part", "tile")
                                         .attr("data-kind", "peer")
                                         .attr("aria-label", label)
@@ -710,7 +924,12 @@ fn project_section(
                                         .clickable()
                                         .children(|b, tile| {
                                             project_text_overflow(b, tile, "app-launcher-tile-label", label, 8);
-                                        });
+                                        })
+                                        .finish();
+                                    actions.on_click(
+                                        tile_btn,
+                                        TreeAction::OpenChild(NavChild::AppDetails(app.origin.clone())),
+                                    );
                                 });
                         }
                     });
@@ -748,6 +967,16 @@ fn project_section(
                                 .inline_style("display:flex;align-items:center;justify-content:space-between;gap:8px;width:100%;min-width:0;")
                                 .children(|b, row| {
                                     project_text_overflow(b, row, "friend-name", &f.label, 24);
+                                    let det_btn = b
+                                        .button(row)
+                                        .class("btn btn-ghost")
+                                        .clickable()
+                                        .text("Details")
+                                        .finish();
+                                    actions.on_click(
+                                        det_btn,
+                                        TreeAction::OpenChild(NavChild::FriendDetails(f.id.clone())),
+                                    );
                                     if chat_enabled {
                                         let chat_btn = b
                                             .button(row)

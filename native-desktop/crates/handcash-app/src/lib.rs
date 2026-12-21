@@ -6,6 +6,7 @@ mod aeon_adherence;
 #[cfg(test)]
 mod beta_p0_tests;
 pub mod account_metadata;
+pub mod activity_display;
 pub mod app_identity_auth;
 pub mod arc_usd;
 pub mod bnt_native;
@@ -52,6 +53,7 @@ pub mod storage_registry;
 pub mod support;
 pub mod theme;
 pub mod ui;
+pub mod ui_helpers;
 pub mod vault_rotation;
 pub mod wrap_backing;
 #[cfg(feature = "aeon")]

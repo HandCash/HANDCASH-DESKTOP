@@ -163,21 +163,38 @@ pub async fn fetch_handle_card_assets(
 
 // ── glTF 2.0 (.glb) parser & pure-Rust PBR 3D software rasterizer ──
 
+#[derive(Clone)]
+struct RgbaTexture {
+    width: u32,
+    height: u32,
+    pixels: Vec<u8>,
+}
+
 #[derive(Clone, Copy)]
 struct PbrMaterial {
-    base_color: [f32; 3],
+    base_color: [f32; 4],
     metallic: f32,
     roughness: f32,
     emissive: [f32; 3],
+    base_color_tex: Option<usize>,
+    mr_tex: Option<usize>,
+    emissive_tex: Option<usize>,
+    alpha_cutoff: Option<f32>,
+    alpha_blend: bool,
 }
 
 impl Default for PbrMaterial {
     fn default() -> Self {
         Self {
-            base_color: [0.05, 0.25, 0.14],
-            metallic: 0.6,
-            roughness: 0.3,
+            base_color: [0.85, 0.87, 0.90, 1.0],
+            metallic: 0.0,
+            roughness: 0.5,
             emissive: [0.0, 0.0, 0.0],
+            base_color_tex: None,
+            mr_tex: None,
+            emissive_tex: None,
+            alpha_cutoff: None,
+            alpha_blend: false,
         }
     }
 }
@@ -185,8 +202,18 @@ impl Default for PbrMaterial {
 struct GlbPrimitive {
     positions: Vec<[f32; 3]>,
     normals: Vec<[f32; 3]>,
+    uvs: Option<Vec<[f32; 2]>>,
+    colors: Option<Vec<[f32; 4]>>,
     indices: Vec<u32>,
     material: PbrMaterial,
+}
+
+/// Pre-parsed and normalized glTF 2.0 scene ready for fast repeated orbit/zoom rendering.
+pub struct ParsedGlbScene {
+    primitives: Vec<GlbPrimitive>,
+    textures: Vec<Option<RgbaTexture>>,
+    center: [f32; 3],
+    inv_scale: f32,
 }
 
 fn read_u32_le(bytes: &[u8], off: usize) -> Option<u32> {
@@ -204,7 +231,7 @@ fn read_u16_le(bytes: &[u8], off: usize) -> Option<u16> {
     Some(u16::from_le_bytes([s[0], s[1]]))
 }
 
-fn accessor_slice<'a>(gltf: &Value, bin: &'a [u8], acc_idx: usize) -> Option<(&'a [u8], usize, usize, u64)> {
+fn accessor_slice<'a>(gltf: &'a Value, bin: &'a [u8], acc_idx: usize) -> Option<(&'a [u8], usize, usize, u64, &'a str)> {
     let acc = gltf.get("accessors")?.as_array()?.get(acc_idx)?;
     let bv_idx = acc.get("bufferView")?.as_u64()? as usize;
     let bv = gltf.get("bufferViews")?.as_array()?.get(bv_idx)?;
@@ -213,17 +240,18 @@ fn accessor_slice<'a>(gltf: &Value, bin: &'a [u8], acc_idx: usize) -> Option<(&'
     let acc_off = acc.get("byteOffset").and_then(Value::as_u64).unwrap_or(0) as usize;
     let count = acc.get("count")?.as_u64()? as usize;
     let comp_type = acc.get("componentType")?.as_u64()?;
+    let acc_type = acc.get("type").and_then(Value::as_str).unwrap_or("SCALAR");
     let stride = bv.get("byteStride").and_then(Value::as_u64).unwrap_or(0) as usize;
     let start = bv_off.checked_add(acc_off)?;
     let end = bv_off.checked_add(bv_len)?;
     if end > bin.len() || start > end {
         return None;
     }
-    Some((&bin[start..end], count, stride, comp_type))
+    Some((&bin[start..end], count, stride, comp_type, acc_type))
 }
 
 fn read_vec3_accessor(gltf: &Value, bin: &[u8], acc_idx: usize) -> Option<Vec<[f32; 3]>> {
-    let (slice, count, stride, comp_type) = accessor_slice(gltf, bin, acc_idx)?;
+    let (slice, count, stride, comp_type, _) = accessor_slice(gltf, bin, acc_idx)?;
     if comp_type != 5126 {
         return None;
     }
@@ -242,8 +270,91 @@ fn read_vec3_accessor(gltf: &Value, bin: &[u8], acc_idx: usize) -> Option<Vec<[f
     Some(out)
 }
 
+fn read_vec2_accessor(gltf: &Value, bin: &[u8], acc_idx: usize) -> Option<Vec<[f32; 2]>> {
+    let (slice, count, stride, comp_type, _) = accessor_slice(gltf, bin, acc_idx)?;
+    let mut out = Vec::with_capacity(count);
+    match comp_type {
+        5126 => {
+            let step = if stride == 0 { 8 } else { stride };
+            for i in 0..count {
+                let base = i.checked_mul(step)?;
+                let u = read_f32_le(slice, base)?;
+                let v = read_f32_le(slice, base + 4)?;
+                out.push([if u.is_finite() { u } else { 0.0 }, if v.is_finite() { v } else { 0.0 }]);
+            }
+        }
+        5121 => {
+            let step = if stride == 0 { 2 } else { stride };
+            for i in 0..count {
+                let base = i.checked_mul(step)?;
+                let u = *slice.get(base)? as f32 / 255.0;
+                let v = *slice.get(base + 1)? as f32 / 255.0;
+                out.push([u, v]);
+            }
+        }
+        5123 => {
+            let step = if stride == 0 { 4 } else { stride };
+            for i in 0..count {
+                let base = i.checked_mul(step)?;
+                let u = read_u16_le(slice, base)? as f32 / 65535.0;
+                let v = read_u16_le(slice, base + 2)? as f32 / 65535.0;
+                out.push([u, v]);
+            }
+        }
+        _ => return None,
+    }
+    Some(out)
+}
+
+fn read_color_accessor(gltf: &Value, bin: &[u8], acc_idx: usize) -> Option<Vec<[f32; 4]>> {
+    let (slice, count, stride, comp_type, acc_type) = accessor_slice(gltf, bin, acc_idx)?;
+    let comps = match acc_type {
+        "VEC3" => 3usize,
+        "VEC4" => 4usize,
+        _ => return None,
+    };
+    let mut out = Vec::with_capacity(count);
+    match comp_type {
+        5126 => {
+            let step = if stride == 0 { comps * 4 } else { stride };
+            for i in 0..count {
+                let base = i.checked_mul(step)?;
+                let r = read_f32_le(slice, base)?;
+                let g = read_f32_le(slice, base + 4)?;
+                let b = read_f32_le(slice, base + 8)?;
+                let a = if comps == 4 { read_f32_le(slice, base + 12)? } else { 1.0 };
+                out.push([r.clamp(0.0, 1.0), g.clamp(0.0, 1.0), b.clamp(0.0, 1.0), a.clamp(0.0, 1.0)]);
+            }
+        }
+        5121 => {
+            let step = if stride == 0 { comps } else { stride };
+            for i in 0..count {
+                let base = i.checked_mul(step)?;
+                let r = *slice.get(base)? as f32 / 255.0;
+                let g = *slice.get(base + 1)? as f32 / 255.0;
+                let b = *slice.get(base + 2)? as f32 / 255.0;
+                let a = if comps == 4 { *slice.get(base + 3)? as f32 / 255.0 } else { 1.0 };
+                out.push([r, g, b, a]);
+            }
+        }
+        5123 => {
+            let step = if stride == 0 { comps * 2 } else { stride };
+            for i in 0..count {
+                let base = i.checked_mul(step)?;
+                let r = read_u16_le(slice, base)? as f32 / 65535.0;
+                let g = read_u16_le(slice, base + 2)? as f32 / 65535.0;
+                let b = read_u16_le(slice, base + 4)? as f32 / 65535.0;
+                let a = if comps == 4 { read_u16_le(slice, base + 6)? as f32 / 65535.0 } else { 1.0 };
+                out.push([r, g, b, a]);
+            }
+        }
+        _ => return None,
+    }
+    Some(out)
+}
+
 fn read_indices_accessor(gltf: &Value, bin: &[u8], acc_idx: usize) -> Option<Vec<u32>> {
-    let (slice, count, stride, comp_type) = accessor_slice(gltf, bin, acc_idx)?;
+    let (slice, count, stride, comp_type, _) = accessor_slice(gltf, bin, acc_idx)?;
     let mut out = Vec::with_capacity(count);
     match comp_type {
         5121 => {
@@ -269,6 +380,71 @@ fn read_indices_accessor(gltf: &Value, bin: &[u8], acc_idx: usize) -> Option<Vec
     Some(out)
 }
 
+fn decode_glb_textures(gltf: &Value, bin: &[u8]) -> Vec<Option<RgbaTexture>> {
+    let Some(textures) = gltf.get("textures").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let images = gltf.get("images").and_then(Value::as_array);
+    let buffer_views = gltf.get("bufferViews").and_then(Value::as_array);
+    let mut decoded_images: Vec<Option<RgbaTexture>> = Vec::new();
+    if let Some(imgs) = images {
+        decoded_images.reserve(imgs.len());
+        for img in imgs {
+            let raw_owned: Option<Vec<u8>>;
+            let raw: Option<&[u8]> = if let Some(bv_idx) = img.get("bufferView").and_then(Value::as_u64) {
+                buffer_views
+                    .and_then(|bvs| bvs.get(bv_idx as usize))
+                    .and_then(|bv| {
+                        let off = bv.get("byteOffset").and_then(Value::as_u64).unwrap_or(0) as usize;
+                        let len = bv.get("byteLength")?.as_u64()? as usize;
+                        bin.get(off..off.checked_add(len)?)
+                    })
+            } else if let Some(uri) = img.get("uri").and_then(Value::as_str) {
+                if let Some(comma) = uri.find(',') {
+                    if uri[..comma].contains("base64") {
+                        use base64::Engine as _;
+                        raw_owned = base64::engine::general_purpose::STANDARD.decode(&uri[comma + 1..]).ok();
+                        raw_owned.as_deref()
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            #[cfg(any(feature = "aeon", feature = "desktop"))]
+            let tex = raw.and_then(|bytes| {
+                let dyn_img = image::load_from_memory(bytes).ok()?;
+                let rgba = dyn_img.to_rgba8();
+                let (w, h) = rgba.dimensions();
+                if w == 0 || h == 0 || w > 4096 || h > 4096 {
+                    return None;
+                }
+                Some(RgbaTexture {
+                    width: w,
+                    height: h,
+                    pixels: rgba.into_raw(),
+                })
+            });
+            #[cfg(not(any(feature = "aeon", feature = "desktop")))]
+            let tex: Option<RgbaTexture> = {
+                let _ = raw;
+                None
+            };
+            decoded_images.push(tex);
+        }
+    }
+    textures
+        .iter()
+        .map(|t| {
+            let src = t.get("source").and_then(Value::as_u64)? as usize;
+            decoded_images.get(src).cloned().flatten()
+        })
+        .collect()
+}
+
 fn parse_material(gltf: &Value, mat_idx: Option<usize>) -> PbrMaterial {
     let Some(idx) = mat_idx else {
         return PbrMaterial::default();
@@ -276,24 +452,54 @@ fn parse_material(gltf: &Value, mat_idx: Option<usize>) -> PbrMaterial {
     let Some(mat) = gltf.get("materials").and_then(Value::as_array).and_then(|a| a.get(idx)) else {
         return PbrMaterial::default();
     };
-    let mut out = PbrMaterial::default();
+    let mut out = PbrMaterial {
+        base_color: [1.0, 1.0, 1.0, 1.0],
+        metallic: 0.0,
+        roughness: 0.5,
+        emissive: [0.0, 0.0, 0.0],
+        base_color_tex: None,
+        mr_tex: None,
+        emissive_tex: None,
+        alpha_cutoff: None,
+        alpha_blend: false,
+    };
     if let Some(pbr) = mat.get("pbrMetallicRoughness") {
+        out.base_color_tex = pbr
+            .get("baseColorTexture")
+            .and_then(|t| t.get("index"))
+            .and_then(Value::as_u64)
+            .map(|v| v as usize);
+        out.mr_tex = pbr
+            .get("metallicRoughnessTexture")
+            .and_then(|t| t.get("index"))
+            .and_then(Value::as_u64)
+            .map(|v| v as usize);
         if let Some(arr) = pbr.get("baseColorFactor").and_then(Value::as_array) {
             if arr.len() >= 3 {
                 out.base_color = [
-                    arr[0].as_f64().unwrap_or(0.05) as f32,
-                    arr[1].as_f64().unwrap_or(0.25) as f32,
-                    arr[2].as_f64().unwrap_or(0.14) as f32,
+                    arr[0].as_f64().unwrap_or(1.0) as f32,
+                    arr[1].as_f64().unwrap_or(1.0) as f32,
+                    arr[2].as_f64().unwrap_or(1.0) as f32,
+                    arr.get(3).and_then(Value::as_f64).unwrap_or(1.0) as f32,
                 ];
             }
         }
-        if let Some(m) = pbr.get("metallicFactor").and_then(Value::as_f64) {
-            out.metallic = (m as f32).clamp(0.0, 1.0);
-        }
-        if let Some(r) = pbr.get("roughnessFactor").and_then(Value::as_f64) {
-            out.roughness = (r as f32).clamp(0.05, 1.0);
-        }
+        out.metallic = match pbr.get("metallicFactor").and_then(Value::as_f64) {
+            Some(m) => (m as f32).clamp(0.0, 1.0),
+            None if out.mr_tex.is_some() => 1.0,
+            None => 0.0,
+        };
+        out.roughness = match pbr.get("roughnessFactor").and_then(Value::as_f64) {
+            Some(r) => (r as f32).clamp(0.04, 1.0),
+            None if out.mr_tex.is_some() => 1.0,
+            None => 0.5,
+        };
     }
+    out.emissive_tex = mat
+        .get("emissiveTexture")
+        .and_then(|t| t.get("index"))
+        .and_then(Value::as_u64)
+        .map(|v| v as usize);
     if let Some(em) = mat.get("emissiveFactor").and_then(Value::as_array) {
         if em.len() >= 3 {
             out.emissive = [
@@ -303,10 +509,227 @@ fn parse_material(gltf: &Value, mat_idx: Option<usize>) -> PbrMaterial {
             ];
         }
     }
+    match mat.get("alphaMode").and_then(Value::as_str).unwrap_or("OPAQUE") {
+        "MASK" => {
+            out.alpha_cutoff = Some(mat.get("alphaCutoff").and_then(Value::as_f64).unwrap_or(0.5) as f32);
+        }
+        "BLEND" => {
+            out.alpha_blend = true;
+        }
+        _ => {}
+    }
     out
 }
 
-fn parse_glb_primitives(glb: &[u8]) -> Result<Vec<GlbPrimitive>, String> {
+fn mat4_identity() -> [f32; 16] {
+    [
+        1.0, 0.0, 0.0, 0.0,
+        0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0,
+        0.0, 0.0, 0.0, 1.0,
+    ]
+}
+
+fn mat4_mul(a: [f32; 16], b: [f32; 16]) -> [f32; 16] {
+    let mut out = [0.0f32; 16];
+    for col in 0..4 {
+        for row in 0..4 {
+            out[col * 4 + row] =
+                a[row] * b[col * 4]
+                + a[4 + row] * b[col * 4 + 1]
+                + a[8 + row] * b[col * 4 + 2]
+                + a[12 + row] * b[col * 4 + 3];
+        }
+    }
+    out
+}
+
+fn node_local_matrix(node: &Value) -> [f32; 16] {
+    if let Some(arr) = node.get("matrix").and_then(Value::as_array) {
+        if arr.len() == 16 {
+            let mut m = [0.0f32; 16];
+            for i in 0..16 {
+                m[i] = arr[i].as_f64().unwrap_or(0.0) as f32;
+            }
+            return m;
+        }
+    }
+    let t = node
+        .get("translation")
+        .and_then(Value::as_array)
+        .filter(|a| a.len() >= 3)
+        .map(|a| [
+            a[0].as_f64().unwrap_or(0.0) as f32,
+            a[1].as_f64().unwrap_or(0.0) as f32,
+            a[2].as_f64().unwrap_or(0.0) as f32,
+        ])
+        .unwrap_or([0.0, 0.0, 0.0]);
+    let r = node
+        .get("rotation")
+        .and_then(Value::as_array)
+        .filter(|a| a.len() >= 4)
+        .map(|a| [
+            a[0].as_f64().unwrap_or(0.0) as f32,
+            a[1].as_f64().unwrap_or(0.0) as f32,
+            a[2].as_f64().unwrap_or(0.0) as f32,
+            a[3].as_f64().unwrap_or(1.0) as f32,
+        ])
+        .unwrap_or([0.0, 0.0, 0.0, 1.0]);
+    let s = node
+        .get("scale")
+        .and_then(Value::as_array)
+        .filter(|a| a.len() >= 3)
+        .map(|a| [
+            a[0].as_f64().unwrap_or(1.0) as f32,
+            a[1].as_f64().unwrap_or(1.0) as f32,
+            a[2].as_f64().unwrap_or(1.0) as f32,
+        ])
+        .unwrap_or([1.0, 1.0, 1.0]);
+    let [qx, qy, qz, qw] = r;
+    let x2 = qx + qx;
+    let y2 = qy + qy;
+    let z2 = qz + qz;
+    let xx = qx * x2;
+    let xy = qx * y2;
+    let xz = qx * z2;
+    let yy = qy * y2;
+    let yz = qy * z2;
+    let zz = qz * z2;
+    let wx = qw * x2;
+    let wy = qw * y2;
+    let wz = qw * z2;
+    [
+        (1.0 - (yy + zz)) * s[0], (xy + wz) * s[0], (xz - wy) * s[0], 0.0,
+        (xy - wz) * s[1], (1.0 - (xx + zz)) * s[1], (yz + wx) * s[1], 0.0,
+        (xz + wy) * s[2], (yz - wx) * s[2], (1.0 - (xx + yy)) * s[2], 0.0,
+        t[0], t[1], t[2], 1.0,
+    ]
+}
+
+#[inline]
+fn mat4_transform_point(m: &[f32; 16], p: [f32; 3]) -> [f32; 3] {
+    [
+        m[0] * p[0] + m[4] * p[1] + m[8] * p[2] + m[12],
+        m[1] * p[0] + m[5] * p[1] + m[9] * p[2] + m[13],
+        m[2] * p[0] + m[6] * p[1] + m[10] * p[2] + m[14],
+    ]
+}
+
+fn mat3_cofactor(m: &[f32; 16]) -> [f32; 9] {
+    let (a, b, c) = (m[0], m[4], m[8]);
+    let (d, e, f) = (m[1], m[5], m[9]);
+    let (g, h, i) = (m[2], m[6], m[10]);
+    [
+        e * i - f * h, -(d * i - f * g), d * h - e * g,
+        -(b * i - c * h), a * i - c * g, -(a * h - b * g),
+        b * f - c * e, -(a * f - c * d), a * e - b * d,
+    ]
+}
+
+#[inline]
+fn mat3_transform_normal(cof: &[f32; 9], n: [f32; 3]) -> [f32; 3] {
+    vec3_norm([
+        cof[0] * n[0] + cof[1] * n[1] + cof[2] * n[2],
+        cof[3] * n[0] + cof[4] * n[1] + cof[5] * n[2],
+        cof[6] * n[0] + cof[7] * n[1] + cof[8] * n[2],
+    ])
+}
+
+fn compute_smooth_normals(positions: &[[f32; 3]], indices: &[u32]) -> Vec<[f32; 3]> {
+    let mut acc = vec![[0.0f32; 3]; positions.len()];
+    for tri in indices.chunks_exact(3) {
+        let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+        if i0 >= positions.len() || i1 >= positions.len() || i2 >= positions.len() {
+            continue;
+        }
+        let p0 = positions[i0];
+        let p1 = positions[i1];
+        let p2 = positions[i2];
+        let e1 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+        let e2 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
+        let fnrm = [
+            e1[1] * e2[2] - e1[2] * e2[1],
+            e1[2] * e2[0] - e1[0] * e2[2],
+            e1[0] * e2[1] - e1[1] * e2[0],
+        ];
+        for &idx in &[i0, i1, i2] {
+            acc[idx][0] += fnrm[0];
+            acc[idx][1] += fnrm[1];
+            acc[idx][2] += fnrm[2];
+        }
+    }
+    acc.into_iter().map(vec3_norm).collect()
+}
+
+fn collect_mesh_instances(gltf: &Value) -> Vec<(usize, [f32; 16])> {
+    let Some(nodes) = gltf.get("nodes").and_then(Value::as_array) else {
+        let count = gltf.get("meshes").and_then(Value::as_array).map(|m| m.len()).unwrap_or(0);
+        return (0..count).map(|i| (i, mat4_identity())).collect();
+    };
+    if nodes.is_empty() {
+        let count = gltf.get("meshes").and_then(Value::as_array).map(|m| m.len()).unwrap_or(0);
+        return (0..count).map(|i| (i, mat4_identity())).collect();
+    }
+    let roots: Vec<usize> = gltf
+        .get("scenes")
+        .and_then(Value::as_array)
+        .and_then(|scenes| {
+            let scene_idx = gltf.get("scene").and_then(Value::as_u64).unwrap_or(0) as usize;
+            scenes.get(scene_idx).or_else(|| scenes.first())
+        })
+        .and_then(|s| s.get("nodes"))
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(|v| v.as_u64().map(|n| n as usize)).collect())
+        .filter(|v: &Vec<usize>| !v.is_empty())
+        .unwrap_or_else(|| {
+            let mut is_child = vec![false; nodes.len()];
+            for n in nodes {
+                if let Some(ch) = n.get("children").and_then(Value::as_array) {
+                    for c in ch {
+                        if let Some(ci) = c.as_u64().map(|v| v as usize) {
+                            if ci < is_child.len() {
+                                is_child[ci] = true;
+                            }
+                        }
+                    }
+                }
+            }
+            (0..nodes.len()).filter(|&i| !is_child[i]).collect()
+        });
+
+    fn walk(nodes: &[Value], idx: usize, parent: [f32; 16], depth: u8, out: &mut Vec<(usize, [f32; 16])>) {
+        if depth > 64 {
+            return;
+        }
+        let Some(node) = nodes.get(idx) else {
+            return;
+        };
+        let world = mat4_mul(parent, node_local_matrix(node));
+        if let Some(mesh_idx) = node.get("mesh").and_then(Value::as_u64) {
+            out.push((mesh_idx as usize, world));
+        }
+        if let Some(children) = node.get("children").and_then(Value::as_array) {
+            for ch in children {
+                if let Some(ci) = ch.as_u64() {
+                    walk(nodes, ci as usize, world, depth + 1, out);
+                }
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    for r in roots {
+        walk(nodes, r, mat4_identity(), 0, &mut out);
+    }
+    if out.is_empty() {
+        let count = gltf.get("meshes").and_then(Value::as_array).map(|m| m.len()).unwrap_or(0);
+        return (0..count).map(|i| (i, mat4_identity())).collect();
+    }
+    out
+}
+
+/// Parse a glTF 2.0 `.glb` binary once into a normalized, textured scene ready for fast orbit renders.
+pub fn parse_glb_scene(glb: &[u8]) -> Result<ParsedGlbScene, String> {
     if glb.len() < 20 || !glb.starts_with(&GLB_MAGIC) {
         return Err("Invalid GLB header".into());
     }
@@ -346,32 +769,82 @@ fn parse_glb_primitives(glb: &[u8]) -> Result<Vec<GlbPrimitive>, String> {
         .get("meshes")
         .and_then(Value::as_array)
         .ok_or_else(|| "GLB contains no meshes".to_string())?;
+    let textures = decode_glb_textures(&gltf, bin);
+    let instances = collect_mesh_instances(&gltf);
 
     let mut primitives = Vec::new();
-    for mesh in meshes {
+    for (mesh_idx, world) in instances {
+        let Some(mesh) = meshes.get(mesh_idx) else {
+            continue;
+        };
         let Some(prims) = mesh.get("primitives").and_then(Value::as_array) else {
             continue;
         };
+        let cof = mat3_cofactor(&world);
         for prim in prims {
+            let mode = prim.get("mode").and_then(Value::as_u64).unwrap_or(4);
+            if mode != 4 && mode != 5 && mode != 6 {
+                continue;
+            }
             let Some(attrs) = prim.get("attributes") else {
                 continue;
             };
             let Some(pos_idx) = attrs.get("POSITION").and_then(Value::as_u64).map(|v| v as usize) else {
                 continue;
             };
-            let Some(positions) = read_vec3_accessor(&gltf, bin, pos_idx) else {
+            let Some(raw_positions) = read_vec3_accessor(&gltf, bin, pos_idx) else {
                 continue;
+            };
+            let positions: Vec<[f32; 3]> = raw_positions
+                .into_iter()
+                .map(|p| mat4_transform_point(&world, p))
+                .collect();
+            let raw_indices = prim
+                .get("indices")
+                .and_then(Value::as_u64)
+                .and_then(|idx| read_indices_accessor(&gltf, bin, idx as usize))
+                .unwrap_or_else(|| (0..positions.len() as u32).collect());
+            let indices = match mode {
+                4 => raw_indices,
+                5 => {
+                    // TRIANGLE_STRIP
+                    let mut tris = Vec::with_capacity(raw_indices.len().saturating_sub(2) * 3);
+                    for i in 0..raw_indices.len().saturating_sub(2) {
+                        if i % 2 == 0 {
+                            tris.extend_from_slice(&[raw_indices[i], raw_indices[i + 1], raw_indices[i + 2]]);
+                        } else {
+                            tris.extend_from_slice(&[raw_indices[i + 1], raw_indices[i], raw_indices[i + 2]]);
+                        }
+                    }
+                    tris
+                }
+                6 => {
+                    // TRIANGLE_FAN
+                    let mut tris = Vec::with_capacity(raw_indices.len().saturating_sub(2) * 3);
+                    for i in 1..raw_indices.len().saturating_sub(1) {
+                        tris.extend_from_slice(&[raw_indices[0], raw_indices[i], raw_indices[i + 1]]);
+                    }
+                    tris
+                }
+                _ => continue,
             };
             let normals = attrs
                 .get("NORMAL")
                 .and_then(Value::as_u64)
                 .and_then(|idx| read_vec3_accessor(&gltf, bin, idx as usize))
-                .unwrap_or_else(|| vec![[0.0, 0.0, 1.0]; positions.len()]);
-            let indices = prim
-                .get("indices")
+                .filter(|n| n.len() == positions.len())
+                .map(|raw_n| raw_n.into_iter().map(|n| mat3_transform_normal(&cof, n)).collect())
+                .unwrap_or_else(|| compute_smooth_normals(&positions, &indices));
+            let uvs = attrs
+                .get("TEXCOORD_0")
                 .and_then(Value::as_u64)
-                .and_then(|idx| read_indices_accessor(&gltf, bin, idx as usize))
-                .unwrap_or_else(|| (0..positions.len() as u32).collect());
+                .and_then(|idx| read_vec2_accessor(&gltf, bin, idx as usize))
+                .filter(|u| u.len() == positions.len());
+            let colors = attrs
+                .get("COLOR_0")
+                .and_then(Value::as_u64)
+                .and_then(|idx| read_color_accessor(&gltf, bin, idx as usize))
+                .filter(|c| c.len() == positions.len());
             let material = parse_material(
                 &gltf,
                 prim.get("material").and_then(Value::as_u64).map(|v| v as usize),
@@ -379,6 +852,8 @@ fn parse_glb_primitives(glb: &[u8]) -> Result<Vec<GlbPrimitive>, String> {
             primitives.push(GlbPrimitive {
                 positions,
                 normals,
+                uvs,
+                colors,
                 indices,
                 material,
             });
@@ -387,7 +862,37 @@ fn parse_glb_primitives(glb: &[u8]) -> Result<Vec<GlbPrimitive>, String> {
     if primitives.is_empty() {
         return Err("GLB contained no renderable mesh primitives".into());
     }
-    Ok(primitives)
+
+    let mut min_p = [f32::INFINITY; 3];
+    let mut max_p = [f32::NEG_INFINITY; 3];
+    for prim in &primitives {
+        for p in &prim.positions {
+            for k in 0..3 {
+                if p[k] < min_p[k] { min_p[k] = p[k]; }
+                if p[k] > max_p[k] { max_p[k] = p[k]; }
+            }
+        }
+    }
+    let center = [
+        0.5 * (min_p[0] + max_p[0]),
+        0.5 * (min_p[1] + max_p[1]),
+        0.5 * (min_p[2] + max_p[2]),
+    ];
+    let ext_x = (max_p[0] - min_p[0]).max(0.001);
+    let ext_y = (max_p[1] - min_p[1]).max(0.001);
+    let ext_z = (max_p[2] - min_p[2]).max(0.001);
+    let radius = 0.5 * (ext_x * ext_x + ext_y * ext_y + ext_z * ext_z).sqrt();
+    let inv_scale = 1.0 / radius.max(0.001);
+
+    // Sort opaque primitives before blended ones so alpha-blended overlays composite cleanly.
+    primitives.sort_by_key(|p| p.material.alpha_blend);
+
+    Ok(ParsedGlbScene {
+        primitives,
+        textures,
+        center,
+        inv_scale,
+    })
 }
 
 #[inline]
@@ -416,6 +921,59 @@ fn rotate_yx(p: [f32; 3], cy: f32, sy: f32, cp: f32, sp: f32) -> [f32; 3] {
 }
 
 #[inline]
+fn srgb_u8_to_linear(v: u8) -> f32 {
+    let s = v as f32 / 255.0;
+    if s <= 0.04045 {
+        s / 12.92
+    } else {
+        ((s + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn sample_tex_bilinear(tex: &RgbaTexture, u: f32, v: f32, is_srgb: bool) -> [f32; 4] {
+    let w = tex.width as f32;
+    let h = tex.height as f32;
+    let fx = u.rem_euclid(1.0) * w - 0.5;
+    let fy = v.rem_euclid(1.0) * h - 0.5;
+    let x0 = fx.floor() as i32;
+    let y0 = fy.floor() as i32;
+    let tx = fx - x0 as f32;
+    let ty = fy - y0 as f32;
+    let wi = tex.width as i32;
+    let hi = tex.height as i32;
+    let ix0 = x0.rem_euclid(wi) as usize;
+    let iy0 = y0.rem_euclid(hi) as usize;
+    let ix1 = (x0 + 1).rem_euclid(wi) as usize;
+    let iy1 = (y0 + 1).rem_euclid(hi) as usize;
+    let w_us = tex.width as usize;
+    let fetch = |x: usize, y: usize| -> [f32; 4] {
+        let idx = (y * w_us + x) * 4;
+        let r = tex.pixels[idx];
+        let g = tex.pixels[idx + 1];
+        let b = tex.pixels[idx + 2];
+        let a = tex.pixels[idx + 3] as f32 / 255.0;
+        if is_srgb {
+            [srgb_u8_to_linear(r), srgb_u8_to_linear(g), srgb_u8_to_linear(b), a]
+        } else {
+            [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, a]
+        }
+    };
+    let c00 = fetch(ix0, iy0);
+    let c10 = fetch(ix1, iy0);
+    let c01 = fetch(ix0, iy1);
+    let c11 = fetch(ix1, iy1);
+    let mut out = [0.0f32; 4];
+    let w00 = (1.0 - tx) * (1.0 - ty);
+    let w10 = tx * (1.0 - ty);
+    let w01 = (1.0 - tx) * ty;
+    let w11 = tx * ty;
+    for c in 0..4 {
+        out[c] = c00[c] * w00 + c10[c] * w10 + c01[c] * w01 + c11[c] * w11;
+    }
+    out
+}
+
+#[inline]
 fn aces_tonemap(x: f32) -> f32 {
     let v = x.max(0.0);
     let a = 2.51;
@@ -435,6 +993,29 @@ fn to_srgb_u8(linear: f32) -> u8 {
         1.055 * c.powf(1.0 / 2.4) - 0.055
     };
     (s.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
+}
+
+#[inline]
+fn sample_studio_env(dir: [f32; 3], roughness: f32) -> [f32; 3] {
+    let y = dir[1].clamp(-1.0, 1.0);
+    // Soft studio dome gradient (dark floor bounce -> neutral horizon -> bright studio ceiling).
+    let up = (0.5 * (y + 1.0)).clamp(0.0, 1.0);
+    let horizon = (1.0 - y.abs()).powi(4);
+    let mut col = [
+        0.10 + 0.24 * up + 0.22 * horizon,
+        0.11 + 0.25 * up + 0.23 * horizon,
+        0.13 + 0.28 * up + 0.25 * horizon,
+    ];
+    // Three crisp studio softboxes that soften with roughness so metals gleam cleanly.
+    let sharpness = (1.0 - roughness).clamp(0.05, 1.0);
+    let exp = 6.0 + sharpness * sharpness * 42.0;
+    let top_box = dir[1].max(0.0).powf(exp * 0.55) * (0.45 + 0.95 * sharpness);
+    let key_box = vec3_dot(dir, [0.52, 0.62, 0.59]).max(0.0).powf(exp) * (0.55 + 1.35 * sharpness);
+    let fill_box = vec3_dot(dir, [-0.68, 0.36, 0.64]).max(0.0).powf(exp * 0.7) * (0.35 + 0.85 * sharpness);
+    col[0] += top_box * 0.96 + key_box * 1.12 + fill_box * 0.78;
+    col[1] += top_box * 0.98 + key_box * 1.04 + fill_box * 0.90;
+    col[2] += top_box * 1.02 + key_box * 0.94 + fill_box * 1.06;
+    col
 }
 
 /// Default studio hero camera framing for 3D previews.
@@ -481,58 +1062,46 @@ pub fn render_glb_to_rgba_orbit(
     pitch_deg: f32,
     zoom: f32,
 ) -> Result<(u32, u32, Vec<u8>), String> {
-    let w = width.clamp(64, 1024) as usize;
-    let h = height.clamp(64, 1024) as usize;
+    let scene = parse_glb_scene(glb)?;
+    Ok(render_parsed_glb_orbit(&scene, width, height, yaw_deg, pitch_deg, zoom, true))
+}
+
+fn rasterize_parsed_glb_orbit(
+    scene: &ParsedGlbScene,
+    w: usize,
+    h: usize,
+    yaw_deg: f32,
+    pitch_deg: f32,
+    zoom: f32,
+) -> Vec<u8> {
     let zoom = clamp_orbit_zoom(zoom);
     let pitch_deg = clamp_orbit_pitch(pitch_deg);
-    let primitives = parse_glb_primitives(glb)?;
+    let center = scene.center;
+    let inv_scale = scene.inv_scale;
 
-    // Compute mesh bounding box to frame any GLB cleanly.
-    let mut min_p = [f32::INFINITY; 3];
-    let mut max_p = [f32::NEG_INFINITY; 3];
-    for prim in &primitives {
-        for p in &prim.positions {
-            for k in 0..3 {
-                if p[k] < min_p[k] { min_p[k] = p[k]; }
-                if p[k] > max_p[k] { max_p[k] = p[k]; }
-            }
-        }
-    }
-    let center = [
-        0.5 * (min_p[0] + max_p[0]),
-        0.5 * (min_p[1] + max_p[1]),
-        0.5 * (min_p[2] + max_p[2]),
-    ];
-    let ext_x = (max_p[0] - min_p[0]).max(0.001);
-    let ext_y = (max_p[1] - min_p[1]).max(0.001);
-    let ext_z = (max_p[2] - min_p[2]).max(0.001);
-    let radius = 0.5 * (ext_x * ext_x + ext_y * ext_y + ext_z * ext_z).sqrt();
-    let inv_scale = 1.0 / radius.max(0.001);
-
-    // Studio dark-emerald backdrop with subtle horizon glow, vignette, dither, and zoom-reactive contact shadow.
+    // Clean neutral-dark studio backdrop with soft radial key glow, vignette, dither, and contact shadow.
     let mut rgba = vec![0u8; w * h * 4];
     let shadow_scale = (0.72 + 0.34 * zoom).clamp(0.65, 1.45);
-    let shadow_strength = (0.50 / (0.65 + 0.35 * zoom)).clamp(0.24, 0.56);
+    let shadow_strength = (0.48 / (0.65 + 0.35 * zoom)).clamp(0.22, 0.54);
     for y in 0..h {
         let v = y as f32 / h as f32;
         let fy = v - 0.42;
-        let sy_shadow = v - 0.80;
-        let horizon = (1.0 - ((v - 0.72) * 3.4).abs()).clamp(0.0, 1.0);
-        let horizon_glow = horizon * horizon * 0.28;
+        let sy_shadow = v - 0.81;
+        let horizon = (1.0 - ((v - 0.74) * 3.2).abs()).clamp(0.0, 1.0);
+        let horizon_glow = horizon * horizon * 0.24;
         for x in 0..w {
             let fx = (x as f32 / w as f32) - 0.5;
             let r2 = fx * fx * 1.25 + fy * fy * 1.85;
-            let glow = (1.0 - r2 * 1.90).clamp(0.0, 1.0);
+            let glow = (1.0 - r2 * 1.85).clamp(0.0, 1.0);
             let glow_soft = glow * glow;
-            let vignette = (1.0 - (fx * fx * 1.5 + (v - 0.5) * (v - 0.5) * 1.35) * 0.85).clamp(0.55, 1.0);
-            let sr2 = (fx * fx * 6.8 + sy_shadow * sy_shadow * 46.0) / (shadow_scale * shadow_scale);
+            let vignette = (1.0 - (fx * fx * 1.45 + (v - 0.5) * (v - 0.5) * 1.30) * 0.80).clamp(0.58, 1.0);
+            let sr2 = (fx * fx * 6.5 + sy_shadow * sy_shadow * 48.0) / (shadow_scale * shadow_scale);
             let shadow = 1.0 - shadow_strength * (1.0 - sr2).clamp(0.0, 1.0).powi(2);
-            // Tiny deterministic hash dither (+/-0.45 LSB) to eliminate dark gradient banding.
             let hash = ((x.wrapping_mul(374_761_393) ^ y.wrapping_mul(668_265_263)) & 255) as f32 / 255.0 - 0.5;
             let base = (y * w + x) * 4;
-            let r = (8.0 + glow_soft * 18.0 + horizon_glow * 12.0) * shadow * vignette + hash * 0.9;
-            let g = (16.0 + glow_soft * 46.0 + horizon_glow * 26.0) * shadow * vignette + hash * 0.9;
-            let b = (13.0 + glow_soft * 31.0 + horizon_glow * 19.0) * shadow * vignette + hash * 0.9;
+            let r = (14.0 + glow_soft * 28.0 + horizon_glow * 16.0) * shadow * vignette + hash * 0.9;
+            let g = (17.0 + glow_soft * 32.0 + horizon_glow * 19.0) * shadow * vignette + hash * 0.9;
+            let b = (21.0 + glow_soft * 36.0 + horizon_glow * 22.0) * shadow * vignette + hash * 0.9;
             rgba[base] = r.clamp(0.0, 255.0) as u8;
             rgba[base + 1] = g.clamp(0.0, 255.0) as u8;
             rgba[base + 2] = b.clamp(0.0, 255.0) as u8;
@@ -546,23 +1115,26 @@ pub fn render_glb_to_rgba_orbit(
     let (cy, sy) = (yaw.cos(), yaw.sin());
     let (cp, sp) = (pitch.cos(), pitch.sin());
 
-    // Calibrated perspective framing so cards and cubic collectables fill the viewport cleanly.
     let cam_dist = 2.58f32 / zoom;
     let focal = (w.min(h) as f32) * 1.46;
     let half_w = w as f32 * 0.5;
     let half_h = h as f32 * 0.5;
 
-    // Studio 3-point lighting: warm key, cool-emerald rim/back, soft under-fill bounce.
-    let key_dir = vec3_norm([0.48, 0.65, 0.76]);
-    let rim_dir = vec3_norm([-0.72, 0.42, 0.48]);
-    let fill_dir = vec3_norm([0.12, -0.62, 0.76]);
-    let view_dir = [0.0f32, 0.0, 1.0];
-    let half_key = vec3_norm([key_dir[0] + view_dir[0], key_dir[1] + view_dir[1], key_dir[2] + view_dir[2]]);
-    let half_rim = vec3_norm([rim_dir[0] + view_dir[0], rim_dir[1] + view_dir[1], rim_dir[2] + view_dir[2]]);
+    // Studio 3-point lights (warm key, cool fill, neutral rim).
+    let lights: [([f32; 3], [f32; 3], f32); 3] = [
+        (vec3_norm([0.52, 0.68, 0.72]), [1.05, 0.99, 0.93], 2.25),
+        (vec3_norm([-0.70, 0.35, 0.62]), [0.86, 0.93, 1.05], 0.95),
+        (vec3_norm([0.28, -0.45, 0.85]), [0.94, 0.97, 1.00], 0.55),
+    ];
 
-    for prim in &primitives {
+    for prim in &scene.primitives {
         let mat = prim.material;
-        let spec_pow = (2.0 / (mat.roughness * mat.roughness + 0.035)).clamp(10.0, 128.0);
+        let base_tex = mat.base_color_tex.and_then(|i| scene.textures.get(i)).and_then(Option::as_ref);
+        let mr_tex = mat.mr_tex.and_then(|i| scene.textures.get(i)).and_then(Option::as_ref);
+        let em_tex = mat.emissive_tex.and_then(|i| scene.textures.get(i)).and_then(Option::as_ref);
+        let has_uvs = prim.uvs.is_some();
+        let has_colors = prim.colors.is_some();
+
         for tri in prim.indices.chunks_exact(3) {
             let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
             if i0 >= prim.positions.len() || i1 >= prim.positions.len() || i2 >= prim.positions.len() {
@@ -570,8 +1142,10 @@ pub fn render_glb_to_rgba_orbit(
             }
             let mut vp = [[0.0f32; 3]; 3];
             let mut vn = [[0.0f32; 3]; 3];
+            let mut vuv = [[0.0f32; 2]; 3];
+            let mut vcol = [[1.0f32; 4]; 3];
             let mut sp_xy = [[0.0f32; 2]; 3];
-            let mut depth = [0.0f32; 3];
+            let mut inv_z = [0.0f32; 3];
             let mut behind = false;
             for (k, &idx) in [i0, i1, i2].iter().enumerate() {
                 let p = prim.positions[idx];
@@ -586,11 +1160,18 @@ pub fn render_glb_to_rgba_orbit(
                     behind = true;
                     break;
                 }
+                let iz = 1.0 / z;
                 vp[k] = r;
                 let n = prim.normals.get(idx).copied().unwrap_or([0.0, 0.0, 1.0]);
                 vn[k] = vec3_norm(rotate_yx(n, cy, sy, cp, sp));
-                sp_xy[k] = [half_w + (r[0] * focal) / z, half_h - (r[1] * focal) / z];
-                depth[k] = z;
+                if let Some(ref uvs) = prim.uvs {
+                    vuv[k] = uvs[idx];
+                }
+                if let Some(ref cols) = prim.colors {
+                    vcol[k] = cols[idx];
+                }
+                sp_xy[k] = [half_w + (r[0] * focal) * iz, half_h - (r[1] * focal) * iz];
+                inv_z[k] = iz;
             }
             if behind {
                 continue;
@@ -625,59 +1206,211 @@ pub fn render_glb_to_rgba_orbit(
                     if w0 < -1e-4 || w1 < -1e-4 || w2 < -1e-4 {
                         continue;
                     }
-                    let z = w0 * depth[0] + w1 * depth[1] + w2 * depth[2];
+                    let iz = w0 * inv_z[0] + w1 * inv_z[1] + w2 * inv_z[2];
+                    if iz <= 1e-6 {
+                        continue;
+                    }
+                    let z = 1.0 / iz;
                     let buf_idx = py * w + px;
                     if z >= zbuf[buf_idx] {
                         continue;
                     }
-                    zbuf[buf_idx] = z;
 
+                    // Perspective-correct interpolation weights.
+                    let pw0 = w0 * inv_z[0] * z;
+                    let pw1 = w1 * inv_z[1] * z;
+                    let pw2 = w2 * inv_z[2] * z;
+
+                    let uv = if has_uvs {
+                        [
+                            pw0 * vuv[0][0] + pw1 * vuv[1][0] + pw2 * vuv[2][0],
+                            pw0 * vuv[0][1] + pw1 * vuv[1][1] + pw2 * vuv[2][1],
+                        ]
+                    } else {
+                        [0.0, 0.0]
+                    };
+
+                    let mut albedo = [mat.base_color[0], mat.base_color[1], mat.base_color[2]];
+                    let mut alpha = mat.base_color[3];
+                    if has_colors {
+                        let cr = pw0 * vcol[0][0] + pw1 * vcol[1][0] + pw2 * vcol[2][0];
+                        let cg = pw0 * vcol[0][1] + pw1 * vcol[1][1] + pw2 * vcol[2][1];
+                        let cb = pw0 * vcol[0][2] + pw1 * vcol[1][2] + pw2 * vcol[2][2];
+                        let ca = pw0 * vcol[0][3] + pw1 * vcol[1][3] + pw2 * vcol[2][3];
+                        albedo[0] *= cr;
+                        albedo[1] *= cg;
+                        albedo[2] *= cb;
+                        alpha *= ca;
+                    }
+                    if let Some(tex) = base_tex {
+                        let t = sample_tex_bilinear(tex, uv[0], uv[1], true);
+                        albedo[0] *= t[0];
+                        albedo[1] *= t[1];
+                        albedo[2] *= t[2];
+                        alpha *= t[3];
+                    }
+                    if let Some(cutoff) = mat.alpha_cutoff {
+                        if alpha < cutoff {
+                            continue;
+                        }
+                    }
+                    if mat.alpha_blend && alpha <= 0.02 {
+                        continue;
+                    }
+
+                    if !mat.alpha_blend {
+                        zbuf[buf_idx] = z;
+                    }
+
+                    let mut metallic = mat.metallic;
+                    let mut roughness = mat.roughness;
+                    if let Some(tex) = mr_tex {
+                        let mr = sample_tex_bilinear(tex, uv[0], uv[1], false);
+                        roughness = (roughness * mr[1]).clamp(0.04, 1.0);
+                        metallic = (metallic * mr[2]).clamp(0.0, 1.0);
+                    }
+                    let mut emissive = mat.emissive;
+                    if let Some(tex) = em_tex {
+                        let et = sample_tex_bilinear(tex, uv[0], uv[1], true);
+                        emissive[0] *= et[0];
+                        emissive[1] *= et[1];
+                        emissive[2] *= et[2];
+                    }
+
+                    let pos = [
+                        pw0 * vp[0][0] + pw1 * vp[1][0] + pw2 * vp[2][0],
+                        pw0 * vp[0][1] + pw1 * vp[1][1] + pw2 * vp[2][1],
+                        pw0 * vp[0][2] + pw1 * vp[1][2] + pw2 * vp[2][2],
+                    ];
+                    let v_dir = vec3_norm([-pos[0], -pos[1], cam_dist - pos[2]]);
                     let mut n = vec3_norm([
-                        w0 * vn[0][0] + w1 * vn[1][0] + w2 * vn[2][0],
-                        w0 * vn[0][1] + w1 * vn[1][1] + w2 * vn[2][1],
-                        w0 * vn[0][2] + w1 * vn[1][2] + w2 * vn[2][2],
+                        pw0 * vn[0][0] + pw1 * vn[1][0] + pw2 * vn[2][0],
+                        pw0 * vn[0][1] + pw1 * vn[1][1] + pw2 * vn[2][1],
+                        pw0 * vn[0][2] + pw1 * vn[1][2] + pw2 * vn[2][2],
                     ]);
-                    if n[2] < 0.0 {
+                    let mut n_dot_v = vec3_dot(n, v_dir);
+                    if n_dot_v < 0.0 {
                         n = [-n[0], -n[1], -n[2]];
+                        n_dot_v = -n_dot_v;
+                    }
+                    n_dot_v = n_dot_v.clamp(0.001, 1.0);
+
+                    // Cook-Torrance GGX PBR + procedural studio softbox IBL.
+                    let a_rough = (roughness * roughness).max(0.002);
+                    let a2 = a_rough * a_rough;
+                    let k_geom = ((roughness + 1.0) * (roughness + 1.0)) * 0.125;
+                    let g_v = n_dot_v / (n_dot_v * (1.0 - k_geom) + k_geom);
+                    let f0 = [
+                        0.04 + (albedo[0] - 0.04) * metallic,
+                        0.04 + (albedo[1] - 0.04) * metallic,
+                        0.04 + (albedo[2] - 0.04) * metallic,
+                    ];
+                    let fresnel_v = (1.0 - n_dot_v).powi(5);
+                    let mut color = [0.0f32; 3];
+
+                    for &(l_dir, l_col, l_int) in &lights {
+                        let n_dot_l = vec3_dot(n, l_dir).max(0.0);
+                        if n_dot_l <= 0.0 {
+                            continue;
+                        }
+                        let h_dir = vec3_norm([l_dir[0] + v_dir[0], l_dir[1] + v_dir[1], l_dir[2] + v_dir[2]]);
+                        let n_dot_h = vec3_dot(n, h_dir).max(0.0);
+                        let v_dot_h = vec3_dot(v_dir, h_dir).clamp(0.0, 1.0);
+                        let denom_d = n_dot_h * n_dot_h * (a2 - 1.0) + 1.0;
+                        let d_ggx = a2 / (std::f32::consts::PI * denom_d * denom_d).max(1e-5);
+                        let g_l = n_dot_l / (n_dot_l * (1.0 - k_geom) + k_geom);
+                        let spec_denom = (4.0 * n_dot_v * n_dot_l).max(1e-4);
+                        let spec_scalar = (d_ggx * g_v * g_l) / spec_denom;
+                        let f_h = (1.0 - v_dot_h).powi(5);
+                        for c in 0..3 {
+                            let fres = f0[c] + (1.0 - f0[c]) * f_h;
+                            let kd = (1.0 - fres) * (1.0 - metallic);
+                            let diff = kd * albedo[c] * std::f32::consts::FRAC_1_PI;
+                            let spec = fres * spec_scalar;
+                            color[c] += (diff + spec) * l_col[c] * l_int * n_dot_l;
+                        }
                     }
 
-                    let n_dot_v = n[2].clamp(0.0, 1.0);
-                    let n_key = vec3_dot(n, key_dir).max(0.0);
-                    let n_rim = vec3_dot(n, rim_dir).max(0.0);
-                    let n_fill = vec3_dot(n, fill_dir).max(0.0);
-                    let spec_k = vec3_dot(n, half_key).max(0.0).powf(spec_pow);
-                    let spec_r = vec3_dot(n, half_rim).max(0.0).powf(spec_pow * 0.65);
-                    let fresnel = (1.0 - n_dot_v).powf(3.2);
-
-                    let hemi = 0.5 * (n[1] + 1.0);
-                    let ambient = 0.13 + 0.19 * hemi;
-                    let diffuse_scale = ambient + n_key * 1.06 + n_rim * 0.44 + n_fill * 0.30;
-                    let spec_strength = (0.26 + 0.94 * mat.metallic) * (1.0 - 0.48 * mat.roughness);
-
-                    let mut rgb = [0.0f32; 3];
+                    // Procedural studio IBL (diffuse hemisphere + glossy softbox reflection).
+                    let r_dir = vec3_norm([
+                        2.0 * n_dot_v * n[0] - v_dir[0],
+                        2.0 * n_dot_v * n[1] - v_dir[1],
+                        2.0 * n_dot_v * n[2] - v_dir[2],
+                    ]);
+                    let env_spec = sample_studio_env(r_dir, roughness);
+                    let env_diff = sample_studio_env(n, 0.95);
+                    let env_atten = 1.0 - 0.55 * roughness;
                     for c in 0..3 {
-                        let spec_tint = 0.20 + 0.80 * (mat.base_color[c] * mat.metallic + (1.0 - mat.metallic));
-                        let key_tint = if c == 0 { 1.07 } else if c == 1 { 1.01 } else { 0.93 };
-                        let rim_tint = if c == 1 { 0.62 } else if c == 2 { 0.46 } else { 0.22 };
-                        let fill_tint = if c == 2 { 1.08 } else if c == 1 { 1.02 } else { 0.90 };
-                        let lin = mat.base_color[c] * diffuse_scale * key_tint * (0.92 + 0.08 * fill_tint)
-                            + spec_tint * (spec_k * 1.32 + spec_r * 0.62) * spec_strength
-                            + fresnel * rim_tint * (0.44 + 0.64 * mat.metallic)
-                            + mat.emissive[c] * 1.24;
-                        // Soft filmic shoulder rolloff so specular highlights stay crisp without harsh clipping.
-                        rgb[c] = (lin * (2.51 * lin + 0.03)) / (lin * (2.43 * lin + 0.59) + 0.14);
+                        let fres_env = f0[c] + ((1.0 - roughness).max(f0[c]) - f0[c]) * fresnel_v;
+                        let kd_env = (1.0 - fres_env) * (1.0 - metallic);
+                        color[c] += kd_env * albedo[c] * env_diff[c] * 0.55
+                            + fres_env * env_spec[c] * env_atten * (0.45 + 0.55 * metallic)
+                            + emissive[c];
                     }
+
+                    let sr = to_srgb_u8(color[0]);
+                    let sg = to_srgb_u8(color[1]);
+                    let sb = to_srgb_u8(color[2]);
                     let base = buf_idx * 4;
-                    rgba[base] = to_srgb_u8(rgb[0]);
-                    rgba[base + 1] = to_srgb_u8(rgb[1]);
-                    rgba[base + 2] = to_srgb_u8(rgb[2]);
+                    if mat.alpha_blend && alpha < 0.99 {
+                        let a = alpha.clamp(0.0, 1.0);
+                        let inv_a = 1.0 - a;
+                        rgba[base] = (sr as f32 * a + rgba[base] as f32 * inv_a) as u8;
+                        rgba[base + 1] = (sg as f32 * a + rgba[base + 1] as f32 * inv_a) as u8;
+                        rgba[base + 2] = (sb as f32 * a + rgba[base + 2] as f32 * inv_a) as u8;
+                    } else {
+                        rgba[base] = sr;
+                        rgba[base + 1] = sg;
+                        rgba[base + 2] = sb;
+                    }
                     rgba[base + 3] = 255;
                 }
             }
         }
     }
 
-    Ok((w as u32, h as u32, rgba))
+    rgba
+}
+
+/// Render a pre-parsed glTF scene with optional 2x2 supersampling anti-aliasing.
+pub fn render_parsed_glb_orbit(
+    scene: &ParsedGlbScene,
+    width: u32,
+    height: u32,
+    yaw_deg: f32,
+    pitch_deg: f32,
+    zoom: f32,
+    supersample: bool,
+) -> (u32, u32, Vec<u8>) {
+    let w = width.clamp(64, 1024) as usize;
+    let h = height.clamp(64, 1024) as usize;
+    if !supersample || w * 2 > 1400 || h * 2 > 1400 {
+        let rgba = rasterize_parsed_glb_orbit(scene, w, h, yaw_deg, pitch_deg, zoom);
+        return (w as u32, h as u32, rgba);
+    }
+    let sw = w * 2;
+    let sh = h * 2;
+    let hi = rasterize_parsed_glb_orbit(scene, sw, sh, yaw_deg, pitch_deg, zoom);
+    let mut out = vec![0u8; w * h * 4];
+    for y in 0..h {
+        let sy0 = y * 2;
+        let sy1 = sy0 + 1;
+        for x in 0..w {
+            let sx0 = x * 2;
+            let sx1 = sx0 + 1;
+            let i00 = (sy0 * sw + sx0) * 4;
+            let i10 = (sy0 * sw + sx1) * 4;
+            let i01 = (sy1 * sw + sx0) * 4;
+            let i11 = (sy1 * sw + sx1) * 4;
+            let dst = (y * w + x) * 4;
+            for c in 0..3 {
+                let sum = hi[i00 + c] as u16 + hi[i10 + c] as u16 + hi[i01 + c] as u16 + hi[i11 + c] as u16;
+                out[dst + c] = ((sum + 2) >> 2) as u8;
+            }
+            out[dst + 3] = 255;
+        }
+    }
+    (w as u32, h as u32, out)
 }
 
 // ── Minimal self-contained RGBA8 -> PNG encoder (works across all Cargo feature sets) ──
@@ -927,5 +1660,96 @@ mod tests {
             .decode(uri.strip_prefix("data:image/png;base64,").unwrap())
             .unwrap();
         assert!(png_bytes.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]));
+    }
+
+    #[test]
+    fn parses_node_transforms_and_embedded_base_color_texture() {
+        // Build a 2x2 bright red-gold PNG texture and embed it in a GLB quad shifted by a node transform.
+        let tex_rgba: Vec<u8> = vec![240, 60, 20, 255].repeat(4);
+        let tex_png = encode_rgba_png(2, 2, &tex_rgba).unwrap();
+        let positions: [[f32; 3]; 4] = [
+            [-0.5, -0.5, 0.0],
+            [0.5, -0.5, 0.0],
+            [0.5, 0.5, 0.0],
+            [-0.5, 0.5, 0.0],
+        ];
+        let uvs: [[f32; 2]; 4] = [[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]];
+        let indices: [u16; 6] = [0, 1, 2, 0, 2, 3];
+
+        let mut bin = Vec::new();
+        let pos_off = 0usize;
+        for p in &positions { for c in p { bin.extend_from_slice(&c.to_le_bytes()); } }
+        let pos_len = bin.len();
+        let uv_off = bin.len();
+        for u in &uvs { for c in u { bin.extend_from_slice(&c.to_le_bytes()); } }
+        let uv_len = bin.len() - uv_off;
+        let idx_off = bin.len();
+        for i in &indices { bin.extend_from_slice(&i.to_le_bytes()); }
+        let idx_len = bin.len() - idx_off;
+        while bin.len() % 4 != 0 { bin.push(0); }
+        let img_off = bin.len();
+        bin.extend_from_slice(&tex_png);
+        let img_len = tex_png.len();
+        while bin.len() % 4 != 0 { bin.push(0); }
+
+        let gltf = serde_json::json!({
+            "asset": { "version": "2.0" },
+            "scene": 0,
+            "scenes": [{ "nodes": [0] }],
+            "nodes": [{ "mesh": 0, "translation": [10.0, 5.0, 0.0], "scale": [2.0, 2.0, 1.0] }],
+            "images": [{ "bufferView": 3, "mimeType": "image/png" }],
+            "textures": [{ "source": 0 }],
+            "materials": [{
+                "pbrMetallicRoughness": {
+                    "baseColorTexture": { "index": 0 },
+                    "metallicFactor": 0.1,
+                    "roughnessFactor": 0.4
+                }
+            }],
+            "buffers": [{ "byteLength": bin.len() }],
+            "bufferViews": [
+                { "buffer": 0, "byteOffset": pos_off, "byteLength": pos_len },
+                { "buffer": 0, "byteOffset": uv_off, "byteLength": uv_len },
+                { "buffer": 0, "byteOffset": idx_off, "byteLength": idx_len },
+                { "buffer": 0, "byteOffset": img_off, "byteLength": img_len }
+            ],
+            "accessors": [
+                { "bufferView": 0, "componentType": 5126, "count": 4, "type": "VEC3" },
+                { "bufferView": 1, "componentType": 5126, "count": 4, "type": "VEC2" },
+                { "bufferView": 2, "componentType": 5123, "count": 6, "type": "SCALAR" }
+            ],
+            "meshes": [{
+                "primitives": [{
+                    "attributes": { "POSITION": 0, "TEXCOORD_0": 1 },
+                    "indices": 2,
+                    "material": 0
+                }]
+            }]
+        });
+        let mut json_bytes = serde_json::to_vec(&gltf).unwrap();
+        while json_bytes.len() % 4 != 0 { json_bytes.push(b' '); }
+        let total_len = 12 + 8 + json_bytes.len() + 8 + bin.len();
+        let mut glb = Vec::with_capacity(total_len);
+        glb.extend_from_slice(&GLB_MAGIC);
+        glb.extend_from_slice(&2u32.to_le_bytes());
+        glb.extend_from_slice(&(total_len as u32).to_le_bytes());
+        glb.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&CHUNK_JSON.to_le_bytes());
+        glb.extend_from_slice(&json_bytes);
+        glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&CHUNK_BIN.to_le_bytes());
+        glb.extend_from_slice(&bin);
+
+        let scene = parse_glb_scene(&glb).unwrap();
+        // Node translation [10, 5, 0] must be applied before centering.
+        assert!((scene.center[0] - 10.0).abs() < 1e-3, "node translation x not applied: {:?}", scene.center);
+        assert!((scene.center[1] - 5.0).abs() < 1e-3, "node translation y not applied: {:?}", scene.center);
+
+        let (w, h, rgba) = render_parsed_glb_orbit(&scene, 120, 120, 0.0, 0.0, 1.0, true);
+        assert_eq!((w, h), (120, 120));
+        let mid = ((h / 2) * w + (w / 2)) as usize * 4;
+        let (r, g, b) = (rgba[mid], rgba[mid + 1], rgba[mid + 2]);
+        #[cfg(any(feature = "aeon", feature = "desktop"))]
+        assert!(r > 120 && r > g + 40 && r > b + 60, "expected textured warm red pixel at center, got ({r},{g},{b})");
     }
 }

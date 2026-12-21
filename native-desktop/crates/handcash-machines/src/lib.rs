@@ -37,6 +37,7 @@ pub mod dev_keys_panel;
 pub mod device_backup;
 pub mod fiat_currency_menu;
 pub mod grant_expiry;
+pub mod handle_purchase;
 pub mod history_recovery;
 pub mod import_item_browser;
 pub mod import_queue;

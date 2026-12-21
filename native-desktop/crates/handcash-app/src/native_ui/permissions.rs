@@ -5,7 +5,7 @@
 
 use crate::brc100_native::PendingPermissionModal;
 use crate::native_ui::{ActionRegistry, InputField, TreeAction};
-use crate::ui::permissions::{
+use crate::ui_helpers::{
     human_action_copy, CONNECT_GRANTED_SCOPES, DEFAULT_AUTO_PAY_MAX_USD,
     DEFAULT_AUTO_PAY_WINDOW_HOURS, GRANT_DURATIONS,
 };
@@ -33,7 +33,7 @@ impl Default for PermissionDraft {
 /// True only for plain payment action modals where enabling Auto-pay is safe and meaningful.
 /// Never enabled on connect modals, signing/crypto/read/certificate/Solana prompts, `signAction`,
 /// or any item/token transfer/mint prompt.
-pub fn modal_allows_auto_pay(view: &crate::ui::permissions::PendingPromptView) -> bool {
+pub fn modal_allows_auto_pay(view: &crate::ui_helpers::PendingPromptView) -> bool {
     if view.kind == "connect" {
         return false;
     }
@@ -48,7 +48,7 @@ pub fn modal_allows_auto_pay(view: &crate::ui::permissions::PendingPromptView) -
         "sendCoins" | "withdrawLtc" | "sendArcUsd" => true,
         "createAction" => {
             view.amount_primary.is_some()
-                && crate::ui::permissions::is_auto_payable_action(
+                && crate::ui_helpers::is_auto_payable_action(
                     Some(&view.kind),
                     &view.method,
                     Some(&view.title),
@@ -387,7 +387,7 @@ pub fn project_permission_modal(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ui::permissions::PendingPromptView;
+    use crate::ui_helpers::PendingPromptView;
     use aeon_native::AeonTree;
 
     fn sample_action_view(method: &str, title: &str, amount_primary: Option<&str>) -> PendingPromptView {

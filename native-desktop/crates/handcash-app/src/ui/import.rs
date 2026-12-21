@@ -19,58 +19,7 @@ use handcash_machines::legacy_import::{
 };
 use std::sync::Arc;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum ImportSourceKind {
-    HandCash,
-    Twetch,
-    Yours,
-    Phrase,
-    Wif,
-}
-
-impl ImportSourceKind {
-    pub const ALL: &'static [Self] = &[
-        Self::HandCash,
-        Self::Twetch,
-        Self::Yours,
-        Self::Phrase,
-        Self::Wif,
-    ];
-
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::HandCash => "handcash",
-            Self::Twetch => "twetch",
-            Self::Yours => "yours",
-            Self::Phrase => "phrase",
-            Self::Wif => "wif",
-        }
-    }
-
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::HandCash => "HandCash",
-            Self::Twetch => "Twetch",
-            Self::Yours => "Yours Wallet",
-            Self::Phrase => "Recovery phrase",
-            Self::Wif => "Private key",
-        }
-    }
-
-    pub const fn hint(self) -> &'static str {
-        match self {
-            Self::HandCash => "The two keys from HandCash → Settings → Export keys",
-            Self::Twetch => "Your 12-word Twetch recovery phrase",
-            Self::Yours => "The key file from Yours → Settings → Export keys",
-            Self::Phrase => "12 or 24 words from any BSV wallet",
-            Self::Wif => "One or more WIF private keys",
-        }
-    }
-
-    pub const fn is_wallet_brand(self) -> bool {
-        matches!(self, Self::HandCash | Self::Twetch | Self::Yours)
-    }
-}
+pub use crate::ui_helpers::{secret_fields_ready, ImportSourceKind, SecretFields};
 
 /// 1:1 port of `src/components/import/importSourceIcons.tsx`.
 #[component]
@@ -110,37 +59,7 @@ pub fn ImportSourceIcon(
     }
 }
 
-/// Fields submitted by `ImportSecretForm`.
-#[derive(Clone, Default, PartialEq, Eq)]
-pub struct SecretFields {
-    pub primary: String,
-    pub secondary: String,
-    pub passphrase: String,
-    pub label: String,
-}
 
-impl std::fmt::Debug for SecretFields {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SecretFields")
-            .field("primary", &"[REDACTED]")
-            .field("secondary", &"[REDACTED]")
-            .field("passphrase", &"[REDACTED]")
-            .field("label", &self.label)
-            .finish()
-    }
-}
-
-pub fn secret_fields_ready(kind: ImportSourceKind, fields: &SecretFields) -> bool {
-    if fields.primary.trim().is_empty() {
-        return false;
-    }
-    if kind == ImportSourceKind::HandCash {
-        let has_second = !fields.secondary.trim().is_empty();
-        let has_two_xprvs = fields.primary.matches("xprv").count() >= 2;
-        return has_second || has_two_xprvs;
-    }
-    true
-}
 
 /// 1:1 port of `src/components/import/ImportSecretForm.tsx`.
 #[component]
@@ -284,13 +203,7 @@ pub fn ImportSecretForm(
     }
 }
 
-/// Item entry shown in `ImportItemBrowser`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ImportBrowserItem {
-    pub outpoint: String,
-    pub name: String,
-    pub shelf_label: String,
-}
+pub use crate::ui_helpers::{ImportBrowserItem, ImportedSourceView};
 
 /// 1:1 port of `src/components/import/ImportItemBrowser.tsx`.
 #[component]
@@ -438,19 +351,7 @@ fn source_row_summary(saved: &crate::legacy_import::StoredLegacySource) -> Strin
     }
 }
 
-/// Summary of one saved legacy import source for `ImportSourceView`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ImportedSourceView {
-    pub id: String,
-    pub kind: ImportSourceKind,
-    pub label: String,
-    pub handle: Option<String>,
-    pub cash_sats: u64,
-    pub item_count: usize,
-    pub has_scan: bool,
-    pub scan_complete: bool,
-    pub last_sweep_summary: Option<String>,
-}
+
 
 /// 1:1 port of `src/components/import/ImportSourceView.tsx`.
 #[component]

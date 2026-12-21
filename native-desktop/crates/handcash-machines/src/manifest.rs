@@ -3,8 +3,8 @@
 
 use crate::HandCashChart;
 
-/// All 57 manifest IDs from `src/machines/machineManifest.ts`.
-pub const TS_MANIFEST_IDS: [&str; 57] = [
+/// All 58 manifest IDs from `src/machines/machineManifest.ts`.
+pub const TS_MANIFEST_IDS: [&str; 58] = [
     "settingsPreferences",
     "actionLifecycle",
     "asyncAction",
@@ -62,6 +62,7 @@ pub const TS_MANIFEST_IDS: [&str; 57] = [
     "fiatCurrencyMenu",
     "importWriteGrant",
     "iptAcceptRequest",
+    "handlePurchase",
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -145,6 +146,7 @@ pub fn migrated_charts() -> Vec<ChartEntry> {
         entry::<crate::swap_settle::SwapSettleMachine>(),
         entry::<crate::maker_track_record::MakerTrackRecordMachine>(),
         entry::<crate::ticker::TickerMachine>(),
+        entry::<crate::handle_purchase::HandlePurchaseMachine>(),
     ]
 }
 
@@ -154,9 +156,9 @@ mod tests {
     use std::collections::BTreeSet;
 
     #[test]
-    fn ts_manifest_has_57_unique_ids() {
+    fn ts_manifest_has_58_unique_ids() {
         let unique: BTreeSet<&str> = TS_MANIFEST_IDS.iter().copied().collect();
-        assert_eq!(unique.len(), 57);
+        assert_eq!(unique.len(), 58);
     }
 
     #[test]

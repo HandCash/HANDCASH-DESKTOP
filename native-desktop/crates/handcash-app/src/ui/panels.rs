@@ -564,6 +564,10 @@ pub fn ReceivePanel(
     let solana_enabled = services
         .as_ref()
         .is_some_and(|svc| crate::solana::is_enabled(svc));
+    let peerpay_available = matches!(
+        crate::machines::classify_recipient(&format!("peerpay:{}", profile.identity_key)),
+        Some(crate::machines::RecipientKind::PeerPay { .. })
+    );
     let mut receive_state = use_signal(move || {
         let start_coin = if accepted_coins == AcceptedCoins::All
             && (initial_coin != crate::machines::MarketCoin::Sol || solana_enabled)
@@ -572,7 +576,12 @@ pub fn ReceivePanel(
         } else {
             crate::machines::MarketCoin::Bsv
         };
-        ("address", start_coin, start_coin.as_str().to_string())
+        let default_mode = if peerpay_available {
+            "peerpay"
+        } else {
+            "address"
+        };
+        (default_mode, start_coin, start_coin.as_str().to_string())
     });
     let (current_mode, raw_coin, raw_asset) = receive_state.read().clone();
     let is_solana_selected = accepted_coins == AcceptedCoins::All
@@ -592,8 +601,13 @@ pub fn ReceivePanel(
         }
     }
     let is_bsv = coin == crate::machines::MarketCoin::Bsv;
+    let effective_mode = if is_bsv && peerpay_available && current_mode == "peerpay" {
+        "peerpay"
+    } else {
+        "address"
+    };
     let value = if is_bsv {
-        if current_mode == "peerpay" {
+        if effective_mode == "peerpay" {
             format!("peerpay:{}", profile.identity_key)
         } else {
             profile.address.clone()
@@ -604,7 +618,7 @@ pub fn ReceivePanel(
             .and_then(|svc| svc.derive_account_coin_address(coin).ok())
             .unwrap_or_else(|| profile.address.clone())
     };
-    let subtitle = crate::multicoin::coin_receive_subtitle(coin, is_bsv && current_mode == "peerpay");
+    let subtitle = crate::multicoin::coin_receive_subtitle(coin, is_bsv && effective_mode == "peerpay");
     let eta_label = format!(
         "{} · {}",
         crate::multicoin::coin_picker_detail(coin),
@@ -615,7 +629,7 @@ pub fn ReceivePanel(
     let val_for_qr = value.clone();
     let val_for_addr = value.clone();
     let val_for_btn = value.clone();
-    let copy_label = if is_bsv && current_mode == "peerpay" {
+    let copy_label = if is_bsv && effective_mode == "peerpay" {
         "Copy PeerPay"
     } else {
         "Copy address"
@@ -683,21 +697,21 @@ pub fn ReceivePanel(
                             draggable: "false",
                         }
                     }
-                    if is_bsv {
+                    if is_bsv && peerpay_available {
                         div { class: "receive-mode-toggle", role: "group",
                             button {
                                 r#type: "button",
                                 class: "receive-mode-opt",
-                                "data-active": if current_mode == "peerpay" { Some("") } else { None },
-                                aria_pressed: current_mode == "peerpay",
+                                "data-active": if effective_mode == "peerpay" { Some("") } else { None },
+                                aria_pressed: effective_mode == "peerpay",
                                 onclick: move |_| receive_state.write().0 = "peerpay",
                                 "PeerPay"
                             }
                             button {
                                 r#type: "button",
                                 class: "receive-mode-opt",
-                                "data-active": if current_mode == "address" { Some("") } else { None },
-                                aria_pressed: current_mode == "address",
+                                "data-active": if effective_mode == "address" { Some("") } else { None },
+                                aria_pressed: effective_mode == "address",
                                 onclick: move |_| receive_state.write().0 = "address",
                                 "Address"
                             }
@@ -3309,18 +3323,7 @@ pub fn SettingsFeatureAbout(tags: &'static [&'static str], copy: &'static str) -
 
 /// Password re-authentication gate for revealing recovery material or rotating BRC-140 slices
 /// (`src/components/WalletBackupPanel.tsx:ConfirmPasswordGate` parity).
-pub(crate) fn verify_backup_reveal_gate(services: &AppServices, password: &str) -> Result<(), String> {
-    if services.current_session_summary().is_none() {
-        return Err("Unlock your wallet first.".into());
-    }
-    if services.is_no_device_lock() {
-        return Ok(());
-    }
-    if password.trim().is_empty() {
-        return Err("Enter your HandCash password to continue.".into());
-    }
-    services.verify_password(password)
-}
+pub(crate) use crate::ui_helpers::verify_backup_reveal_gate;
 
 /// 1:1 port of `src/components/WalletBackupPanel.tsx`.
 #[component]

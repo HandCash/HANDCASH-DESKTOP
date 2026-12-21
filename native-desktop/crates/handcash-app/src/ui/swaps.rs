@@ -361,14 +361,7 @@ pub fn CoinDepositDetails(
 }
 
 /// Network option for `NetworkPicker`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct NetworkAssetOption {
-    pub value: String,
-    pub name: String,
-    pub sym: String,
-    pub detail: Option<String>,
-    pub disabled: bool,
-}
+pub use crate::ui_helpers::NetworkAssetOption;
 
 /// All 6 native coins enabled (matching `NETWORK_OPTIONS` in `src/components/NetworkPicker.tsx`).
 pub fn default_network_options() -> Vec<NetworkAssetOption> {

@@ -697,13 +697,19 @@ pub fn SendPanel(
                     }
                 },
 
-                SendState::Editing(SendEditingState::Amount(_)) => rsx! {
+                SendState::Editing(SendEditingState::Amount(_)) => {
+                    let currency_attr = match current_unit {
+                        SendUnit::Fiat => "usd",
+                        SendUnit::Bsv => "bsv",
+                        SendUnit::Sats => "sats",
+                    };
+                    rsx! {
                     div { class: "send-stage send-stage-edit",
                         div { class: "send-layout",
                             header { class: "send-panel-intro",
                                 h3 { class: "send-panel-title", "Send {coin.code()}" }
                             }
-                            div { class: "send-amount-hero",
+                            div { class: "send-amount-hero", "data-currency": "{currency_attr}",
                                 label { r#for: "send-amount", class: "send-amount-label", "Amount" }
                                 div { class: "send-amount-row",
                                     span { class: "send-amount-prefix", aria_hidden: true,
@@ -840,6 +846,7 @@ pub fn SendPanel(
                                 }
                             }
                         }
+                    }
                     }
                 },
 

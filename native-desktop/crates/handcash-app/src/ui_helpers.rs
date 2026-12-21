@@ -1,0 +1,457 @@
+// Copyright HandCash. Licensed under the Apache License, Version 2.0.
+//! Pure-Rust shared UI helpers, constants, and view models (zero Dioxus dependency).
+//!
+//! Used by both `native_ui` (pure `aeon-native` renderer) and backend modules such as
+//! `solana.rs`, and re-exported from legacy `ui/*` modules during the transition.
+
+pub const HANDCASH_MARKET_INVENTORY_URL: &str = "https://market.handcash.io/#/inventory";
+
+pub const DEFAULT_AUTO_PAY_MAX_USD: f64 = 10.0;
+pub const DEFAULT_AUTO_PAY_WINDOW_HOURS: u32 = 24;
+
+/// Import source classification shared across `native_ui`, `legacy_import`, and `ui::import`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ImportSourceKind {
+    HandCash,
+    Twetch,
+    Yours,
+    Phrase,
+    Wif,
+}
+
+impl ImportSourceKind {
+    pub const ALL: &'static [Self] = &[
+        Self::HandCash,
+        Self::Twetch,
+        Self::Yours,
+        Self::Phrase,
+        Self::Wif,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::HandCash => "handcash",
+            Self::Twetch => "twetch",
+            Self::Yours => "yours",
+            Self::Phrase => "phrase",
+            Self::Wif => "wif",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::HandCash => "HandCash",
+            Self::Twetch => "Twetch",
+            Self::Yours => "Yours Wallet",
+            Self::Phrase => "Recovery phrase",
+            Self::Wif => "Private key",
+        }
+    }
+
+    pub const fn hint(self) -> &'static str {
+        match self {
+            Self::HandCash => "The two keys from HandCash → Settings → Export keys",
+            Self::Twetch => "Your 12-word Twetch recovery phrase",
+            Self::Yours => "The key file from Yours → Settings → Export keys",
+            Self::Phrase => "12 or 24 words from any BSV wallet",
+            Self::Wif => "One or more WIF private keys",
+        }
+    }
+
+    pub const fn is_wallet_brand(self) -> bool {
+        matches!(self, Self::HandCash | Self::Twetch | Self::Yours)
+    }
+}
+
+/// Fields submitted by `ImportSecretForm`.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct SecretFields {
+    pub primary: String,
+    pub secondary: String,
+    pub passphrase: String,
+    pub label: String,
+}
+
+impl std::fmt::Debug for SecretFields {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SecretFields")
+            .field("primary", &"[REDACTED]")
+            .field("secondary", &"[REDACTED]")
+            .field("passphrase", &"[REDACTED]")
+            .field("label", &self.label)
+            .finish()
+    }
+}
+
+pub fn secret_fields_ready(kind: ImportSourceKind, fields: &SecretFields) -> bool {
+    if fields.primary.trim().is_empty() {
+        return false;
+    }
+    if kind == ImportSourceKind::HandCash {
+        let has_second = !fields.secondary.trim().is_empty();
+        let has_two_xprvs = fields.primary.matches("xprv").count() >= 2;
+        return has_second || has_two_xprvs;
+    }
+    true
+}
+
+/// Network option for `NetworkPicker` and Solana/SPL listings.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NetworkAssetOption {
+    pub value: String,
+    pub name: String,
+    pub sym: String,
+    pub detail: Option<String>,
+    pub disabled: bool,
+}
+
+/// Format base-unit token balances with decimal places and grouping (matching TS `formatTokenAmount`).
+/// Bounds `dec` to `<= 18` to prevent OOM allocation from malicious metadata (`HC-S44-03`).
+pub fn format_token_amount_str(raw: &str, dec: u8) -> String {
+    let digits: String = raw
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_digit())
+        .collect();
+    let trimmed = digits.trim_start_matches('0');
+    if trimmed.is_empty() {
+        return "0".to_string();
+    }
+    let d = (dec as usize).min(18);
+    if d == 0 {
+        return group_decimal_digits(trimmed);
+    }
+    let (whole_raw, frac_raw) = if trimmed.len() <= d {
+        ("0".to_string(), format!("{}{trimmed}", "0".repeat(d - trimmed.len())))
+    } else {
+        let split = trimmed.len() - d;
+        (trimmed[..split].to_string(), trimmed[split..].to_string())
+    };
+    let frac = frac_raw.trim_end_matches('0');
+    let whole = group_decimal_digits(&whole_raw);
+    if frac.is_empty() {
+        whole
+    } else {
+        format!("{whole}.{frac}")
+    }
+}
+
+pub(crate) fn group_decimal_digits(digits: &str) -> String {
+    let len = digits.len();
+    let mut out = String::with_capacity(len + len / 3);
+    for (i, ch) in digits.chars().enumerate() {
+        if i > 0 && (len - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+pub(crate) fn is_compressed_pubkey_hex_str(raw: &str) -> bool {
+    let s = raw.trim();
+    s.len() == 66
+        && (s.starts_with("02") || s.starts_with("03"))
+        && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+pub(crate) fn resolve_bnt_recipient_key(
+    services: &crate::state::AppServices,
+    summary: &crate::state::SessionSummary,
+    raw: &str,
+) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Enter a recipient $handle or identity key.".to_string());
+    }
+    let low = trimmed.to_ascii_lowercase();
+    if is_compressed_pubkey_hex_str(&low) {
+        return Ok(low);
+    }
+    let is_explicit_handle = low.starts_with('$') || low.starts_with('@');
+    let needle = low
+        .trim_start_matches("@$")
+        .trim_start_matches('$')
+        .trim_start_matches('@');
+    let own_handle = summary
+        .handle
+        .trim()
+        .trim_start_matches("@$")
+        .trim_start_matches('$')
+        .trim_start_matches('@')
+        .to_ascii_lowercase();
+    if !own_handle.is_empty()
+        && needle == own_handle
+        && is_compressed_pubkey_hex_str(&summary.identity_key)
+    {
+        return Ok(summary.identity_key.to_ascii_lowercase());
+    }
+    // HC-S43-01 / HC-S31-05: Never allow an arbitrary mutable contact label to spoof a `$handle`,
+    // and never accept a contact whose stored identity_key is not a valid 66-hex compressed pubkey.
+    if is_explicit_handle {
+        if let Some(friend) = services.list_friends().into_iter().find(|f| {
+            is_compressed_pubkey_hex_str(&f.identity_key)
+                && f.handle
+                    .as_deref()
+                    .map(|h| h.trim().trim_start_matches('$').to_ascii_lowercase())
+                    .is_some_and(|h| h == needle)
+        }) {
+            return Ok(friend.identity_key.trim().to_ascii_lowercase());
+        }
+        if !services.is_network_disabled() {
+            if let Ok(verified) =
+                crate::brc100_native::resolve_and_verify_cloud_handle(services, trimmed)
+            {
+                return Ok(verified.identity_key);
+            }
+        }
+        return Err(format!(
+            "Could not verify handle '{trimmed}'. Ensure the handle has a valid BRC-169 certificate or use a 66-hex identity key."
+        ));
+    }
+    if let Some(friend) = services.list_friends().into_iter().find(|f| {
+        is_compressed_pubkey_hex_str(&f.identity_key)
+            && (f.handle
+                .as_deref()
+                .map(|h| h.trim().trim_start_matches('$').to_ascii_lowercase())
+                .is_some_and(|h| h == needle)
+                || f.label.trim().to_ascii_lowercase() == needle)
+    }) {
+        return Ok(friend.identity_key.trim().to_ascii_lowercase());
+    }
+    Err(format!(
+        "Could not resolve recipient '{trimmed}'. Use a verified contact's $handle or a 66-hex identity key."
+    ))
+}
+
+/// Password re-authentication gate for revealing recovery material or rotating BRC-140 slices
+/// (`src/components/WalletBackupPanel.tsx:ConfirmPasswordGate` parity).
+pub(crate) fn verify_backup_reveal_gate(
+    services: &crate::state::AppServices,
+    password: &str,
+) -> Result<(), String> {
+    if services.current_session_summary().is_none() {
+        return Err("Unlock your wallet first.".into());
+    }
+    if services.is_no_device_lock() {
+        return Ok(());
+    }
+    if password.trim().is_empty() {
+        return Err("Enter your HandCash password to continue.".into());
+    }
+    services.verify_password(password)
+}
+
+/// Scope metadata matching `CONNECT_GRANTED_SCOPES` in `src/wallet/appIdentity.ts`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PermissionScopeInfo {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub description: &'static str,
+    pub allows: &'static [&'static str],
+}
+
+pub const CONNECT_GRANTED_SCOPES: &[PermissionScopeInfo] = &[
+    PermissionScopeInfo {
+        id: "identity",
+        label: "Public identity key & profile",
+        description: "Lets this app read your public identity key, display name, and avatar.",
+        allows: &[
+            "Read your public identity key",
+            "Display your chosen handle or profile name",
+        ],
+    },
+    PermissionScopeInfo {
+        id: "receive",
+        label: "Send you plain BSV",
+        description: "Incoming plain BSV from this app is internalized automatically without a prompt.",
+        allows: &["Deliver BSV payments directly into your wallet"],
+    },
+    PermissionScopeInfo {
+        id: "sign-data",
+        label: "Sign in & verify ownership",
+        description: "Lets this app ask your wallet to prove identity and authenticate sessions.",
+        allows: &[
+            "Sign authentication challenges",
+            "Verify signatures with your identity key",
+        ],
+    },
+];
+
+/// BRC-73 grant durations matching `GRANT_DURATIONS` in `src/wallet/permissions.ts`.
+pub const GRANT_DURATIONS: &[(&str, &str)] = &[
+    ("session", "Session"),
+    ("day", "24h"),
+    ("week", "7d"),
+    ("month", "30d"),
+    ("forever", "Until disconnected"),
+];
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SpendingAuthorizationDeclaration {
+    pub amount_sats: u64,
+    pub label: String,
+}
+
+/// Pending prompt payload for permission dialogs and `native_ui::permissions`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingPromptView {
+    pub id: u64,
+    pub kind: String,
+    pub origin: String,
+    pub app_name: String,
+    pub method: String,
+    pub title: String,
+    pub summary: String,
+    pub details: Vec<String>,
+    pub grant_duration: String,
+    pub amount_primary: Option<String>,
+    pub amount_secondary: Option<String>,
+    pub amount_label: Option<String>,
+    pub amount_note: Option<String>,
+    pub item_outpoint: Option<String>,
+    pub token_id: Option<String>,
+    pub item_name: Option<String>,
+    pub item_image_url: Option<String>,
+    pub preview_kind: Option<String>,
+    pub monthly_cap: Option<SpendingAuthorizationDeclaration>,
+    pub signing_required: bool,
+}
+
+pub fn is_auto_payable_action(kind: Option<&str>, method: &str, title: Option<&str>) -> bool {
+    if kind == Some("connect") {
+        return false;
+    }
+    if method == "sendCoins" {
+        return true;
+    }
+    if method != "createAction" && method != "signAction" {
+        return false;
+    }
+    !matches!(
+        title,
+        Some(
+            "Send item"
+                | "Confirm item send"
+                | "Release item"
+                | "Send token"
+                | "Confirm token send"
+                | "Release token"
+                | "Mint token"
+                | "Mint item"
+        )
+    )
+}
+
+/// 1:1 port of `humanActionCopy` in `src/wallet/appIdentity.ts`.
+pub fn human_action_copy(method: &str, title: Option<&str>) -> (&'static str, &'static str) {
+    let title_str = title.unwrap_or("");
+    if method == "walletPayment" {
+        return ("Payment", "needs your approval to pay");
+    }
+    if matches!(title_str, "Send item" | "Confirm item send" | "Release item") {
+        return ("Item transfer", "wants to send or release a collectable");
+    }
+    if matches!(title_str, "Send token" | "Confirm token send" | "Release token") {
+        return ("Token transfer", "wants to send or release a fungible token");
+    }
+    if title_str == "Mint token" {
+        return ("Identity mint", "wants to mint a token backed by your identity");
+    }
+    if title_str == "Receive token" {
+        return ("Receive token", "wants to add a fungible token to your inventory");
+    }
+    if title_str == "Receive item" {
+        return ("Receive item", "wants to add a collectable to your inventory");
+    }
+    if title_str == "View tokens" {
+        return ("View tokens", "wants to see tokens in your wallet");
+    }
+    if title_str == "View Ordinals" || title_str == "View items" || method == "listOutputs" {
+        return ("View Ordinals", "wants to see Ordinals in your wallet");
+    }
+    match method {
+        "getBalance" => ("View BSV balance", "wants to see your BSV balance"),
+        "listLtcDeposits" => ("View Litecoin balance", "wants to see your Litecoin balance"),
+        "listArcUsd" => ("View USDC balance", "wants to see your USDC balance"),
+        "listCoins" => {
+            let lower = title_str.to_ascii_lowercase();
+            if lower.contains("ltc") || lower.contains("litecoin") {
+                ("View Litecoin balance", "wants to see your Litecoin balance")
+            } else if lower.contains("bch") || lower.contains("bitcoin cash") {
+                ("View Bitcoin Cash balance", "wants to see your Bitcoin Cash balance")
+            } else if lower.contains("btc") || lower.contains("bitcoin") {
+                ("View Bitcoin balance", "wants to see your Bitcoin balance")
+            } else if lower.contains("doge") {
+                ("View Dogecoin balance", "wants to see your Dogecoin balance")
+            } else if lower.contains("sol") {
+                ("View Solana balance", "wants to see your Solana balance")
+            } else {
+                ("View coin balance", "wants to see your coin balance")
+            }
+        }
+        "createAction" => ("Payment request", "wants to make a payment"),
+        "sendCoins" => {
+            let lower = title_str.to_ascii_lowercase();
+            if lower.contains("ltc") || lower.contains("litecoin") {
+                ("Payment request", "wants to make a Litecoin payment")
+            } else if lower.contains("bch") || lower.contains("bitcoin cash") {
+                ("Payment request", "wants to make a Bitcoin Cash payment")
+            } else if lower.contains("btc") || lower.contains("bitcoin") {
+                ("Payment request", "wants to make a Bitcoin payment")
+            } else if lower.contains("doge") {
+                ("Payment request", "wants to make a Dogecoin payment")
+            } else {
+                ("Payment request", "wants to make a payment")
+            }
+        }
+        "sendArcUsd" => ("Payment request", "wants to make a USDC payment"),
+        "signAction" => ("Confirm payment", "wants you to confirm a payment"),
+        "internalizeAction" => ("Incoming funds", "wants to add funds to your wallet"),
+        "decrypt" => ("Decrypt", "wants to decrypt data with your keys"),
+        "createSignature" => {
+            if title_str == "Prove wallet identity" {
+                ("Identity proof", "wants proof that this wallet approved its challenge")
+            } else {
+                ("Signature", "wants a signature from your wallet")
+            }
+        }
+        "revealCounterpartyKeyLinkage" | 
+        "revealSpecificKeyLinkage" => (
+            "Key access",
+            "wants to reveal key linkage details",
+        ),
+        "acquireCertificate" | "proveCertificate" | "relinquishCertificate" => (
+            "Certificate",
+            "wants to use a wallet certificate",
+        ),
+        "relinquishOutput" => ("Release funds", "wants to relinquish a wallet output"),
+        "completeHandCashImport" => (
+            "Save HandCash keys",
+            "wants to save exported HandCash keys for review in Settings",
+        ),
+        _ => ("Wallet request", "wants to use your wallet"),
+    }
+}
+
+/// Item entry shown in `ImportItemBrowser`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImportBrowserItem {
+    pub outpoint: String,
+    pub name: String,
+    pub shelf_label: String,
+}
+
+/// Summary of one saved legacy import source for `ImportSourceView`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImportedSourceView {
+    pub id: String,
+    pub kind: ImportSourceKind,
+    pub label: String,
+    pub handle: Option<String>,
+    pub cash_sats: u64,
+    pub item_count: usize,
+    pub has_scan: bool,
+    pub scan_complete: bool,
+    pub last_sweep_summary: Option<String>,
+}

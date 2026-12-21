@@ -362,6 +362,12 @@ fn assert_list_aligned(label: &str, session: &AeonNativeSession, min_lists: usiz
             let min_title_h = if is_side { 17.5 } else { 18.5 };
             assert!(title_r.height >= min_title_h, "{label} ({parent_cls}) row {r_idx} title vertically crushed: {:.1} < {min_title_h}", title_r.height);
             assert!(body_r.width >= 50.0, "{label} ({parent_cls}) row {r_idx} history-body collapsed to {:.1}px (row={:.1}, icon={:.1}, amt={:.1})", body_r.width, br.width, icon_r.width, amt_r.width);
+            assert!(amt_r.x + amt_r.width >= br.x + br.width - 16.0, "{label} ({parent_cls}) row {r_idx} amount drifted left: amt_right={:.1} vs row_right={:.1}", amt_r.x + amt_r.width, br.x + br.width);
+            let btn_cy = br.y + br.height * 0.5;
+            let body_cy = body_r.y + body_r.height * 0.5;
+            let amt_cy = amt_r.y + amt_r.height * 0.5;
+            assert!((body_cy - btn_cy).abs() <= 3.0, "{label} ({parent_cls}) row {r_idx} history-body not vertically centered: body_cy={body_cy:.1} vs btn_cy={btn_cy:.1} (body={body_r:?}, btn={br:?})");
+            assert!((amt_cy - btn_cy).abs() <= 3.0, "{label} ({parent_cls}) row {r_idx} history-amount-block not vertically centered: amt_cy={amt_cy:.1} vs btn_cy={btn_cy:.1} (amt={amt_r:?}, btn={br:?})");
             if !is_side {
                 assert!(ir.height >= 53.5, "{label} ({parent_cls}) row {r_idx} vertically crushed to {:.1}px", ir.height);
             }

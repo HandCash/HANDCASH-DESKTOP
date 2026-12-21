@@ -2829,11 +2829,11 @@ fn persist_store(
 pub fn network_options(
     services: &crate::state::AppServices,
     summary: Option<&crate::state::SessionSummary>,
-) -> Vec<crate::ui::swaps::NetworkAssetOption> {
+) -> Vec<crate::ui_helpers::NetworkAssetOption> {
     if !is_enabled(services) {
         return Vec::new();
     }
-    let mut opts = vec![crate::ui::swaps::NetworkAssetOption {
+    let mut opts = vec![crate::ui_helpers::NetworkAssetOption {
         value: "sol".to_string(),
         name: "Solana".to_string(),
         sym: "SOL".to_string(),
@@ -2843,7 +2843,7 @@ pub fn network_options(
     if let Some(s) = summary {
         if let Some(store) = read_cached_store(services, s) {
             for tok in store.tokens {
-                opts.push(crate::ui::swaps::NetworkAssetOption {
+                opts.push(crate::ui_helpers::NetworkAssetOption {
                     value: spl_asset_id(&tok.mint),
                     name: format!("{} · Solana", tok.symbol),
                     sym: tok.symbol,

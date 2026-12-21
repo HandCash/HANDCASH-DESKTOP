@@ -1,0 +1,1019 @@
+// Copyright HandCash. Licensed under the Apache License, Version 2.0.
+//! Pure-Rust Activity row display helpers (zero Dioxus dependency).
+//!
+//! Used by `native_ui` (pure `aeon-native` renderer) so `native_ui` has zero
+//! imports from legacy Dioxus `crate::ui::*`.
+
+use crate::machines::{DisplayCurrency, FiatCode};
+use crate::state::{ActivityDisplayMeta, FxRates};
+use handcash_storage::ActivityRow;
+
+fn is_spent(row: &ActivityRow) -> bool {
+    let dir = row.direction.to_ascii_lowercase();
+    dir == "out" || dir == "outgoing" || dir == "spent" || row.satoshis < 0
+}
+
+fn is_failed(row: &ActivityRow) -> bool {
+    let s = row.status.to_ascii_lowercase();
+    s.contains("fail")
+        || s.contains("error")
+        || s.contains("reject")
+        || s.contains("invalidat")
+        || s == "abandoned"
+}
+
+fn is_pending(row: &ActivityRow) -> bool {
+    let s = row.status.to_ascii_lowercase();
+    s.contains("pending") || s.contains("unconfirmed") || s.contains("unproven")
+}
+
+fn is_event(row: &ActivityRow) -> bool {
+    row.satoshis == 0 && !is_spent(row)
+}
+
+/// Canonical Aeon lifecycle state for an Activity row (mirrors TS `activityRowState.ts`).
+pub fn activity_lifecycle_state(
+    row: &ActivityRow,
+    meta: Option<&ActivityDisplayMeta>,
+) -> &'static str {
+    let status_low = meta
+        .and_then(|m| m.tx_status.as_deref())
+        .unwrap_or(row.status.as_str())
+        .to_ascii_lowercase();
+    let row_low = row.status.to_ascii_lowercase();
+    let arc_low = meta
+        .and_then(|m| m.arc_status.as_deref())
+        .unwrap_or("")
+        .to_ascii_uppercase();
+    if status_low == "reorg_orphaned" || row_low == "reorg_orphaned" || row_low.contains("orphan") {
+        return "orphaned";
+    }
+    if status_low == "invalidated"
+        || status_low == "proven_rejected"
+        || row_low == "invalidated"
+        || row_low == "proven_rejected"
+        || arc_low == "DOUBLE_SPEND_ATTEMPTED"
+        || arc_low == "REJECTED"
+        || meta.is_some_and(|m| m.conflict_txid.is_some())
+    {
+        return "invalidated";
+    }
+    if is_failed(row) {
+        return "failed";
+    }
+    if status_low == "mined"
+        || status_low == "confirmed"
+        || row_low == "mined"
+        || row_low == "confirmed"
+        || row_low == "complete"
+        || row_low == "completed"
+        || meta.and_then(|m| m.block_height).is_some()
+    {
+        return "settled";
+    }
+    let outbox_queued = meta
+        .and_then(|m| m.outbox_status.as_deref())
+        .is_some_and(|s| s.eq_ignore_ascii_case("queued"));
+    let retrying = outbox_queued || status_low == "queued" || row_low == "queued" || row_low.contains("retry");
+    if retrying && arc_low != "SEEN_ON_NETWORK" && status_low != "seen" {
+        return "retrying";
+    }
+    if status_low == "seen" || row_low == "seen" || arc_low == "SEEN_ON_NETWORK" {
+        return "seen";
+    }
+    if matches!(status_low.as_str(), "accepted" | "broadcast")
+        || matches!(row_low.as_str(), "accepted" | "broadcast")
+        || matches!(arc_low.as_str(), "STORED" | "ANNOUNCED_TO_NETWORK" | "SENT_TO_NETWORK")
+    {
+        return "sent";
+    }
+    if status_low == "signed" || row_low == "signed" || (is_pending(row) && row.txid.is_some()) {
+        return "signed";
+    }
+    "pending"
+}
+
+/// True when this transaction has a confirmed double-spend conflict.
+pub fn activity_is_double_spent(
+    row: &ActivityRow,
+    meta: Option<&ActivityDisplayMeta>,
+) -> bool {
+    let arc = meta
+        .and_then(|m| m.arc_status.as_deref())
+        .unwrap_or("")
+        .to_ascii_uppercase();
+    let raw_reason = meta
+        .and_then(|m| m.failure_reason.as_deref())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let _ = row;
+    meta.is_some_and(|m| m.conflict_txid.is_some() || !m.double_spent_outpoints.is_empty())
+        || arc == "DOUBLE_SPEND_ATTEMPTED"
+        || raw_reason.contains("double")
+        || raw_reason.contains("already spent")
+        || raw_reason.contains("utxo_spent")
+}
+
+/// Human-readable status label matching TS `settlementCopy.ts` / `activityRowState.ts`.
+pub fn activity_status_label(
+    row: &ActivityRow,
+    meta: Option<&ActivityDisplayMeta>,
+) -> String {
+    match activity_lifecycle_state(row, meta) {
+        "orphaned" => "Orphaned".into(),
+        "invalidated" => {
+            if activity_is_double_spent(row, meta) {
+                "Double-spent".into()
+            } else {
+                "Invalidated".into()
+            }
+        }
+        "failed" => "Failed".into(),
+        "retrying" => {
+            let attempts = meta.map(|m| m.outbox_attempts).unwrap_or(0);
+            if attempts > 0 {
+                format!("Retrying ({attempts})")
+            } else {
+                "Retrying broadcast".into()
+            }
+        }
+        "seen" => "Seen on network".into(),
+        "sent" => "Sent".into(),
+        "signed" => "Signed".into(),
+        "settled" => {
+            if let Some(h) = meta.and_then(|m| m.block_height) {
+                format!("Confirmed · block #{h}")
+            } else {
+                "Confirmed".into()
+            }
+        }
+        _ => "Unconfirmed".into(),
+    }
+}
+
+/// Compact status text for the right-side state slot in the Activity list.
+pub fn activity_row_state_label(
+    row: &ActivityRow,
+    meta: Option<&ActivityDisplayMeta>,
+) -> Option<String> {
+    match activity_lifecycle_state(row, meta) {
+        "settled" => None,
+        _ => Some(activity_status_label(row, meta)),
+    }
+}
+
+/// Plain-language invalidation cause matching TS `humanInvalidationCause`.
+pub fn activity_invalidation_reason(
+    row: &ActivityRow,
+    meta: Option<&ActivityDisplayMeta>,
+) -> Option<String> {
+    if activity_lifecycle_state(row, meta) != "invalidated" {
+        return None;
+    }
+    let raw_reason = meta
+        .and_then(|m| m.failure_reason.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let low_reason = raw_reason.unwrap_or("").to_ascii_lowercase();
+    if activity_is_double_spent(row, meta) || low_reason.contains("conflict") {
+        return Some(
+            "Another transaction already spent one or more of these coins. This transaction was automatically voided and its conflicting input(s) are flagged as double-spent.".into(),
+        );
+    }
+    if raw_reason.is_some_and(handcash_net::is_transient_arcade_reason) {
+        return Some(
+            "A broadcast node was temporarily syncing and could not accept unmined transactions. Retry broadcast to submit via another node.".into(),
+        );
+    }
+    if low_reason.contains("missing inputs") || low_reason.contains("parent") {
+        return Some("This transaction spent change from an earlier transaction that was rejected.".into());
+    }
+    Some(
+        raw_reason
+            .unwrap_or("The network rejected this transaction.")
+            .to_string(),
+    )
+}
+
+/// Network prefix matching TS `activityNetworkLabel(entry)`.
+pub fn activity_network_label(row: &ActivityRow, meta: Option<&ActivityDisplayMeta>) -> Option<&'static str> {
+    let method = meta
+        .and_then(|m| m.method.as_deref())
+        .unwrap_or(row.kind.as_str())
+        .to_ascii_lowercase();
+    if method.starts_with("ltc-") || method == "ltc" {
+        Some("On Litecoin")
+    } else if method.starts_with("bch-") || method == "bch" {
+        Some("On Bitcoin Cash")
+    } else if method.starts_with("btc-") || method == "btc" {
+        Some("On Bitcoin")
+    } else if method.starts_with("doge-") || method == "doge" {
+        Some("On Dogecoin")
+    } else {
+        None
+    }
+}
+
+/// Subtitle logic for Activity rows.
+pub fn activity_row_subtitle(row: &ActivityRow, meta: Option<&ActivityDisplayMeta>) -> Option<String> {
+    let network = activity_network_label(row, meta);
+    let is_item = meta.is_some_and(|m| m.is_item);
+    let event = is_event(row) && !is_item;
+    let failed = is_failed(row);
+    let state = activity_lifecycle_state(row, meta);
+    let detail: Option<String> = if state == "invalidated" {
+        activity_invalidation_reason(row, meta)
+    } else if state == "orphaned" {
+        Some("Block replaced by a heavier chain".to_string())
+    } else if state == "retrying" {
+        meta.and_then(|m| m.outbox_last_error.clone())
+            .filter(|s| !s.trim().is_empty())
+    } else if failed {
+        meta.and_then(|m| m.failure_reason.clone())
+            .filter(|s| !s.trim().is_empty())
+    } else if event {
+        row.app_origin
+            .clone()
+            .filter(|o| !o.trim().is_empty() && o != "wallet" && o != "handcash")
+    } else if is_item {
+        meta.and_then(|m| m.item_app.clone())
+            .filter(|s| !s.trim().is_empty())
+    } else {
+        None
+    };
+    match (network, detail) {
+        (Some(n), Some(d)) => Some(format!("{n} · {d}")),
+        (Some(n), None) => Some(n.to_string()),
+        (None, Some(d)) => Some(d),
+        (None, None) => None,
+    }
+}
+
+/// 1:1 port of TS `formatWhen(at)`.
+pub fn format_activity_when(ts_ms: i64, now: i64) -> String {
+    const MIN_VALID_EPOCH_MS: i64 = 946_684_800_000;
+    if ts_ms <= 0 {
+        return "—".into();
+    }
+    let normalized_ms = if (1_000_000_000..100_000_000_000).contains(&ts_ms) {
+        ts_ms.saturating_mul(1000)
+    } else {
+        ts_ms
+    };
+    if normalized_ms < MIN_VALID_EPOCH_MS {
+        return "—".into();
+    }
+    let diff_ms = (now - normalized_ms).max(0);
+    let minutes = diff_ms / 60_000;
+    if minutes < 1 {
+        return "Just now".into();
+    }
+    if minutes == 1 {
+        return "1 minute ago".into();
+    }
+    if minutes < 60 {
+        return format!("{minutes} minutes ago");
+    }
+    let hours = minutes / 60;
+    if hours == 1 {
+        return "1 hour ago".into();
+    }
+    if hours < 24 {
+        return format!("{hours} hours ago");
+    }
+    let days = hours / 24;
+    if days == 1 {
+        return "1 day ago".into();
+    }
+    if days < 30 {
+        return format!("{days} days ago");
+    }
+    let months = days / 30;
+    if months == 1 {
+        return "1 month ago".into();
+    }
+    if months < 12 {
+        return format!("{months} months ago");
+    }
+    let years = days / 365;
+    if years <= 1 {
+        "1 year ago".into()
+    } else {
+        format!("{years} years ago")
+    }
+}
+
+fn format_u64_commas(n: u64) -> String {
+    let s = n.to_string();
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (idx, &b) in bytes.iter().enumerate() {
+        let rem = bytes.len() - idx;
+        if idx > 0 && rem % 3 == 0 {
+            out.push(',');
+        }
+        out.push(b as char);
+    }
+    out
+}
+
+/// 1:1 port of TS `formatBsvSignificant(sats, maxSignificant)`.
+pub fn format_bsv_significant(sats: u64, max_significant: usize) -> String {
+    if sats < 10_000 {
+        return format!("{} sats", format_u64_commas(sats));
+    }
+    let bsv = (sats as f64) / 1e8;
+    let sig = max_significant.max(1);
+    let mag = bsv.abs().log10().floor() as i32;
+    let decimals = ((sig as i32) - 1 - mag).max(0) as usize;
+    let mut raw = format!("{bsv:.decimals$}");
+    if raw.contains('.') {
+        while raw.ends_with('0') {
+            raw.pop();
+        }
+        if raw.ends_with('.') {
+            raw.pop();
+        }
+    }
+    let (int_part, frac_part) = match raw.split_once('.') {
+        Some((i, f)) => (i, Some(f)),
+        None => (raw.as_str(), None),
+    };
+    let grouped = int_part
+        .parse::<u64>()
+        .map(format_u64_commas)
+        .unwrap_or_else(|_| int_part.to_string());
+    match frac_part {
+        Some(f) => format!("{grouped}.{f} BSV"),
+        None => format!("{grouped} BSV"),
+    }
+}
+
+fn is_wallet_origin(origin: Option<&str>) -> bool {
+    match origin.map(str::trim) {
+        None | Some("") => true,
+        Some(o) => o.eq_ignore_ascii_case("handcash") || o.eq_ignore_ascii_case("wallet"),
+    }
+}
+
+fn activity_app_display_name(origin: &str) -> String {
+    let trimmed = origin.trim();
+    let without_scheme = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .unwrap_or(trimmed);
+    let host_port = without_scheme.split('/').next().unwrap_or(without_scheme);
+    let host = host_port.split(':').next().unwrap_or(host_port);
+    host.strip_prefix("www.").unwrap_or(host).to_string()
+}
+
+fn strip_trailing_long_paren(raw: &str) -> String {
+    let s = raw.trim();
+    if let Some(open) = s.rfind(" (") {
+        if s.ends_with(')') {
+            let inner = s[open + 2..s.len() - 1].trim();
+            if inner.len() >= 34 || (inner.len() == 64 && inner.bytes().all(|b| b.is_ascii_hexdigit())) {
+                return s[..open].trim().to_string();
+            }
+        }
+    }
+    s.to_string()
+}
+
+fn extract_recipient_from_text(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let low = trimmed.to_ascii_lowercase();
+    let rest = if low.starts_with("sent ") || low.starts_with("sending ") {
+        let idx = low.find(" to ")?;
+        trimmed[idx + 4..].trim()
+    } else if low.starts_with("received from ") {
+        trimmed[14..].trim()
+    } else {
+        return None;
+    };
+    let cleaned = strip_trailing_long_paren(rest);
+    if cleaned.is_empty() {
+        return None;
+    }
+    if cleaned.eq_ignore_ascii_case("me") {
+        Some("myself".into())
+    } else {
+        Some(cleaned)
+    }
+}
+
+fn is_raw_compressed_pubkey(s: &str) -> bool {
+    let t = s.trim();
+    t.len() == 66
+        && (t.starts_with("02") || t.starts_with("03"))
+        && t.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn activity_recipient_label(row: &ActivityRow, meta: Option<&ActivityDisplayMeta>) -> Option<String> {
+    if let Some(cp) = row.counterparty.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if !is_raw_compressed_pubkey(cp) {
+            let cleaned = strip_trailing_long_paren(cp);
+            if cleaned.eq_ignore_ascii_case("me") {
+                return Some("myself".into());
+            }
+            if !cleaned.is_empty() {
+                return Some(cleaned);
+            }
+        }
+    }
+    if !is_spent(row) {
+        if let Some(sender) = meta
+            .and_then(|m| m.sender_name.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(sender.to_string());
+        }
+    }
+    if let Some(note) = meta.and_then(|m| m.note.as_deref()) {
+        if let Some(r) = extract_recipient_from_text(note) {
+            return Some(r);
+        }
+    }
+    extract_recipient_from_text(&row.title)
+}
+
+fn is_generic_title_text(t: &str) -> bool {
+    let low = t.trim().to_ascii_lowercase();
+    low.is_empty()
+        || matches!(
+            low.as_str(),
+            "tx" | "payment" | "collectable" | "sent bsv" | "received bsv"
+                | "sent coins" | "received coins" | "wallet action" | "activity"
+                | "import 1sat ordinal" | "sent collectable" | "received collectable"
+        )
+        || low.starts_with("migrate ordinal ")
+}
+
+fn strip_leading_activity_verb(title: &str) -> &str {
+    let t = title.trim();
+    for prefix in [
+        "Sent ", "Received ", "Minted ", "Issued ", "Burned ", "Bought ", "Sold ",
+        "Listed ", "Cancelled ", "Imported ", "Sending ", "Receiving ", "Burning ",
+        "Listing ", "Cancelling ",
+    ] {
+        if let Some(rest) = t.strip_prefix(prefix) {
+            let rest = rest.trim();
+            if !rest.is_empty() {
+                return rest;
+            }
+        }
+    }
+    t
+}
+
+fn bare_token_qty(disp: &str, sym: &str) -> Option<String> {
+    let trimmed = disp
+        .trim()
+        .trim_start_matches('+')
+        .trim_start_matches('-')
+        .trim_start_matches('−')
+        .trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if !sym.trim().is_empty() {
+        let low = trimmed.to_ascii_lowercase();
+        let suffix = format!(" {}", sym.trim().to_ascii_lowercase());
+        if low.ends_with(&suffix) {
+            let num = trimmed[..trimmed.len() - suffix.len()].trim();
+            if !num.is_empty() {
+                return Some(num.to_string());
+            }
+        }
+    }
+    Some(trimmed.to_string())
+}
+
+fn extract_sats_price(note: &str) -> Option<&str> {
+    let idx = note.find("for ")?;
+    let after = &note[idx + 4..];
+    let end = after.find(" sats")?;
+    let digits = after[..end].trim();
+    if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit() || b == b',') {
+        Some(digits)
+    } else {
+        None
+    }
+}
+
+fn extract_unit_after<'a>(note: &'a str, prefix: &str, suffix: &str) -> Option<&'a str> {
+    let idx = note.find(prefix)?;
+    let after = &note[idx + prefix.len()..];
+    let end = after.find(suffix)?;
+    let num = after[..end].trim();
+    if !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+        Some(num)
+    } else {
+        None
+    }
+}
+
+fn is_generic_event_note(note: &str) -> bool {
+    matches!(
+        note.trim().to_ascii_lowercase().as_str(),
+        "" | "action" | "activity" | "allowed" | "approved" | "request" | "event"
+    )
+}
+
+fn event_fallback_title(method: &str, origin: Option<&str>) -> String {
+    let raw = method.trim().to_ascii_lowercase();
+    let stripped = raw.strip_prefix("solana:").unwrap_or(&raw);
+    let app_name = origin
+        .map(str::trim)
+        .filter(|o| !o.is_empty() && *o != "wallet" && *o != "handcash")
+        .map(crate::brc100_native::app_display_name);
+    match stripped {
+        "connect" => app_name
+            .map(|n| format!("Connected {n}"))
+            .unwrap_or_else(|| "Connected app".into()),
+        "connect-deny" => app_name
+            .map(|n| format!("Denied {n}"))
+            .unwrap_or_else(|| "Denied connection".into()),
+        "disconnect" => app_name
+            .map(|n| format!("Disconnected {n}"))
+            .unwrap_or_else(|| "Disconnected app".into()),
+        "approve" => app_name
+            .map(|n| format!("Approved {n} request"))
+            .unwrap_or_else(|| "Approved request".into()),
+        "deny" => app_name
+            .map(|n| format!("Denied {n} request"))
+            .unwrap_or_else(|| "Denied request".into()),
+        "add-friend" => "Added friend".into(),
+        "forget-collectable" => "Forgot collectable".into(),
+        "market-list" | "direct-offer-list" => "Listed item".into(),
+        "market-cancel" | "direct-offer-cancel" => "Cancelled listing".into(),
+        "device-added" => "Added device".into(),
+        "device-removed" => "Removed device".into(),
+        "account-send" => "Sent wallet account".into(),
+        "account-receive" => "Received wallet account".into(),
+        "createaction" => "Created transaction".into(),
+        "signaction" => "Signed transaction".into(),
+        "abortaction" => "Aborted transaction".into(),
+        "internalizeaction" => "Accepted incoming funds".into(),
+        "createsignature" | "signmessage" => "Signed data".into(),
+        "createhmac" => "Created HMAC".into(),
+        "encrypt" => "Encrypted data".into(),
+        "decrypt" => "Decrypted data".into(),
+        "acquirecertificate" => "Acquired certificate".into(),
+        "provecertificate" => "Proved certificate".into(),
+        "relinquishcertificate" => "Released certificate".into(),
+        "revealcounterpartykeylinkage" | "revealspecifickeylinkage" => "Revealed key linkage".into(),
+        "listoutputs" => "Viewed outputs".into(),
+        "relinquishoutput" => "Released item".into(),
+        "getbalance" => "Viewed balance".into(),
+        "listactions" => "Viewed activity history".into(),
+        "listcertificates" => "Viewed certificates".into(),
+        "discoverbyidentitykey" | "discoverbyattributes" => "Discovered identity certificates".into(),
+        "createmarketpurchaseintent" => "Signed purchase intent".into(),
+        "createcancelmarketlistingadvert" => "Cancelled market listing".into(),
+        "createdirectoffer" => "Created direct offer".into(),
+        "buydirectoffer" => "Bought direct offer".into(),
+        "canceldirectoffer" => "Cancelled direct offer".into(),
+        "collectdirectofferproceeds" => "Collected direct offer proceeds".into(),
+        "completehandcashimport" => "Imported HandCash legacy keys".into(),
+        "claimcloudhandle" => "Claimed handle".into(),
+        "clearclaimedcloudhandle" => "Cleared claimed handle".into(),
+        "issuehandle" => "Issued handle certificate".into(),
+        "createadminidentityproof" => "Opened transaction operations".into(),
+        "payment request" => "Payment request".into(),
+        "wltc-proven" => "Verified wLTC".into(),
+        "bnt-transfer" => "Transferred token".into(),
+        "swap" => "Swap".into(),
+        "index-install" => "Installed catalog".into(),
+        "index-sync" => "Synced catalog".into(),
+        other if !other.is_empty() && other != "event" => method.trim().to_string(),
+        _ => "Activity".into(),
+    }
+}
+
+/// 1:1 port of TS `eventAmountLabel(entry)`.
+pub fn event_amount_label(row: &ActivityRow, meta: Option<&ActivityDisplayMeta>) -> String {
+    let raw_method = meta
+        .and_then(|m| m.method.as_deref())
+        .unwrap_or(row.kind.as_str())
+        .trim()
+        .to_ascii_lowercase();
+    let method = raw_method.strip_prefix("solana:").unwrap_or(&raw_method);
+    let note = meta.and_then(|m| m.note.as_deref()).unwrap_or("");
+    match method {
+        "utxo-heal" => "Heal".into(),
+        "connect" => "Connected".into(),
+        "approve" => "Approved".into(),
+        "connect-deny" | "deny" => "Denied".into(),
+        "disconnect" | "device-removed" | "relinquishcertificate" | "clearclaimedcloudhandle" => "Removed".into(),
+        "add-friend" => "Friend".into(),
+        "forget-collectable" => "Forgot".into(),
+        "market-list" | "direct-offer-list" => "Listed".into(),
+        "market-cancel" | "direct-offer-cancel" | "createcancelmarketlistingadvert" | "canceldirectoffer" => "Cancelled".into(),
+        "device-added" => "Added".into(),
+        "account-send" | "sendcoins" | "sendarcusd" | "arc-usd-send" => "Sent".into(),
+        "account-receive" => "Received".into(),
+        "index-install" => "Installed".into(),
+        "index-sync" => "Synced".into(),
+        "wltc-proven" => "Verified".into(),
+        "bnt-transfer" => "Transferred".into(),
+        "swap" => "Swap".into(),
+        "payment request" => "Request".into(),
+        "createaction" => "Created".into(),
+        "signaction" | "createsignature" | "signmessage" => "Signed".into(),
+        "abortaction" => "Aborted".into(),
+        "internalizeaction" => "Accepted".into(),
+        "createhmac" => "HMAC".into(),
+        "encrypt" => "Encrypted".into(),
+        "decrypt" => "Decrypted".into(),
+        "acquirecertificate" => "Certificate".into(),
+        "provecertificate" | "createadminidentityproof" => "Proof".into(),
+        "revealcounterpartykeylinkage" | "revealspecifickeylinkage" => "Revealed".into(),
+        "listoutputs" | "getbalance" | "listactions" | "listcertificates" | "listcoins" | "listltcdeposits" | "listarcusd" => "Viewed".into(),
+        "relinquishoutput" => "Released".into(),
+        "discoverbyidentitykey" | "discoverbyattributes" => "Discovery".into(),
+        "createmarketpurchaseintent" => "Purchase".into(),
+        "createdirectoffer" => "Offer".into(),
+        "buydirectoffer" => "Purchased".into(),
+        "collectdirectofferproceeds" => "Proceeds".into(),
+        "completehandcashimport" => "Imported".into(),
+        "claimcloudhandle" | "issuehandle" => "Handle".into(),
+        "withdrawltc" => "Withdrawal".into(),
+        "executearcusdcfractionalize" => "Wrapped".into(),
+        "executearcusdcredeem" => "Redeemed".into(),
+        "wltc-credit" => extract_unit_after(note, "Credited ", " wLTC")
+            .map(|n| format!("+{n} wLTC"))
+            .unwrap_or_else(|| "Deposit".into()),
+        "wltc-withdraw" => extract_unit_after(note, "Withdrew ", " LTC")
+            .map(|n| format!("−{n} LTC"))
+            .unwrap_or_else(|| "Withdrawal".into()),
+        other if other.ends_with("-receive") => "Received".into(),
+        other if other.ends_with("-send") => "Sent".into(),
+        _ => "Action".into(),
+    }
+}
+
+/// 1:1 port of TS `activityEntryTitle(entry)`.
+pub fn activity_row_title(row: &ActivityRow, meta: Option<&ActivityDisplayMeta>) -> String {
+    let method = meta
+        .and_then(|m| m.method.as_deref())
+        .unwrap_or(row.kind.as_str())
+        .trim()
+        .to_ascii_lowercase();
+    let note = meta
+        .and_then(|m| m.note.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let spent = is_spent(row);
+    let failed = is_failed(row);
+    let pending = is_pending(row);
+    let is_item = meta.is_some_and(|m| m.is_item);
+    let is_token = meta.is_some_and(|m| m.is_token);
+    let event = is_event(row) && !is_item;
+    let is_burn = method.contains("burn");
+    let is_mint = method.contains("mint") || method.contains("issue");
+    let item_subject_name = || -> Option<String> {
+        if let Some(m) = meta {
+            if m.batch_count > 1 {
+                let stripped = strip_leading_activity_verb(&row.title);
+                let expected_prefix = format!("{} ", m.batch_count);
+                if stripped.starts_with(&expected_prefix) {
+                    return Some(stripped.to_string());
+                }
+                return Some(format!("{} collectables", m.batch_count));
+            }
+            if let Some(nm) = m.item_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                return Some(nm.to_string());
+            }
+        }
+        if is_item && !is_generic_title_text(&row.title) {
+            return Some(strip_leading_activity_verb(&row.title).to_string());
+        }
+        None
+    };
+
+    if failed {
+        if method == "utxo-heal" {
+            return "Balance heal failed".into();
+        }
+        if is_burn {
+            return item_subject_name()
+                .map(|n| format!("{n} not burned"))
+                .unwrap_or_else(|| "Burn failed".into());
+        }
+        if method == "market-list" {
+            return item_subject_name()
+                .map(|n| format!("{n} listing failed"))
+                .unwrap_or_else(|| "Listing failed".into());
+        }
+        if method == "market-cancel" {
+            return item_subject_name()
+                .map(|n| format!("{n} cancel failed"))
+                .unwrap_or_else(|| "Cancel listing failed".into());
+        }
+        if let Some(n) = item_subject_name() {
+            return format!("{n} not sent");
+        }
+        if event {
+            return format!("{} failed", note.unwrap_or("Request"));
+        }
+        return "Send failed".into();
+    }
+
+    if pending && (spent || method == "market-list" || method == "market-cancel") {
+        if is_burn {
+            return item_subject_name()
+                .map(|n| format!("Burning {n}…"))
+                .unwrap_or_else(|| "Burning…".into());
+        }
+        if method == "market-list" {
+            return item_subject_name()
+                .map(|n| format!("{}…", format!("Listing {n}")))
+                .unwrap_or_else(|| "Listing…".into());
+        }
+        if method == "market-cancel" {
+            return item_subject_name()
+                .map(|n| format!("Cancelling {n}…"))
+                .unwrap_or_else(|| "Cancelling…".into());
+        }
+        if let Some(n) = item_subject_name() {
+            return format!("Sending {n}…");
+        }
+        if let Some(n) = note {
+            return n.to_string();
+        }
+        if !is_generic_title_text(&row.title) {
+            return row.title.trim().to_string();
+        }
+        return if row.txid.is_some() {
+            "Unconfirmed".into()
+        } else {
+            "Sending…".into()
+        };
+    }
+
+    if pending && !spent && !event {
+        if let Some(n) = item_subject_name() {
+            return format!("Receiving {n}…");
+        }
+        return if row.txid.is_some() {
+            "Unconfirmed".into()
+        } else {
+            "Receiving…".into()
+        };
+    }
+
+    if pending && event {
+        if method == "utxo-heal" {
+            return "Healing balance…".into();
+        }
+        if method == "index-install" {
+            return item_subject_name()
+                .map(|n| format!("Installing {n}…"))
+                .unwrap_or_else(|| "Installing catalog…".into());
+        }
+        if method == "index-sync" {
+            return item_subject_name()
+                .map(|n| format!("Syncing {n}…"))
+                .unwrap_or_else(|| "Syncing catalog…".into());
+        }
+    }
+
+    if event {
+        if method == "utxo-heal" {
+            let abs = row.satoshis.unsigned_abs();
+            if abs > 0 {
+                return format!("Recovered {} sats", format_u64_commas(abs));
+            }
+            return note.unwrap_or("Balance heal complete").to_string();
+        }
+        if method == "market-list" {
+            if let Some(name) = item_subject_name().filter(|n| !n.eq_ignore_ascii_case("collectable")) {
+                if let Some(price) = note.and_then(extract_sats_price) {
+                    return format!("Listed {name} for {price} sats");
+                }
+                return format!("Listed {name}");
+            }
+        }
+        if method == "wltc-credit" {
+            return "Litecoin deposit".into();
+        }
+        if let Some(n) = note.filter(|s| !is_generic_event_note(s)) {
+            return n.to_string();
+        }
+        if !is_generic_title_text(&row.title) && !is_generic_event_note(&row.title) {
+            return row.title.trim().to_string();
+        }
+        return event_fallback_title(&method, row.app_origin.as_deref());
+    }
+
+    if is_token {
+        let name = meta
+            .and_then(|m| m.token_symbol.as_deref().or(m.item_name.as_deref()))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Token");
+        let qty = meta
+            .and_then(|m| m.token_amount_display.as_deref())
+            .and_then(|d| bare_token_qty(d, name));
+        let with_qty = match qty.as_deref() {
+            Some(q) => format!("{q} {name}"),
+            None => name.to_string(),
+        };
+        if method == "wltc-credit" {
+            return match qty.as_deref() {
+                Some(q) => format!("Deposited {q} LTC"),
+                None => "Litecoin deposit".into(),
+            };
+        }
+        if method == "wltc-withdraw" {
+            return match qty.as_deref() {
+                Some(q) => format!("Withdrew {q} LTC"),
+                None => "Litecoin withdrawal".into(),
+            };
+        }
+        if is_mint {
+            return format!("Minted {with_qty}");
+        }
+        if is_burn {
+            return format!("Burned {with_qty}");
+        }
+        if method == "market-purchase-receive" {
+            return format!("Bought {with_qty}");
+        }
+        if method == "market-sale" {
+            return format!("Sold {with_qty}");
+        }
+        if method == "market-list" {
+            return format!("Listed {with_qty}");
+        }
+        if spent || method == "send-token" {
+            return format!("Sent {with_qty}");
+        }
+        return format!("Received {with_qty}");
+    }
+
+    if is_item {
+        let name = item_subject_name().unwrap_or_else(|| "Collectable".into());
+        if is_mint {
+            return format!("Minted {name}");
+        }
+        if is_burn {
+            return format!("Burned {name}");
+        }
+        if method == "market-sale" {
+            return format!("Sold {name}");
+        }
+        if method == "market-purchase-receive" {
+            return format!("Bought {name}");
+        }
+        if method == "market-list" {
+            return format!("Listed {name}");
+        }
+        if method == "market-cancel" {
+            return format!("Cancelled {name}");
+        }
+        let is_import = method.contains("import")
+            || note.is_some_and(|n| {
+                n.eq_ignore_ascii_case("Imported collectable")
+                    || n.eq_ignore_ascii_case("Import 1Sat ordinal")
+                    || n.to_ascii_lowercase().starts_with("migrate ordinal ")
+            });
+        if is_import {
+            return format!("Imported {name}");
+        }
+        if is_wallet_origin(row.app_origin.as_deref()) {
+            return if spent {
+                format!("Sent {name}")
+            } else {
+                format!("Received {name}")
+            };
+        }
+        if let Some(n) = note.filter(|n| !is_generic_title_text(n)) {
+            return n.to_string();
+        }
+        return if spent {
+            format!("Sent {name}")
+        } else {
+            format!("Received {name}")
+        };
+    }
+
+    if method == "send-collectable" {
+        if let Some(n) = note {
+            return n.to_string();
+        }
+    }
+
+    if is_wallet_origin(row.app_origin.as_deref()) {
+        if let Some(recipient) = activity_recipient_label(row, meta) {
+            return if spent {
+                format!("Sent to {recipient}")
+            } else {
+                format!("Received from {recipient}")
+            };
+        }
+        return if spent {
+            "Sent coins".into()
+        } else {
+            "Received coins".into()
+        };
+    }
+
+    let app_name = activity_app_display_name(row.app_origin.as_deref().unwrap_or(""));
+    if let Some(n) = note.filter(|n| !is_generic_title_text(n)) {
+        return n.to_string();
+    }
+    if !is_generic_title_text(&row.title) {
+        return row.title.trim().to_string();
+    }
+    if spent {
+        format!("Paid {app_name}")
+    } else {
+        format!("From {app_name}")
+    }
+}
+
+pub fn signed_amount_label(
+    row: &ActivityRow,
+    meta: Option<&ActivityDisplayMeta>,
+    currency: DisplayCurrency,
+    fiat_code: FiatCode,
+    fx_rates: &FxRates,
+) -> String {
+    let lc_state = activity_lifecycle_state(row, meta);
+    if lc_state == "invalidated" {
+        return "Invalidated".into();
+    }
+    if is_failed(row) {
+        return "Failed".into();
+    }
+    let method = meta
+        .and_then(|m| m.method.as_deref())
+        .unwrap_or(row.kind.as_str())
+        .trim()
+        .to_ascii_lowercase();
+    let abs_sats = row.satoshis.unsigned_abs();
+    let utxo_heal_done = method == "utxo-heal" && abs_sats > 0;
+    if utxo_heal_done {
+        let primary = if currency == DisplayCurrency::Usd {
+            fx_rates
+                .format_sats(abs_sats, fiat_code)
+                .unwrap_or_else(|| "—".into())
+        } else {
+            format_bsv_significant(abs_sats, 4)
+        };
+        return if primary == "—" {
+            primary
+        } else {
+            format!("+{primary}")
+        };
+    }
+    let is_item = meta.is_some_and(|m| m.is_item);
+    let is_token = meta.is_some_and(|m| m.is_token);
+    if is_event(row) && !is_item {
+        return event_amount_label(row, meta);
+    }
+    if is_token {
+        let is_mint = method.contains("mint") || method.contains("issue");
+        if let Some(disp) = meta.and_then(|m| m.token_amount_display.as_deref()).filter(|s| !s.trim().is_empty()) {
+            let sign = if is_mint || !is_spent(row) { "+" } else { "−" };
+            return format!("{sign}{disp}");
+        }
+        if is_mint {
+            return "Minted".into();
+        }
+        return if is_spent(row) { "Sent".into() } else { "Received".into() };
+    }
+    if is_item {
+        if abs_sats <= 1 {
+            return "Item".into();
+        }
+        let sign = if is_spent(row) { "−" } else { "+" };
+        if currency == DisplayCurrency::Usd {
+            return fx_rates
+                .format_sats(abs_sats, fiat_code)
+                .map(|f| format!("{sign}{f}"))
+                .unwrap_or_else(|| "—".into());
+        }
+        return format!("{sign}{}", format_bsv_significant(abs_sats, 4));
+    }
+    if abs_sats == 0 {
+        if is_pending(row) {
+            return "…".into();
+        }
+        return event_amount_label(row, meta);
+    }
+    let sign = if is_spent(row) { "−" } else { "+" };
+    if currency == DisplayCurrency::Usd {
+        return fx_rates
+            .format_sats(abs_sats, fiat_code)
+            .map(|f| format!("{sign}{f}"))
+            .unwrap_or_else(|| "—".into());
+    }
+    format!("{sign}{}", format_bsv_significant(abs_sats, 4))
+}

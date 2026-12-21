@@ -3684,7 +3684,7 @@ fn dispatch_brc100_request_with_caller(
             if let Some(h) = hints {
                 crate::legacy_import::remember_recovery_hints(h);
             }
-            crate::legacy_import::request_import_kind(crate::ui::import::ImportSourceKind::HandCash);
+            crate::legacy_import::request_import_kind(crate::ui_helpers::ImportSourceKind::HandCash);
             services.notify_snapshot_changed();
             crate::platform::focus_app_window();
             json_reply(
@@ -4457,8 +4457,8 @@ fn save_certificates(services: &AppServices, identity_key: &str, certs: &[Value]
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PendingPermissionModal {
-    Connect(crate::ui::permissions::PendingPromptView),
-    Action(crate::ui::permissions::PendingPromptView),
+    Connect(crate::ui_helpers::PendingPromptView),
+    Action(crate::ui_helpers::PendingPromptView),
 }
 
 static PENDING_PERMISSION: std::sync::OnceLock<std::sync::Mutex<Option<PendingPermissionModal>>> =
@@ -4694,8 +4694,8 @@ fn build_prompt_view(
     method: &str,
     body: &Value,
     action: bool,
-) -> crate::ui::permissions::PendingPromptView {
-    use crate::ui::permissions::PendingPromptView;
+) -> crate::ui_helpers::PendingPromptView {
+    use crate::ui_helpers::PendingPromptView;
     let app_name = app_display_name(origin);
     if !action {
         let is_solana = method == "solana:connect";
@@ -5271,7 +5271,7 @@ pub fn request_wallet_payment_consent_with_preview(
         let mut state = permission_queue().lock().unwrap_or_else(|e| e.into_inner());
         let was_idle = state.current.is_none();
         let id = WALLET_PAY_ID.fetch_add(1, Ordering::Relaxed);
-        let view = crate::ui::permissions::PendingPromptView {
+        let view = crate::ui_helpers::PendingPromptView {
             id,
             kind: "action".into(),
             origin: "handcash.io".into(),
@@ -5785,14 +5785,14 @@ fn complete_handcash_import_inner(
             .and_then(Value::as_str)
             .ok_or(())?
             .to_string();
-        let fields = crate::ui::import::SecretFields {
+        let fields = crate::ui_helpers::SecretFields {
             primary: cloud,
             secondary: trustholder,
             passphrase: String::new(),
             label: String::new(),
         };
         crate::legacy_import::parse_import_secret(
-            crate::ui::import::ImportSourceKind::HandCash,
+            crate::ui_helpers::ImportSourceKind::HandCash,
             &fields,
             summary.chain == "test",
         )
@@ -9599,7 +9599,7 @@ mod brc100_extended_tests {
         assert!(crate::legacy_import::consume_pending_import_navigation());
         assert_eq!(
             crate::legacy_import::take_pending_import_intent().and_then(|i| i.kind),
-            Some(crate::ui::import::ImportSourceKind::HandCash)
+            Some(crate::ui_helpers::ImportSourceKind::HandCash)
         );
         assert_eq!(
             crate::legacy_import::current_recovery_hints().map(|h| h.txids.len()),

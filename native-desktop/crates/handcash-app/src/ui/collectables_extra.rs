@@ -25,7 +25,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use handcash_machines::model_viewer::{ModelViewerEvent, ModelViewerMachine, ModelViewerState};
 
-pub const HANDCASH_MARKET_INVENTORY_URL: &str = "https://market.handcash.io/#/inventory";
+pub use crate::ui_helpers::HANDCASH_MARKET_INVENTORY_URL;
 
 /// 1:1 port of `src/components/FungibleTokenFace.tsx`.
 #[component]
@@ -82,8 +82,21 @@ pub fn FungibleTokenFace(
 }
 
 #[derive(Clone)]
+struct CachedGlbSource {
+    hash: [u8; 32],
+    scene: Option<std::sync::Arc<crate::handle_card_3d::ParsedGlbScene>>,
+    raw_fallback: Option<std::sync::Arc<[u8]>>,
+}
+
+impl PartialEq for CachedGlbSource {
+    fn eq(&self, other: &Self) -> bool {
+        self.hash == other.hash && self.scene.is_some() == other.scene.is_some()
+    }
+}
+
+#[derive(Clone)]
 struct CachedModelFrame {
-    key: ([u8; 32], i32, i32, u16),
+    key: ([u8; 32], i32, i32, u16, bool),
     shaded_uri: Option<String>,
     #[cfg(feature = "aeon")]
     shaded_image: Option<aeon_native::ImageAttr>,
@@ -101,31 +114,39 @@ impl PartialEq for CachedModelFrame {
 }
 
 fn render_model_frame(
-    bytes: &[u8],
+    source: &CachedGlbSource,
     yaw_deg: i32,
     pitch_deg: i32,
     zoom_pct: u16,
+    is_dragging: bool,
     alt: &str,
 ) -> CachedModelFrame {
-    let key = (
-        handcash_primitives::encoding::sha256(bytes),
-        yaw_deg,
-        pitch_deg,
-        zoom_pct,
-    );
-    let rendered = crate::handle_card_3d::render_glb_to_rgba_orbit(
-        bytes,
-        560,
-        420,
-        yaw_deg as f32,
-        pitch_deg as f32,
-        zoom_pct as f32 / 100.0,
-    );
-    if let Ok((w, h, rgba)) = rendered {
-        let shaded_uri = crate::handle_card_3d::encode_rgba_png(w, h, &rgba).ok().map(|png| {
-            use base64::Engine as _;
-            format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(png))
-        });
+    let key = (source.hash, yaw_deg, pitch_deg, zoom_pct, is_dragging);
+    if let Some(ref scene) = source.scene {
+        let (req_w, req_h, ssaa) = if is_dragging {
+            (440, 330, false)
+        } else {
+            (640, 480, true)
+        };
+        let (w, h, rgba) = crate::handle_card_3d::render_parsed_glb_orbit(
+            scene,
+            req_w,
+            req_h,
+            yaw_deg as f32,
+            pitch_deg as f32,
+            zoom_pct as f32 / 100.0,
+            ssaa,
+        );
+        // Skip PNG encoding + base64 during active drag on aeon-native where aeon-image renders RGBA directly.
+        let skip_png = cfg!(feature = "aeon") && is_dragging;
+        let shaded_uri = if skip_png {
+            Some(String::new())
+        } else {
+            crate::handle_card_3d::encode_rgba_png(w, h, &rgba).ok().map(|png| {
+                use base64::Engine as _;
+                format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(png))
+            })
+        };
         #[cfg(feature = "aeon")]
         let shaded_image = crate::handle_card_3d::rgba_to_image_attr(w, h, rgba);
         return CachedModelFrame {
@@ -140,6 +161,7 @@ fn render_model_frame(
             wireframe_error: None,
         };
     }
+    let bytes = source.raw_fallback.as_deref().unwrap_or(&[]);
     match crate::native_media_auth::render_glb_wireframe_svg(bytes, alt) {
         Ok((summary, svg)) => {
             use base64::Engine as _;
@@ -214,12 +236,29 @@ pub fn DeferredModelViewer(
         }
         Some(bytes.to_vec())
     }));
+    let is_dragging = drag_state.read().is_some();
+    let parsed_source = use_memo(use_reactive((&src,), move |(s,)| {
+        let inline_bytes = crate::native_media_auth::decode_glb_data_uri(&s);
+        let bytes = inline_bytes.or_else(|| remote_glb.read().clone().flatten())?;
+        let hash = handcash_primitives::encoding::sha256(&bytes);
+        match crate::handle_card_3d::parse_glb_scene(&bytes) {
+            Ok(scene) => Some(CachedGlbSource {
+                hash,
+                scene: Some(std::sync::Arc::new(scene)),
+                raw_fallback: None,
+            }),
+            Err(_) => Some(CachedGlbSource {
+                hash,
+                scene: None,
+                raw_fallback: Some(std::sync::Arc::from(bytes)),
+            }),
+        }
+    }));
     let frame_memo = use_memo(use_reactive(
-        (&src, &alt, &cur_yaw, &cur_pitch, &cur_zoom),
-        move |(s, a, yaw, pitch, zoom)| {
-            let inline_bytes = crate::native_media_auth::decode_glb_data_uri(&s);
-            let bytes = inline_bytes.or_else(|| remote_glb.read().clone().flatten());
-            bytes.map(|b| render_model_frame(&b, yaw, pitch, zoom, &a))
+        (&alt, &cur_yaw, &cur_pitch, &cur_zoom, &is_dragging),
+        move |(a, yaw, pitch, zoom, dragging)| {
+            let source = parsed_source.read().clone()?;
+            Some(render_model_frame(&source, yaw, pitch, zoom, dragging, &a))
         },
     ));
     let frame = frame_memo.read().clone();
@@ -599,46 +638,7 @@ pub fn CollectableListedMark(
 
 /// Format base-unit token balances with decimal places and grouping (matching TS `formatTokenAmount`).
 /// Bounds `dec` to `<= 18` to prevent OOM allocation from malicious metadata (`HC-S44-03`).
-pub fn format_token_amount_str(raw: &str, dec: u8) -> String {
-    let digits: String = raw
-        .trim()
-        .chars()
-        .filter(|c| c.is_ascii_digit())
-        .collect();
-    let trimmed = digits.trim_start_matches('0');
-    if trimmed.is_empty() {
-        return "0".to_string();
-    }
-    let d = (dec as usize).min(18);
-    if d == 0 {
-        return group_decimal_digits(trimmed);
-    }
-    let (whole_raw, frac_raw) = if trimmed.len() <= d {
-        ("0".to_string(), format!("{}{trimmed}", "0".repeat(d - trimmed.len())))
-    } else {
-        let split = trimmed.len() - d;
-        (trimmed[..split].to_string(), trimmed[split..].to_string())
-    };
-    let frac = frac_raw.trim_end_matches('0');
-    let whole = group_decimal_digits(&whole_raw);
-    if frac.is_empty() {
-        whole
-    } else {
-        format!("{whole}.{frac}")
-    }
-}
-
-fn group_decimal_digits(digits: &str) -> String {
-    let len = digits.len();
-    let mut out = String::with_capacity(len + len / 3);
-    for (i, ch) in digits.chars().enumerate() {
-        if i > 0 && (len - i) % 3 == 0 {
-            out.push(',');
-        }
-        out.push(ch);
-    }
-    out
-}
+pub use crate::ui_helpers::format_token_amount_str;
 
 fn bnt_supply_label_from_snapshot(a: &crate::bnt_native::SnapshotBntAsset) -> Option<String> {
     if a.kind == "item" {
@@ -845,73 +845,7 @@ pub fn TokenShelf(
     }
 }
 
-fn is_compressed_pubkey_hex_str(raw: &str) -> bool {
-    let s = raw.trim();
-    s.len() == 66
-        && (s.starts_with("02") || s.starts_with("03"))
-        && s.bytes().all(|b| b.is_ascii_hexdigit())
-}
-
-pub(crate) fn resolve_bnt_recipient_key(
-    services: &crate::state::AppServices,
-    summary: &crate::state::SessionSummary,
-    raw: &str,
-) -> Result<String, String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err("Enter a recipient $handle or identity key.".to_string());
-    }
-    let low = trimmed.to_ascii_lowercase();
-    if is_compressed_pubkey_hex_str(&low) {
-        return Ok(low);
-    }
-    let is_explicit_handle = low.starts_with('$') || low.starts_with('@');
-    let needle = low.trim_start_matches("@$").trim_start_matches('$').trim_start_matches('@');
-    let own_handle = summary
-        .handle
-        .trim()
-        .trim_start_matches("@$")
-        .trim_start_matches('$')
-        .trim_start_matches('@')
-        .to_ascii_lowercase();
-    if !own_handle.is_empty() && needle == own_handle && is_compressed_pubkey_hex_str(&summary.identity_key) {
-        return Ok(summary.identity_key.to_ascii_lowercase());
-    }
-    // HC-S43-01 / HC-S31-05: Never allow an arbitrary mutable contact label to spoof a `$handle`,
-    // and never accept a contact whose stored identity_key is not a valid 66-hex compressed pubkey.
-    if is_explicit_handle {
-        if let Some(friend) = services.list_friends().into_iter().find(|f| {
-            is_compressed_pubkey_hex_str(&f.identity_key)
-                && f.handle
-                    .as_deref()
-                    .map(|h| h.trim().trim_start_matches('$').to_ascii_lowercase())
-                    .is_some_and(|h| h == needle)
-        }) {
-            return Ok(friend.identity_key.trim().to_ascii_lowercase());
-        }
-        if !services.is_network_disabled() {
-            if let Ok(verified) = crate::brc100_native::resolve_and_verify_cloud_handle(services, trimmed) {
-                return Ok(verified.identity_key);
-            }
-        }
-        return Err(format!(
-            "Could not verify handle '{trimmed}'. Ensure the handle has a valid BRC-169 certificate or use a 66-hex identity key."
-        ));
-    }
-    if let Some(friend) = services.list_friends().into_iter().find(|f| {
-        is_compressed_pubkey_hex_str(&f.identity_key)
-            && (f.handle
-                .as_deref()
-                .map(|h| h.trim().trim_start_matches('$').to_ascii_lowercase())
-                .is_some_and(|h| h == needle)
-                || f.label.trim().to_ascii_lowercase() == needle)
-    }) {
-        return Ok(friend.identity_key.trim().to_ascii_lowercase());
-    }
-    Err(format!(
-        "Could not resolve recipient '{trimmed}'. Use a verified contact's $handle or a 66-hex identity key."
-    ))
-}
+pub(crate) use crate::ui_helpers::resolve_bnt_recipient_key;
 
 /// 1:1 port of `src/components/BntShelf.tsx`.
 #[component]

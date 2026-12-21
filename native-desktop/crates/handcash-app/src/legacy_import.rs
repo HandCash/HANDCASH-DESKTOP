@@ -5,7 +5,7 @@
 //! - Real P2PKH coin sweeping signed with `handcash_bitcoin::signer::build_and_sign_p2pkh_tx`
 
 use crate::state::{AppServices, SessionSummary};
-use crate::ui::import::{ImportBrowserItem, ImportSourceKind, ImportedSourceView, SecretFields};
+use crate::ui_helpers::{ImportBrowserItem, ImportSourceKind, ImportedSourceView, SecretFields};
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
 use base64::engine::general_purpose::STANDARD as BASE64;

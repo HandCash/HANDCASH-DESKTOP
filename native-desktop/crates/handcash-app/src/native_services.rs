@@ -6319,7 +6319,7 @@ mod tests {
             };
             let imp_src = crate::legacy_import::StoredLegacySource {
                 id: "imp-wif-id-1".into(),
-                kind: crate::ui::import::ImportSourceKind::Wif,
+                kind: crate::ui_helpers::ImportSourceKind::Wif,
                 label: "Migrated WIF Vault".into(),
                 handle: None,
                 testnet: false,

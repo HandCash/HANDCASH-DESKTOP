@@ -1,9 +1,5 @@
-# Build the pure-Rust Linux zip and publish to the matching GitHub Release.
-# (pure-Rust handcash-aeon + handcash-webview — zero Electron, zero Node runtime.)
-#
-# Triggers:
-#   - push of tag v* (after `npm run version:*` + `git push origin vX.Y.Z`)
-#   - manual Run workflow (optional tag, e.g. v1.0.0 to backfill an existing release)
+# Build the pure-Rust Linux release archive and publish to the matching GitHub Release.
+# (pure-Rust handcash-aeon + handcash-webview — zero Electron, zero Node/TS.)
 
 name: Release Linux
 
@@ -14,7 +10,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Git tag to build & upload (e.g. v1.0.0). Leave empty to use the current branch tip / package.json version.'
+        description: 'Git tag to build & upload (e.g. v1.3.729). Leave empty to use VERSION.'
         required: false
         type: string
 
@@ -43,27 +39,16 @@ jobs:
         with:
           ref: ${{ inputs.tag || github.sha }}
 
-      - name: Setup Node
-        uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
 
       - name: Install native build deps
         run: bash scripts/ci-linux-native-deps.sh
 
-      - name: Rust workspace tests
-        working-directory: native-desktop
-        env:
-          CARGO_TARGET_DIR: ${{ github.workspace }}/native-desktop/target
-        run: cargo test --workspace
-
       - name: Read version
         id: meta
         run: |
-          VERSION="$(node -p "require('./package.json').version")"
+          VERSION="$(tr -d '[:space:]' < VERSION)"
           TAG="v${VERSION}"
           if [ -n "${{ inputs.tag }}" ]; then
             TAG="${{ inputs.tag }}"
@@ -72,46 +57,47 @@ jobs:
           fi
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
-          echo "Building HandCash ${VERSION} → release ${TAG}"
 
-      - name: Build Linux native zip
+      - name: Build pure-Rust Linux binaries
+        working-directory: native-desktop
         env:
           CARGO_TARGET_DIR: ${{ github.workspace }}/native-desktop/target
-        run: npm run package:linux
+        run: |
+          cargo build --release -p handcash-app --no-default-features --features aeon,servo --bin handcash-aeon
+          cargo build --release -p handcash-webview --bin handcash-webview
+
+      - name: Package zip
+        run: |
+          VER="${{ steps.meta.outputs.version }}"
+          ARCH="${{ matrix.arch }}"
+          STAGE="release/linux-${ARCH}/HandCash"
+          mkdir -p "$STAGE"
+          cp native-desktop/target/release/handcash-aeon "$STAGE/handcash-aeon"
+          cp native-desktop/target/release/handcash-webview "$STAGE/handcash-webview"
+          printf '#!/bin/sh\nDIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"\nexec "$DIR/handcash-aeon" "$@"\n' > "$STAGE/HandCash"
+          chmod 755 "$STAGE/HandCash" "$STAGE/handcash-aeon" "$STAGE/handcash-webview"
+          cp native-desktop/crates/handcash-app/assets/brand/handcash-logo-black-green.png "$STAGE/handcash.png"
+          cp native-desktop/crates/handcash-app/assets/brand/handcash-logo-black-green.svg "$STAGE/handcash.svg"
+          ZIP="release/HandCash-${VER}-${ARCH}-linux.zip"
+          (cd "release/linux-${ARCH}" && zip -r "../../$ZIP" HandCash)
+          sha256sum "$ZIP" > "$ZIP.sha256"
 
       - name: Ensure GitHub Release exists
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           TAG="${{ steps.meta.outputs.tag }}"
-          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
-            echo "Release $TAG already exists"
-          else
+          gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1 || \
             gh release create "$TAG" \
               --repo "${{ github.repository }}" \
               --title "HandCash Desktop ${{ steps.meta.outputs.version }} BETA" \
-              --notes "HandCash Desktop ${{ steps.meta.outputs.version }} (BETA) — Linux pure-Rust zip from CI." \
+              --notes "HandCash Desktop ${{ steps.meta.outputs.version }} (BETA) — pure-Rust Linux zip from CI." \
               --prerelease \
-              --target "${{ github.sha }}" || \
-              gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null
-          fi
+              --target "${{ github.sha }}"
 
       - name: Upload Linux artifacts
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           TAG="${{ steps.meta.outputs.tag }}"
-          shopt -s nullglob
-          files=(release/HandCash-*-linux.zip)
-          if [ ${#files[@]} -eq 0 ]; then
-            echo "No Linux zip found under release/" >&2
-            ls -la release/ || true
-            exit 1
-          fi
-          for f in "${files[@]}"; do
-            name="$(basename "$f")"
-            gh release delete-asset "$TAG" "$name" --repo "${{ github.repository }}" --yes 2>/dev/null || true
-          done
-          gh release upload "$TAG" "${files[@]}" --repo "${{ github.repository }}" --clobber
-          echo "Uploaded to $TAG:"
-          printf '  %s\n' "${files[@]}"
+          gh release upload "$TAG" release/HandCash-*-linux.zip release/HandCash-*-linux.zip.sha256 --repo "${{ github.repository }}" --clobber

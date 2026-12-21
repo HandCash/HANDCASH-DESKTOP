@@ -26,46 +26,11 @@ use handcash_machines::permission_decision::{
     PermissionDecisionEvent, PermissionDecisionMachine, PermissionDecisionState,
 };
 
-pub const DEFAULT_AUTO_PAY_MAX_USD: f64 = 10.0;
-pub const DEFAULT_AUTO_PAY_WINDOW_HOURS: u32 = 24;
-
-/// Scope metadata matching `CONNECT_GRANTED_SCOPES` in `src/wallet/appIdentity.ts`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PermissionScopeInfo {
-    pub id: &'static str,
-    pub label: &'static str,
-    pub description: &'static str,
-    pub allows: &'static [&'static str],
-}
-
-pub const CONNECT_GRANTED_SCOPES: &[PermissionScopeInfo] = &[
-    PermissionScopeInfo {
-        id: "identity",
-        label: "Public identity key & profile",
-        description: "Lets this app read your public identity key, display name, and avatar.",
-        allows: &[
-            "Read your public identity key",
-            "Display your chosen handle or profile name",
-        ],
-    },
-    PermissionScopeInfo {
-        id: "receive",
-        label: "Send you plain BSV",
-        description: "Incoming plain BSV from this app is internalized automatically without a prompt.",
-        allows: &[
-            "Deliver BSV payments directly into your wallet",
-        ],
-    },
-    PermissionScopeInfo {
-        id: "sign-data",
-        label: "Sign in & verify ownership",
-        description: "Lets this app ask your wallet to prove identity and authenticate sessions.",
-        allows: &[
-            "Sign authentication challenges",
-            "Verify signatures with your identity key",
-        ],
-    },
-];
+pub use crate::ui_helpers::{
+    human_action_copy, is_auto_payable_action, PendingPromptView, PermissionScopeInfo,
+    SpendingAuthorizationDeclaration, CONNECT_GRANTED_SCOPES, DEFAULT_AUTO_PAY_MAX_USD,
+    DEFAULT_AUTO_PAY_WINDOW_HOURS, GRANT_DURATIONS,
+};
 
 pub fn get_permission_scope(scope_id: &str) -> Option<PermissionScopeInfo> {
     match scope_id {
@@ -119,14 +84,6 @@ pub fn ConnectScopesList() -> Element {
     }
 }
 
-/// BRC-73 grant durations matching `GRANT_DURATIONS` in `src/wallet/permissions.ts`.
-pub const GRANT_DURATIONS: &[(&str, &str)] = &[
-    ("session", "Session"),
-    ("day", "24h"),
-    ("week", "7d"),
-    ("month", "30d"),
-    ("forever", "Until disconnected"),
-];
 
 /// 1:1 port of `src/components/GrantDurationPicker.tsx`.
 #[component]
@@ -360,12 +317,6 @@ pub struct AutoPayChoice {
     pub window_hours: u32,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SpendingAuthorizationDeclaration {
-    pub amount_sats: u64,
-    pub label: String,
-}
-
 pub fn connect_permission_note(
     spending_authorization: Option<&SpendingAuthorizationDeclaration>,
     auto_pay_enabled: bool,
@@ -386,30 +337,6 @@ pub fn connect_permission_note(
     }
 }
 
-pub fn is_auto_payable_action(kind: Option<&str>, method: &str, title: Option<&str>) -> bool {
-    if kind == Some("connect") {
-        return false;
-    }
-    if method == "sendCoins" {
-        return true;
-    }
-    if method != "createAction" && method != "signAction" {
-        return false;
-    }
-    !matches!(
-        title,
-        Some(
-            "Send item"
-                | "Confirm item send"
-                | "Release item"
-                | "Send token"
-                | "Confirm token send"
-                | "Release token"
-                | "Mint token"
-                | "Mint item"
-        )
-    )
-}
 
 pub fn auto_pay_limits_invalid(enabled: bool, max_usd: &str, window_hours: &str) -> bool {
     if !enabled {
@@ -726,96 +653,6 @@ pub fn PermissionDetailsPanel(
 }
 
 /// 1:1 port of `humanActionCopy` in `src/wallet/appIdentity.ts`.
-pub fn human_action_copy(method: &str, title: Option<&str>) -> (&'static str, &'static str) {
-    let title_str = title.unwrap_or("");
-    if method == "walletPayment" {
-        return ("Payment", "needs your approval to pay");
-    }
-    if matches!(title_str, "Send item" | "Confirm item send" | "Release item") {
-        return ("Item transfer", "wants to send or release a collectable");
-    }
-    if matches!(title_str, "Send token" | "Confirm token send" | "Release token") {
-        return ("Token transfer", "wants to send or release a fungible token");
-    }
-    if title_str == "Mint token" {
-        return ("Identity mint", "wants to mint a token backed by your identity");
-    }
-    if title_str == "Receive token" {
-        return ("Receive token", "wants to add a fungible token to your inventory");
-    }
-    if title_str == "Receive item" {
-        return ("Receive item", "wants to add a collectable to your inventory");
-    }
-    if title_str == "View tokens" {
-        return ("View tokens", "wants to see tokens in your wallet");
-    }
-    if title_str == "View Ordinals" || title_str == "View items" || method == "listOutputs" {
-        return ("View Ordinals", "wants to see Ordinals in your wallet");
-    }
-    match method {
-        "getBalance" => ("View BSV balance", "wants to see your BSV balance"),
-        "listLtcDeposits" => ("View Litecoin balance", "wants to see your Litecoin balance"),
-        "listArcUsd" => ("View USDC balance", "wants to see your USDC balance"),
-        "listCoins" => {
-            let lower = title_str.to_ascii_lowercase();
-            if lower.contains("litecoin") || lower.contains("ltc") {
-                ("View Litecoin balance", "wants to see your Litecoin balance")
-            } else if lower.contains("bitcoin cash") || lower.contains("bch") {
-                ("View Bitcoin Cash balance", "wants to see your Bitcoin Cash balance")
-            } else if lower.contains("bitcoin") || lower.contains("btc") {
-                ("View Bitcoin balance", "wants to see your Bitcoin balance")
-            } else if lower.contains("dogecoin") || lower.contains("doge") {
-                ("View Dogecoin balance", "wants to see your Dogecoin balance")
-            } else if lower.contains("solana") || lower.contains("sol") {
-                ("View Solana balance", "wants to see your Solana balance")
-            } else {
-                ("View coin balance", "wants to see your coin balance")
-            }
-        }
-        "createAction" => ("Payment request", "wants to make a payment"),
-        "sendCoins" => {
-            let lower = title_str.to_ascii_lowercase();
-            if lower.contains("ltc") || lower.contains("litecoin") {
-                ("Payment request", "wants to make a Litecoin payment")
-            } else if lower.contains("bch") || lower.contains("bitcoin cash") {
-                ("Payment request", "wants to make a Bitcoin Cash payment")
-            } else if lower.contains("btc") || lower.contains("bitcoin") {
-                ("Payment request", "wants to make a Bitcoin payment")
-            } else if lower.contains("doge") {
-                ("Payment request", "wants to make a Dogecoin payment")
-            } else {
-                ("Payment request", "wants to make a payment")
-            }
-        }
-        "sendArcUsd" => ("Payment request", "wants to make a USDC payment"),
-        "signAction" => ("Confirm payment", "wants you to confirm a payment"),
-        "internalizeAction" => ("Incoming funds", "wants to add funds to your wallet"),
-        "decrypt" => ("Decrypt", "wants to decrypt data with your keys"),
-        "createSignature" => {
-            if title_str == "Prove wallet identity" {
-                ("Identity proof", "wants proof that this wallet approved its challenge")
-            } else {
-                ("Signature", "wants a signature from your wallet")
-            }
-        }
-        "revealCounterpartyKeyLinkage" | "revealSpecificKeyLinkage" => (
-            "Key access",
-            "wants to reveal key linkage details",
-        ),
-        "acquireCertificate" | "proveCertificate" | "relinquishCertificate" => (
-            "Certificate",
-            "wants to use a wallet certificate",
-        ),
-        "relinquishOutput" => ("Release funds", "wants to relinquish a wallet output"),
-        "completeHandCashImport" => (
-            "Save HandCash keys",
-            "wants to save exported HandCash keys for review in Settings",
-        ),
-        _ => ("Wallet request", "wants to use your wallet"),
-    }
-}
-
-/// 1:1 port of `appHomepage` in `src/wallet/appIdentity.ts`.
 pub fn app_homepage(origin: &str) -> Option<String> {
     let trimmed = origin.trim();
     if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
@@ -877,30 +714,6 @@ pub fn resolve_permission_allow(
     true
 }
 
-/// Pending prompt payload for `ConnectPermissionDialog`, `ActionPermissionDialog`, and `PermissionRequestPanel`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PendingPromptView {
-    pub id: u64,
-    pub kind: String,
-    pub origin: String,
-    pub app_name: String,
-    pub method: String,
-    pub title: String,
-    pub summary: String,
-    pub details: Vec<String>,
-    pub grant_duration: String,
-    pub amount_primary: Option<String>,
-    pub amount_secondary: Option<String>,
-    pub amount_label: Option<String>,
-    pub amount_note: Option<String>,
-    pub item_outpoint: Option<String>,
-    pub token_id: Option<String>,
-    pub item_name: Option<String>,
-    pub item_image_url: Option<String>,
-    pub preview_kind: Option<String>,
-    pub monthly_cap: Option<SpendingAuthorizationDeclaration>,
-    pub signing_required: bool,
-}
 
 /// Draft form state for one prompt; reset together when the prompt changes.
 #[derive(Clone, Debug, PartialEq)]
