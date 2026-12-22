@@ -910,8 +910,8 @@ pub fn MessagesPanel(
         .cloned()
         .collect();
 
-    let mut unread_only = use_signal(|| false);
-    let mut thread_section = use_signal(|| crate::ui::messages::ChatThreadSection::Messages);
+    let mut view_filter =
+        use_signal(|| (false, crate::ui::messages::ChatThreadSection::Messages));
     let cur_peer_id = active_peer_id.read().clone();
     let active_friend = cur_peer_id
         .as_ref()
@@ -922,7 +922,7 @@ pub fn MessagesPanel(
         .unwrap_or_default();
     let visible_messages: Vec<crate::ui::messages::ChatMessageView> = raw_messages
         .iter()
-        .filter(|m| match *thread_section.read() {
+        .filter(|m| match view_filter.read().1 {
             crate::ui::messages::ChatThreadSection::Messages => true,
             crate::ui::messages::ChatThreadSection::Files => m.attachment.is_some(),
             crate::ui::messages::ChatThreadSection::Payments => {
@@ -980,7 +980,7 @@ pub fn MessagesPanel(
                 unread: 0,
             }
         })
-        .filter(|p| !*unread_only.read() || p.unread > 0)
+        .filter(|p| !view_filter.read().0 || p.unread > 0)
         .collect();
     let svc_send = Arc::clone(&services);
 
@@ -997,10 +997,10 @@ pub fn MessagesPanel(
                 active_peer_id: cur_peer_id,
                 query: query.read().clone(),
                 on_query_change: move |next| query.set(next),
-                unread_only: *unread_only.read(),
-                on_unread_only_change: move |next| unread_only.set(next),
+                unread_only: view_filter.read().0,
+                on_unread_only_change: move |next| view_filter.write().0 = next,
                 on_select_peer: move |pid| {
-                    thread_section.set(crate::ui::messages::ChatThreadSection::Messages);
+                    view_filter.write().1 = crate::ui::messages::ChatThreadSection::Messages;
                     active_peer_id.set(Some(pid));
                 },
                 on_add_friend: move |_| nav_child.set(Some(NavChild::AddFriend)),
@@ -1021,7 +1021,7 @@ pub fn MessagesPanel(
                         let svc_attach = Arc::clone(&services);
                         let peer_prof = services.peer_identity_for(&chain, &friend.identity_key);
                         let img_url = peer_prof.as_ref().and_then(|p| p.image_data_url.clone());
-                        let cur_sec = *thread_section.read();
+                        let cur_sec = view_filter.read().1;
                         rsx! {
                             crate::ui::messages::ChatThreadHeader {
                                 friend: friend.clone(),
@@ -1042,7 +1042,7 @@ pub fn MessagesPanel(
                             }
                             crate::ui::messages::ChatThreadTabs {
                                 section: cur_sec,
-                                on_section_change: move |sec| thread_section.set(sec),
+                                on_section_change: move |sec| view_filter.write().1 = sec,
                             }
                             crate::ui::messages::ChatThreadList {
                                 section: cur_sec,
