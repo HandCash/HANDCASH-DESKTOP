@@ -1,6 +1,7 @@
 {
   "id": "fiatCurrencyMenu",
   "name": "FiatCurrencyMenu",
+  "brcs": [],
   "initial": "Closed",
   "states": ["Closed", "Open"],
   "events": ["Toggle", "Close", "Choose"],

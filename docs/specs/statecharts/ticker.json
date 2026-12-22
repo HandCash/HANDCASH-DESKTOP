@@ -1,6 +1,7 @@
 {
   "id": "ticker",
   "name": "Ticker",
+  "brcs": [],
   "initial": "Market",
   "states": ["Market", "Choosing"],
   "events": ["Choose", "Pick", "Close", "SetCompactShell"],
