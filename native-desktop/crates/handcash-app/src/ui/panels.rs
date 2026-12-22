@@ -4218,7 +4218,6 @@ pub fn SettingSubpagePanel(
 #[component]
 fn VaultRotationPanel(mut toast: Signal<Option<ToastNotice>>) -> Element {
     let services = use_context::<Arc<AppServices>>();
-    let _refresh = use_signal(|| 0u64);
     let journal = crate::vault_rotation::read_vault_migration_journal(&services);
     let retired = crate::vault_rotation::list_retired_vault_keys(&services);
     let now_u64 = std::time::SystemTime::now()

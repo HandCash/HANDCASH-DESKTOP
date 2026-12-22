@@ -2,10 +2,10 @@
 //! Rust Aeon UI adherence ratchet mirroring `src/machines/aeonAdherence.test.ts`.
 //!
 //! Enforces:
-//! 1. All 57 TypeScript statecharts in `src/machines/machineManifest.ts` exist in `handcash-machines`.
+//! 1. All 58 TypeScript statecharts in `src/machines/machineManifest.ts` exist in `handcash-machines`.
 //! 2. Per-file `use_signal(` ceilings across `handcash-app/src/ui/*.rs` never grow (only ratchet down).
 //! 3. Migrated UI panels bind directly to `aeon_dioxus::use_aeon_machine` / `handcash_machines`.
-//! 4. `StatechartsPanel` SSR renders the live 57-chart catalog.
+//! 4. `StatechartsPanel` SSR renders the live 58-chart catalog.
 
 use dioxus::prelude::*;
 use std::path::Path;
@@ -72,14 +72,14 @@ fn count_use_signals(src: &str) -> usize {
 }
 
 #[test]
-fn all_57_ts_statecharts_are_present_in_handcash_machines() {
+fn all_58_ts_statecharts_are_present_in_handcash_machines() {
     let migrated = handcash_machines::manifest::migrated_charts();
     assert_eq!(
         migrated.len(),
         handcash_machines::manifest::TS_MANIFEST_IDS.len(),
-        "handcash-machines must cover all 57 TS statecharts"
+        "handcash-machines must cover all 58 TS statecharts"
     );
-    assert_eq!(migrated.len(), 57);
+    assert_eq!(migrated.len(), 58);
 }
 
 #[test]
@@ -379,7 +379,7 @@ fn migrated_panels_bind_to_handcash_machines_and_aeon_dioxus() {
 }
 
 #[test]
-fn statecharts_panel_ssr_renders_all_57_migrated_charts() {
+fn statecharts_panel_ssr_renders_all_58_migrated_charts() {
     fn host() -> Element {
         let profile = crate::state::SessionSummary {
             handle: "alice".to_string(),
@@ -401,7 +401,7 @@ fn statecharts_panel_ssr_renders_all_57_migrated_charts() {
     let mut dom = VirtualDom::new(host);
     dom.rebuild_in_place();
     let html = dioxus_ssr::render(&dom);
-    assert!(html.contains("57 / 57"), "expected 57 / 57 badge in StatechartsPanel HTML");
+    assert!(html.contains("58 / 58"), "expected 58 / 58 badge in StatechartsPanel HTML");
     for id in handcash_machines::manifest::TS_MANIFEST_IDS {
         assert!(
             html.contains(id),

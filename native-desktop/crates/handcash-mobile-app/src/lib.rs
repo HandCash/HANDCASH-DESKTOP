@@ -308,7 +308,7 @@ mod android_entry {
             }
         };
         let host = install_android_app_paths(paths);
-        install_mobile_crash_log(host.paths.user_data_dir());
+        install_mobile_crash_log(Some(host.paths.user_data_dir()));
         handcash_app::theme::register_bundled_fonts();
 
         let t0 = Instant::now();

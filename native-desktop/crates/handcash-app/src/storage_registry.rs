@@ -386,7 +386,12 @@ mod tests {
 
     #[test]
     fn shared_ts_and_rust_keys_agree_on_replication_bucket() {
-        let ts_src = std::fs::read_to_string(repo_root().join("src/storage/registry.ts")).unwrap();
+        let ts_path = repo_root().join("src/storage/registry.ts");
+        if !ts_path.exists() {
+            // Legacy TS registry was removed in the pure-Rust migration (28989276).
+            return;
+        }
+        let ts_src = std::fs::read_to_string(&ts_path).unwrap();
         let quote = 39u8 as char;
         let mut ts_buckets: BTreeMap<String, String> = BTreeMap::new();
         for block in ts_src.split("defineStorage({").skip(1) {
