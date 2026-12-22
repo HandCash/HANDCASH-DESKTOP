@@ -1977,10 +1977,18 @@ fn eval_screen_shot(
                     }
                 }
             }
+            let has_text = session.tree.nodes.iter().flatten().any(|n| {
+                n.id != bid
+                    && session.tree.ancestors(n.id).contains(&bid)
+                    && !session.tree.ancestors(n.id).iter().any(|&aid| {
+                        session.tree.get(aid).and_then(|a| a.tag()) == Some("svg")
+                    })
+                    && n.text().is_some_and(|t| !t.trim().is_empty())
+            });
             let svgs: Vec<NodeId> = session.tree.nodes.iter().flatten().filter(|n| {
                 n.tag() == Some("svg") && session.tree.ancestors(n.id).contains(&bid)
             }).map(|n| n.id).collect();
-            if svgs.len() == 1 {
+            if svgs.len() == 1 && !has_text {
                 if let Some(sr) = node_rect(&session, svgs[0]) {
                     let dx = ((sr.x + sr.w / 2.0) - (br.x + br.w / 2.0)).abs();
                     let dy = ((sr.y + sr.h / 2.0) - (br.y + br.h / 2.0)).abs();

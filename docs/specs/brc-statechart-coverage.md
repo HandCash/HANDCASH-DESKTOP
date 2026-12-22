@@ -27,10 +27,10 @@ Each Spec IR JSON file in `docs/specs/statecharts/*.json` accepts an optional `b
 
 | Statechart | Spec IR | Top-level `brcs` | Transitions Backed | Status |
 | --- | --- | --- | --- | --- |
-| `appLauncher` (AppLauncher) | `docs/specs/statecharts/app_launcher.json` | — | 0/4 | undocumented gap |
-| `callView` (CallView) | `docs/specs/statecharts/call_view.json` | — | 0/12 | undocumented gap |
+| `appLauncher` (AppLauncher) | `docs/specs/statecharts/app_launcher.json` | BRC-0260 | 4/4 | mapped |
+| `callView` (CallView) | `docs/specs/statecharts/call_view.json` | BRC-0246 | 12/12 | mapped |
 | `fiatCurrencyMenu` (FiatCurrencyMenu) | `docs/specs/statecharts/fiat_currency_menu.json` | — | 0/4 | undocumented gap |
-| `permissionDecision` (PermissionDecision) | `docs/specs/statecharts/permission_decision.json` | — | 0/3 | undocumented gap |
+| `permissionDecision` (PermissionDecision) | `docs/specs/statecharts/permission_decision.json` | BRC-0214, BRC-0260 | 3/3 | mapped |
 | `ticker` (Ticker) | `docs/specs/statecharts/ticker.json` | — | 0/6 | undocumented gap |
 
 ## Documented BRC → Statechart Coverage Matrix
@@ -42,9 +42,9 @@ Each Spec IR JSON file in `docs/specs/statecharts/*.json` accepts an optional `b
 | `BRC-0156` | BRC-156: Latched 1Sat Provenance for Basket `1sat` (Withdrawn) | `docs/bsva/brcs/tokens/0156.md` | — | no Spec IR yet |
 | `BRC-0212` | BRC-212: Wrapped UTXOs from Foreign Chains | `docs/bsva/brcs/coins/0212.md` | — | no Spec IR yet |
 | `BRC-0213` | BRC-213: Native UTXO-Chain Coins in a BRC-100 Wallet | `docs/bsva/brcs/coins/0213.md` | — | no Spec IR yet |
-| `BRC-0214` | BRC-214: Wallet Asset Profiles | `docs/bsva/brcs/coins/0214.md` | — | no Spec IR yet |
+| `BRC-0214` | BRC-214: Wallet Asset Profiles | `docs/bsva/brcs/coins/0214.md` | permissionDecision | covered |
 | `BRC-0230` | BRC-230: Wallet Index Catalog Mirrors | `docs/bsva/brcs/wallet/0230.md` | — | no Spec IR yet |
-| `BRC-0246` | BRC-246: Session Upgrade: BRC-33 Messages over WebRTPay | `docs/bsva/brcs/peer/0246.md` | — | no Spec IR yet |
+| `BRC-0246` | BRC-246: Session Upgrade: BRC-33 Messages over WebRTPay | `docs/bsva/brcs/peer/0246.md` | callView | covered |
 | `BRC-0247` | BRC-247: Identity-Key Issuer Attestation | `docs/bsva/brcs/peer/0247.md` | — | no Spec IR yet |
 | `BRC-0249` | BRC-249: Vault Account Holding Across Devices | `docs/bsva/brcs/wallet/0249.md` | — | no Spec IR yet |
 | `BRC-0251` | BRC-251: Bitcoin Native Tokens (BNT): Definition and Wallet Duties | `docs/bsva/brcs/tokens/0251.md` | — | no Spec IR yet |
@@ -55,19 +55,16 @@ Each Spec IR JSON file in `docs/specs/statecharts/*.json` accepts an optional `b
 | `BRC-0256` | BRC-256: Cross-Chain Atomic Swaps Between Wallets | `docs/bsva/brcs/coins/0256.md` | — | no Spec IR yet |
 | `BRC-0257` | BRC-257: Proving Service for Bitcoin Native Tokens and 1Sat Ordinals | `docs/bsva/brcs/overlays/0257.md` | — | no Spec IR yet |
 | `BRC-0258` | BRC-258: Verifiable Maker Fill-Time Tracking and Track Records for Atomic Swaps | `docs/bsva/brcs/coins/0258.md` | — | no Spec IR yet |
-| `BRC-0260` | BRC-260: Chart Apps — Signed State-Chart Apps Run by the Wallet | `docs/bsva/brcs/apps/0260.md` | — | no Spec IR yet |
+| `BRC-0260` | BRC-260: Chart Apps — Signed State-Chart Apps Run by the Wallet | `docs/bsva/brcs/apps/0260.md` | appLauncher, permissionDecision | covered |
 | `BRC-0276` | BRC-276: Arc USDC-Backed Wrapped Tokens (BNT Receipt Binding) | `docs/bsva/brcs/coins/0276.md` | — | no Spec IR yet |
 
-Summary: **0/20** local BRCs referenced by a Spec IR; **0/5** Spec IR statecharts backed by a BRC.
+Summary: **3/20** local BRCs referenced by a Spec IR; **3/5** Spec IR statecharts backed by a BRC.
 
 ## Candidate Undocumented Specs (Gap List)
 
 Statecharts and transitions with no backing BRC in `docs/bsva/brcs/`:
 
-- `appLauncher` (`docs/specs/statecharts/app_launcher.json`): **4/4** transitions have no backing BRC tag. Candidate for internal UI spec or future BRC note.
-- `callView` (`docs/specs/statecharts/call_view.json`): **12/12** transitions have no backing BRC tag. Candidate for internal UI spec or future BRC note.
 - `fiatCurrencyMenu` (`docs/specs/statecharts/fiat_currency_menu.json`): **4/4** transitions have no backing BRC tag. Candidate for internal UI spec or future BRC note.
-- `permissionDecision` (`docs/specs/statecharts/permission_decision.json`): **3/3** transitions have no backing BRC tag. Candidate for internal UI spec or future BRC note.
 - `ticker` (`docs/specs/statecharts/ticker.json`): **6/6** transitions have no backing BRC tag. Candidate for internal UI spec or future BRC note.
 
 ## Proposed `verify-brc` Mode for `aeon-statechart-llm`

@@ -1,7 +1,7 @@
 {
   "id": "callView",
   "name": "CallView",
-  "brcs": [],
+  "brcs": ["BRC-0246"],
   "initial": "Stage",
   "states": ["Stage", "Pip", "Popped"],
   "events": ["Shrink", "Navigated", "Expand", "Move", "EnteredSystemPip", "LeftSystemPip", "Reset"],

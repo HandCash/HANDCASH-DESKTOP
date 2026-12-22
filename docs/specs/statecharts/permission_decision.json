@@ -1,7 +1,7 @@
 {
   "id": "permissionDecision",
   "name": "PermissionDecision",
-  "brcs": [],
+  "brcs": ["BRC-0214", "BRC-0260"],
   "initial": "Pending",
   "states": ["Pending", "Committing"],
   "events": ["Reset", "Approve", "Cancel"],

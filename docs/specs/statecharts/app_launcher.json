@@ -1,7 +1,7 @@
 {
   "id": "appLauncher",
   "name": "AppLauncher",
-  "brcs": [],
+  "brcs": ["BRC-0260"],
   "initial": "Idle",
   "states": ["Idle", "Focused"],
   "events": ["Tap", "Dismiss"],
