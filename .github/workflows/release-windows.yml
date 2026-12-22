@@ -13,7 +13,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Git tag to build & upload (e.g. v1.0.0). Leave empty to use the current branch tip / package.json version.'
+        description: 'Git tag to build & upload (e.g. v1.0.0). Leave empty to use the current branch tip / VERSION file.'
         required: false
         type: string
 
@@ -58,7 +58,7 @@ jobs:
         id: meta
         shell: bash
         run: |
-          VERSION="$(node -p "require('./package.json').version")"
+          VERSION="$(tr -d '[:space:]' < VERSION)"
           TAG="v${VERSION}"
           if [ -n "${{ inputs.tag }}" ]; then
             TAG="${{ inputs.tag }}"
@@ -74,7 +74,7 @@ jobs:
         run: |
           set -euo pipefail
           rm -rf release
-          npm run package:win
+          node scripts/package-native-desktop.mjs win
           VERSION="${{ steps.meta.outputs.version }}"
           ARCH="${{ matrix.arch }}"
           DIR="release/win-${ARCH}/HandCash"

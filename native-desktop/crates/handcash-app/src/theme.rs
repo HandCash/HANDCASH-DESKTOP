@@ -3291,6 +3291,21 @@ textarea,
   object-fit: cover;
   border-radius: 8px;
 }}
+.swap-pair-mark {{
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  position: relative;
+}}
+.swap-pair-mark > * {{
+  border-radius: 999px;
+  box-shadow: 0 0 0 2px var(--hc-surface-2, var(--hc-surface));
+  flex-shrink: 0;
+  display: block;
+}}
+.swap-pair-mark > *:last-child {{
+  margin-left: -6px;
+}}
 .collect-collection-trigger:hover {{
   background: var(--hc-hover);
 }}
@@ -4167,9 +4182,9 @@ button.collection-grid-main *,
 }}
 .hc-root[data-hc] .chat-shell--nested,
 .chat-shell--nested {{
-  flex: 1 0 320px;
-  min-height: 320px;
-  height: auto;
+  flex: 1 1 auto;
+  min-height: 0;
+  height: 100%;
   grid-template-rows: minmax(0, 1fr);
   overflow: hidden;
 }}
@@ -4182,10 +4197,13 @@ button.collection-grid-main *,
   flex: 0 0 auto;
 }}
 .chat-shell--nested .chat-thread,
-.chat-shell--nested .chat-sidebar,
 .chat-shell--nested .chat-thread-messages {{
   display: flex;
   flex-direction: column;
+  min-height: 0;
+  overflow: hidden;
+}}
+.chat-shell--nested .chat-sidebar {{
   min-height: 0;
   overflow: hidden;
 }}

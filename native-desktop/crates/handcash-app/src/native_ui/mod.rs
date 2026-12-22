@@ -1712,10 +1712,17 @@ impl HandCashTreeApp {
             let ev = match route {
                 RankedSwapRoute::Exolix { pay, receive, .. } => {
                     match execute_exolix_swap(&svc_run, from, to, pay, receive).await {
-                        Ok(rec) => SwapAsyncEvent::ExecuteDone {
-                            swap_id: format!("exolix:{}", rec.id),
-                            via: "Exolix".into(),
-                        },
+                        Ok(rec) => {
+                            let prefix = if rec.via == "changenow" {
+                                "changenow"
+                            } else {
+                                "exolix"
+                            };
+                            SwapAsyncEvent::ExecuteDone {
+                                swap_id: format!("{prefix}:{}", rec.id),
+                                via: crate::swap_service::custodial_provider_label(&rec.via).into(),
+                            }
+                        }
                         Err(e) => SwapAsyncEvent::ExecuteFailed(e),
                     }
                 }
@@ -2443,6 +2450,12 @@ impl HandCashTreeApp {
                 }
                 self.settings_sub.clear_reveal();
                 self.dev_keys.panel_machine.send(DevKeysPanelEvent::HideReveal);
+                if let NavChild::Send(ref prefill) = child {
+                    self.send_draft = Default::default();
+                    if let Some(target) = prefill {
+                        self.send_draft.recipient = target.clone();
+                    }
+                }
                 if matches!(child, NavChild::SendCollectable(_) | NavChild::SendCollectables(_)) {
                     self.collectables.send_reviewing = false;
                     self.collectables.send_busy = false;
@@ -2501,7 +2514,10 @@ impl HandCashTreeApp {
             }
             TreeAction::ReviewSend => {
                 let to = self.send_draft.recipient.trim();
-                let amt = self.send_draft.amount_sats.trim().parse::<u64>().ok();
+                let raw_amt = self.send_draft.amount_sats.trim();
+                let parsed_fiat = crate::ui::send::parse_positive_fiat(raw_amt);
+                let amt = parsed_fiat
+                    .and_then(|f| self.fx.fiat_to_coin_units(self.selected_coin, f, self.fiat_code));
                 let chain = self
                     .session
                     .as_ref()
@@ -2523,14 +2539,18 @@ impl HandCashTreeApp {
                         ),
                     }
                 };
-                self.send_draft.status = match (recipient_err, amt) {
-                    (Some(err), _) => Some(err),
-                    (None, None | Some(0)) => Some(if self.selected_coin == MarketCoin::Bsv {
-                        "Enter a valid satoshi amount.".to_string()
-                    } else {
-                        format!("Enter a valid {} amount.", self.selected_coin.code())
-                    }),
-                    (None, Some(units)) => Some(if self.selected_coin == MarketCoin::Bsv {
+                self.send_draft.status = match (recipient_err, parsed_fiat, amt) {
+                    (Some(err), _, _) => Some(err),
+                    (None, None, _) => Some(format!(
+                        "Enter a valid {} amount.",
+                        self.fiat_code.iso()
+                    )),
+                    (None, Some(_), None | Some(0)) => Some(format!(
+                        "Exchange rate unavailable for {} {}. Refresh rates and try again.",
+                        self.selected_coin.code(),
+                        self.fiat_code.iso()
+                    )),
+                    (None, Some(_), Some(units)) => Some(if self.selected_coin == MarketCoin::Bsv {
                         format!("Ready to send {units} sats to {to} (signing remains gated).")
                     } else {
                         format!(

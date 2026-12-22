@@ -22,25 +22,26 @@ For deeper engineering context, see [`AGENTS.md`](AGENTS.md) and [`README.md`](R
 
 ## Local Development & Verification
 
+HandCash Desktop is pure Rust under `native-desktop/`.
+
 ```bash
-npm install
-npm run dev
+cd native-desktop
+cargo run -p handcash-app --bin handcash-aeon
 ```
 
 Before opening a pull request, run the checks relevant to your changes:
 
 ```bash
-npm test                 # Vitest unit & statechart suite
-npm run test:brc100      # BRC-100 conformance tests
-npm run build            # wallet-engine build, TypeScript check, Vite build
+cd native-desktop
+cargo check -p handcash-app --tests
+cargo test --workspace
+cargo clippy --workspace --all-targets
 ```
 
-For Rust workspace changes (`native-desktop/`):
+To build and install locally on Linux:
 
 ```bash
-npm run rust:check
-npm run rust:test
-npm run rust:clippy
+./scripts/install-local.sh
 ```
 
 ## Pull Requests

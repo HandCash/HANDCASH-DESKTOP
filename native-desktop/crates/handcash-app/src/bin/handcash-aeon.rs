@@ -96,28 +96,19 @@ fn main() {
         ..Default::default()
     };
 
-    let use_pure_tree = std::env::args().any(|a| a == "--tree")
-        || std::env::var("HANDCASH_AEON_TREE").as_deref() == Ok("1");
-    if use_pure_tree {
-        aeon_native::run_tree_app(
-            handcash_app::native_ui::HandCashTreeApp::from_startup_rx(rx),
-            config,
-        );
-    } else {
-        #[cfg(feature = "aeon-servo")]
-        {
-            let (servo_host, servo_hook) = handcash_app::servo_browser::ServoBrowserHost::create();
-            let dom = VirtualDom::new(HandCashBootstrapApp);
-            dom.provide_root_context(StartupHandle { rx });
-            dom.provide_root_context(servo_host);
-            aeon_native::run_virtual_dom_with_gpu_hook(dom, config, servo_hook);
-        }
-        #[cfg(not(feature = "aeon-servo"))]
-        {
-            let dom = VirtualDom::new(HandCashBootstrapApp);
-            dom.provide_root_context(StartupHandle { rx });
-            aeon_native::run_virtual_dom(dom, config);
-        }
+    #[cfg(feature = "aeon-servo")]
+    {
+        let (servo_host, servo_hook) = handcash_app::servo_browser::ServoBrowserHost::create();
+        let dom = VirtualDom::new(HandCashBootstrapApp);
+        dom.provide_root_context(StartupHandle { rx });
+        dom.provide_root_context(servo_host);
+        aeon_native::run_virtual_dom_with_gpu_hook(dom, config, servo_hook);
+    }
+    #[cfg(not(feature = "aeon-servo"))]
+    {
+        let dom = VirtualDom::new(HandCashBootstrapApp);
+        dom.provide_root_context(StartupHandle { rx });
+        aeon_native::run_virtual_dom(dom, config);
     }
     drop(instance_lock);
 }

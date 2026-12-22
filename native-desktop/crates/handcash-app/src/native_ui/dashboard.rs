@@ -115,7 +115,7 @@ pub fn project_dashboard(
     let bsv_fiat_label = vm
         .fx
         .format_sats(vm.snap.balance.displayed_sats, vm.fiat_code)
-        .unwrap_or_else(|| format!("{}0.00", vm.fiat_code.symbol()));
+        .unwrap_or_else(|| "—".to_string());
     let solana_enabled = vm.services.lab_enabled(LabFeature::Solana);
     let sol_lamports = if solana_enabled {
         crate::solana::read_cached_store(vm.services, vm.profile)
@@ -154,7 +154,7 @@ pub fn project_dashboard(
         }
         total_fiat
             .map(|v| format_fiat_value(v, vm.fiat_code))
-            .unwrap_or_else(|| bsv_fiat_label.clone())
+            .unwrap_or_else(|| "—".to_string())
     };
     let (active_coin_label, active_fiat_label) = if vm.selected_coin == MarketCoin::Bsv {
         (bsv_label.clone(), bsv_fiat_label.clone())
@@ -555,8 +555,8 @@ fn project_child(
                     .class("field-input")
                     .inline_style("width:100%;min-width:0;max-width:100%;box-sizing:border-box;")
                     .attr("type", "text")
-                    .attr("placeholder", format!("Amount ({})", vm.fiat_code.iso()))
-                    .attr("aria-label", format!("Amount in {}", vm.fiat_code.iso()))
+                    .attr("placeholder", "Amount (sats)".to_string())
+                    .attr("aria-label", "Amount in satoshis".to_string())
                     .input_value(vm.send_draft.amount_sats.clone())
                     .listener("input")
                     .finish();
@@ -821,8 +821,14 @@ fn project_section(
                     .text("No activity yet.");
             } else {
                 let now = now_ms();
+                let grouped_rows = crate::activity_display::group_bnt_mint_rows(
+                    vm.snap.activity.iter().collect(),
+                    &vm.snap.activity_meta,
+                );
+                let total_rows = grouped_rows.len();
+                let visible_limit = 25usize;
                 b.ul(panel).class("history-list").children(|b, ul| {
-                    for row in vm.snap.activity.iter().take(25) {
+                    for row in grouped_rows.into_iter().take(visible_limit) {
                         let meta = vm.snap.activity_meta.get(&row.activity_id);
                         let subtitle = crate::activity_display::activity_row_subtitle(row, meta);
                         let title = crate::activity_display::activity_row_title(row, meta);
@@ -838,6 +844,8 @@ fn project_section(
                                 let w = crate::activity_display::format_activity_when(row.sort_ts_ms, now);
                                 if w != "—" { w } else { String::new() }
                             });
+                        let swap_pair = crate::activity_display::activity_swap_pair(row, meta);
+                        let item_img = meta.and_then(|m| m.item_image.as_deref()).filter(|s| !s.trim().is_empty());
                         let row_id = b.li(ul)
                             .scope("activity-row")
                             .state(&row.status)
@@ -846,8 +854,36 @@ fn project_section(
                             .children(|b, li| {
                                 b.div(li)
                                     .class("history-row")
-                                    .inline_style("display:grid;grid-template-columns:minmax(0, 1fr) auto;align-items:center;justify-items:stretch;text-align:left;gap:12px;width:100%;min-width:0;box-sizing:border-box;")
+                                    .inline_style("display:grid;grid-template-columns:auto minmax(0, 1fr) auto;align-items:center;justify-items:stretch;text-align:left;gap:12px;width:100%;min-width:0;box-sizing:border-box;")
                                     .children(|b, row_el| {
+                                        if let Some((ref from_coin, ref to_coin)) = swap_pair {
+                                            b.span(row_el)
+                                                .class("swap-pair-mark")
+                                                .inline_style("display:inline-flex;align-items:center;flex-shrink:0;min-width:48px;")
+                                                .children(|b, pair| {
+                                                    b.span(pair)
+                                                        .inline_style("display:inline-flex;align-items:center;justify-content:center;min-width:26px;height:26px;padding:0 5px;border-radius:999px;font-size:8px;font-weight:700;background:var(--hc-surface-3, #23232c);color:var(--hc-text, #f5f5f7);box-shadow:0 0 0 2px var(--hc-surface-2, var(--hc-surface));")
+                                                        .text(from_coin.clone());
+                                                    b.span(pair)
+                                                        .inline_style("display:inline-flex;align-items:center;justify-content:center;min-width:26px;height:26px;padding:0 5px;border-radius:999px;font-size:8px;font-weight:700;background:var(--hc-surface-3, #2a2a35);color:var(--hc-text, #f5f5f7);margin-left:-8px;box-shadow:0 0 0 2px var(--hc-surface-2, var(--hc-surface));")
+                                                        .text(to_coin.clone());
+                                                });
+                                        } else if let Some(src) = item_img {
+                                            b.img(row_el)
+                                                .attr("src", src)
+                                                .inline_style("width:32px;height:32px;border-radius:8px;object-fit:cover;flex-shrink:0;");
+                                        } else {
+                                            let badge_text = if row.direction == "out" || row.satoshis < 0 {
+                                                "↑"
+                                            } else if row.satoshis > 0 {
+                                                "↓"
+                                            } else {
+                                                "•"
+                                            };
+                                            b.span(row_el)
+                                                .inline_style("display:inline-flex;align-items:center;justify-content:center;width:32px;height:32px;border-radius:999px;font-size:13px;font-weight:600;background:var(--hc-surface-3, #23232c);color:var(--hc-text, #f5f5f7);flex-shrink:0;")
+                                                .text(badge_text);
+                                        }
                                         b.div(row_el)
                                             .class("history-body history-progress-body")
                                             .inline_style("display:flex;flex-direction:column;align-items:flex-start;text-align:left;width:100%;min-width:0;gap:2px;")
@@ -878,6 +914,11 @@ fn project_section(
                         );
                     }
                 });
+                if total_rows > visible_limit {
+                    b.p(panel)
+                        .inline_style("margin:8px 0 0;opacity:0.65;font-size:12px;text-align:center;")
+                        .text(format!("Showing {visible_limit} of {total_rows}"));
+                }
             }
         }
         NavSection::Apps => {
@@ -933,6 +974,11 @@ fn project_section(
                                 });
                         }
                     });
+                if apps.len() > 25 {
+                    b.p(panel)
+                        .inline_style("margin:8px 0 0;opacity:0.65;font-size:12px;text-align:center;")
+                        .text(format!("Showing 25 of {}", apps.len()));
+                }
             }
         }
         NavSection::Collectables => project_collectables_section(b, panel, vm, actions),
@@ -992,6 +1038,11 @@ fn project_section(
                                 });
                         }
                     });
+                if friends.len() > 25 {
+                    b.p(panel)
+                        .inline_style("margin:8px 0 0;opacity:0.65;font-size:12px;text-align:center;")
+                        .text(format!("Showing 25 of {}", friends.len()));
+                }
             }
         }
         NavSection::Identity => {

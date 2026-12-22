@@ -1183,7 +1183,9 @@ pub(crate) fn apply_viewed_readonly_funds_overlay(
                 title: "Receive BSV".into(),
                 counterparty: None,
                 app_origin: None,
-                sort_ts_ms: utxo.height.unwrap_or(0) as i64,
+                // Block height is not a Unix epoch timestamp; store 0 so sorting and
+                // `format_activity_when` treat it as missing timestamp rather than 1970.
+                sort_ts_ms: 0,
             });
         }
     }

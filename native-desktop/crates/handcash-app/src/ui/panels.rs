@@ -4197,9 +4197,7 @@ pub fn SettingSubpagePanel(
             DeviceHandoffPanel { nav_child, toast }
         },
         SettingSubpage::VaultRotation => rsx! {
-            div { class: "settings-panel",
-                p { "Vault root key rotation and approval-gated account transfers are available in handcash-aeon." }
-            }
+            VaultRotationPanel { toast }
         },
         SettingSubpage::WipeWallet => rsx! {
             WipeWalletPanel {
@@ -4213,6 +4211,98 @@ pub fn SettingSubpagePanel(
         SettingSubpage::ChartApps => rsx! {
             ChartAppsPanel { toast }
         },
+    }
+}
+
+/// Vault root key rotation status, retired vaults, and pending incoming account transfers.
+#[component]
+fn VaultRotationPanel(mut toast: Signal<Option<ToastNotice>>) -> Element {
+    let services = use_context::<Arc<AppServices>>();
+    let _refresh = use_signal(|| 0u64);
+    let journal = crate::vault_rotation::read_vault_migration_journal(&services);
+    let retired = crate::vault_rotation::list_retired_vault_keys(&services);
+    let now_u64 = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let pending_transfers = crate::vault_rotation::try_list_pending_incoming_transfers(&services, now_u64);
+    let _ = &mut toast;
+
+    rsx! {
+        div { class: "nav-child-panel settings-panel",
+            p { class: "settings-panel-copy",
+                "Rotate your vault root key with mandatory backup, holding, and chain-confirmation gates. Incoming account transfers never auto-activate and always require explicit approval."
+            }
+            h3 { class: "settings-section-title", "Root key rotation" }
+            if let Some(j) = journal {
+                p { class: "settings-panel-copy",
+                    if let Some(reason) = j.state.pause_reason {
+                        "Status: {j.state.phase.label()} (paused: {reason.as_str()}) · {j.items.len()} journaled sweep item(s)"
+                    } else {
+                        "Status: {j.state.phase.label()} · {j.items.len()} journaled sweep item(s)"
+                    }
+                }
+                if let Some(err) = j.state.error.as_deref() {
+                    p { class: "settings-panel-copy", "Note: {err}" }
+                }
+                if !j.uneconomical_outpoints.is_empty() {
+                    p { class: "settings-panel-copy",
+                        "Dust / uneconomical UTXOs left on retired vault: {j.uneconomical_outpoints.len()}"
+                    }
+                }
+            } else {
+                p { class: "settings-panel-copy",
+                    "No vault root key rotation in progress. Sweep execution and wizard promotion run in Rust once your backup and holding checks pass."
+                }
+            }
+
+            h3 { class: "settings-section-title", "Retired vaults (read-only)" }
+            if retired.is_empty() {
+                p { class: "settings-panel-copy", "No retired vaults on this device." }
+            } else {
+                for ik in retired {
+                    {
+                        let short: String = ik.chars().take(16).collect();
+                        rsx! {
+                            p { key: "{ik}", class: "settings-panel-copy",
+                                "{short}… — read-only (cannot spend or sign)"
+                            }
+                        }
+                    }
+                }
+            }
+
+            h3 { class: "settings-section-title", "Pending incoming account transfers" }
+            match pending_transfers {
+                Err(err) => rsx! {
+                    p { class: "settings-panel-copy form-error", "{err}" }
+                },
+                Ok(pending) if pending.is_empty() => rsx! {
+                    p { class: "settings-panel-copy", "No pending incoming account transfers." }
+                },
+                Ok(pending) => rsx! {
+                    for offer in pending {
+                        {
+                            let from_short: String = offer.from_identity_key.chars().take(16).collect();
+                            let summary = offer
+                                .asset_summary
+                                .as_deref()
+                                .unwrap_or("No asset summary provided")
+                                .to_string();
+                            rsx! {
+                                div {
+                                    key: "{offer.transfer_id}",
+                                    class: "settings-card",
+                                    p { class: "settings-panel-copy",
+                                        "{offer.account_name} · from {from_short}… ({summary})"
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
+            }
+        }
     }
 }
 

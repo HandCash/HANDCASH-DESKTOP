@@ -144,7 +144,12 @@ pub fn activity_status_label(
             if let Some(h) = meta.and_then(|m| m.block_height) {
                 format!("Confirmed · block #{h}")
             } else {
-                "Confirmed".into()
+                let row_low = row.status.to_ascii_lowercase();
+                if row_low == "complete" || row_low == "completed" {
+                    "Complete".into()
+                } else {
+                    "Confirmed".into()
+                }
             }
         }
         _ => "Unconfirmed".into(),
@@ -585,7 +590,7 @@ fn event_fallback_title(method: &str, origin: Option<&str>) -> String {
         "issuehandle" => "Issued handle certificate".into(),
         "createadminidentityproof" => "Opened transaction operations".into(),
         "payment request" => "Payment request".into(),
-        "wltc-proven" => "Verified wLTC".into(),
+        "wusdc-proven" => "Verified wUSDC".into(),
         "bnt-transfer" => "Transferred token".into(),
         "swap" => "Swap".into(),
         "index-install" => "Installed catalog".into(),
@@ -597,6 +602,9 @@ fn event_fallback_title(method: &str, origin: Option<&str>) -> String {
 
 /// 1:1 port of TS `eventAmountLabel(entry)`.
 pub fn event_amount_label(row: &ActivityRow, meta: Option<&ActivityDisplayMeta>) -> String {
+    if activity_swap_pair(row, meta).is_some() {
+        return "Swap".into();
+    }
     let raw_method = meta
         .and_then(|m| m.method.as_deref())
         .unwrap_or(row.kind.as_str())
@@ -619,7 +627,7 @@ pub fn event_amount_label(row: &ActivityRow, meta: Option<&ActivityDisplayMeta>)
         "account-receive" => "Received".into(),
         "index-install" => "Installed".into(),
         "index-sync" => "Synced".into(),
-        "wltc-proven" => "Verified".into(),
+        "wusdc-proven" => "Verified".into(),
         "bnt-transfer" => "Transferred".into(),
         "swap" => "Swap".into(),
         "payment request" => "Request".into(),
@@ -645,11 +653,11 @@ pub fn event_amount_label(row: &ActivityRow, meta: Option<&ActivityDisplayMeta>)
         "withdrawltc" => "Withdrawal".into(),
         "executearcusdcfractionalize" => "Wrapped".into(),
         "executearcusdcredeem" => "Redeemed".into(),
-        "wltc-credit" => extract_unit_after(note, "Credited ", " wLTC")
-            .map(|n| format!("+{n} wLTC"))
+        "wusdc-credit" => extract_unit_after(note, "Credited ", " wUSDC")
+            .map(|n| format!("+{n} wUSDC"))
             .unwrap_or_else(|| "Deposit".into()),
-        "wltc-withdraw" => extract_unit_after(note, "Withdrew ", " LTC")
-            .map(|n| format!("−{n} LTC"))
+        "wusdc-withdraw" => extract_unit_after(note, "Withdrew ", " USDC")
+            .map(|n| format!("−{n} USDC"))
             .unwrap_or_else(|| "Withdrawal".into()),
         other if other.ends_with("-receive") => "Received".into(),
         other if other.ends_with("-send") => "Sent".into(),
@@ -799,8 +807,8 @@ pub fn activity_row_title(row: &ActivityRow, meta: Option<&ActivityDisplayMeta>)
                 return format!("Listed {name}");
             }
         }
-        if method == "wltc-credit" {
-            return "Litecoin deposit".into();
+        if method == "wusdc-credit" {
+            return "USDC deposit".into();
         }
         if let Some(n) = note.filter(|s| !is_generic_event_note(s)) {
             return n.to_string();
@@ -824,16 +832,16 @@ pub fn activity_row_title(row: &ActivityRow, meta: Option<&ActivityDisplayMeta>)
             Some(q) => format!("{q} {name}"),
             None => name.to_string(),
         };
-        if method == "wltc-credit" {
+        if method == "wusdc-credit" {
             return match qty.as_deref() {
-                Some(q) => format!("Deposited {q} LTC"),
-                None => "Litecoin deposit".into(),
+                Some(q) => format!("Deposited {q} USDC"),
+                None => "USDC deposit".into(),
             };
         }
-        if method == "wltc-withdraw" {
+        if method == "wusdc-withdraw" {
             return match qty.as_deref() {
-                Some(q) => format!("Withdrew {q} LTC"),
-                None => "Litecoin withdrawal".into(),
+                Some(q) => format!("Withdrew {q} USDC"),
+                None => "USDC withdrawal".into(),
             };
         }
         if is_mint {
@@ -1016,4 +1024,175 @@ pub fn signed_amount_label(
             .unwrap_or_else(|| "—".into());
     }
     format!("{sign}{}", format_bsv_significant(abs_sats, 4))
+}
+
+/// Time window used to fold companion BNT `Issue <label> (BNT)` and fee `Sent coins`
+/// rows into their primary `Minted ...` row in the Activity feed projection.
+const BNT_MINT_GROUP_WINDOW_MS: i64 = 5 * 60 * 1000;
+const BNT_MINT_FEE_MAX_SATS: i64 = 5_000;
+
+fn bnt_issue_label(row: &ActivityRow) -> Option<String> {
+    let title = row.title.trim();
+    let inner = title.strip_prefix("Issue ")?.strip_suffix(" (BNT)")?.trim();
+    if inner.is_empty() {
+        None
+    } else {
+        Some(inner.to_ascii_lowercase())
+    }
+}
+
+fn bnt_mint_subject_lower(row: &ActivityRow, meta: Option<&ActivityDisplayMeta>) -> Option<String> {
+    let rendered = activity_row_title(row, meta);
+    let subject = rendered.strip_prefix("Minted ")?.trim();
+    if subject.is_empty() {
+        None
+    } else {
+        Some(subject.to_ascii_lowercase())
+    }
+}
+
+fn bnt_label_matches_mint(issue_label: &str, mint_subject: &str, meta: Option<&ActivityDisplayMeta>) -> bool {
+    if mint_subject.contains(issue_label) || issue_label.contains(mint_subject) {
+        return true;
+    }
+    if let Some(m) = meta {
+        for field in [m.item_name.as_deref(), m.token_symbol.as_deref()].into_iter().flatten() {
+            let f = field.trim().to_ascii_lowercase();
+            if !f.is_empty() && (f.contains(issue_label) || issue_label.contains(&f)) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_tiny_wallet_fee_row(row: &ActivityRow, meta: Option<&ActivityDisplayMeta>) -> bool {
+    row.direction == "out"
+        && row.satoshis.abs() <= BNT_MINT_FEE_MAX_SATS
+        && is_wallet_origin(row.app_origin.as_deref())
+        && activity_row_title(row, meta) == "Sent coins"
+}
+
+/// Group BNT mint companion rows (`Issue <label> (BNT)` and adjacent tiny `Sent coins`
+/// fee tx) under the primary `Minted ...` row at feed-projection time.
+/// Underlying SQLite records remain untouched for accounting and tx history.
+pub fn group_bnt_mint_rows<'a>(
+    rows: Vec<&'a ActivityRow>,
+    meta_map: &std::collections::HashMap<String, ActivityDisplayMeta>,
+) -> Vec<&'a ActivityRow> {
+    let mut folded = vec![false; rows.len()];
+    for (i, mint_row) in rows.iter().enumerate() {
+        let mint_meta = meta_map.get(&mint_row.activity_id);
+        let Some(subject) = bnt_mint_subject_lower(mint_row, mint_meta) else {
+            continue;
+        };
+        let mut matched_issue_ts: Option<i64> = None;
+        for (j, cand) in rows.iter().enumerate() {
+            if j == i || folded[j] {
+                continue;
+            }
+            if (cand.sort_ts_ms - mint_row.sort_ts_ms).abs() > BNT_MINT_GROUP_WINDOW_MS {
+                continue;
+            }
+            let Some(issue_label) = bnt_issue_label(cand) else {
+                continue;
+            };
+            if bnt_label_matches_mint(&issue_label, &subject, mint_meta) {
+                folded[j] = true;
+                matched_issue_ts = Some(cand.sort_ts_ms);
+                break;
+            }
+        }
+        if let Some(issue_ts) = matched_issue_ts {
+            let lo = mint_row.sort_ts_ms.min(issue_ts) - BNT_MINT_GROUP_WINDOW_MS;
+            let hi = mint_row.sort_ts_ms.max(issue_ts) + BNT_MINT_GROUP_WINDOW_MS;
+            for (k, cand) in rows.iter().enumerate() {
+                if k == i || folded[k] {
+                    continue;
+                }
+                if cand.sort_ts_ms < lo || cand.sort_ts_ms > hi {
+                    continue;
+                }
+                if is_tiny_wallet_fee_row(cand, meta_map.get(&cand.activity_id)) {
+                    folded[k] = true;
+                    break;
+                }
+            }
+        }
+    }
+    rows.into_iter()
+        .enumerate()
+        .filter_map(|(i, row)| (!folded[i]).then_some(row))
+        .collect()
+}
+
+/// Extract `(from_coin, to_coin)` ticker symbols for a swap/wrap Activity row, if present.
+/// Used to render the overlapping two-coin facepile in both Activity renderers.
+pub fn activity_swap_pair(
+    row: &ActivityRow,
+    meta: Option<&ActivityDisplayMeta>,
+) -> Option<(String, String)> {
+    const KNOWN_COINS: &[&str] = &[
+        "BSV", "BTC", "LTC", "BCH", "WBCH", "DOGE", "WDOGE", "USDC", "WUSDC", "USDT", "SOL", "ETH", "USD",
+    ];
+    let method = meta
+        .and_then(|m| m.method.as_deref())
+        .unwrap_or(row.kind.as_str())
+        .trim()
+        .to_ascii_lowercase();
+    if method == "wusdc-credit" {
+        return Some(("USDC".into(), "WUSDC".into()));
+    }
+    if method == "wusdc-withdraw" {
+        return Some(("WUSDC".into(), "USDC".into()));
+    }
+    let is_swap = method.contains("swap")
+        || row.title.to_ascii_lowercase().contains("swap")
+        || meta
+            .and_then(|m| m.note.as_deref())
+            .is_some_and(|n| n.to_ascii_lowercase().contains("swap"));
+    if !is_swap {
+        return None;
+    }
+    let candidates = [
+        meta.and_then(|m| m.note.as_deref()).unwrap_or(""),
+        row.title.as_str(),
+    ];
+    for text in candidates {
+        for sep in ["→", "->", " to ", " TO ", " To ", "/"] {
+            if let Some((left, right)) = text.split_once(sep) {
+                let from = left
+                    .split(|c: char| !c.is_ascii_alphanumeric())
+                    .filter(|t| !t.is_empty() && t.bytes().any(|b| b.is_ascii_alphabetic()))
+                    .next_back()
+                    .unwrap_or("");
+                let to = right
+                    .split(|c: char| !c.is_ascii_alphanumeric())
+                    .filter(|t| !t.is_empty() && t.bytes().any(|b| b.is_ascii_alphabetic()))
+                    .next()
+                    .unwrap_or("");
+                if !from.is_empty() && !to.is_empty() && from.len() <= 8 && to.len() <= 8 {
+                    let f = from.to_ascii_uppercase();
+                    let t = to.to_ascii_uppercase();
+                    if f != t {
+                        return Some((f, t));
+                    }
+                }
+            }
+        }
+    }
+    // Fallback: pick first two distinct known coin symbols mentioned in note/title.
+    let mut found: Vec<String> = Vec::with_capacity(2);
+    for text in candidates {
+        for tok in text.split(|c: char| !c.is_ascii_alphanumeric()) {
+            let up = tok.to_ascii_uppercase();
+            if KNOWN_COINS.contains(&up.as_str()) && !found.contains(&up) {
+                found.push(up);
+                if found.len() == 2 {
+                    return Some((found.remove(0), found.remove(0)));
+                }
+            }
+        }
+    }
+    None
 }
