@@ -163,3 +163,79 @@ test('decodePng and diffPngBuffers detect identical, tolerated, and regressed im
   assert.equal(resizedRes.pass, false)
   assert.equal(resizedRes.reason, 'dimension_mismatch')
 })
+
+test('checkStateSnapshot flags off-center collapsed tile icon, loose expand details, truncated title, and misplaced action', () => {
+  const issues = checkStateSnapshot(
+    {
+      declared: { fixture: 'screens/apps', width: 1120, height: 820, theme: 'dark' },
+      layout: {
+        border_luma: 48,
+        collapsed_tiles: [
+          {
+            id: 'notes_tile',
+            tile: { x: 20, y: 80, width: 48, height: 48 },
+            icon: { x: 24, y: 92, width: 24, height: 24 },
+          },
+        ],
+        details_panels: [
+          {
+            name: 'expand_details',
+            rows: [
+              { x: 40, y: 160, width: 300, height: 20 },
+              { x: 40, y: 224, width: 300, height: 20 },
+            ],
+          },
+        ],
+        rects: {
+          header: { x: 0, y: 0, width: 200, height: 48 },
+          header_title: { x: 16, y: 12, width: 220, height: 24 },
+          action_bar: { x: 0, y: 760, width: 1120, height: 60 },
+          bnt_drop_btn: { x: 40, y: 300, width: 120, height: 36 },
+        },
+      },
+    },
+    'screens--apps--dark--1120.state.json',
+  )
+  const kinds = new Set(issues.map((i) => i.kind))
+  assert.ok(kinds.has('tile_icon_off_center'))
+  assert.ok(kinds.has('excessive_vertical_spacing'))
+  assert.ok(kinds.has('truncated_title'))
+  assert.ok(kinds.has('misplaced_action'))
+})
+
+test('checkStateSnapshot passes centered collapsed tile icon, tight expand details, contained title, and action-bar action', () => {
+  const issues = checkStateSnapshot(
+    {
+      declared: { fixture: 'screens/apps', width: 1120, height: 820, theme: 'dark' },
+      layout: {
+        border_luma: 48,
+        collapsed_tiles: [
+          {
+            id: 'notes_tile',
+            tile: { x: 20, y: 80, width: 48, height: 48 },
+            icon: { x: 32, y: 92, width: 24, height: 24 },
+          },
+        ],
+        details_panels: [
+          {
+            name: 'expand_details',
+            rows: [
+              { x: 40, y: 160, width: 300, height: 20 },
+              { x: 40, y: 192, width: 300, height: 20 },
+            ],
+          },
+        ],
+        rects: {
+          header: { x: 0, y: 0, width: 240, height: 48 },
+          header_title: { x: 16, y: 12, width: 180, height: 24 },
+          action_bar: { x: 0, y: 760, width: 1120, height: 60 },
+          bnt_drop_btn: { x: 960, y: 772, width: 120, height: 36 },
+          expand_details: { x: 20, y: 140, width: 400, height: 200 },
+          expand_details_content: { x: 36, y: 156, width: 368, height: 150 },
+        },
+      },
+    },
+    'screens--apps--dark--1120.state.json',
+  )
+  assert.equal(issues.length, 0)
+})

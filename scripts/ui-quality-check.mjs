@@ -92,6 +92,34 @@ function rectContains(outer, inner, tolerance = 2) {
   )
 }
 
+function isValidRect(r) {
+  return (
+    r &&
+    typeof r === 'object' &&
+    typeof r.x === 'number' &&
+    typeof r.y === 'number' &&
+    typeof r.width === 'number' &&
+    typeof r.height === 'number' &&
+    r.width > 0 &&
+    r.height > 0
+  )
+}
+
+function checkTileIconCentering(tile, icon, label, centerTolerance = 4) {
+  const tileCx = tile.x + tile.width / 2
+  const tileCy = tile.y + tile.height / 2
+  const iconCx = icon.x + icon.width / 2
+  const iconCy = icon.y + icon.height / 2
+  const dx = Math.abs(iconCx - tileCx)
+  const dy = Math.abs(iconCy - tileCy)
+  if (dx > centerTolerance || dy > centerTolerance) {
+    const leftGap = icon.x - tile.x
+    const rightGap = tile.x + tile.width - (icon.x + icon.width)
+    return `${label} icon is off-center (dx=${dx.toFixed(1)}px, dy=${dy.toFixed(1)}px, leftGap=${leftGap.toFixed(1)}px, rightGap=${rightGap.toFixed(1)}px)`
+  }
+  return null
+}
+
 /**
  * Evaluate layout, geometry, and theme/contrast assertions for a single `.state.json`.
  */
@@ -213,6 +241,125 @@ export function checkStateSnapshot(state, fileName) {
         kind: 'contrast_theme',
         detail: `light theme border_luma unexpectedly dark (${layout.border_luma.toFixed(1)})`,
       })
+    }
+  }
+
+  // (1) Collapsed tile icon centering (square collapsed tiles must center icon/avatar).
+  const collapsedTiles = Array.isArray(layout.collapsed_tiles) ? layout.collapsed_tiles : []
+  for (const entry of collapsedTiles) {
+    if (!entry || !isValidRect(entry.tile) || !isValidRect(entry.icon)) continue
+    const msg = checkTileIconCentering(entry.tile, entry.icon, entry.id ?? 'collapsed_tile')
+    if (msg) {
+      issues.push({
+        file: fileName,
+        fixture: declared.fixture ?? fileName,
+        theme,
+        width,
+        kind: 'tile_icon_off_center',
+        detail: msg,
+      })
+    }
+  }
+  for (const [name, tileRect] of Object.entries(rects)) {
+    if (!isValidRect(tileRect) || !/collapsed.*tile|tile.*collapsed/i.test(name)) continue
+    if (/_(icon|avatar)$/i.test(name)) continue
+    const iconRect = rects[`${name}_icon`] ?? rects[`${name}_avatar`]
+    if (!isValidRect(iconRect)) continue
+    const msg = checkTileIconCentering(tileRect, iconRect, name)
+    if (msg) {
+      issues.push({
+        file: fileName,
+        fixture: declared.fixture ?? fileName,
+        theme,
+        width,
+        kind: 'tile_icon_off_center',
+        detail: msg,
+      })
+    }
+  }
+
+  // (2) Excessive vertical spacing / loose density inside expand details panels.
+  const detailsPanels = Array.isArray(layout.details_panels) ? layout.details_panels : []
+  for (const panel of detailsPanels) {
+    if (!panel || !Array.isArray(panel.rows) || panel.rows.length < 2) continue
+    const maxGap = typeof panel.max_row_gap === 'number' ? panel.max_row_gap : 28
+    const sorted = panel.rows.filter(isValidRect).sort((a, b) => a.y - b.y)
+    for (let i = 1; i < sorted.length; i++) {
+      const gap = sorted[i].y - (sorted[i - 1].y + sorted[i - 1].height)
+      if (gap > maxGap) {
+        issues.push({
+          file: fileName,
+          fixture: declared.fixture ?? fileName,
+          theme,
+          width,
+          kind: 'excessive_vertical_spacing',
+          detail: `${panel.name ?? 'details_panel'} row gap ${gap.toFixed(1)}px exceeds ${maxGap}px`,
+        })
+      }
+    }
+  }
+  if (isValidRect(rects.expand_details) && isValidRect(rects.expand_details_content)) {
+    const panelH = rects.expand_details.height
+    const contentH = rects.expand_details_content.height
+    if (panelH >= 160 && contentH / panelH < 0.45) {
+      issues.push({
+        file: fileName,
+        fixture: declared.fixture ?? fileName,
+        theme,
+        width,
+        kind: 'excessive_vertical_spacing',
+        detail: `expand_details_content uses only ${((contentH / panelH) * 100).toFixed(0)}% of expand_details height (${contentH}px / ${panelH}px)`,
+      })
+    }
+  }
+
+  // (4) Truncated titles in top bars/headers.
+  const truncatedTitles = Array.isArray(layout.truncated_titles) ? layout.truncated_titles : []
+  for (const item of truncatedTitles) {
+    issues.push({
+      file: fileName,
+      fixture: declared.fixture ?? fileName,
+      theme,
+      width,
+      kind: 'truncated_title',
+      detail: typeof item === 'string' ? item : JSON.stringify(item),
+    })
+  }
+  for (const [containerName, titleName] of [
+    ['header', 'header_title'],
+    ['top_bar', 'top_bar_title'],
+    ['app_bar', 'app_bar_title'],
+  ]) {
+    if (isValidRect(rects[containerName]) && isValidRect(rects[titleName])) {
+      if (!rectContains(rects[containerName], rects[titleName])) {
+        issues.push({
+          file: fileName,
+          fixture: declared.fixture ?? fileName,
+          theme,
+          width,
+          kind: 'truncated_title',
+          detail: `${titleName} extends outside ${containerName}`,
+        })
+      }
+    }
+  }
+
+  // (5) Misplaced actions (confirmation/drop actions sitting inline instead of shared action bar).
+  if (isValidRect(rects.action_bar)) {
+    for (const [name, actionRect] of Object.entries(rects)) {
+      if (!isValidRect(actionRect)) continue
+      if (/(^|_)(drop|confirm)(_action|_btn|_button)?$/i.test(name)) {
+        if (!rectContains(rects.action_bar, actionRect)) {
+          issues.push({
+            file: fileName,
+            fixture: declared.fixture ?? fileName,
+            theme,
+            width,
+            kind: 'misplaced_action',
+            detail: `${name} sits outside shared action_bar`,
+          })
+        }
+      }
     }
   }
 
