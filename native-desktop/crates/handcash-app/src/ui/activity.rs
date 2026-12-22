@@ -59,28 +59,26 @@ pub fn activity_lifecycle_state(
     if status_low == "reorg_orphaned" || row_low == "reorg_orphaned" || row_low.contains("orphan") {
         return "orphaned";
     }
+    if arc_low == "DOUBLE_SPEND_ATTEMPTED" || meta.is_some_and(|m| m.conflict_txid.is_some()) {
+        return "invalidated";
+    }
+    if matches!(status_low.as_str(), "mined" | "confirmed" | "complete" | "completed")
+        || matches!(row_low.as_str(), "mined" | "confirmed" | "complete" | "completed")
+        || arc_low == "MINED"
+        || meta.and_then(|m| m.block_height).is_some_and(|h| h > 0)
+    {
+        return "settled";
+    }
     if status_low == "invalidated"
         || status_low == "proven_rejected"
         || row_low == "invalidated"
         || row_low == "proven_rejected"
-        || arc_low == "DOUBLE_SPEND_ATTEMPTED"
         || arc_low == "REJECTED"
-        || meta.is_some_and(|m| m.conflict_txid.is_some())
     {
         return "invalidated";
     }
     if is_failed(row) {
         return "failed";
-    }
-    if status_low == "mined"
-        || status_low == "confirmed"
-        || row_low == "mined"
-        || row_low == "confirmed"
-        || row_low == "complete"
-        || row_low == "completed"
-        || meta.and_then(|m| m.block_height).is_some()
-    {
-        return "settled";
     }
     let outbox_queued = meta
         .and_then(|m| m.outbox_status.as_deref())
@@ -214,6 +212,36 @@ pub fn activity_invalidation_reason(
     )
 }
 
+/// True when the transaction is confirmed/mined on chain (and not reorg-orphaned).
+pub fn activity_is_confirmed(
+    row: &ActivityRow,
+    meta: Option<&ActivityDisplayMeta>,
+) -> bool {
+    let status_low = meta
+        .and_then(|m| m.tx_status.as_deref())
+        .unwrap_or(row.status.as_str())
+        .to_ascii_lowercase();
+    let row_low = row.status.to_ascii_lowercase();
+    if status_low == "reorg_orphaned"
+        || row_low == "reorg_orphaned"
+        || row_low.contains("orphan")
+    {
+        return false;
+    }
+    let arc_low = meta
+        .and_then(|m| m.arc_status.as_deref())
+        .unwrap_or("")
+        .to_ascii_uppercase();
+    matches!(
+        status_low.as_str(),
+        "mined" | "confirmed" | "complete" | "completed"
+    ) || matches!(
+        row_low.as_str(),
+        "mined" | "confirmed" | "complete" | "completed"
+    ) || arc_low == "MINED"
+        || meta.and_then(|m| m.block_height).is_some_and(|h| h > 0)
+}
+
 /// Whether the user can safely click "Retry broadcast now" on this row without creating a new spend.
 pub fn activity_can_rebroadcast(
     row: &ActivityRow,
@@ -226,6 +254,9 @@ pub fn activity_can_rebroadcast(
         return false;
     }
     if activity_network_label(row, meta).is_some() {
+        return false;
+    }
+    if activity_is_confirmed(row, meta) {
         return false;
     }
     let state = activity_lifecycle_state(row, meta);
@@ -311,7 +342,7 @@ fn action_mark(row: &ActivityRow, meta: Option<&ActivityDisplayMeta>) -> Option<
     if named.is_some() {
         return named;
     }
-    if kind.contains("burn") {
+    if crate::activity_display::is_burn_activity(row, meta) {
         return Some("burn");
     }
     if kind.contains("mint") {
@@ -453,6 +484,29 @@ pub fn HistoryActionMarkBadge(mark: String) -> Element {
     }
 }
 
+/// How long the Activity row verification checkmark stays visible after drawing/proving.
+pub const VERIFY_CHECK_VISIBLE_MS: u64 = 1_100;
+
+/// Compute the Activity row top-right verification mark phase (`busy`, `done`, or `None`).
+/// Once the brief checkmark window expires (`check_hidden = true`), `done` clears to `None`.
+pub fn verify_mark_phase(
+    has_pending_label: bool,
+    is_item: bool,
+    row_status: &str,
+    item_proven: bool,
+    check_hidden: bool,
+) -> Option<&'static str> {
+    if has_pending_label || !is_item {
+        None
+    } else if row_status.to_ascii_lowercase().contains("verify") {
+        Some("busy")
+    } else if item_proven && !check_hidden {
+        Some("done")
+    } else {
+        None
+    }
+}
+
 /// TS `HistoryIconCluster`: subject mark plus all 4 corner subscripts:
 /// - top-left: `.history-batch-count` (when `batch_count > 1`)
 /// - top-right: `.history-pending-mark` (sending/burning/listing) or `.collectable-verify-mark`
@@ -493,16 +547,42 @@ pub fn HistoryIconCluster(
         .unwrap_or_default();
 
     // Top-right verify mark when not already showing a pending spinner.
-    let status_lower = row.status.to_ascii_lowercase();
-    let verify_phase: Option<&'static str> = if pending_label.is_some() || !is_item {
-        None
-    } else if status_lower.contains("verify") {
-        Some("busy")
-    } else if meta.as_ref().is_some_and(|m| m.item_proven) {
-        Some("done")
-    } else {
-        None
-    };
+    // `done` is shown briefly (~1.1s) when drawn / seen on chain, then unmounted so it never stays stuck.
+    let raw_verify_phase = verify_mark_phase(
+        pending_label.is_some(),
+        is_item,
+        &row.status,
+        meta.as_ref().is_some_and(|m| m.item_proven),
+        false,
+    );
+    let mut check_hidden_for = use_signal(|| Option::<String>::None);
+    let aid_for_effect = row.activity_id.clone();
+    use_effect(use_reactive((&aid_for_effect, &raw_verify_phase), move |(aid, phase)| {
+        match phase {
+            Some("busy") => {
+                if check_hidden_for.read().as_deref() == Some(aid.as_str()) {
+                    check_hidden_for.set(None);
+                }
+            }
+            Some("done") => {
+                if check_hidden_for.read().as_deref() != Some(aid.as_str()) {
+                    spawn(async move {
+                        tokio::time::sleep(std::time::Duration::from_millis(VERIFY_CHECK_VISIBLE_MS)).await;
+                        check_hidden_for.set(Some(aid));
+                    });
+                }
+            }
+            _ => {}
+        }
+    }));
+    let check_hidden = check_hidden_for.read().as_deref() == Some(row.activity_id.as_str());
+    let verify_phase = verify_mark_phase(
+        pending_label.is_some(),
+        is_item,
+        &row.status,
+        meta.as_ref().is_some_and(|m| m.item_proven),
+        check_hidden,
+    );
 
     // Bottom-left wallet profile badge (mirrors TS `HistoryAppBadge`).
     // Only show a sender badge when the peer has a resolved identity profile
@@ -874,7 +954,7 @@ fn is_generic_title_text(t: &str) -> bool {
 fn strip_leading_activity_verb(title: &str) -> &str {
     let t = title.trim();
     for prefix in [
-        "Sent ", "Received ", "Minted ", "Issued ", "Burned ", "Bought ", "Sold ",
+        "Sent ", "Received ", "Minted ", "Issued ", "Burned ", "Burn ", "Bought ", "Sold ",
         "Listed ", "Cancelled ", "Imported ", "Sending ", "Receiving ", "Burning ",
         "Listing ", "Cancelling ",
     ] {
@@ -1102,7 +1182,7 @@ pub fn activity_row_title(row: &ActivityRow, meta: Option<&ActivityDisplayMeta>)
     let is_item = meta.is_some_and(|m| m.is_item);
     let is_token = meta.is_some_and(|m| m.is_token);
     let event = is_event(row) && !is_item;
-    let is_burn = method.contains("burn");
+    let is_burn = crate::activity_display::is_burn_activity(row, meta);
     let is_mint = method.contains("mint") || method.contains("issue");
     let item_subject_name = || -> Option<String> {
         if let Some(m) = meta {
@@ -1346,7 +1426,7 @@ pub fn activity_row_title(row: &ActivityRow, meta: Option<&ActivityDisplayMeta>)
         };
     }
 
-    if method == "send-collectable" {
+    if method == "send-collectable" && !is_burn {
         if let Some(n) = note {
             return n.to_string();
         }
@@ -1354,11 +1434,20 @@ pub fn activity_row_title(row: &ActivityRow, meta: Option<&ActivityDisplayMeta>)
 
     if is_wallet_origin(row.app_origin.as_deref()) {
         if let Some(recipient) = activity_recipient_label(row, meta) {
-            return if spent {
+            return if is_burn {
+                format!("Burned to {recipient}")
+            } else if spent {
                 format!("Sent to {recipient}")
             } else {
                 format!("Received from {recipient}")
             };
+        }
+        if is_burn {
+            if !is_generic_title_text(&row.title) {
+                let subject = strip_leading_activity_verb(&row.title);
+                return format!("Burned {subject}");
+            }
+            return "Burned coins".into();
         }
         return if spent {
             "Sent coins".into()
@@ -3744,6 +3833,125 @@ mod activity_subcomponent_tests {
         assert!(!html.contains("Retry broadcast now"), "double-spent tx must not render Retry broadcast: {html}");
     }
 
+    #[test]
+    fn payment_details_hides_rebroadcast_on_confirmed_transactions() {
+        let txid = "dd".repeat(32);
+        let make_row = |status: &str| ActivityRow {
+            activity_id: "tx:conf1".into(),
+            txid: Some(txid.clone()),
+            kind: "send".into(),
+            direction: "out".into(),
+            satoshis: -25_000,
+            status: status.into(),
+            title: "Send 25000 sats".into(),
+            counterparty: None,
+            app_origin: None,
+            sort_ts_ms: now_ms(),
+        };
+
+        // 1. Confirmed via block_height even with stale proven_rejected + transient syncing error + BEEF + queued outbox.
+        let stale_rejected_but_mined = ActivityDisplayMeta {
+            tx_status: Some("proven_rejected".into()),
+            arc_status: Some("REJECTED".into()),
+            failure_reason: Some("SERVICE_UNAVAILABLE (50): node is syncing".into()),
+            block_height: Some(900_019),
+            has_beef: true,
+            outbox_status: Some("queued".into()),
+            ..Default::default()
+        };
+        let row_rej = make_row("proven_rejected");
+        assert!(activity_is_confirmed(&row_rej, Some(&stale_rejected_but_mined)));
+        assert_eq!(activity_lifecycle_state(&row_rej, Some(&stale_rejected_but_mined)), "settled");
+        assert!(!activity_can_rebroadcast(&row_rej, Some(&stale_rejected_but_mined)));
+
+        // 2. Confirmed via arc_status == MINED while row status is still signed/queued.
+        let arc_mined = ActivityDisplayMeta {
+            tx_status: Some("signed".into()),
+            arc_status: Some("MINED".into()),
+            has_beef: true,
+            outbox_status: Some("queued".into()),
+            ..Default::default()
+        };
+        let row_signed = make_row("signed");
+        assert!(activity_is_confirmed(&row_signed, Some(&arc_mined)));
+        assert_eq!(activity_lifecycle_state(&row_signed, Some(&arc_mined)), "settled");
+        assert!(!activity_can_rebroadcast(&row_signed, Some(&arc_mined)));
+
+        // 3. Confirmed via row status even when meta.tx_status is stale proven_rejected.
+        let row_confirmed = make_row("confirmed");
+        let stale_meta = ActivityDisplayMeta {
+            tx_status: Some("proven_rejected".into()),
+            has_beef: true,
+            outbox_status: Some("queued".into()),
+            ..Default::default()
+        };
+        assert!(activity_is_confirmed(&row_confirmed, Some(&stale_meta)));
+        assert_eq!(activity_lifecycle_state(&row_confirmed, Some(&stale_meta)), "settled");
+        assert!(!activity_can_rebroadcast(&row_confirmed, Some(&stale_meta)));
+
+        // 4. Genuine reorg-orphaned tx with historical block_height remains eligible for rebroadcast.
+        let row_orphan = make_row("reorg_orphaned");
+        let orphan_meta = ActivityDisplayMeta {
+            tx_status: Some("reorg_orphaned".into()),
+            block_height: Some(900_000),
+            has_beef: true,
+            ..Default::default()
+        };
+        assert!(!activity_is_confirmed(&row_orphan, Some(&orphan_meta)));
+        assert_eq!(activity_lifecycle_state(&row_orphan, Some(&orphan_meta)), "orphaned");
+        assert!(activity_can_rebroadcast(&row_orphan, Some(&orphan_meta)));
+
+        // 5. Render check: PaymentDetailsPanel must not render "Retry broadcast now" when confirmed.
+        #[component]
+        fn ConfirmedScene() -> Element {
+            let mut snap = WalletSnapshot::default();
+            let row = ActivityRow {
+                activity_id: "tx:conf1".into(),
+                txid: Some("dd".repeat(32)),
+                kind: "send".into(),
+                direction: "out".into(),
+                satoshis: -25_000,
+                status: "proven_rejected".into(),
+                title: "Send 25000 sats".into(),
+                counterparty: None,
+                app_origin: None,
+                sort_ts_ms: now_ms(),
+            };
+            let mut meta_map = std::collections::HashMap::new();
+            meta_map.insert(
+                "tx:conf1".to_string(),
+                ActivityDisplayMeta {
+                    tx_status: Some("proven_rejected".into()),
+                    arc_status: Some("REJECTED".into()),
+                    failure_reason: Some("SERVICE_UNAVAILABLE (50): node is syncing".into()),
+                    block_height: Some(900_019),
+                    has_beef: true,
+                    outbox_status: Some("queued".into()),
+                    ..Default::default()
+                },
+            );
+            snap.activity = std::sync::Arc::new(vec![row]);
+            snap.activity_meta = std::sync::Arc::new(meta_map);
+            let toast = use_signal(|| Option::<ToastNotice>::None);
+            rsx! {
+                PaymentDetailsPanel {
+                    entry_id: "tx:conf1".to_string(),
+                    chain: "main".to_string(),
+                    snap,
+                    currency: DisplayCurrency::Usd,
+                    fiat_code: FiatCode::Usd,
+                    fx_rates: FxRates::default(),
+                    toast,
+                }
+            }
+        }
+        let mut dom = VirtualDom::new(ConfirmedScene);
+        dom.rebuild_in_place();
+        let html = dioxus_ssr::render(&dom);
+        assert!(!html.contains("Retry broadcast now"), "confirmed tx must not render Retry broadcast: {html}");
+        assert!(html.contains("Confirmed · block #900019"), "confirmed status must render: {html}");
+    }
+
     #[cfg(feature = "aeon")]
     #[test]
     fn payment_details_long_unbroken_reason_never_clips_or_scrolls_horizontally() {
@@ -3874,6 +4082,27 @@ mod activity_subcomponent_tests {
         // Default coin rows match TS Sent coins / Received coins
         assert_eq!(activity_row_title(&row("payment", "out", -5000, "confirmed", "Sent BSV", None, None), None), "Sent coins");
         assert_eq!(activity_row_title(&row("payment", "in", 5000, "confirmed", "Received BSV", None, None), None), "Received coins");
+
+        // Burn classification & titles (new + legacy burn records)
+        let burn_cp = crate::bnt_native::BNT_BURN_HOLDER;
+        let legacy_burn_item = ActivityDisplayMeta {
+            method: Some("send-collectable".into()),
+            is_item: true,
+            item_name: Some("11".into()),
+            ..Default::default()
+        };
+        let legacy_burn_row = row("send-collectable", "out", -1, "complete", "Burned 11", Some(burn_cp), None);
+        assert_eq!(activity_row_title(&legacy_burn_row, Some(&legacy_burn_item)), "Burned 11");
+        assert_eq!(action_mark(&legacy_burn_row, Some(&legacy_burn_item)), Some("burn"));
+        assert_eq!(activity_row_title(&row("burn", "out", -100, "confirmed", "Burn 11", Some("$ash"), None), None), "Burned to $ash");
+        assert_eq!(activity_row_title(&row("transfer-bnt", "out", -100, "confirmed", "Burn 11", Some(burn_cp), None), None), "Burned 11");
+
+        // Verification checkmark phase expires cleanly after brief window
+        assert_eq!(VERIFY_CHECK_VISIBLE_MS, 1_100);
+        assert_eq!(verify_mark_phase(false, true, "confirmed", true, false), Some("done"));
+        assert_eq!(verify_mark_phase(false, true, "confirmed", true, true), None);
+        assert_eq!(verify_mark_phase(false, true, "verifying", true, true), Some("busy"));
+        assert_eq!(verify_mark_phase(true, true, "confirmed", true, false), None);
 
         // Recipient & self-send labels
         assert_eq!(activity_row_title(&row("payment", "out", -5000, "confirmed", "Sent BSV", Some("$bob"), None), None), "Sent to $bob");

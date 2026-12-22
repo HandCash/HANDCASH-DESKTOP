@@ -4530,7 +4530,9 @@ pub fn transfer_bnt_asset(
     };
 
     let transfer_method = if deploy.fields.kind == BntKind::Item {
-        "send-collectable"
+        if is_burn { "burn-collectable" } else { "send-collectable" }
+    } else if is_burn {
+        "burn-token"
     } else {
         "send-token"
     };
@@ -7659,7 +7661,9 @@ pub fn transfer_countersigned_asset(
     };
 
     let transfer_method = if deploy.fields.kind == BntKind::Item {
-        "send-collectable"
+        if is_burn { "burn-collectable" } else { "send-collectable" }
+    } else if is_burn {
+        "burn-token"
     } else {
         "send-token"
     };
@@ -9912,12 +9916,14 @@ fn finalize_accepted_ipt_proposal(
         .as_deref()
         .or(deploy.fields.name.as_deref())
         .unwrap_or("Token");
+    let is_burn = pending.recipient.eq_ignore_ascii_case(BNT_BURN_HOLDER);
     let transfer_method = if deploy.fields.kind == BntKind::Item {
-        "send-collectable"
+        if is_burn { "burn-collectable" } else { "send-collectable" }
+    } else if is_burn {
+        "burn-token"
     } else {
         "send-token"
     };
-    let is_burn = pending.recipient.eq_ignore_ascii_case(BNT_BURN_HOLDER);
     services.record_app_activity(
         summary,
         json!({

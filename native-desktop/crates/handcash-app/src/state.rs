@@ -6475,11 +6475,17 @@ impl AppServices {
                     if is_token {
                         if let Some(ref sym) = token_symbol {
                             let m_low = method.as_deref().unwrap_or("").to_ascii_lowercase();
+                            let cp_burn = counterparty
+                                .as_deref()
+                                .is_some_and(|c| c.eq_ignore_ascii_case(crate::bnt_native::BNT_BURN_HOLDER));
                             if m_low.contains("issue") {
                                 return Some(format!("Issued {sym}"));
                             }
                             if m_low.contains("mint") {
                                 return Some(format!("Minted {sym}"));
+                            }
+                            if m_low.contains("burn") || cp_burn {
+                                return Some(format!("Burned {sym}"));
                             }
                             return Some(if kind == "spent" {
                                 format!("Sent {sym}")
@@ -6491,8 +6497,14 @@ impl AppServices {
                     if is_item && !is_token {
                         if let Some(ref nm) = item_name {
                             let m_low = method.as_deref().unwrap_or("").to_ascii_lowercase();
+                            let cp_burn = counterparty
+                                .as_deref()
+                                .is_some_and(|c| c.eq_ignore_ascii_case(crate::bnt_native::BNT_BURN_HOLDER));
                             if m_low.contains("mint") || m_low.contains("issue") {
                                 return Some(format!("Minted {nm}"));
+                            }
+                            if m_low.contains("burn") || cp_burn {
+                                return Some(format!("Burned {nm}"));
                             }
                         }
                     }
@@ -6500,7 +6512,19 @@ impl AppServices {
                 })
                 .or_else(|| note.clone())
                 .unwrap_or_else(|| match kind.as_str() {
-                    "spent" => if is_item { "Sent collectable".into() } else { "Sent coins".into() },
+                    "spent" => {
+                        let m_low = method.as_deref().unwrap_or("").to_ascii_lowercase();
+                        let cp_burn = counterparty
+                            .as_deref()
+                            .is_some_and(|c| c.eq_ignore_ascii_case(crate::bnt_native::BNT_BURN_HOLDER));
+                        if m_low.contains("burn") || cp_burn {
+                            if is_item { "Burned collectable".into() } else { "Burned coins".into() }
+                        } else if is_item {
+                            "Sent collectable".into()
+                        } else {
+                            "Sent coins".into()
+                        }
+                    }
                     "earned" => if is_item { "Received collectable".into() } else { "Received coins".into() },
                     _ => "Activity".into(),
                 });

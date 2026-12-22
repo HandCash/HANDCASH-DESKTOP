@@ -31,6 +31,40 @@ fn is_event(row: &ActivityRow) -> bool {
     row.satoshis == 0 && !is_spent(row)
 }
 
+fn starts_with_burn_verb(text: &str) -> bool {
+    let low = text.trim().to_ascii_lowercase();
+    matches!(low.as_str(), "burn" | "burned" | "burning")
+        || low.starts_with("burn ")
+        || low.starts_with("burned ")
+        || low.starts_with("burning ")
+}
+
+/// True when an Activity row represents a burn transaction across both new
+/// (`burn-*` method/kind) and legacy (`send-*` / `transfer-*` with burn holder or verb) records.
+pub fn is_burn_activity(row: &ActivityRow, meta: Option<&ActivityDisplayMeta>) -> bool {
+    let method_low = meta
+        .and_then(|m| m.method.as_deref())
+        .unwrap_or(row.kind.as_str())
+        .trim()
+        .to_ascii_lowercase();
+    let kind_low = row.kind.trim().to_ascii_lowercase();
+    if method_low.contains("burn") || kind_low.contains("burn") {
+        return true;
+    }
+    if row
+        .counterparty
+        .as_deref()
+        .is_some_and(|cp| cp.trim().eq_ignore_ascii_case(crate::bnt_native::BNT_BURN_HOLDER))
+    {
+        return true;
+    }
+    if starts_with_burn_verb(&row.title) {
+        return true;
+    }
+    meta.and_then(|m| m.note.as_deref())
+        .is_some_and(starts_with_burn_verb)
+}
+
 /// Canonical Aeon lifecycle state for an Activity row (mirrors TS `activityRowState.ts`).
 pub fn activity_lifecycle_state(
     row: &ActivityRow,
@@ -48,28 +82,26 @@ pub fn activity_lifecycle_state(
     if status_low == "reorg_orphaned" || row_low == "reorg_orphaned" || row_low.contains("orphan") {
         return "orphaned";
     }
+    if arc_low == "DOUBLE_SPEND_ATTEMPTED" || meta.is_some_and(|m| m.conflict_txid.is_some()) {
+        return "invalidated";
+    }
+    if matches!(status_low.as_str(), "mined" | "confirmed" | "complete" | "completed")
+        || matches!(row_low.as_str(), "mined" | "confirmed" | "complete" | "completed")
+        || arc_low == "MINED"
+        || meta.and_then(|m| m.block_height).is_some_and(|h| h > 0)
+    {
+        return "settled";
+    }
     if status_low == "invalidated"
         || status_low == "proven_rejected"
         || row_low == "invalidated"
         || row_low == "proven_rejected"
-        || arc_low == "DOUBLE_SPEND_ATTEMPTED"
         || arc_low == "REJECTED"
-        || meta.is_some_and(|m| m.conflict_txid.is_some())
     {
         return "invalidated";
     }
     if is_failed(row) {
         return "failed";
-    }
-    if status_low == "mined"
-        || status_low == "confirmed"
-        || row_low == "mined"
-        || row_low == "confirmed"
-        || row_low == "complete"
-        || row_low == "completed"
-        || meta.and_then(|m| m.block_height).is_some()
-    {
-        return "settled";
     }
     let outbox_queued = meta
         .and_then(|m| m.outbox_status.as_deref())
@@ -461,7 +493,7 @@ fn is_generic_title_text(t: &str) -> bool {
 fn strip_leading_activity_verb(title: &str) -> &str {
     let t = title.trim();
     for prefix in [
-        "Sent ", "Received ", "Minted ", "Issued ", "Burned ", "Bought ", "Sold ",
+        "Sent ", "Received ", "Minted ", "Issued ", "Burned ", "Burn ", "Bought ", "Sold ",
         "Listed ", "Cancelled ", "Imported ", "Sending ", "Receiving ", "Burning ",
         "Listing ", "Cancelling ",
     ] {
@@ -689,7 +721,7 @@ pub fn activity_row_title(row: &ActivityRow, meta: Option<&ActivityDisplayMeta>)
     let is_item = meta.is_some_and(|m| m.is_item);
     let is_token = meta.is_some_and(|m| m.is_token);
     let event = is_event(row) && !is_item;
-    let is_burn = method.contains("burn");
+    let is_burn = is_burn_activity(row, meta);
     let is_mint = method.contains("mint") || method.contains("issue");
     let item_subject_name = || -> Option<String> {
         if let Some(m) = meta {
@@ -933,7 +965,7 @@ pub fn activity_row_title(row: &ActivityRow, meta: Option<&ActivityDisplayMeta>)
         };
     }
 
-    if method == "send-collectable" {
+    if method == "send-collectable" && !is_burn {
         if let Some(n) = note {
             return n.to_string();
         }
@@ -941,11 +973,20 @@ pub fn activity_row_title(row: &ActivityRow, meta: Option<&ActivityDisplayMeta>)
 
     if is_wallet_origin(row.app_origin.as_deref()) {
         if let Some(recipient) = activity_recipient_label(row, meta) {
-            return if spent {
+            return if is_burn {
+                format!("Burned to {recipient}")
+            } else if spent {
                 format!("Sent to {recipient}")
             } else {
                 format!("Received from {recipient}")
             };
+        }
+        if is_burn {
+            if !is_generic_title_text(&row.title) {
+                let subject = strip_leading_activity_verb(&row.title);
+                return format!("Burned {subject}");
+            }
+            return "Burned coins".into();
         }
         return if spent {
             "Sent coins".into()
@@ -1223,4 +1264,74 @@ pub fn activity_swap_pair(
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_row(kind: &str, dir: &str, sats: i64, status: &str, title: &str, cp: Option<&str>) -> ActivityRow {
+        ActivityRow {
+            activity_id: "act-1".into(),
+            txid: Some("aa".repeat(32)),
+            kind: kind.into(),
+            direction: dir.into(),
+            satoshis: sats,
+            status: status.into(),
+            title: title.into(),
+            counterparty: cp.map(ToString::to_string),
+            app_origin: None,
+            sort_ts_ms: 1_750_000_000_000,
+        }
+    }
+
+    #[test]
+    fn burn_activity_titles_never_render_as_sent() {
+        // New burn-token method
+        let burn_tok_meta = ActivityDisplayMeta {
+            method: Some("burn-token".into()),
+            is_item: true,
+            is_token: true,
+            token_symbol: Some("FOO".into()),
+            token_amount_display: Some("11 FOO".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            activity_row_title(&mk_row("burn-token", "out", 0, "complete", "Burned 11 FOO", None), Some(&burn_tok_meta)),
+            "Burned 11 FOO"
+        );
+
+        // Legacy send-token row whose counterparty is BNT_BURN_HOLDER
+        let legacy_tok_meta = ActivityDisplayMeta {
+            method: Some("send-token".into()),
+            is_item: true,
+            is_token: true,
+            token_symbol: Some("FOO".into()),
+            token_amount_display: Some("11 FOO".into()),
+            ..Default::default()
+        };
+        let cp = crate::bnt_native::BNT_BURN_HOLDER;
+        assert_eq!(
+            activity_row_title(&mk_row("send-token", "out", 0, "complete", "Sent 11 FOO", Some(cp)), Some(&legacy_tok_meta)),
+            "Burned 11 FOO"
+        );
+
+        // Wallet-origin burn without item/token metadata and with recipient label
+        assert_eq!(
+            activity_row_title(&mk_row("burn", "out", -100, "confirmed", "Burn 11", Some("$ash")), None),
+            "Burned to $ash"
+        );
+
+        // Wallet-origin burn without recipient keeps subject instead of "Sent coins"
+        assert_eq!(
+            activity_row_title(&mk_row("transfer-bnt", "out", -100, "confirmed", "Burn 11", Some(cp)), None),
+            "Burned 11"
+        );
+
+        // Unrelated send must remain "Sent to ..."
+        assert_eq!(
+            activity_row_title(&mk_row("payment", "out", -5000, "confirmed", "Sent BSV", Some("$bob")), None),
+            "Sent to $bob"
+        );
+    }
 }
