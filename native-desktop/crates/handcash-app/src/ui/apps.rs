@@ -56,37 +56,61 @@ fn app_initials(origin: &str) -> String {
         .unwrap_or_else(|| "A".into())
 }
 
+/// Normalize an app origin into a fetchable favicon URL (supports both full http(s) origins
+/// and bare hostnames stored on activity rows).
+pub(crate) fn app_favicon_url(origin: &str) -> Option<String> {
+    let trimmed = origin.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+        return Some(format!("{trimmed}/favicon.ico"));
+    }
+    if trimmed.contains('.') && !trimmed.contains(char::is_whitespace) && !trimmed.contains('/') {
+        return Some(format!("https://{trimmed}/favicon.ico"));
+    }
+    None
+}
+
 /// 1:1 port of `src/components/AppAvatar.tsx`.
 #[component]
 pub fn AppAvatar(
     origin: String,
     name: String,
     #[props(default = "md")] size: &'static str,
+    #[props(default = false)] embedded: bool,
 ) -> Element {
     let icon_size = match size {
         "lg" => 28,
         "sm" => 18,
+        "xs" => 8,
         _ => 22,
     };
-    let has_http = origin.starts_with("https://") || origin.starts_with("http://");
+    let icon_url = app_favicon_url(&origin);
     let initials = app_initials(&origin);
-    let icon_url = format!("{}/favicon.ico", origin.trim_end_matches('/'));
+    let avatar_class = if embedded {
+        format!("app-avatar app-avatar-{size} app-avatar-embedded")
+    } else {
+        format!("app-avatar app-avatar-{size}")
+    };
     #[cfg(feature = "aeon")]
     {
-        let load_state = crate::ui::artwork::use_avatar_load_state(
-            has_http.then_some(icon_url.clone()),
-            96,
-        );
-        let (cur_state, pixels) = match load_state {
-            crate::ui::artwork::AvatarLoadState::Loading => ("loading", None),
-            crate::ui::artwork::AvatarLoadState::Ready(attr) => ("ready", Some(attr)),
-            crate::ui::artwork::AvatarLoadState::Fallback => ("fallback", None),
+        let load_state = crate::ui::artwork::use_avatar_load_state(icon_url.clone(), 96);
+        let (cur_state, pixels, has_transparency) = match load_state {
+            crate::ui::artwork::AvatarLoadState::Loading => ("loading", None, false),
+            crate::ui::artwork::AvatarLoadState::Ready {
+                image,
+                has_transparency,
+            } => ("ready", Some(image), has_transparency),
+            crate::ui::artwork::AvatarLoadState::Fallback => ("fallback", None, false),
         };
+        let src_attr = icon_url.unwrap_or_default();
         return rsx! {
             div {
-                class: "app-avatar app-avatar-{size}",
+                class: "{avatar_class}",
                 "data-aeon-part": "avatar",
                 "data-aeon-state": cur_state,
+                "data-icon-transparent": if has_transparency { Some("true") } else { None },
                 title: "{name}",
                 if cur_state == "loading" {
                     crate::ui::primitives::SkeletonAvatar { size: size.to_string() }
@@ -94,7 +118,7 @@ pub fn AppAvatar(
                 if cur_state != "fallback" {
                     img {
                         class: if cur_state == "ready" { "app-avatar-img is-ready" } else { "app-avatar-img" },
-                        src: "{icon_url}",
+                        src: "{src_attr}",
                         "aeon-image": pixels,
                         alt: "",
                     }
@@ -110,11 +134,13 @@ pub fn AppAvatar(
     }
     #[cfg(not(feature = "aeon"))]
     {
+        let has_http = icon_url.is_some();
+        let src_attr = icon_url.unwrap_or_default();
         let mut state = use_signal(move || if has_http { "loading" } else { "fallback" });
         let cur_state = *state.read();
         rsx! {
             div {
-                class: "app-avatar app-avatar-{size}",
+                class: "{avatar_class}",
                 "data-aeon-part": "avatar",
                 "data-aeon-state": cur_state,
                 title: "{name}",
@@ -124,7 +150,7 @@ pub fn AppAvatar(
                 if cur_state != "fallback" {
                     img {
                         class: if cur_state == "ready" { "app-avatar-img is-ready" } else { "app-avatar-img" },
-                        src: "{icon_url}",
+                        src: "{src_attr}",
                         alt: "",
                         onload: move |_| state.set("ready"),
                         onerror: move |_| state.set("fallback"),

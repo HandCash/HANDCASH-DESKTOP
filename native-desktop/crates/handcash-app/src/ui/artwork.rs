@@ -18,8 +18,18 @@ mod loader {
     const CACHE_BYTES: usize = 64 * 1024 * 1024;
     /// Full SHA-256 content digest + max_dim (`HC-S48-02`).
     type CacheKey = ([u8; 32], u32);
+    #[derive(Clone)]
+    pub struct DecodedArtwork {
+        pub pixels: ImagePixels,
+        pub has_transparency: bool,
+    }
+
+    pub fn rgba_has_transparency(rgba: &[u8]) -> bool {
+        rgba.chunks_exact(4).any(|px| px[3] < 255)
+    }
+
     struct CacheState {
-        entries: HashMap<CacheKey, (u64, usize, ImagePixels)>,
+        entries: HashMap<CacheKey, (u64, usize, DecodedArtwork)>,
         total_bytes: usize,
     }
     static CACHE: OnceLock<Mutex<CacheState>> = OnceLock::new();
@@ -70,10 +80,10 @@ mod loader {
 
     #[cfg(test)]
     pub fn decode(bytes: &[u8]) -> Option<ImagePixels> {
-        decode_capped(bytes, 512)
+        decode_capped_meta(bytes, 512).map(|d| d.pixels)
     }
 
-    pub fn decode_capped(bytes: &[u8], max_dim: u32) -> Option<ImagePixels> {
+    pub fn decode_capped_meta(bytes: &[u8], max_dim: u32) -> Option<DecodedArtwork> {
         if bytes.len() > MAX_ENCODED {
             return None;
         }
@@ -100,7 +110,9 @@ mod loader {
                 let p = pixel.demultiply();
                 rgba.extend_from_slice(&[p.red(), p.green(), p.blue(), p.alpha()]);
             }
-            return ImagePixels::rgba8(width, height, rgba).ok();
+            let has_transparency = rgba_has_transparency(&rgba);
+            let pixels = ImagePixels::rgba8(width, height, rgba).ok()?;
+            return Some(DecodedArtwork { pixels, has_transparency });
         }
         let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
             .with_guessed_format()
@@ -115,10 +127,18 @@ mod loader {
             img = img.resize(max_dim, max_dim, image::imageops::FilterType::Triangle);
         }
         let rgba = img.into_rgba8();
-        ImagePixels::rgba8(rgba.width(), rgba.height(), rgba.into_raw()).ok()
+        let (w, h) = (rgba.width(), rgba.height());
+        let raw = rgba.into_raw();
+        let has_transparency = rgba_has_transparency(&raw);
+        let pixels = ImagePixels::rgba8(w, h, raw).ok()?;
+        Some(DecodedArtwork { pixels, has_transparency })
     }
 
     pub fn get_cached(src: &str, max_dim: u32) -> Option<ImagePixels> {
+        get_cached_meta(src, max_dim).map(|d| d.pixels)
+    }
+
+    pub fn get_cached_meta(src: &str, max_dim: u32) -> Option<DecodedArtwork> {
         let max_dim = max_dim.clamp(64, 512);
         let key = cache_key(src, max_dim);
         if let Ok(mut state) = cache().lock() {
@@ -133,19 +153,19 @@ mod loader {
             .get()
             .and_then(|m| m.lock().ok())
             .and_then(|m| m.get(&key.0).cloned())?;
-        let pixels = decode_capped(&prewarmed, max_dim)?;
+        let decoded = decode_capped_meta(&prewarmed, max_dim)?;
         if let Ok(mut state) = cache().lock() {
-            let px_size = pixels.width() as usize * pixels.height() as usize * 4;
+            let px_size = decoded.pixels.width() as usize * decoded.pixels.height() as usize * 4;
             if px_size <= CACHE_BYTES {
                 if let Some((_, old_size, _)) = state.entries.remove(&key) {
                     state.total_bytes = state.total_bytes.saturating_sub(old_size);
                 }
                 let tick = TICK.fetch_add(1, Ordering::Relaxed);
-                state.entries.insert(key, (tick, px_size, pixels.clone()));
+                state.entries.insert(key, (tick, px_size, decoded.clone()));
                 state.total_bytes += px_size;
             }
         }
-        Some(pixels)
+        Some(decoded)
     }
 
     pub fn prewarm_bytes(src: &str, bytes: &[u8], max_dims: &[u32]) {
@@ -159,21 +179,21 @@ mod loader {
         }
         for &raw_dim in max_dims {
             let max_dim = raw_dim.clamp(64, 512);
-            if get_cached(src, max_dim).is_some() {
+            if get_cached_meta(src, max_dim).is_some() {
                 continue;
             }
-            let Some(pixels) = decode_capped(bytes, max_dim) else {
+            let Some(decoded) = decode_capped_meta(bytes, max_dim) else {
                 continue;
             };
             let key = cache_key(src, max_dim);
             if let Ok(mut state) = cache().lock() {
-                let px_size = pixels.width() as usize * pixels.height() as usize * 4;
+                let px_size = decoded.pixels.width() as usize * decoded.pixels.height() as usize * 4;
                 if px_size <= CACHE_BYTES {
                     if let Some((_, old_size, _)) = state.entries.remove(&key) {
                         state.total_bytes = state.total_bytes.saturating_sub(old_size);
                     }
                     let tick = TICK.fetch_add(1, Ordering::Relaxed);
-                    state.entries.insert(key, (tick, px_size, pixels));
+                    state.entries.insert(key, (tick, px_size, decoded));
                     state.total_bytes += px_size;
                 }
             }
@@ -189,18 +209,26 @@ mod loader {
         load_capped_shared(Arc::<str>::from(src), max_dim).await
     }
 
+    pub async fn load_capped_meta(src: String, max_dim: u32) -> Option<DecodedArtwork> {
+        load_capped_shared_meta(Arc::<str>::from(src), max_dim).await
+    }
+
     pub async fn load_capped_shared(src: Arc<str>, max_dim: u32) -> Option<ImagePixels> {
+        load_capped_shared_meta(src, max_dim).await.map(|d| d.pixels)
+    }
+
+    pub async fn load_capped_shared_meta(src: Arc<str>, max_dim: u32) -> Option<DecodedArtwork> {
         let max_dim = max_dim.clamp(64, 512);
-        if let Some(pixels) = get_cached(&src, max_dim) {
-            return Some(pixels);
+        if let Some(decoded) = get_cached_meta(&src, max_dim) {
+            return Some(decoded);
         }
         let key = cache_key(&src, max_dim);
         static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
         let _slot = SLOTS.acquire().await.ok()?;
-        if let Some(pixels) = get_cached(&src, max_dim) {
-            return Some(pixels);
+        if let Some(decoded) = get_cached_meta(&src, max_dim) {
+            return Some(decoded);
         }
-        let pixels = if src.starts_with("data:image/") {
+        let decoded = if src.starts_with("data:image/") {
             let src_bg = Arc::clone(&src);
             tokio::task::spawn_blocking(move || {
                 let (head, body) = src_bg.split_once(',')?;
@@ -208,7 +236,7 @@ mod loader {
                     return None;
                 }
                 let bytes = base64::engine::general_purpose::STANDARD.decode(body).ok()?;
-                decode_capped(&bytes, max_dim)
+                decode_capped_meta(&bytes, max_dim)
             })
             .await
             .ok()??
@@ -234,12 +262,12 @@ mod loader {
                 }
                 bytes.extend_from_slice(&chunk);
             }
-            tokio::task::spawn_blocking(move || decode_capped(&bytes, max_dim))
+            tokio::task::spawn_blocking(move || decode_capped_meta(&bytes, max_dim))
                 .await
                 .ok()??
         };
         if let Ok(mut state) = cache().lock() {
-            let px_size = pixels.width() as usize * pixels.height() as usize * 4;
+            let px_size = decoded.pixels.width() as usize * decoded.pixels.height() as usize * 4;
             if px_size <= CACHE_BYTES {
                 if let Some((_, old_size, _)) = state.entries.remove(&key) {
                     state.total_bytes = state.total_bytes.saturating_sub(old_size);
@@ -258,11 +286,11 @@ mod loader {
                     }
                 }
                 let tick = TICK.fetch_add(1, Ordering::Relaxed);
-                state.entries.insert(key, (tick, px_size, pixels.clone()));
+                state.entries.insert(key, (tick, px_size, decoded.clone()));
                 state.total_bytes += px_size;
             }
         }
-        Some(pixels)
+        Some(decoded)
     }
 }
 
@@ -345,17 +373,20 @@ pub fn SharedArtworkImage(
 #[cfg(feature = "aeon")]
 pub enum AvatarLoadState {
     Loading,
-    Ready(dioxus::dioxus_core::AttributeValue),
+    Ready {
+        image: dioxus::dioxus_core::AttributeValue,
+        has_transparency: bool,
+    },
     Fallback,
 }
 
 /// Decode/cache a profile, peer, or app avatar into `aeon-image` pixels on the Aeon renderer,
-/// preserving the distinction between loading, ready, and failed/empty fallback.
+/// preserving the distinction between loading, ready (with transparency detection), and failed/empty fallback.
 #[cfg(feature = "aeon")]
 pub fn use_avatar_load_state(src: Option<String>, max_dim: u32) -> AvatarLoadState {
     let max_dim = max_dim.clamp(64, 512);
     let key = src.as_deref().map(|s| loader::cache_key(s, max_dim));
-    let cached = src.as_deref().and_then(|s| loader::get_cached(s, max_dim));
+    let cached = src.as_deref().and_then(|s| loader::get_cached_meta(s, max_dim));
     let src_for_load = if cached.is_some() { None } else { src };
     let result = use_resource(use_reactive((&key,), move |(key,)| {
         let src_opt = src_for_load.clone();
@@ -363,15 +394,15 @@ pub fn use_avatar_load_state(src: Option<String>, max_dim: u32) -> AvatarLoadSta
             let (Some(k), Some(s)) = (key, src_opt) else {
                 return (key, None);
             };
-            if let Some(pixels) = loader::get_cached(&s, k.1) {
-                return (Some(k), Some(pixels));
+            if let Some(decoded) = loader::get_cached_meta(&s, k.1) {
+                return (Some(k), Some(decoded));
             }
-            let pixels = loader::runtime()
-                .spawn(loader::load_capped(s, k.1))
+            let decoded = loader::runtime()
+                .spawn(loader::load_capped_meta(s, k.1))
                 .await
                 .ok()
                 .flatten();
-            (Some(k), pixels)
+            (Some(k), decoded)
         }
     }));
     if key.is_none() {
@@ -379,9 +410,12 @@ pub fn use_avatar_load_state(src: Option<String>, max_dim: u32) -> AvatarLoadSta
     }
     let resolved = result.read();
     let current = resolved.as_ref().filter(|(k, _)| *k == key);
-    let pixels = cached.or_else(|| current.and_then(|(_, pixels)| pixels.clone()));
-    if let Some(p) = pixels {
-        AvatarLoadState::Ready(aeon_native::ImageAttr::new(p).into_attr_value())
+    let decoded = cached.or_else(|| current.and_then(|(_, d)| d.clone()));
+    if let Some(d) = decoded {
+        AvatarLoadState::Ready {
+            image: aeon_native::ImageAttr::new(d.pixels).into_attr_value(),
+            has_transparency: d.has_transparency,
+        }
     } else if current.is_some() {
         AvatarLoadState::Fallback
     } else {
@@ -398,7 +432,7 @@ pub fn use_avatar_pixels(
     max_dim: u32,
 ) -> Option<dioxus::dioxus_core::AttributeValue> {
     match use_avatar_load_state(src, max_dim) {
-        AvatarLoadState::Ready(attr) => Some(attr),
+        AvatarLoadState::Ready { image, .. } => Some(image),
         AvatarLoadState::Loading | AvatarLoadState::Fallback => None,
     }
 }
@@ -591,6 +625,25 @@ mod tests {
         assert_eq!((vector.width(), vector.height()), (24, 12));
         assert!(loader::decode(b"not an image").is_none());
         assert!(loader::runtime().block_on(loader::load("file:///etc/passwd".into())).is_none());
+
+        // Transparency detection distinguishes opaque vs transparent icons.
+        let mut opaque_buf = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(4, 4, image::Rgba([10, 20, 30, 255])))
+            .write_to(&mut opaque_buf, image::ImageFormat::Png).unwrap();
+        let opaque = loader::decode_capped_meta(&opaque_buf.into_inner(), 64).unwrap();
+        assert!(!opaque.has_transparency, "opaque PNG must report has_transparency = false");
+
+        let mut trans_img = image::RgbaImage::from_pixel(4, 4, image::Rgba([10, 20, 30, 255]));
+        trans_img.put_pixel(0, 0, image::Rgba([10, 20, 30, 0]));
+        let mut trans_buf = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(trans_img)
+            .write_to(&mut trans_buf, image::ImageFormat::Png).unwrap();
+        let trans = loader::decode_capped_meta(&trans_buf.into_inner(), 64).unwrap();
+        assert!(trans.has_transparency, "transparent PNG must report has_transparency = true");
+
+        let trans_svg = br##"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"16\" height=\"16\"><circle cx=\"8\" cy=\"8\" r=\"6\" fill=\"white\"/></svg>"##;
+        let svg_decoded = loader::decode_capped_meta(trans_svg, 64).unwrap();
+        assert!(svg_decoded.has_transparency, "SVG with transparent corners must report has_transparency = true");
     }
 
     #[test]

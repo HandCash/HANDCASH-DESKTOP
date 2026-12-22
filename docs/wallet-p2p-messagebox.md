@@ -172,6 +172,15 @@ The wallet trusts the resolver's answer only as far as these checks go:
 
 ---
 
+### PeerPay (`payment_inbox`) interop
+
+In addition to HandCash's sealed `handcash-message:` envelope on box `inbox`, HandCash Desktop polls and sends standard `@bsv/message-box-client` (`PeerPayClient`) notices on box `payment_inbox`:
+
+- **Box name**: `payment_inbox`
+- **Body**: JSON payment token with `customInstructions: { derivationPrefix, derivationSuffix }` (top-level `derivationPrefix`/`derivationSuffix` also accepted), `transaction` (Atomic BEEF base64 or byte array), `amount` (satoshis), optional `outputIndex` (default `0`), and optional `note`.
+- **Encryption**: On receive, HandCash accepts both plaintext JSON, HandCash BRC-169/BRC-78 envelopes, and standard `{"encryptedMessage": "<base64>"}` envelopes encrypted under BRC-2 protocol `[1, "messagebox"]`, keyID `"1"`, counterparty = sender identity key.
+- **Manual fallback**: `brc29:` settlement URIs remain supported when no shared messagebox host is reachable.
+
 ## 4. Non-goals
 
 - Requiring messagebox for BSV or collectable **custody**.  

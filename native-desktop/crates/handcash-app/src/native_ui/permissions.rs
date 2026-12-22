@@ -123,6 +123,7 @@ pub fn project_permission_modal(
     parent: NodeId,
     modal: &PendingPermissionModal,
     draft: &PermissionDraft,
+    connect_identity: Option<&crate::ui_helpers::ConnectIdentityInfo>,
     actions: &mut ActionRegistry,
 ) {
     let (is_connect, view) = match modal {
@@ -263,6 +264,57 @@ pub fn project_permission_modal(
                     }
 
                     if is_connect {
+                        if let Some(id_info) = connect_identity {
+                            b.div(dialog)
+                                .class("connect-identity-card")
+                                .attr("data-aeon-part", "connect-identity")
+                                .inline_style("padding:8px 10px;border-radius:10px;display:flex;flex-direction:column;gap:2px;font-size:12px;")
+                                .children(|b, box_node| {
+                                    b.span(box_node)
+                                        .inline_style("font-size:11px;opacity:0.75;")
+                                        .text(id_info.heading_label());
+                                    let mut primary = id_info.shared_name.clone();
+                                    if let Some(ref h) = id_info.shared_handle {
+                                        primary.push_str(&format!(" ({h})"));
+                                    }
+                                    primary.push_str(&format!(
+                                        " · {}",
+                                        crate::state::truncate_mid(&id_info.shared_key, 10)
+                                    ));
+                                    b.span(box_node)
+                                        .inline_style("font-weight:600;")
+                                        .text(primary);
+                                    if !id_info.issuer_is_shared() {
+                                        let issuer_line = if id_info.signs_issuance {
+                                            format!(
+                                                "Issuing as: {} · {}",
+                                                id_info.issuer_name,
+                                                crate::state::truncate_mid(&id_info.issuer_key, 8)
+                                            )
+                                        } else {
+                                            format!("Issuing as: {} (unsigned)", id_info.issuer_name)
+                                        };
+                                        b.span(box_node)
+                                            .inline_style("font-size:11px;opacity:0.8;")
+                                            .text(issuer_line);
+                                    }
+                                });
+                        }
+                        if let Some(ref cap) = view.monthly_cap {
+                            b.div(dialog)
+                                .class("spending-cap-banner")
+                                .inline_style("padding:10px 12px;border-radius:10px;display:flex;flex-direction:column;gap:2px;font-size:12px;")
+                                .children(|b, box_node| {
+                                    b.span(box_node)
+                                        .inline_style("font-weight:600;")
+                                        .text(format!("Monthly spending cap: {} sats (UTC calendar month)", cap.amount_sats));
+                                    if !cap.label.trim().is_empty() {
+                                        b.span(box_node)
+                                            .inline_style("opacity:0.8;")
+                                            .text(cap.label.clone());
+                                    }
+                                });
+                        }
                         b.div(dialog)
                             .class("scope-list scope-list-compact")
                             .inline_style("display:flex;flex-direction:column;gap:4px;")
@@ -547,7 +599,7 @@ mod tests {
             let mut actions = ActionRegistry::default();
             {
                 let mut b = TreeBuilder::new(&mut tree);
-                project_permission_modal(&mut b, root, &modal, &draft, &mut actions);
+                project_permission_modal(&mut b, root, &modal, &draft, None, &mut actions);
             }
             assert!(
                 !tree_has_text(&tree, "Auto-pay from"),
@@ -578,7 +630,7 @@ mod tests {
         let mut actions = ActionRegistry::default();
         {
             let mut b = TreeBuilder::new(&mut tree);
-            project_permission_modal(&mut b, root, &pay_modal, &invalid_draft, &mut actions);
+            project_permission_modal(&mut b, root, &pay_modal, &invalid_draft, None, &mut actions);
         }
         assert!(tree_has_text(&tree, "Auto-pay from"));
         assert!(tree_has_text(&tree, "Enter a positive USD cap"));
@@ -588,5 +640,32 @@ mod tests {
                 && !n.listeners.iter().any(|l| l == "click")
         });
         assert!(approve_disabled, "Approve must be disabled when auto-pay input is invalid");
+    }
+
+    #[test]
+    fn connect_modal_displays_shared_and_issuer_identity() {
+        let mut connect_view = sample_action_view("connect", "Connect to Demo", None);
+        connect_view.kind = "connect".into();
+        let modal = PendingPermissionModal::Connect(connect_view);
+        let draft = PermissionDraft::default();
+        let id_info = crate::ui_helpers::ConnectIdentityInfo {
+            shared_name: "Alice".into(),
+            shared_handle: Some("$alice".into()),
+            shared_key: format!("02{}", "aa".repeat(32)),
+            shared_avatar: None,
+            issuer_name: "Studio Issuer".into(),
+            issuer_key: format!("03{}", "bb".repeat(32)),
+            signs_issuance: true,
+        };
+        let mut tree = AeonTree::new();
+        let root = tree.root;
+        let mut actions = ActionRegistry::default();
+        {
+            let mut b = TreeBuilder::new(&mut tree);
+            project_permission_modal(&mut b, root, &modal, &draft, Some(&id_info), &mut actions);
+        }
+        assert!(tree_has_text(&tree, "Sharing identity"));
+        assert!(tree_has_text(&tree, "Alice ($alice)"));
+        assert!(tree_has_text(&tree, "Issuing as: Studio Issuer"));
     }
 }

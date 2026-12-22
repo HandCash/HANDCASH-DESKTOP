@@ -683,11 +683,100 @@ fn project_child(
                         vm.fx,
                     );
                     let when = crate::activity_display::format_activity_when(row.sort_ts_ms, now);
+                    let mark = crate::ui::activity::action_mark(row, meta);
                     b.p(panel).text(format!("Title: {title}"));
                     b.p(panel).text(format!("Status: {status}"));
+                    if let Some(m) = mark {
+                        b.p(panel)
+                            .attr("data-aeon-part", "tx-action")
+                            .text(format!("Action: {}", crate::ui::activity::action_mark_label(m)));
+                    }
+                    if let Some(p_lbl) = crate::ui::activity::pending_mark_label(row, mark) {
+                        b.p(panel).text(format!("Progress: {p_lbl}"));
+                    }
+                    if let Some(bc) = meta.map(|m| m.batch_count).filter(|&c| c > 1) {
+                        b.p(panel).text(format!("Batch: {bc} items"));
+                    }
                     b.p(panel).text(format!("Amount: {amount}"));
                     b.p(panel).text(format!("When: {when}"));
                     b.p(panel).text(format!("Direction: {}", row.direction));
+                    if let Some(id_info) = crate::ui_helpers::resolve_connect_identity(vm.services) {
+                        let mut id_line = format!("Identity: {}", id_info.shared_name);
+                        if let Some(ref h) = id_info.shared_handle {
+                            id_line.push_str(&format!(" ({h})"));
+                        }
+                        id_line.push_str(&format!(
+                            " · {}",
+                            crate::state::truncate_mid(&id_info.shared_key, 10)
+                        ));
+                        b.p(panel)
+                            .attr("data-aeon-part", "tx-identity")
+                            .text(id_line);
+                        if !id_info.issuer_is_shared() {
+                            let issuer_line = if id_info.signs_issuance {
+                                format!(
+                                    "Issuer: {} · {}",
+                                    id_info.issuer_name,
+                                    crate::state::truncate_mid(&id_info.issuer_key, 10)
+                                )
+                            } else {
+                                format!("Issuer: {} (unsigned)", id_info.issuer_name)
+                            };
+                            b.p(panel).text(issuer_line);
+                        }
+                    } else if let Some(ref prof) = vm.snap.own_profile {
+                        let id_line = if !prof.identity_key.trim().is_empty() {
+                            format!(
+                                "Identity: {} · {}",
+                                prof.name,
+                                crate::state::truncate_mid(&prof.identity_key, 10)
+                            )
+                        } else {
+                            format!("Identity: {}", prof.name)
+                        };
+                        b.p(panel)
+                            .attr("data-aeon-part", "tx-identity")
+                            .text(id_line);
+                    }
+                    if let Some(sender_name) = meta
+                        .and_then(|m| m.sender_name.as_deref())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        b.p(panel)
+                            .attr("data-aeon-part", "tx-sender")
+                            .text(format!("From: {sender_name}"));
+                    }
+                    if let Some(cp) = row
+                        .counterparty
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        b.p(panel)
+                            .inline_style("font-size:12px;opacity:0.85;")
+                            .text(format!("Counterparty: {cp}"));
+                    }
+                    if let Some(origin) = row
+                        .app_origin
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        let app_text = if crate::ui::activity::is_wallet_origin(Some(origin)) {
+                            "Wallet".to_string()
+                        } else {
+                            let app_label = crate::ui::activity::activity_app_display_name(origin);
+                            if app_label.eq_ignore_ascii_case(origin) {
+                                app_label
+                            } else {
+                                format!("{app_label} ({origin})")
+                            }
+                        };
+                        b.p(panel)
+                            .attr("data-aeon-part", "tx-app")
+                            .text(format!("App: {app_text}"));
+                    }
                     if let Some(sub) = crate::activity_display::activity_row_subtitle(row, meta) {
                         b.p(panel).text(sub);
                     }
@@ -846,6 +935,11 @@ fn project_section(
                             });
                         let swap_pair = crate::activity_display::activity_swap_pair(row, meta);
                         let item_img = meta.and_then(|m| m.item_image.as_deref()).filter(|s| !s.trim().is_empty());
+                        let ext_app_label = row
+                            .app_origin
+                            .as_deref()
+                            .filter(|o| !crate::ui::activity::is_wallet_origin(Some(o)))
+                            .map(crate::ui::activity::activity_app_display_name);
                         let row_id = b.li(ul)
                             .scope("activity-row")
                             .state(&row.status)
@@ -856,34 +950,64 @@ fn project_section(
                                     .class("history-row")
                                     .inline_style("display:grid;grid-template-columns:auto minmax(0, 1fr) auto;align-items:center;justify-items:stretch;text-align:left;gap:12px;width:100%;min-width:0;box-sizing:border-box;")
                                     .children(|b, row_el| {
-                                        if let Some((ref from_coin, ref to_coin)) = swap_pair {
-                                            b.span(row_el)
-                                                .class("swap-pair-mark")
-                                                .inline_style("display:inline-flex;align-items:center;flex-shrink:0;min-width:48px;")
-                                                .children(|b, pair| {
-                                                    b.span(pair)
-                                                        .inline_style("display:inline-flex;align-items:center;justify-content:center;min-width:26px;height:26px;padding:0 5px;border-radius:999px;font-size:8px;font-weight:700;background:var(--hc-surface-3, #23232c);color:var(--hc-text, #f5f5f7);box-shadow:0 0 0 2px var(--hc-surface-2, var(--hc-surface));")
-                                                        .text(from_coin.clone());
-                                                    b.span(pair)
-                                                        .inline_style("display:inline-flex;align-items:center;justify-content:center;min-width:26px;height:26px;padding:0 5px;border-radius:999px;font-size:8px;font-weight:700;background:var(--hc-surface-3, #2a2a35);color:var(--hc-text, #f5f5f7);margin-left:-8px;box-shadow:0 0 0 2px var(--hc-surface-2, var(--hc-surface));")
-                                                        .text(to_coin.clone());
-                                                });
-                                        } else if let Some(src) = item_img {
-                                            b.img(row_el)
-                                                .attr("src", src)
-                                                .inline_style("width:32px;height:32px;border-radius:8px;object-fit:cover;flex-shrink:0;");
-                                        } else {
-                                            let badge_text = if row.direction == "out" || row.satoshis < 0 {
-                                                "↑"
-                                            } else if row.satoshis > 0 {
-                                                "↓"
-                                            } else {
-                                                "•"
-                                            };
-                                            b.span(row_el)
-                                                .inline_style("display:inline-flex;align-items:center;justify-content:center;width:32px;height:32px;border-radius:999px;font-size:13px;font-weight:600;background:var(--hc-surface-3, #23232c);color:var(--hc-text, #f5f5f7);flex-shrink:0;")
-                                                .text(badge_text);
-                                        }
+                                        b.div(row_el)
+                                            .class("history-icon-cluster")
+                                            .inline_style("position:relative;display:inline-flex;align-items:center;justify-content:center;flex-shrink:0;")
+                                            .children(|b, icon_wrap| {
+                                                if let Some((ref from_coin, ref to_coin)) = swap_pair {
+                                                    b.span(icon_wrap)
+                                                        .class("swap-pair-mark")
+                                                        .inline_style("display:inline-flex;align-items:center;flex-shrink:0;min-width:48px;")
+                                                        .children(|b, pair| {
+                                                            b.span(pair)
+                                                                .inline_style("display:inline-flex;align-items:center;justify-content:center;min-width:26px;height:26px;padding:0 5px;border-radius:999px;font-size:8px;font-weight:700;background:var(--hc-surface-3, #23232c);color:var(--hc-text, #f5f5f7);box-shadow:0 0 0 2px var(--hc-surface-2, var(--hc-surface));")
+                                                                .text(from_coin.clone());
+                                                            b.span(pair)
+                                                                .inline_style("display:inline-flex;align-items:center;justify-content:center;min-width:26px;height:26px;padding:0 5px;border-radius:999px;font-size:8px;font-weight:700;background:var(--hc-surface-3, #2a2a35);color:var(--hc-text, #f5f5f7);margin-left:-8px;box-shadow:0 0 0 2px var(--hc-surface-2, var(--hc-surface));")
+                                                                .text(to_coin.clone());
+                                                        });
+                                                } else if let Some(src) = item_img {
+                                                    b.img(icon_wrap)
+                                                        .attr("src", src)
+                                                        .inline_style("width:32px;height:32px;border-radius:8px;object-fit:cover;flex-shrink:0;");
+                                                } else {
+                                                    let badge_text = if row.direction == "out" || row.satoshis < 0 {
+                                                        "↑"
+                                                    } else if row.satoshis > 0 {
+                                                        "↓"
+                                                    } else {
+                                                        "•"
+                                                    };
+                                                    b.span(icon_wrap)
+                                                        .inline_style("display:inline-flex;align-items:center;justify-content:center;width:32px;height:32px;border-radius:999px;font-size:13px;font-weight:600;background:var(--hc-surface-3, #23232c);color:var(--hc-text, #f5f5f7);flex-shrink:0;")
+                                                        .text(badge_text);
+                                                }
+                                                if let Some(ref app_label) = ext_app_label {
+                                                    let initial: String = app_label
+                                                        .chars()
+                                                        .next()
+                                                        .map(|c| c.to_uppercase().collect())
+                                                        .unwrap_or_else(|| "A".to_string());
+                                                    b.span(icon_wrap)
+                                                        .class("history-app-badge")
+                                                        .attr("data-aeon-part", "activity-app-subscript")
+                                                        .attr("title", app_label.clone())
+                                                        .inline_style("position:absolute;left:-4px;bottom:-3px;width:16px;height:16px;border-radius:999px;overflow:hidden;display:inline-flex;align-items:center;justify-content:center;")
+                                                        .children(|b, badge| {
+                                                            b.div(badge)
+                                                                .class("app-avatar app-avatar-xs app-avatar-embedded")
+                                                                .attr("data-aeon-part", "avatar")
+                                                                .attr("data-aeon-state", "fallback")
+                                                                .inline_style("width:100%;height:100%;display:inline-flex;align-items:center;justify-content:center;border-radius:999px;")
+                                                                .children(|b, av| {
+                                                                    b.span(av)
+                                                                        .class("app-avatar-fallback")
+                                                                        .inline_style("font-size:8px;font-weight:700;")
+                                                                        .text(initial);
+                                                                });
+                                                        });
+                                                }
+                                            });
                                         b.div(row_el)
                                             .class("history-body history-progress-body")
                                             .inline_style("display:flex;flex-direction:column;align-items:flex-start;text-align:left;width:100%;min-width:0;gap:2px;")

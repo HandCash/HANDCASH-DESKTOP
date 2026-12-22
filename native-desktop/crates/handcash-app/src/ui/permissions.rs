@@ -18,7 +18,7 @@ use crate::ui::chrome::{
     use_wallet_action_dock, ActionIcon, ActionTone, DockActionSpec, DockSpec,
     WalletActionBarFooter, WalletActionBarInline, WalletActionDock,
 };
-use crate::ui::primitives::DeferredImage;
+use crate::ui::primitives::{DeferredImage, ProfileIdenticon};
 use aeon_dioxus::use_aeon_machine;
 use aeon_ui::{button, prompt, segment_group};
 use dioxus::prelude::*;
@@ -824,6 +824,13 @@ pub fn PermissionRequestPanel(
 
     let committing = decision.state() == PermissionDecisionState::Committing;
     let is_connect = pending.kind == "connect";
+    let connect_identity = if is_connect {
+        services_opt
+            .as_deref()
+            .and_then(crate::ui_helpers::resolve_connect_identity)
+    } else {
+        None
+    };
     let show_auto_pay =
         is_connect || is_auto_payable_action(Some(&pending.kind), &pending.method, Some(&pending.title));
     let show_accept_incoming = !is_connect && pending.title == "Accept incoming funds";
@@ -975,6 +982,48 @@ pub fn PermissionRequestPanel(
                                 }
                             },
                             "Visit site"
+                        }
+                    }
+                }
+                if let Some(ref id_info) = connect_identity {
+                    div {
+                        class: "connect-identity-card",
+                        "data-aeon-part": "connect-identity",
+                        span { class: "connect-identity-avatar", "aria-hidden": "true",
+                            if let Some(ref src) = id_info.shared_avatar {
+                                crate::ui::artwork::ArtworkImage {
+                                    src: src.clone(),
+                                    width: 28,
+                                    height: 28,
+                                }
+                            } else {
+                                ProfileIdenticon { id: id_info.shared_key.clone(), size: 28 }
+                            }
+                        }
+                        div { class: "connect-identity-copy",
+                            span { class: "connect-identity-label", "{id_info.heading_label()}" }
+                            div { class: "connect-identity-primary",
+                                span { class: "connect-identity-name", "{id_info.shared_name}" }
+                                if let Some(ref h) = id_info.shared_handle {
+                                    span { class: "connect-identity-key", "{h}" }
+                                }
+                                span {
+                                    class: "connect-identity-key mono",
+                                    title: "{id_info.shared_key}",
+                                    "{crate::state::truncate_mid(&id_info.shared_key, 10)}"
+                                }
+                            }
+                            if !id_info.issuer_is_shared() {
+                                span {
+                                    class: "connect-identity-issuer",
+                                    title: "{id_info.issuer_key}",
+                                    if id_info.signs_issuance {
+                                        "Issuing as: {id_info.issuer_name} · {crate::state::truncate_mid(&id_info.issuer_key, 8)}"
+                                    } else {
+                                        "Issuing as: {id_info.issuer_name} (unsigned)"
+                                    }
+                                }
+                            }
                         }
                     }
                 }

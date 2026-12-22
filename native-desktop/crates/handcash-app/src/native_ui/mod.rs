@@ -35,7 +35,7 @@ use crate::native_ui::bootstrap::{
 use crate::native_ui::dashboard::{project_dashboard, DashboardViewModel, IdentityHandleDraft, SendDraft};
 use crate::native_ui::panels::{
     CollectablesState, DevKeysPendingAction, DevKeysState, DevicesState, LegacyImportState,
-    MessagesState, MessagesTab, SettingsSubState, SwapDraft,
+    MessagesState, MessagesTab, SettingsBackupKind, SettingsSubState, SwapDraft,
 };
 use handcash_machines::async_action::{AsyncActionConfirm, AsyncActionEvent};
 use handcash_machines::dev_keys_panel::DevKeysPanelEvent;
@@ -240,7 +240,14 @@ pub enum TreeAction {
     LinkPeerDevice,
     RemovePeerDevice(String),
     // Settings subpages
+    SetSettingsBackupKind(SettingsBackupKind),
     ToggleRevealSecret,
+    ToggleSettingsSliceExpand(usize),
+    CopySettingsSlice(usize),
+    ConfirmSettingsSlice(usize),
+    RotateSettingsSlices,
+    CopySettingsSecret,
+    ConfirmSettingsBackup,
     SaveHistoryBackupUrl,
     SetHistoryBackupFileOnly,
     SetHistoryBackupCloudDefault,
@@ -669,8 +676,17 @@ impl HandCashTreeApp {
         self.auth_form.error = seed.error;
         self.auth_form.pending_backup_phrase = seed.pending_backup_phrase;
         self.auth_form.pending_backup_copied = seed.pending_backup_copied;
-        self.auth_form.backup_kind = seed.backup_kind.unwrap_or(KeysBackupKind::Phrase);
-        self.auth_form.brc140_set = seed.brc140_set;
+        self.auth_form.backup_kind = seed.backup_kind.unwrap_or(KeysBackupKind::Split);
+        self.auth_form.brc140_set = seed.brc140_set.or_else(|| {
+            if self.auth_form.backup_kind == KeysBackupKind::Split {
+                self.auth_form
+                    .pending_backup_phrase
+                    .as_deref()
+                    .and_then(|m| crate::ui::auth::issue_brc140_set_from_mnemonic(m).ok())
+            } else {
+                None
+            }
+        });
         self.auth_form.saved_slices = seed.saved_slices.into_iter().collect();
         self.auth_form.expanded_slice = Some(0);
         self.auth_form.offer_restore_on_lock = seed.offer_restore_on_lock;
@@ -1913,7 +1929,7 @@ impl HandCashTreeApp {
                     if self.auth_form.recovery_only {
                         svc.cancel_cloud_migration_intent();
                         self.auth_form.migration_armed = false;
-                        self.auth_form.mode = AuthFormMode::Phrase;
+                        self.auth_form.mode = AuthFormMode::Shares;
                         self.auth_form.error = None;
                         return true;
                     }
@@ -2043,8 +2059,16 @@ impl HandCashTreeApp {
                         self.auth_form.pending_wrap_password = wrap_pw;
                         self.auth_form.pending_backup_phrase = phrase.filter(|s| !s.trim().is_empty());
                         self.auth_form.pending_backup_copied = false;
-                        self.auth_form.backup_kind = KeysBackupKind::Phrase;
-                        self.auth_form.brc140_set = None;
+                        match svc.load_or_issue_brc140_set() {
+                            Ok(set) => {
+                                self.auth_form.backup_kind = KeysBackupKind::Split;
+                                self.auth_form.brc140_set = Some(set);
+                            }
+                            Err(_) => {
+                                self.auth_form.backup_kind = KeysBackupKind::Phrase;
+                                self.auth_form.brc140_set = None;
+                            }
+                        }
                         self.auth_form.saved_slices.clear();
                         self.auth_form.expanded_slice = Some(0);
                         self.auth_form.backup_option = OnboardBackupMode::HandCash;
@@ -2148,11 +2172,11 @@ impl HandCashTreeApp {
                 if !self.auth_form.can_confirm_keys_backup() {
                     self.auth_form.error = Some(match self.auth_form.backup_kind {
                         KeysBackupKind::Split => {
-                            "Confirm at least 2 key slices first, or choose 'I'll do this later'."
+                            "Confirm at least 2 key slices first, or choose 'Set up keys later'."
                                 .into()
                         }
                         KeysBackupKind::Phrase => {
-                            "Copy or save your recovery phrase first, or choose 'I'll do this later'."
+                            "Copy or save your recovery phrase first, or choose 'Set up keys later'."
                                 .into()
                         }
                     });
@@ -3282,6 +3306,15 @@ impl HandCashTreeApp {
                 }
                 false
             }
+            TreeAction::SetSettingsBackupKind(kind) => {
+                if self.settings_sub.backup_kind != kind {
+                    self.settings_sub.backup_kind = kind;
+                    self.settings_sub.clear_reveal();
+                    self.settings_sub.backup_status = None;
+                    return true;
+                }
+                false
+            }
             TreeAction::ToggleRevealSecret => {
                 if self.settings_sub.reveal_secret {
                     self.settings_sub.clear_reveal();
@@ -3290,25 +3323,144 @@ impl HandCashTreeApp {
                 let Some(ref svc) = self.services else {
                     return false;
                 };
-                if svc.is_no_device_lock() {
-                    self.settings_sub.reveal_secret = true;
-                    self.settings_sub.reveal_error = None;
+                let authorized = if svc.is_no_device_lock() {
+                    true
                 } else {
                     match crate::ui_helpers::verify_backup_reveal_gate(
                         svc,
                         &self.settings_sub.reveal_password_draft,
                     ) {
                         Ok(()) => {
-                            self.settings_sub.reveal_secret = true;
                             self.settings_sub.reveal_password_draft.clear();
-                            self.settings_sub.reveal_error = None;
+                            true
                         }
                         Err(err) => {
                             self.settings_sub.reveal_secret = false;
                             self.settings_sub.reveal_error = Some(err);
+                            false
                         }
                     }
+                };
+                if authorized {
+                    self.settings_sub.reveal_error = None;
+                    if self.settings_sub.backup_kind == SettingsBackupKind::Split
+                        && self.settings_sub.brc140_set.is_none()
+                    {
+                        match svc.load_or_issue_brc140_set() {
+                            Ok(set) => {
+                                self.settings_sub.brc140_set = Some(set);
+                                self.settings_sub.saved_slices.clear();
+                                self.settings_sub.expanded_slice = Some(0);
+                                self.settings_sub.reveal_secret = true;
+                            }
+                            Err(err) => {
+                                self.settings_sub.reveal_secret = false;
+                                self.settings_sub.reveal_error = Some(err);
+                            }
+                        }
+                    } else {
+                        self.settings_sub.reveal_secret = true;
+                    }
                 }
+                true
+            }
+            TreeAction::ToggleSettingsSliceExpand(idx) => {
+                self.settings_sub.expanded_slice =
+                    if self.settings_sub.expanded_slice == Some(idx) {
+                        None
+                    } else {
+                        Some(idx)
+                    };
+                true
+            }
+            TreeAction::CopySettingsSlice(idx) => {
+                if let Some(share) = self
+                    .settings_sub
+                    .brc140_set
+                    .as_ref()
+                    .and_then(|s| s.shares.get(idx))
+                {
+                    match crate::state::copy_secret_to_clipboard(share) {
+                        Ok(()) => {
+                            self.settings_sub.reveal_error = None;
+                            self.settings_sub.backup_status = Some(format!("Slice {} copied — clipboard auto-clears in 60s.", idx + 1));
+                        }
+                        Err(err) => self.settings_sub.reveal_error = Some(err),
+                    }
+                }
+                true
+            }
+            TreeAction::ConfirmSettingsSlice(idx) => {
+                self.settings_sub.saved_slices.insert(idx);
+                self.settings_sub.reveal_error = None;
+                true
+            }
+            TreeAction::RotateSettingsSlices => {
+                if !self.settings_sub.reveal_secret {
+                    return false;
+                }
+                if let Some(ref svc) = self.services {
+                    match svc.rotate_brc140_set() {
+                        Ok(next_set) => {
+                            self.settings_sub.brc140_set = Some(next_set);
+                            self.settings_sub.saved_slices.clear();
+                            self.settings_sub.expanded_slice = Some(0);
+                            self.settings_sub.reveal_error = None;
+                            self.settings_sub.backup_status = Some("New slice set issued. Previous slices will not combine with these.".into());
+                        }
+                        Err(err) => self.settings_sub.reveal_error = Some(err),
+                    }
+                }
+                true
+            }
+            TreeAction::CopySettingsSecret => {
+                let Some(ref svc) = self.services else {
+                    return false;
+                };
+                let secret = match self.settings_sub.backup_kind {
+                    SettingsBackupKind::Phrase => svc.current_mnemonic(),
+                    SettingsBackupKind::Key => svc.current_root_key_hex(),
+                    SettingsBackupKind::Split => None,
+                };
+                if let Some(secret) = secret {
+                    match crate::state::copy_secret_to_clipboard(&secret) {
+                        Ok(()) => {
+                            self.settings_sub.secret_copied = true;
+                            self.settings_sub.reveal_error = None;
+                            self.settings_sub.backup_status = Some("Copied — clipboard auto-clears in 60s.".into());
+                        }
+                        Err(err) => self.settings_sub.reveal_error = Some(err),
+                    }
+                }
+                true
+            }
+            TreeAction::ConfirmSettingsBackup => {
+                let Some(ref svc) = self.services else {
+                    return false;
+                };
+                match self.settings_sub.backup_kind {
+                    SettingsBackupKind::Split => {
+                        let threshold = self
+                            .settings_sub
+                            .brc140_set
+                            .as_ref()
+                            .map(|s| s.threshold)
+                            .unwrap_or(2);
+                        if self.settings_sub.saved_slices.len() < threshold {
+                            self.settings_sub.reveal_error = Some(format!("Confirm at least {threshold} key slices before finishing."));
+                            return true;
+                        }
+                        let _ = svc.mark_keys_backup_confirmed("split");
+                    }
+                    SettingsBackupKind::Phrase => {
+                        let _ = svc.mark_keys_backup_confirmed("phrase");
+                    }
+                    SettingsBackupKind::Key => {
+                        let _ = svc.mark_keys_backup_confirmed("key");
+                    }
+                }
+                self.settings_sub.clear_reveal();
+                self.settings_sub.backup_status = Some("Recovery backup confirmed.".into());
                 true
             }
             TreeAction::SaveHistoryBackupUrl => {
@@ -4357,11 +4509,19 @@ impl AeonTreeApp for HandCashTreeApp {
                     }
                 }
                 if let Some(ref modal) = self.pending_permission {
+                    let connect_identity = matches!(modal, PendingPermissionModal::Connect(_))
+                        .then(|| {
+                            self.services
+                                .as_deref()
+                                .and_then(crate::ui_helpers::resolve_connect_identity)
+                        })
+                        .flatten();
                     project_permission_modal(
                         b,
                         hc_root,
                         modal,
                         &self.permission_draft,
+                        connect_identity.as_ref(),
                         &mut self.actions,
                     );
                 }
@@ -4816,8 +4976,8 @@ mod tests {
         assert!(!tree_contains_text(&host, "Aeon Native"));
         assert!(tree_contains_text(&host, "Your keys stay on this device."));
 
-        // Restore screen has role=tablist switcher (Phrase / Shares / Key), RestoreRole radiogroup, and 2 visible labels.
-        let restore_btn = find_button_by_text(&host, "Sign in with recovery phrase");
+        // Restore screen defaults to Key slices (recommended) and has role=tablist switcher (Key slices / Phrase / Key), RestoreRole radiogroup, and 2 visible labels.
+        let restore_btn = find_button_by_text(&host, "Restore with key slices or phrase");
         click_node(&mut host, restore_btn);
         assert!(host.session.tree.nodes.iter().flatten().any(|n| n.attr("role") == Some("tablist")));
         assert!(host.session.tree.nodes.iter().flatten().any(|n| n.attr("role") == Some("radiogroup")));
@@ -4825,14 +4985,15 @@ mod tests {
             host.session.tree.nodes.iter().flatten().filter(|n| n.tag() == Some("label")).count(),
             2
         );
-        let shares_tab = find_button_by_text(&host, "Shares");
-        click_node(&mut host, shares_tab);
         assert!(tree_contains_text(&host, "BRC-140 key slices"));
+        let phrase_tab = find_button_by_text(&host, "Phrase");
+        click_node(&mut host, phrase_tab);
+        assert!(tree_contains_text(&host, "Recovery phrase"));
         let key_tab = find_button_by_text(&host, "Key");
         click_node(&mut host, key_tab);
         assert!(tree_contains_text(&host, "Emergency root key"));
 
-        // Backup screen renders structured 24-word .recovery-phrase-grid.
+        // Backup screen defaults to recommended Key slices and still offers structured 24-word .recovery-phrase-grid.
         let valid_24 = "void come effort suffer camp survey warrior heavy shoot primary clutch crush open amazing screen patrol group space point ten exist slush involve unfold";
         assert!(handcash_primitives::keys::parse_mnemonic(valid_24).is_ok());
         host.app.seed_onboarding_rsi(OnboardingRsiSeed {
@@ -4842,6 +5003,13 @@ mod tests {
             ..Default::default()
         });
         host.rebuild_view();
+        assert!(tree_contains_text(&host, "Recommended"));
+        assert_eq!(
+            host.session.tree.nodes.iter().flatten().filter(|n| n.attr("class") == Some("key-slice-card")).count(),
+            3
+        );
+        let phrase_backup_tab = find_button_by_text(&host, "24-word phrase");
+        click_node(&mut host, phrase_backup_tab);
         assert!(host.session.tree.nodes.iter().flatten().any(|n| n.attr("class").is_some_and(|c| c.contains("recovery-phrase-grid"))));
         assert_eq!(
             host.session.tree.nodes.iter().flatten().filter(|n| n.attr("class") == Some("recovery-phrase-word")).count(),
@@ -4917,8 +5085,15 @@ mod tests {
         let submit = find_button_by_text(&host, "Create wallet");
         click_node(&mut host, submit);
 
-        // Step 1: 24-word recovery backup (HC-S45-05).
+        // Step 1: Save recovery backup defaults to Key slices (recommended) while offering 24-word phrase.
         assert!(tree_contains_text(&host, "Save recovery backup"));
+        assert!(tree_contains_text(&host, "Recommended"));
+        assert_eq!(
+            host.session.tree.nodes.iter().flatten().filter(|n| n.attr("class") == Some("key-slice-card")).count(),
+            3
+        );
+        let phrase_tab = find_button_by_text(&host, "24-word phrase");
+        click_node(&mut host, phrase_tab);
         assert_eq!(
             host.session.tree.nodes.iter().flatten().filter(|n| n.attr("class") == Some("recovery-phrase-word")).count(),
             24
@@ -5508,37 +5683,67 @@ mod tests {
         let backup_btn = find_button_by_text(&host, "Recovery backup");
         click_node(&mut host, backup_btn);
         assert!(tree_contains_text(&host, "Recovery backup"));
+        assert!(tree_contains_text(&host, "Recommended"));
         assert!(!tree_contains_text(&host, &mnemonic), "mnemonic must not leak before auth");
 
-        // Empty password must be rejected
-        let rev_btn = find_button_by_text(&host, "Reveal recovery phrase");
-        click_node(&mut host, rev_btn);
-        assert!(!tree_contains_text(&host, &mnemonic), "empty password must not reveal mnemonic");
-
-        // Wrong password must be rejected
+        // Default tab is Key slices: empty and wrong passwords must be rejected
+        let rev_slices = find_button_by_text(&host, "Reveal key slices");
+        click_node(&mut host, rev_slices);
+        assert_eq!(
+            host.session.tree.nodes.iter().flatten().filter(|n| n.attr("class") == Some("key-slice-card")).count(),
+            0,
+            "empty password must not reveal key slices"
+        );
         let pw_in = find_input_by_label(&host, "Wallet password");
         type_into(&mut host, pw_in, "wrong-pass");
-        let rev_btn = find_button_by_text(&host, "Reveal recovery phrase");
-        click_node(&mut host, rev_btn);
-        assert!(!tree_contains_text(&host, &mnemonic), "wrong password must not reveal mnemonic");
+        let rev_slices = find_button_by_text(&host, "Reveal key slices");
+        click_node(&mut host, rev_slices);
+        assert_eq!(
+            host.session.tree.nodes.iter().flatten().filter(|n| n.attr("class") == Some("key-slice-card")).count(),
+            0,
+            "wrong password must not reveal key slices"
+        );
 
-        // Re-open with a fresh input widget and enter the real password -> reveals mnemonic
+        // Enter real password -> reveals 3 key slice cards
         let back_btn = find_button_by_text(&host, "Back");
         click_node(&mut host, back_btn);
         let backup_btn = find_button_by_text(&host, SettingSubpage::Backup.label());
         click_node(&mut host, backup_btn);
         let pw_in = find_input_by_label(&host, "Wallet password");
         type_into(&mut host, pw_in, "StrongPass1234!");
+        let rev_slices = find_button_by_text(&host, "Reveal key slices");
+        click_node(&mut host, rev_slices);
+        assert_eq!(
+            host.session.tree.nodes.iter().flatten().filter(|n| n.attr("class") == Some("key-slice-card")).count(),
+            3,
+            "correct password must reveal 3 key slices"
+        );
+
+        // Switching to 24-word phrase clears revealed state and requires password again
+        let phrase_tab = find_button_by_text(&host, "24-word phrase");
+        click_node(&mut host, phrase_tab);
+        let first_word = mnemonic.split_whitespace().next().unwrap();
+        assert!(!tree_contains_text(&host, first_word), "switching format must re-lock secret");
+        let pw_in = find_input_by_label(&host, "Wallet password");
+        type_into(&mut host, pw_in, "StrongPass1234!");
         let rev_btn = find_button_by_text(&host, "Reveal recovery phrase");
         click_node(&mut host, rev_btn);
-        assert!(tree_contains_text(&host, &mnemonic), "correct password must reveal mnemonic");
+        assert_eq!(
+            host.session.tree.nodes.iter().flatten().filter(|n| n.attr("class") == Some("recovery-phrase-word")).count(),
+            24,
+            "correct password must reveal 24-word recovery phrase"
+        );
 
         // Closing the subpage clears revealed state so reopening requires password again
         let back_btn = find_button_by_text(&host, "Back");
         click_node(&mut host, back_btn);
         let backup_btn = find_button_by_text(&host, SettingSubpage::Backup.label());
         click_node(&mut host, backup_btn);
-        assert!(!tree_contains_text(&host, &mnemonic), "reopening must not stay revealed");
+        assert_eq!(
+            host.session.tree.nodes.iter().flatten().filter(|n| n.attr("class") == Some("recovery-phrase-word")).count(),
+            0,
+            "reopening must not stay revealed"
+        );
 
         svc.lock();
         let _ = std::fs::remove_dir_all(&dir);

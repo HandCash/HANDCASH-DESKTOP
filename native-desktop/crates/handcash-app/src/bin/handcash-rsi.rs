@@ -3456,6 +3456,7 @@ fn eval_onboarding_shot(
                 "backup-copied" => OnboardingRsiSeed {
                     mode: Some(AuthFormMode::Create),
                     pending_backup_phrase: Some(sample_phrase),
+                    backup_kind: Some(KeysBackupKind::Phrase),
                     pending_backup_copied: true,
                     force_locked: true,
                     ..Default::default()
@@ -3463,6 +3464,7 @@ fn eval_onboarding_shot(
                 "backup-error" => OnboardingRsiSeed {
                     mode: Some(AuthFormMode::Create),
                     pending_backup_phrase: Some(sample_phrase),
+                    backup_kind: Some(KeysBackupKind::Phrase),
                     pending_backup_copied: false,
                     error: Some("Copy or save your recovery phrase first, or choose 'I'll do this later'.".into()),
                     force_locked: true,

@@ -46,8 +46,8 @@ pub enum AuthFormMode {
 
 impl AuthFormMode {
     pub const RESTORE_METHODS: [(Self, &'static str); 3] = [
+        (Self::Shares, "Key slices"),
         (Self::Phrase, "Phrase"),
-        (Self::Shares, "Shares"),
         (Self::Key, "Key"),
     ];
 

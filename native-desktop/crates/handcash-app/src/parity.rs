@@ -2112,4 +2112,168 @@ mod tests {
             let _ = std::fs::remove_dir_all(&dir);
         });
     }
+
+    #[test]
+    fn ticker_side_panel_keeps_fixed_height_when_choosing_coin() {
+        use aeon_native::{AeonNativeSession, NodeId};
+        use dioxus::html::input_data::MouseButton;
+        use std::future::Future;
+        use std::pin::pin;
+        use std::sync::Arc;
+        use std::task::{Context, Poll};
+
+        let _perm_lock = crate::brc100_native::lock_pending_permissions_for_test();
+        let dir = std::env::temp_dir().join(format!(
+            "hc-aeon-ticker-fixed-height-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let svc = crate::AppServices::open_in(dir.clone(), false).unwrap();
+        let (_summary, _phrase) = svc.create_vault("alice", "supersecret123", "main").unwrap();
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let dom = VirtualDom::new(crate::HandCashApp);
+            dom.provide_root_context(Arc::clone(&svc));
+            let mut session = AeonNativeSession::from_virtual_dom(dom, 1120.0, 820.0);
+            fn pump(session: &mut AeonNativeSession) {
+                let waker = std::task::Waker::noop();
+                let mut cx = Context::from_waker(waker);
+                for _ in 0..8 {
+                    let ready = {
+                        let mut fut = pin!(session.dom.wait_for_work());
+                        matches!(fut.as_mut().poll(&mut cx), Poll::Ready(()))
+                    };
+                    if !ready {
+                        break;
+                    }
+                    session.sync();
+                    session.relayout();
+                }
+                session.relayout();
+                let _ = session.paint_scene();
+            }
+            fn click_id(session: &mut AeonNativeSession, id: NodeId) {
+                let r = session.layout.get(id).expect("layout rect").abs_rect;
+                let x = r.x + r.width * 0.5;
+                let y = r.y + r.height * 0.5;
+                session.dispatch_pointer_move(x, y);
+                session.dispatch_pointer_down(x, y, MouseButton::Primary);
+                let _ = session.dispatch_pointer_up(x, y, MouseButton::Primary);
+                pump(session);
+            }
+            fn find_side_ticker(session: &AeonNativeSession) -> NodeId {
+                session
+                    .tree
+                    .nodes
+                    .iter()
+                    .flatten()
+                    .find(|n| {
+                        n.attr("data-aeon-scope") == Some("what-is-bsv")
+                            && n.attr("data-aeon-shell") == Some("wide")
+                    })
+                    .map(|n| n.id)
+                    .expect("missing wide what-is-bsv panel")
+            }
+
+            session.sync();
+            pump(&mut session);
+
+            for (label, w, h) in [
+                ("wide-1120x700", 1120.0_f32, 700.0_f32),
+                ("wide-1120x820", 1120.0_f32, 820.0_f32),
+                ("wide-1120x960", 1120.0_f32, 960.0_f32),
+            ] {
+                session.set_viewport(w, h);
+                session.sync();
+                pump(&mut session);
+
+                let ticker_id = find_side_ticker(&session);
+                let before = session.layout.get(ticker_id).expect("ticker rect before").abs_rect;
+                let parent_id = session.tree.ancestors(ticker_id).last().copied();
+                eprintln!("{label} BEFORE parent={:?}", parent_id.and_then(|p| session.layout.get(p).map(|l| (p, l.abs_rect))));
+                if let Some(p) = parent_id {
+                    if let Some(pn) = session.tree.get(p) {
+                        for &c in &pn.children {
+                            let cls = session.tree.get(c).and_then(|n| n.attr("class"));
+                            let r = session.layout.get(c).map(|l| l.abs_rect);
+                            eprintln!("  sib {c:?} class={cls:?} rect={r:?}");
+                        }
+                    }
+                }
+                if let Some(tn) = session.tree.get(ticker_id) {
+                    for &c in &tn.children {
+                        let cls = session.tree.get(c).and_then(|n| n.attr("class"));
+                        let scope = session.tree.get(c).and_then(|n| n.attr("data-aeon-scope"));
+                        let r = session.layout.get(c).map(|l| l.abs_rect);
+                        eprintln!("  child {c:?} class={cls:?} scope={scope:?} rect={r:?}");
+                    }
+                }
+                let trigger_id = session
+                    .tree
+                    .nodes
+                    .iter()
+                    .flatten()
+                    .find(|n| {
+                        n.attr("data-aeon-part") == Some("coin-trigger")
+                            && session.tree.ancestors(n.id).contains(&ticker_id)
+                    })
+                    .map(|n| n.id)
+                    .expect("missing coin-trigger in side ticker");
+                click_id(&mut session, trigger_id);
+
+                let ticker_id_after = find_side_ticker(&session);
+                assert_eq!(
+                    session.tree.get(ticker_id_after).and_then(|n| n.attr("data-aeon-state")),
+                    Some("choosing"),
+                    "{label}: clicking coin-trigger should enter choosing state"
+                );
+                let after = session.layout.get(ticker_id_after).expect("ticker rect after").abs_rect;
+                let parent_after = session.tree.ancestors(ticker_id_after).last().copied();
+                eprintln!("{label} AFTER parent={:?}", parent_after.and_then(|p| session.layout.get(p).map(|l| (p, l.abs_rect))));
+                if let Some(p) = parent_after {
+                    if let Some(pn) = session.tree.get(p) {
+                        for &c in &pn.children {
+                            let cls = session.tree.get(c).and_then(|n| n.attr("class"));
+                            let r = session.layout.get(c).map(|l| l.abs_rect);
+                            eprintln!("  sib {c:?} class={cls:?} rect={r:?}");
+                        }
+                    }
+                }
+                if let Some(tn) = session.tree.get(ticker_id_after) {
+                    for &c in &tn.children {
+                        let cls = session.tree.get(c).and_then(|n| n.attr("class"));
+                        let scope = session.tree.get(c).and_then(|n| n.attr("data-aeon-scope"));
+                        let r = session.layout.get(c).map(|l| l.abs_rect);
+                        eprintln!("  child {c:?} class={cls:?} scope={scope:?} rect={r:?}");
+                    }
+                }
+                eprintln!("{label}: before={before:?} after={after:?}");
+                assert!(
+                    (after.height - before.height).abs() <= 1.0,
+                    "{label}: right currency section height changed when opening dropdown: before={} after={}",
+                    before.height,
+                    after.height
+                );
+
+                let first_opt = session
+                    .tree
+                    .nodes
+                    .iter()
+                    .flatten()
+                    .find(|n| n.attr("data-aeon-part") == Some("coin"))
+                    .map(|n| n.id)
+                    .expect("missing coin option in choosing state");
+                click_id(&mut session, first_opt);
+            }
+
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
 }

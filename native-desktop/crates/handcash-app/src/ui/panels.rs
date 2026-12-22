@@ -1086,126 +1086,7 @@ pub fn IdentityPanel(profile: SessionSummary, mut toast: Signal<Option<ToastNoti
                         aria_label: "Buy a handle",
                         h3 { "Buy a handle" }
                         p { class: "identity-note",
-                            "Preview your live 3D handle card below before confirming. The GLB model and image are embedded on-chain in your minted handle IPT NFT."
-                        }
-                        div {
-                            class: "handle-card-preview-3d",
-                            "data-aeon-part": "handle-card-3d-preview",
-                            div { class: "handle-card-preview-head",
-                                span { class: "handle-card-preview-title", "3D handle IPT preview" }
-                                strong { class: "mono",
-                                    if normalized_input.is_empty() { "$yourhandle" } else { "${normalized_input}" }
-                                }
-                            }
-                            div {
-                                class: "handle-card-preview-stage",
-                                style: if buy_state.preview_drag_last_xy.is_some() { "display:flex;justify-content:center;align-items:center;cursor:grabbing;user-select:none;" } else { "display:flex;justify-content:center;align-items:center;cursor:grab;user-select:none;" },
-                                onpointerdown: move |e| {
-                                    let c = e.client_coordinates();
-                                    buy_ui.write().preview_drag_last_xy = Some((c.x, c.y));
-                                },
-                                onpointermove: move |e| {
-                                    let mut st = buy_ui.write();
-                                    if let Some((lx, ly)) = st.preview_drag_last_xy {
-                                        let c = e.client_coordinates();
-                                        let dx = (c.x - lx) as f32;
-                                        let dy = (c.y - ly) as f32;
-                                        st.preview_drag_last_xy = Some((c.x, c.y));
-                                        if dx.abs() > 0.25 || dy.abs() > 0.25 {
-                                            st.preview_yaw_deg = (st.preview_yaw_deg + dx * 0.72).rem_euclid(360.0);
-                                            st.preview_pitch_deg = crate::handle_card_3d::clamp_orbit_pitch(st.preview_pitch_deg + dy * 0.55);
-                                            if let Some(glb) = st.preview_glb.clone() {
-                                                let (uri, _rgba) = render_handle_card_preview_buffers(&glb, st.preview_yaw_deg, st.preview_pitch_deg, st.preview_zoom);
-                                                st.preview_uri = uri;
-                                                #[cfg(feature = "aeon")]
-                                                { st.preview_rgba = _rgba; }
-                                            }
-                                        }
-                                    }
-                                },
-                                onpointerup: move |_| buy_ui.write().preview_drag_last_xy = None,
-                                onpointerleave: move |_| buy_ui.write().preview_drag_last_xy = None,
-                                onpointercancel: move |_| buy_ui.write().preview_drag_last_xy = None,
-                                onwheel: move |e| {
-                                    let dy = match e.delta() {
-                                        dioxus_elements::geometry::WheelDelta::Pixels(p) => p.y,
-                                        dioxus_elements::geometry::WheelDelta::Lines(l) => l.y * 28.0,
-                                        dioxus_elements::geometry::WheelDelta::Pages(p) => p.y * 240.0,
-                                    };
-                                    let step = (-dy as f32 * 0.0018).clamp(-0.18, 0.18);
-                                    if step.abs() > 0.001 {
-                                        let mut st = buy_ui.write();
-                                        st.preview_zoom = crate::handle_card_3d::clamp_orbit_zoom(st.preview_zoom * (1.0 + step));
-                                        if let Some(glb) = st.preview_glb.clone() {
-                                            let (uri, _rgba) = render_handle_card_preview_buffers(&glb, st.preview_yaw_deg, st.preview_pitch_deg, st.preview_zoom);
-                                            st.preview_uri = uri;
-                                            #[cfg(feature = "aeon")]
-                                            { st.preview_rgba = _rgba; }
-                                        }
-                                    }
-                                },
-                                ondoubleclick: move |_| {
-                                    let mut st = buy_ui.write();
-                                    st.preview_drag_last_xy = None;
-                                    st.preview_yaw_deg = crate::handle_card_3d::DEFAULT_ORBIT_YAW_DEG;
-                                    st.preview_pitch_deg = crate::handle_card_3d::DEFAULT_ORBIT_PITCH_DEG;
-                                    st.preview_zoom = crate::handle_card_3d::DEFAULT_ORBIT_ZOOM;
-                                    if let Some(glb) = st.preview_glb.clone() {
-                                        let (uri, _rgba) = render_handle_card_preview_buffers(&glb, st.preview_yaw_deg, st.preview_pitch_deg, st.preview_zoom);
-                                        st.preview_uri = uri;
-                                        #[cfg(feature = "aeon")]
-                                        { st.preview_rgba = _rgba; }
-                                    }
-                                },
-                                if let Some(ref uri) = buy_state.preview_uri {
-                                    img {
-                                        src: "{uri}",
-                                        alt: "3D handle identity key card preview",
-                                        width: "320",
-                                        height: "200",
-                                        draggable: "false",
-                                        style: "width:100%;max-width:320px;height:auto;border-radius:10px;display:block;margin:0 auto;pointer-events:none;",
-                                        "aeon-image": {
-                                            #[cfg(feature = "aeon")]
-                                            {
-                                                buy_state.preview_rgba.as_ref().and_then(|(w, h, rgba)| {
-                                                    crate::handle_card_3d::rgba_to_image_attr(*w, *h, rgba.clone())
-                                                        .map(|img| img.into_attr_value())
-                                                })
-                                            }
-                                            #[cfg(not(feature = "aeon"))]
-                                            { None::<String> }
-                                        },
-                                    }
-                                }
-                            }
-                            div {
-                                class: "collectable-model-hud",
-                                style: "position:static;justify-content:space-between;padding:0 2px;",
-                                span { class: "collectable-model-hint", "Drag · Scroll · 2× click reset" }
-                                if (buy_state.preview_yaw_deg - crate::handle_card_3d::DEFAULT_ORBIT_YAW_DEG).abs() > 0.5
-                                    || (buy_state.preview_pitch_deg - crate::handle_card_3d::DEFAULT_ORBIT_PITCH_DEG).abs() > 0.5
-                                    || (buy_state.preview_zoom - crate::handle_card_3d::DEFAULT_ORBIT_ZOOM).abs() > 0.02
-                                {
-                                    button::Root {
-                                        variant: button::ButtonVariant::Ghost,
-                                        class: "btn btn-ghost collectable-model-reset",
-                                        onclick: move |_| {
-                                            let mut st = buy_ui.write();
-                                            st.preview_yaw_deg = crate::handle_card_3d::DEFAULT_ORBIT_YAW_DEG;
-                                            st.preview_pitch_deg = crate::handle_card_3d::DEFAULT_ORBIT_PITCH_DEG;
-                                            st.preview_zoom = crate::handle_card_3d::DEFAULT_ORBIT_ZOOM;
-                                            if let Some(glb) = st.preview_glb.clone() {
-                                                let (uri, _rgba) = render_handle_card_preview_buffers(&glb, st.preview_yaw_deg, st.preview_pitch_deg, st.preview_zoom);
-                                                st.preview_uri = uri;
-                                                #[cfg(feature = "aeon")]
-                                                { st.preview_rgba = _rgba; }
-                                            }
-                                        },
-                                        button::Label { "Reset" }
-                                    }
-                                }
-                            }
+                            "The GLB model and image are embedded on-chain in your minted handle IPT NFT."
                         }
                         div {
                             class: "identity-buy-handle-row",
@@ -3408,7 +3289,7 @@ pub(crate) fn WalletBackupPanel(
             "data-aeon-scope": "wallet-backup",
             "data-aeon-state": if is_revealed { "revealed" } else { "idle" },
             p { class: "settings-hint",
-                "Save two of three slices in separate accounts or apps you control; HandCash receives none."
+                "Recommended: save two of three key slices in separate accounts or apps you control; HandCash receives none. A 24-word recovery phrase is also available."
             }
             div { class: "backup-format-tabs", role: "tablist", aria_label: "Recovery formats",
                 button {
@@ -3425,7 +3306,7 @@ pub(crate) fn WalletBackupPanel(
                         copied.set(false);
                         kind.set("split");
                     },
-                    "Key slices"
+                    "Key slices (Recommended)"
                 }
                 button {
                     r#type: "button",
@@ -5267,6 +5148,12 @@ fn HandCashRecoveryPanel(
             section { class: "settings-group", "data-aeon-part": "self-backup",
                 h3 { class: "settings-group-title", "Save a backup yourself" }
                 ul { class: "settings-list",
+                    SettingsNavRow {
+                        label: "3 key slices, any 2 restore it (Recommended)",
+                        description: if split_saved { "Saved" } else { "Not saved" },
+                        icon: setting_icon(SettingSubpage::Backup),
+                        onclick: move |_| nav_child.set(Some(NavChild::Setting(SettingSubpage::Backup))),
+                    }
                     if profile.has_mnemonic {
                         SettingsNavRow {
                             label: "24-word recovery phrase",
@@ -5274,12 +5161,6 @@ fn HandCashRecoveryPanel(
                             icon: setting_icon(SettingSubpage::Backup),
                             onclick: move |_| nav_child.set(Some(NavChild::Setting(SettingSubpage::Backup))),
                         }
-                    }
-                    SettingsNavRow {
-                        label: "3 key slices, any 2 restore it",
-                        description: if split_saved { "Saved" } else { "Not saved" },
-                        icon: setting_icon(SettingSubpage::Backup),
-                        onclick: move |_| nav_child.set(Some(NavChild::Setting(SettingSubpage::Backup))),
                     }
                     SettingsNavRow {
                         label: "Emergency key",

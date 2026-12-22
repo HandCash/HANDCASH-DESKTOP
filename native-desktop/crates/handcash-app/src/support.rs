@@ -147,13 +147,13 @@ pub const FAQ_TOPICS: &[FaqTopic] = &[
     },
     FaqTopic {
         id: "backup-vs-history",
-        title: "Recovery phrase vs. History backup",
+        title: "Key slices & recovery phrase vs. History backup",
         category: SupportCategory::Recovery,
         wallet_layer: "custody / historyReplica",
-        summary: "Your recovery backup protects vault custody keys; your History backup preserves BRC-39 remittance and metadata.",
-        body: "Custody (your recovery phrase or BRC-140 split shares) proves ownership of your vault keys. History backup (BRC-39) stores encrypted transaction metadata, remittance, and managed-change history so a restored wallet does not lose P2P context.",
+        summary: "Your recovery backup (key slices recommended, or 24-word phrase) protects vault custody keys; your History backup preserves BRC-39 remittance and metadata.",
+        body: "Custody (BRC-140 key slices — recommended — or your 24-word recovery phrase) proves ownership of your vault keys. History backup (BRC-39) stores encrypted transaction metadata, remittance, and managed-change history so a restored wallet does not lose P2P context.",
         steps: &[
-            "Confirm your custody backup in Settings → Recovery backup (split shares or recovery phrase).",
+            "Confirm your custody backup in Settings → Recovery backup (key slices recommended, or 24-word recovery phrase).",
             "Confirm your BRC-39 history backup in Settings → History so remittance can be restored on a new device.",
             "Check the Diagnostics tab to verify both custody and historyReplica layers show Confirmed.",
         ],
@@ -538,7 +538,7 @@ pub fn collect_local_diagnostics(
         findings.push(DiagnosticFinding {
             id: "custody-backup-missing",
             title: "Recovery backup not confirmed".into(),
-            detail: "Back up your vault recovery phrase or split shares so you can recover custody keys.".into(),
+            detail: "Back up your vault key slices (recommended) or 24-word recovery phrase so you can recover custody keys.".into(),
             tone: DiagnosticTone::Warn,
             faq_topic_id: Some("backup-vs-history"),
             setting: Some(SettingSubpage::Backup),

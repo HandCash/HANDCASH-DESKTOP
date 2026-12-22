@@ -32,6 +32,9 @@ use crate::swap_settle::{find_swap_view, list_recent_swap_views};
 use std::collections::HashMap;
 use crate::ui_helpers::ImportSourceKind;
 use aeon_native::{NodeId, TreeBuilder};
+use handcash_primitives::brc140::{
+    slice_set_label, Brc140IssuedSet, BRC140_DESTINATION_HINTS,
+};
 use std::collections::BTreeSet;
 
 #[derive(Debug, Clone)]
@@ -167,11 +170,25 @@ pub struct DevicesState {
     pub status: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SettingsBackupKind {
+    #[default]
+    Split,
+    Phrase,
+    Key,
+}
+
 #[derive(Clone, Default)]
 pub struct SettingsSubState {
+    pub backup_kind: SettingsBackupKind,
     pub reveal_secret: bool,
     pub reveal_password_draft: String,
     pub reveal_error: Option<String>,
+    pub brc140_set: Option<Brc140IssuedSet>,
+    pub saved_slices: BTreeSet<usize>,
+    pub expanded_slice: Option<usize>,
+    pub secret_copied: bool,
+    pub backup_status: Option<String>,
     pub history_url_draft: String,
     pub history_status: Option<String>,
     pub recover_tx_input: String,
@@ -191,6 +208,7 @@ pub struct SettingsSubState {
 impl std::fmt::Debug for SettingsSubState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SettingsSubState")
+            .field("backup_kind", &self.backup_kind)
             .field("reveal_secret", &self.reveal_secret)
             .field("reveal_password_draft", &"[REDACTED]")
             .field("reveal_error", &self.reveal_error)
@@ -217,6 +235,10 @@ impl SettingsSubState {
         self.reveal_secret = false;
         self.reveal_password_draft.clear();
         self.reveal_error = None;
+        self.brc140_set = None;
+        self.saved_slices.clear();
+        self.expanded_slice = Some(0);
+        self.secret_copied = false;
     }
 }
 
@@ -1753,6 +1775,73 @@ pub fn project_settings_section(
         .inline_style("margin:0;font-size:16px;")
         .text("Settings");
 
+    let cloud_history_backed_up = vm.services.is_history_backup_confirmed();
+    let multi_device_synced = !vm.services.list_peer_devices().is_empty();
+    let single_location_backup = !cloud_history_backed_up && !multi_device_synced;
+    let keys_backup_skipped = vm.services.is_keys_backup_deferred();
+    const WARN_STYLE: &str = "display:flex;flex-direction:column;gap:8px;padding:12px 14px;border-radius:10px;border:1px solid rgba(239,68,68,0.65);background:rgba(239,68,68,0.14);color:var(--hc-text,#f5f5f7);width:100%;min-width:0;box-sizing:border-box;";
+
+    if single_location_backup {
+        builder
+            .div(panel)
+            .role("alert")
+            .attr("data-aeon-part", "settings-warning-single-location")
+            .inline_style(WARN_STYLE)
+            .children(|b, alert| {
+                b.p(alert)
+                    .inline_style("margin:0;font-size:13px;line-height:1.4;color:#fca5a5;")
+                    .text("Your funds and history are only backed up in a single location. Enable cloud backup or sync with another device.");
+                b.div(alert)
+                    .inline_style("display:flex;gap:8px;flex-wrap:wrap;")
+                    .children(|b, row| {
+                        let cloud_btn = b
+                            .button(row)
+                            .class("btn btn-ghost")
+                            .clickable()
+                            .text("Back up to cloud")
+                            .finish();
+                        actions.on_click(
+                            cloud_btn,
+                            TreeAction::OpenChild(NavChild::Setting(SettingSubpage::HistoryBackup)),
+                        );
+                        let devices_btn = b
+                            .button(row)
+                            .class("btn btn-ghost")
+                            .clickable()
+                            .text("Pair another device")
+                            .finish();
+                        actions.on_click(
+                            devices_btn,
+                            TreeAction::OpenChild(NavChild::Setting(SettingSubpage::DeviceHandoff)),
+                        );
+                    });
+            });
+    }
+
+    if keys_backup_skipped {
+        builder
+            .div(panel)
+            .role("alert")
+            .attr("data-aeon-part", "settings-warning-keys-skipped")
+            .inline_style(WARN_STYLE)
+            .children(|b, alert| {
+                b.p(alert)
+                    .inline_style("margin:0;font-size:13px;line-height:1.4;color:#fca5a5;")
+                    .text("You skipped backing up your keys. Save your key slices (recommended) or 24-word phrase now to avoid losing access to your wallet.");
+                let backup_btn = b
+                    .button(alert)
+                    .class("btn btn-ghost")
+                    .inline_style("align-self:flex-start;")
+                    .clickable()
+                    .text("Back up keys now")
+                    .finish();
+                actions.on_click(
+                    backup_btn,
+                    TreeAction::OpenChild(NavChild::Setting(SettingSubpage::Backup)),
+                );
+            });
+    }
+
     builder
         .div(panel)
         .inline_style("display:flex;gap:8px;flex-wrap:wrap;")
@@ -1855,6 +1944,11 @@ pub fn project_setting_subpage(
         SettingSubpage::Import => project_legacy_import_panel(builder, panel, vm, actions),
         SettingSubpage::DeviceHandoff => project_devices_panel(builder, panel, vm, actions),
         SettingSubpage::Backup => {
+            let kind = vm.settings_sub.backup_kind;
+            let has_phrase = vm
+                .services
+                .current_session_summary()
+                .is_none_or(|s| s.has_mnemonic);
             builder
                 .h2(panel)
                 .inline_style("margin:0;font-size:16px;")
@@ -1865,6 +1959,73 @@ pub fn project_setting_subpage(
             } else {
                 "Status: Backup not yet confirmed."
             });
+            builder
+                .div(panel)
+                .class("auth-mode-switch")
+                .role("tablist")
+                .attr("aria-label", "Recovery formats")
+                .children(|b, tabs| {
+                    for (tab_kind, tab_label, disabled) in [
+                        (SettingsBackupKind::Split, "Key slices", false),
+                        (SettingsBackupKind::Phrase, "24-word phrase", !has_phrase),
+                        (SettingsBackupKind::Key, "Emergency key", false),
+                    ] {
+                        let selected = kind == tab_kind;
+                        let mut tab = b
+                            .button(tabs)
+                            .class("auth-mode-tab")
+                            .role("tab")
+                            .attr("aria-selected", if selected { "true" } else { "false" })
+                            .attr("data-aeon-state", if selected { "selected" } else { "idle" });
+                        if disabled {
+                            tab = tab.attr("aria-disabled", "true");
+                        } else {
+                            tab = tab.clickable();
+                        }
+                        let tab_id = tab.text(tab_label).finish();
+                        if !disabled {
+                            actions.on_click(tab_id, TreeAction::SetSettingsBackupKind(tab_kind));
+                        }
+                    }
+                });
+            match kind {
+                SettingsBackupKind::Split => {
+                    builder
+                        .div(panel)
+                        .class("onboard-option-head")
+                        .inline_style("display:flex;align-items:center;justify-content:space-between;gap:8px;")
+                        .children(|b, head| {
+                            b.span(head)
+                                .class("settings-row-desc")
+                                .inline_style("margin:0;")
+                                .text("Save any 2 of 3 slices in separate accounts or apps you control. No single slice exposes your wallet.");
+                            b.span(head)
+                                .class("onboard-recommended-badge")
+                                .text("Recommended");
+                        });
+                }
+                SettingsBackupKind::Phrase => {
+                    builder
+                        .p(panel)
+                        .class("settings-row-desc")
+                        .inline_style("margin:0;")
+                        .text("Write down these 24 words offline. Anyone with this phrase controls your funds — key slices are recommended instead.");
+                }
+                SettingsBackupKind::Key => {
+                    builder
+                        .p(panel)
+                        .class("settings-row-desc")
+                        .inline_style("margin:0;")
+                        .text("64-character emergency root key for advanced offline recovery.");
+                }
+            }
+            if let Some(ref status) = vm.settings_sub.backup_status {
+                builder
+                    .p(panel)
+                    .class("settings-row-desc")
+                    .attr("role", "status")
+                    .text(status.clone());
+            }
             if !vm.settings_sub.reveal_secret && !vm.services.is_no_device_lock() {
                 let pw_in = builder
                     .input(panel)
@@ -1884,26 +2045,204 @@ pub fn project_setting_subpage(
                     .role("alert")
                     .text(err.clone());
             }
+            let rev_label = match (vm.settings_sub.reveal_secret, kind) {
+                (true, SettingsBackupKind::Split) => "Hide key slices",
+                (false, SettingsBackupKind::Split) => "Reveal key slices",
+                (true, SettingsBackupKind::Phrase) => "Hide recovery phrase",
+                (false, SettingsBackupKind::Phrase) => "Reveal recovery phrase",
+                (true, SettingsBackupKind::Key) => "Hide emergency key",
+                (false, SettingsBackupKind::Key) => "Reveal emergency key",
+            };
             let rev_btn = builder
                 .button(panel)
-                .class("btn btn-ghost")
-                .clickable()
-                .text(if vm.settings_sub.reveal_secret {
-                    "Hide recovery phrase"
+                .class(if vm.settings_sub.reveal_secret {
+                    "btn btn-ghost"
                 } else {
-                    "Reveal recovery phrase"
+                    "btn btn-primary"
                 })
+                .clickable()
+                .text(rev_label)
                 .finish();
             actions.on_click(rev_btn, TreeAction::ToggleRevealSecret);
             if vm.settings_sub.reveal_secret {
-                let phrase = vm
-                    .services
-                    .current_mnemonic()
-                    .unwrap_or_else(|| "Root-key vault (no mnemonic phrase).".to_string());
-                builder
-                    .p(panel)
-                    .inline_style("font-size:12px;opacity:0.9;")
-                    .text(phrase);
+                match kind {
+                    SettingsBackupKind::Split => {
+                        if let Some(ref set) = vm.settings_sub.brc140_set {
+                            let saved_count = vm.settings_sub.saved_slices.len();
+                            let threshold = set.threshold.max(1);
+                            let total = set.shares.len();
+                            let pct = ((saved_count.min(threshold) * 100) / threshold).min(100);
+                            let issued_label = slice_set_label(set.issued_at);
+                            builder
+                                .div(panel)
+                                .class("key-slice-progress-block")
+                                .children(|b, prog| {
+                                    b.p(prog)
+                                        .class("settings-row-desc")
+                                        .inline_style("margin:0;")
+                                        .text(if saved_count >= threshold {
+                                            format!("Ready — {saved_count} of {total} slices confirmed saved")
+                                        } else {
+                                            format!("{saved_count} of {threshold} required slices confirmed saved")
+                                        });
+                                    b.div(prog)
+                                        .class("key-slice-progress-track")
+                                        .role("progressbar")
+                                        .attr("aria-valuenow", saved_count.min(threshold).to_string())
+                                        .attr("aria-valuemin", "0")
+                                        .attr("aria-valuemax", threshold.to_string())
+                                        .children(|b, track| {
+                                            b.div(track)
+                                                .class("key-slice-progress-fill")
+                                                .inline_style(format!("width:{pct}%;"));
+                                        });
+                                    b.p(prog)
+                                        .class("settings-row-desc")
+                                        .inline_style("margin:0;font-size:11px;")
+                                        .text(format!("{issued_label} · Integrity {} · any {threshold} of {total} restore your wallet", set.integrity));
+                                });
+                            for (index, share) in set.shares.iter().enumerate() {
+                                let saved = vm.settings_sub.saved_slices.contains(&index);
+                                let expanded = vm.settings_sub.expanded_slice == Some(index);
+                                let destination = BRC140_DESTINATION_HINTS
+                                    .get(index)
+                                    .copied()
+                                    .unwrap_or("Separate account or device");
+                                builder
+                                    .div(panel)
+                                    .class("key-slice-card")
+                                    .attr("data-aeon-state", if saved { "saved" } else { "pending" })
+                                    .children(|b, card| {
+                                        let header_btn = b
+                                            .button(card)
+                                            .class("key-slice-header")
+                                            .attr("aria-expanded", if expanded { "true" } else { "false" })
+                                            .clickable()
+                                            .children(|b, btn| {
+                                                b.span(btn)
+                                                    .class("key-slice-title")
+                                                    .text(format!("Slice {} · {destination}", index + 1));
+                                                b.span(btn)
+                                                    .class("onboard-service-badge")
+                                                    .text(if saved { "Confirmed" } else { "Open" });
+                                            })
+                                            .finish();
+                                        actions.on_click(header_btn, TreeAction::ToggleSettingsSliceExpand(index));
+                                        if expanded {
+                                            b.div(card).class("key-slice-code").text(share.clone());
+                                            b.div(card)
+                                                .class("actions")
+                                                .inline_style("display:flex;flex-direction:row;flex-wrap:wrap;gap:8px;width:100%;")
+                                                .children(|b, row| {
+                                                    let copy_id = b
+                                                        .button(row)
+                                                        .class("btn btn-secondary")
+                                                        .inline_style("flex:1 1 auto;")
+                                                        .clickable()
+                                                        .text("Copy slice")
+                                                        .finish();
+                                                    actions.on_click(copy_id, TreeAction::CopySettingsSlice(index));
+                                                    let confirm_id = b
+                                                        .button(row)
+                                                        .class(if saved { "btn btn-ghost" } else { "btn btn-primary" })
+                                                        .inline_style("flex:1 1 auto;")
+                                                        .clickable()
+                                                        .text(if saved { "Saved — confirmed" } else { "I saved this slice" })
+                                                        .finish();
+                                                    actions.on_click(confirm_id, TreeAction::ConfirmSettingsSlice(index));
+                                                });
+                                        }
+                                    });
+                            }
+                            let rotate_id = builder
+                                .button(panel)
+                                .class("btn btn-ghost")
+                                .clickable()
+                                .text("Replace slice set")
+                                .finish();
+                            actions.on_click(rotate_id, TreeAction::RotateSettingsSlices);
+                            let done_id = builder
+                                .button(panel)
+                                .class("btn btn-primary")
+                                .clickable()
+                                .text("Done — slices saved")
+                                .finish();
+                            actions.on_click(done_id, TreeAction::ConfirmSettingsBackup);
+                        }
+                    }
+                    SettingsBackupKind::Phrase => {
+                        if let Some(phrase) = vm.services.current_mnemonic() {
+                            let words: Vec<&str> = phrase.split_whitespace().collect();
+                            builder
+                                .ul(panel)
+                                .class("recovery-phrase-grid")
+                                .attr("data-words", words.len().to_string())
+                                .children(|b, grid| {
+                                    for (idx, word) in words.iter().enumerate() {
+                                        b.li(grid).children(|b, cell| {
+                                            b.span(cell)
+                                                .class("recovery-phrase-index")
+                                                .text(format!("{}", idx + 1));
+                                            b.span(cell)
+                                                .class("recovery-phrase-word")
+                                                .text(*word);
+                                        });
+                                    }
+                                });
+                            let copy_id = builder
+                                .button(panel)
+                                .class("btn btn-secondary")
+                                .clickable()
+                                .text(if vm.settings_sub.secret_copied {
+                                    "Copied (auto-clears in 60s)"
+                                } else {
+                                    "Copy phrase"
+                                })
+                                .finish();
+                            actions.on_click(copy_id, TreeAction::CopySettingsSecret);
+                            let done_id = builder
+                                .button(panel)
+                                .class("btn btn-primary")
+                                .clickable()
+                                .text("I've saved my phrase")
+                                .finish();
+                            actions.on_click(done_id, TreeAction::ConfirmSettingsBackup);
+                        } else {
+                            builder
+                                .p(panel)
+                                .inline_style("font-size:12px;opacity:0.9;")
+                                .text("Root-key vault (no mnemonic phrase).");
+                        }
+                    }
+                    SettingsBackupKind::Key => {
+                        let key = vm
+                            .services
+                            .current_root_key_hex()
+                            .unwrap_or_else(|| "Unavailable.".to_string());
+                        builder
+                            .div(panel)
+                            .class("key-slice-code")
+                            .text(key);
+                        let copy_id = builder
+                            .button(panel)
+                            .class("btn btn-secondary")
+                            .clickable()
+                            .text(if vm.settings_sub.secret_copied {
+                                "Copied (auto-clears in 60s)"
+                            } else {
+                                "Copy key"
+                            })
+                            .finish();
+                        actions.on_click(copy_id, TreeAction::CopySettingsSecret);
+                        let done_id = builder
+                            .button(panel)
+                            .class("btn btn-primary")
+                            .clickable()
+                            .text("I've saved my key")
+                            .finish();
+                        actions.on_click(done_id, TreeAction::ConfirmSettingsBackup);
+                    }
+                }
             }
         }
         SettingSubpage::HistoryBackup => {

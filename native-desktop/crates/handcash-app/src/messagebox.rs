@@ -2584,6 +2584,13 @@ pub fn build_peerpay_wire_body(
 ) -> Option<String> {
     let beef = atomic_beef.filter(|b| !b.is_empty() && b.len() <= MAX_INLINE_BEEF_BYTES)?;
     let mut obj = serde_json::Map::new();
+    obj.insert(
+        "customInstructions".into(),
+        json!({
+            "derivationPrefix": notice.derivation_prefix,
+            "derivationSuffix": notice.derivation_suffix,
+        }),
+    );
     obj.insert("derivationPrefix".into(), Value::String(notice.derivation_prefix.clone()));
     obj.insert("derivationSuffix".into(), Value::String(notice.derivation_suffix.clone()));
     obj.insert(
@@ -2597,6 +2604,34 @@ pub fn build_peerpay_wire_body(
     serde_json::to_string(&Value::Object(obj)).ok()
 }
 
+/// Decrypt a standard `@bsv/message-box-client` `{"encryptedMessage": "<base64>"}` envelope
+/// (BRC-2 protocol `[1, "messagebox"]`, keyID `"1"`, counterparty = sender identity key).
+pub fn decrypt_peerpay_encrypted_message(
+    deriver: &handcash_primitives::keys::KeyDeriver,
+    sender_ik: &str,
+    raw: &str,
+) -> Option<String> {
+    let trimmed = raw.trim();
+    if !trimmed.starts_with('{') {
+        return None;
+    }
+    let parsed = serde_json::from_str::<Value>(trimmed).ok()?;
+    let enc_b64 = parsed.get("encryptedMessage")?.as_str()?.trim();
+    if enc_b64.is_empty() {
+        return None;
+    }
+    let ct = base64::engine::general_purpose::STANDARD.decode(enc_b64).ok()?;
+    let pt = deriver
+        .decrypt(
+            (1, "messagebox"),
+            "1",
+            handcash_primitives::keys::Counterparty::PublicKeyHex(sender_ik.to_string()),
+            &ct,
+        )
+        .ok()?;
+    String::from_utf8(pt).ok()
+}
+
 /// Parse a standard PeerPay JSON payment notice from `payment_inbox`.
 pub fn parse_inbound_peerpay_payment(raw: &str) -> Option<InboundBrc29Payment> {
     let trimmed = raw.trim();
@@ -2608,8 +2643,19 @@ pub fn parse_inbound_peerpay_payment(raw: &str) -> Option<InboundBrc29Payment> {
     if parsed.get("version").is_some() && parsed.get("meta").is_some() {
         return None;
     }
-    let derivation_prefix = parsed.get("derivationPrefix")?.as_str()?.trim().to_string();
-    let derivation_suffix = parsed.get("derivationSuffix")?.as_str()?.trim().to_string();
+    let ci = parsed.get("customInstructions");
+    let derivation_prefix = ci
+        .and_then(|c| c.get("derivationPrefix"))
+        .or_else(|| parsed.get("derivationPrefix"))?
+        .as_str()?
+        .trim()
+        .to_string();
+    let derivation_suffix = ci
+        .and_then(|c| c.get("derivationSuffix"))
+        .or_else(|| parsed.get("derivationSuffix"))?
+        .as_str()?
+        .trim()
+        .to_string();
     if derivation_prefix.is_empty() || derivation_suffix.is_empty() {
         return None;
     }
@@ -2646,7 +2692,8 @@ pub fn parse_inbound_peerpay_payment(raw: &str) -> Option<InboundBrc29Payment> {
         .unwrap_or(0);
     let satoshis = parsed.get("amount").and_then(Value::as_u64).filter(|&s| s > 0);
     let memo = parsed
-        .get("memo")
+        .get("note")
+        .or_else(|| parsed.get("memo"))
         .or_else(|| parsed.get("description"))
         .and_then(Value::as_str)
         .map(str::trim)
@@ -3808,6 +3855,8 @@ async fn poll_active_account_brc29_inbox_inner(
             let inner = open_peer_message(root, body, Some(&sender))
                 .map(|(text, _)| text)
                 .unwrap_or_else(|| body.to_string());
+            let inner = decrypt_peerpay_encrypted_message(&deriver, &sender, &inner)
+                .unwrap_or(inner);
             let Some(payment) = parse_inbound_peerpay_payment(&inner)
                 .or_else(|| parse_inbound_brc29_payment(&inner))
             else {
@@ -5658,5 +5707,48 @@ mod tests {
         assert_eq!(parsed_arr.beef_bytes, Some(beef));
         // Rejects HandCash v1 envelopes.
         assert!(parse_inbound_peerpay_payment(&build_brc29_payment_wire_body(&notice, None)).is_none());
+    }
+
+    #[test]
+    fn peerpay_custom_instructions_and_encrypted_message_roundtrip() {
+        let sender_sk = SecretKeyBytes::from_hex(&"a1".repeat(32)).unwrap();
+        let sender_pk = sender_sk.public_key_hex().unwrap();
+        let recip_sk = SecretKeyBytes::from_hex(&"b2".repeat(32)).unwrap();
+        let recip_pk = recip_sk.public_key_hex().unwrap();
+        let sender_deriver = handcash_primitives::keys::KeyDeriver::new(sender_sk);
+        let recip_deriver = handcash_primitives::keys::KeyDeriver::new(recip_sk);
+        let txid = "22".repeat(32);
+        let token = json!({
+            "customInstructions": {
+                "derivationPrefix": "std-pfx",
+                "derivationSuffix": "std-sfx"
+            },
+            "transaction": [1, 2, 3, 4],
+            "txid": txid,
+            "amount": 2500,
+            "outputIndex": 0,
+            "note": "thanks"
+        })
+        .to_string();
+        let ct = sender_deriver
+            .encrypt(
+                (1, "messagebox"),
+                "1",
+                handcash_primitives::keys::Counterparty::PublicKeyHex(recip_pk),
+                token.as_bytes(),
+            )
+            .unwrap();
+        let envelope = json!({
+            "encryptedMessage": base64::engine::general_purpose::STANDARD.encode(ct)
+        })
+        .to_string();
+        let decrypted = decrypt_peerpay_encrypted_message(&recip_deriver, &sender_pk, &envelope)
+            .expect("decrypt standard PeerPay encryptedMessage");
+        let parsed = parse_inbound_peerpay_payment(&decrypted).expect("parse customInstructions token");
+        assert_eq!(parsed.txid, txid);
+        assert_eq!(parsed.derivation_prefix, "std-pfx");
+        assert_eq!(parsed.derivation_suffix, "std-sfx");
+        assert_eq!(parsed.satoshis, Some(2500));
+        assert_eq!(parsed.memo.as_deref(), Some("thanks"));
     }
 }

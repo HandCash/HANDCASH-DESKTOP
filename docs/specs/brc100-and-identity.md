@@ -21,7 +21,7 @@ The pure-Rust bridge listens on loopback only:
 
 ## Key-space isolation (`HC-S01-01`, `HC-S15-03`)
 
-Both Rust (`handcash-primitives/src/keys.rs`) and TS (`src/wallet/vaultAccounts.ts`) block external apps from deriving or signing over reserved internal protocols (`400 RESERVED_KEY`):
+Both Rust (`handcash-primitives/src/keys.rs`) and TS (`src/wallet/vaultAccounts.ts`) block external apps from deriving or signing over reserved internal protocols (`403 RESERVED_KEY_REFUSED`):
 
 - BRC-29 inbound payment / change keys (`3241645161d8`)
 - HandCash app identity (`[2, 'handcash app identity']`)

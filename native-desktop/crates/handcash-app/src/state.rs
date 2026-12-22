@@ -4333,6 +4333,17 @@ impl AppServices {
         }
     }
 
+    /// True when the user chose to skip/defer setting up their key backup and has not yet confirmed it.
+    pub fn is_keys_backup_deferred(&self) -> bool {
+        if self.is_keys_backup_confirmed() {
+            return false;
+        }
+        self.vault_local_key(BACKUP_DEFERRED_KEY)
+            .and_then(|k| self.durable.get(&k))
+            .as_deref()
+            == Some("1")
+    }
+
     /// Mirrors `src/wallet/deviceLockPrefs.ts` (`isNoDeviceLock`).
     pub fn is_no_device_lock(&self) -> bool {
         self.device_lock_mode().as_deref() == Some("none") && self.open_unlock_secret().is_some()

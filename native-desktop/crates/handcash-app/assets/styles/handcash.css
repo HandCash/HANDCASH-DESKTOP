@@ -3112,6 +3112,101 @@ html[data-aeon-mode='light'] .permission-backdrop {
   color: var(--hc-muted);
 }
 
+.connect-identity-card {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+  margin: 6px 0 2px;
+  border-radius: var(--hc-radius);
+  background: color-mix(in srgb, var(--hc-text) 5%, transparent);
+  min-width: 0;
+}
+
+.connect-identity-avatar {
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  overflow: hidden;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.connect-identity-avatar img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.connect-identity-copy {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  flex: 1 1 auto;
+  gap: 1px;
+}
+
+.connect-identity-label {
+  font-size: var(--hc-text-2xs);
+  color: var(--hc-muted);
+  line-height: 1.2;
+}
+
+.connect-identity-primary {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-width: 0;
+  font-size: var(--hc-text-xs);
+}
+
+.connect-identity-name {
+  font-weight: 600;
+  color: var(--hc-text);
+}
+
+.connect-identity-key {
+  font-size: var(--hc-text-2xs);
+  color: var(--hc-muted);
+}
+
+.connect-identity-issuer {
+  font-size: var(--hc-text-2xs);
+  color: var(--hc-muted);
+  line-height: 1.25;
+}
+
+.payment-details-app-inline,
+.payment-details-identity-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.payment-details-identity-avatar {
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  overflow: hidden;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.payment-details-identity-avatar img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
 .connect-actions {
   justify-content: flex-end;
 }
@@ -3437,10 +3532,17 @@ html[data-aeon-mode='light'] .permission-backdrop {
   flex-shrink: 0;
   border-radius: var(--hc-radius);
   overflow: hidden;
-  background: #0c1a12;
-  border: 1px solid color-mix(in srgb, var(--hc-accent) 28%, transparent);
+  background: transparent;
+  border: 0;
   display: grid;
   place-items: center;
+}
+
+/* Transparent icons and missing-icon placeholders fall on white in dark mode,
+   black in light mode (including when embedded as an activity subscript). */
+.app-avatar[data-icon-transparent='true'],
+.app-avatar[data-aeon-state='fallback'] {
+  background: #ffffff;
 }
 
 .app-avatar-img {
@@ -3467,8 +3569,13 @@ html[data-aeon-mode='light'] .permission-backdrop {
   min-width: 0;
   border: 0;
   border-radius: inherit;
-  background: transparent;
   overflow: hidden;
+}
+
+.app-avatar-xs {
+  width: 16px;
+  height: 16px;
+  border-radius: 4px;
 }
 
 .app-avatar-sm {
@@ -3494,7 +3601,7 @@ html[data-aeon-mode='light'] .permission-backdrop {
   justify-content: center;
   width: 100%;
   height: 100%;
-  color: var(--hc-accent);
+  color: #000000;
 }
 
 .connected-panel {
@@ -7476,7 +7583,7 @@ a.history-row-link:hover .history-tx-hint {
   overflow: hidden;
   border: 2px solid hsl(var(--background));
   border-radius: 9999px;
-  background: var(--hc-sunken);
+  background: transparent;
   box-shadow: 0 1px 4px rgba(0, 0, 0, 0.45);
 }
 
@@ -7489,7 +7596,6 @@ a.history-row-link:hover .history-tx-hint {
   min-width: 0;
   border: 0 !important;
   border-radius: 50%;
-  background: transparent !important;
   box-shadow: none;
 }
 
@@ -7505,8 +7611,6 @@ a.history-row-link:hover .history-tx-hint {
   place-items: center;
   border-radius: 50%;
   overflow: hidden;
-  background: color-mix(in srgb, var(--hc-text) 8%, transparent);
-  color: var(--hc-muted);
   font-size: 0.5rem;
   font-weight: 700;
 }
@@ -8471,12 +8575,11 @@ a.app-details-host:hover {
   margin-top: auto;
 }
 
-/* Connected-app identity stays unboxed; the parent card owns the surface. */
+/* Connected-app identity stays unboxed; transparent/fallback plates still apply. */
 .connected-app-row .app-avatar,
 .collection-grid-card .app-avatar,
 .app-details-head .app-avatar {
   border: 0;
-  background: transparent;
 }
 
 .connected-app-row-live {
@@ -17046,8 +17149,21 @@ html:is(.platform-mobile, .layout-compact) .chat-shell--fullscreen[data-aeon-sta
 
 /* —— Light sheet: surfaces that were authored as literal near-black ——
    .brand-logo-mark keeps its black rounded plate with neon green mark above. */
-html[data-aeon-mode='light'] .app-avatar {
-  background: hsl(var(--secondary));
+html[data-aeon-mode='light'] .app-avatar,
+[data-aeon-mode='light'] .app-avatar {
+  background: transparent;
+}
+
+html[data-aeon-mode='light'] .app-avatar[data-icon-transparent='true'],
+[data-aeon-mode='light'] .app-avatar[data-icon-transparent='true'],
+html[data-aeon-mode='light'] .app-avatar[data-aeon-state='fallback'],
+[data-aeon-mode='light'] .app-avatar[data-aeon-state='fallback'] {
+  background: #000000;
+}
+
+html[data-aeon-mode='light'] .app-avatar[data-aeon-state='fallback'] .app-avatar-fallback,
+[data-aeon-mode='light'] .app-avatar[data-aeon-state='fallback'] .app-avatar-fallback {
+  color: #ffffff;
 }
 
 html[data-aeon-mode='light'] .settings-control-input option,

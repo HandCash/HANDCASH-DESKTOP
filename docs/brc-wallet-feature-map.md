@@ -72,7 +72,7 @@ Hand these four to a developer integrating today. Each one has HandCash behavior
 | Items | `listOutputs` on `p 1sat …`, `createAction` into basket `1sat`, `internalizeAction` with `basket insertion` | Always prompts. The app builds the ordinal script. Reads return only what the user granted. The contract is BRC-147, 150, 164, and 165; see [The 1Sat stack](#the-1sat-stack). |
 | Tokens | `listOutputs` on `p bntft …`; `issueBntAsset`, `mintBntAsset`, `transferBntAsset` | The wallet builds every token script. Apps never write into `bntft` or spend from it (`BNT_WALLET_ONLY`). |
 
-Ordinary signing rides along with auth when a back end needs proof the wallet holds the key: `getPublicKey`, `createSignature`, `verifySignature`, `encrypt`, `decrypt`, `createHmac`, `verifyHmac`. A `createSignature` whose `protocolID` is `[2, 'wallet identity proof']` is checked against the calling origin. Any other non-reserved protocol is signed as a normal BRC-42 signature (reserved internal protocols such as `[2, 'handcash app identity']` return `400 RESERVED_KEY`).
+Ordinary signing rides along with auth when a back end needs proof the wallet holds the key: `getPublicKey`, `createSignature`, `verifySignature`, `encrypt`, `decrypt`, `createHmac`, `verifyHmac`. A `createSignature` whose `protocolID` is `[2, 'wallet identity proof']` is checked against the calling origin. Any other non-reserved protocol is signed as a normal BRC-42 signature (reserved internal protocols such as `[2, 'handcash app identity']` return `403 RESERVED_KEY_REFUSED`).
 
 Two HandCash conveniences are safe behind a `404` check: `getBalance` (prompts third-party apps once per origin; `403 BALANCE_READ_DENIED` on deny) and `getClaimedCloudHandle` (otherwise the identity key). For HTTP 402 pay-per-request flows, `handcash-cli` also ships a BRC-105 client (`handcash http fetch|probe`).
 
@@ -224,7 +224,7 @@ Task page: [Signing and encryption](/brc-wallet/signing) · [signing.md](https:/
 | — | `WALLET_LOCKED`, `OFFLINE_PAYMENTS_DISABLED`, `DOUBLE_SPENT` | Device state. A timeout is not a failure — check `listActions` by label before retrying a payment. |
 | — | `400 USE_P1SAT_SCOPE`, `400 INVALID_P1SAT_SPEND`, `403 MARKET_ORIGIN_DENIED` | Item scope grammar and HandCash-host-only methods. |
 | — | `403 BASKET_ACCESS_DENIED`, `403 ACTION_READ_DENIED`, `403 ACTION_LABEL_DENIED`, `403 BALANCE_READ_DENIED` | BRC-100 read boundary: internal/foreign baskets, reserved/foreign action labels, and unapproved balance reads are rejected fail-closed. |
-| — | `400 RESERVED_KEY`, `500 PRIVACY_GUARD_BLOCKED` | Direct queries to reserved key protocols (`[2, 'handcash app identity']`, custody protocols) are refused; outgoing HTTP responses are scanned fail-closed to prevent private scalar leaks. |
+| — | `403 RESERVED_KEY_REFUSED`, `500 PRIVACY_GUARD_BLOCKED` | Direct queries to reserved key protocols (`[2, 'handcash app identity']`, custody protocols) are refused; outgoing HTTP responses are scanned fail-closed to prevent private scalar leaks. |
 
 Full list with HTTP statuses: [Permissions and scopes](/brc-wallet/permissions) · [permissions.md](https://docs.handcash.io/brc-wallet/permissions.md).
 

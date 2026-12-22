@@ -31,8 +31,8 @@ use std::collections::BTreeSet;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum KeysBackupKind {
     #[default]
-    Phrase,
     Split,
+    Phrase,
 }
 
 #[derive(Clone)]
@@ -124,7 +124,7 @@ impl Default for AuthFormState {
             pending_wrap_password: String::new(),
             pending_backup_phrase: None,
             pending_backup_copied: false,
-            backup_kind: KeysBackupKind::Phrase,
+            backup_kind: KeysBackupKind::Split,
             brc140_set: None,
             saved_slices: BTreeSet::new(),
             expanded_slice: Some(0),
@@ -273,7 +273,7 @@ fn project_entry(
         b.div(content)
             .class("auth-error")
             .role("alert")
-            .text("Unlock keys are missing on this device. Restore with a recovery phrase, BRC-140 slices, or an emergency key — creating a new wallet is blocked.");
+            .text("Unlock keys are missing on this device. Restore with BRC-140 key slices (recommended), a 24-word recovery phrase, or an emergency key — creating a new wallet is blocked.");
     }
 
     if !form.recovery_only {
@@ -301,7 +301,7 @@ fn project_entry(
         .text(if has_vault {
             "Unlock existing wallet"
         } else {
-            "Sign in with recovery phrase"
+            "Restore with key slices or phrase"
         })
         .finish();
     actions.on_click(
@@ -309,7 +309,7 @@ fn project_entry(
         TreeAction::SetAuthMode(if has_vault {
             AuthFormMode::Unlock
         } else {
-            AuthFormMode::Phrase
+            AuthFormMode::Shares
         }),
     );
 
@@ -368,14 +368,14 @@ fn project_migration(
                         .finish();
                     actions.on_click(qr_id, TreeAction::StartScanLogin);
 
-                    let phrase_id = b
+                    let slices_id = b
                         .button(col)
                         .class("btn btn-ghost")
                         .inline_style("width:100%;")
                         .clickable()
-                        .text("Use recovery phrase")
+                        .text("Use key slices (recommended)")
                         .finish();
-                    actions.on_click(phrase_id, TreeAction::SetAuthMode(AuthFormMode::Phrase));
+                    actions.on_click(slices_id, TreeAction::SetAuthMode(AuthFormMode::Shares));
                 });
             b.div(box_id)
                 .class("actions")
@@ -395,9 +395,9 @@ fn project_migration(
                         .class("btn btn-ghost")
                         .inline_style("flex:1 1 auto;")
                         .clickable()
-                        .text("Other restore methods")
+                        .text("Use recovery phrase")
                         .finish();
-                    actions.on_click(other_id, TreeAction::SetAuthMode(AuthFormMode::Shares));
+                    actions.on_click(other_id, TreeAction::SetAuthMode(AuthFormMode::Phrase));
                 });
         });
 }
@@ -433,14 +433,14 @@ fn project_scan_login(
                 .class("actions")
                 .inline_style("display:flex;flex-direction:row;flex-wrap:wrap;gap:10px;align-items:center;width:100%;")
                 .children(|b, row| {
-                    let phrase_id = b
+                    let restore_id = b
                         .button(row)
                         .class("btn btn-ghost")
                         .inline_style("flex:1 1 auto;")
                         .clickable()
-                        .text("Use recovery phrase")
+                        .text("Use key slices or phrase")
                         .finish();
-                    actions.on_click(phrase_id, TreeAction::SetAuthMode(AuthFormMode::Phrase));
+                    actions.on_click(restore_id, TreeAction::SetAuthMode(AuthFormMode::Shares));
 
                     let back_id = b
                         .button(row)
@@ -589,7 +589,7 @@ fn project_create(
     } else {
         (
             "Create wallet",
-            "Your keys stay on this device. You’ll save your 24-word recovery backup and choose how to lock this device next.",
+            "Your keys stay on this device. You’ll back up with key slices (recommended) or a 24-word phrase, then choose how to lock this device.",
         )
     };
     b.h2(content)
@@ -678,17 +678,6 @@ fn project_keys_backup(
                 .role("tablist")
                 .attr("aria-label", "Backup kind")
                 .children(|b, tabs| {
-                    let phrase_tab = b
-                        .button(tabs)
-                        .class("auth-mode-tab")
-                        .role("tab")
-                        .attr("aria-selected", if !is_split { "true" } else { "false" })
-                        .attr("data-aeon-state", if !is_split { "selected" } else { "idle" })
-                        .clickable()
-                        .text("24-word phrase")
-                        .finish();
-                    actions.on_click(phrase_tab, TreeAction::SetOnboardBackupKind(KeysBackupKind::Phrase));
-
                     let slices_tab = b
                         .button(tabs)
                         .class("auth-mode-tab")
@@ -699,13 +688,39 @@ fn project_keys_backup(
                         .text("Key slices")
                         .finish();
                     actions.on_click(slices_tab, TreeAction::SetOnboardBackupKind(KeysBackupKind::Split));
+
+                    let phrase_tab = b
+                        .button(tabs)
+                        .class("auth-mode-tab")
+                        .role("tab")
+                        .attr("aria-selected", if !is_split { "true" } else { "false" })
+                        .attr("data-aeon-state", if !is_split { "selected" } else { "idle" })
+                        .clickable()
+                        .text("24-word phrase")
+                        .finish();
+                    actions.on_click(phrase_tab, TreeAction::SetOnboardBackupKind(KeysBackupKind::Phrase));
                 });
+
+            if is_split {
+                b.div(wrap)
+                    .class("onboard-option-head")
+                    .inline_style("display:flex;align-items:center;justify-content:space-between;gap:8px;")
+                    .children(|b, head| {
+                        b.span(head)
+                            .class("settings-row-desc")
+                            .inline_style("margin:0;")
+                            .text("Save any 2 of 3 slices in separate places. No single slice exposes your wallet.");
+                        b.span(head)
+                            .class("onboard-recommended-badge")
+                            .text("Recommended");
+                    });
+            }
 
             if !is_split {
                 b.p(wrap)
                     .class("settings-row-desc")
                     .inline_style("margin:0;")
-                    .text("Write down these 24 words in order. Anyone with this phrase controls your funds.");
+                    .text("Write down these 24 words in order. Anyone with this single phrase controls your funds — key slices are recommended instead.");
                 b.ul(wrap)
                     .class("recovery-phrase-grid")
                     .attr("data-words", words.len().to_string())
@@ -856,7 +871,7 @@ fn project_keys_backup(
                         .class("btn btn-ghost")
                         .inline_style("width:100%;")
                         .clickable()
-                        .text("I'll do this later")
+                        .text("Set up keys later")
                         .finish();
                     actions.on_click(defer_id, TreeAction::DeferOnboardBackup);
                 });
@@ -984,7 +999,7 @@ fn project_backup_options(
                             });
                             b.span(card)
                                 .class("onboard-option-desc")
-                                .text("Local vault only. You are responsible for saving your 24-word phrase, BRC-140 slices, and .brc39 history exports.");
+                                .text("Local vault only. You are responsible for saving your BRC-140 key slices (or 24-word phrase) and .brc39 history exports.");
                         })
                         .finish();
                     actions.on_click(
@@ -1575,9 +1590,9 @@ fn project_unlock(
                             .class("btn btn-ghost")
                             .inline_style("width:100%;")
                             .clickable()
-                            .text("Restore with recovery phrase")
+                            .text("Restore with key slices or phrase")
                             .finish();
-                        actions.on_click(restore_id, TreeAction::SetAuthMode(AuthFormMode::Phrase));
+                        actions.on_click(restore_id, TreeAction::SetAuthMode(AuthFormMode::Shares));
                     });
             });
         return;
@@ -1620,7 +1635,7 @@ fn project_unlock(
                     .clickable()
                     .text("Restore")
                     .finish();
-                actions.on_click(r_tab, TreeAction::SetAuthMode(AuthFormMode::Phrase));
+                actions.on_click(r_tab, TreeAction::SetAuthMode(AuthFormMode::Shares));
             });
     }
 
@@ -1671,7 +1686,7 @@ fn project_restore(
         .text("Restore on this device");
 
     let lede = match form.mode {
-        AuthFormMode::Shares => "Paste every BRC-140 key slice you have, one per line. HandCash finds two from the same set.",
+        AuthFormMode::Shares => "Recommended — paste at least 2 BRC-140 key slices from the same set, one per line. HandCash matches them automatically.",
         AuthFormMode::Key => "Paste your emergency root key (64 hex chars).",
         _ => "Enter your recovery phrase, 12 or 24 words. Same phrase = same identity on Desktop or Mobile.",
     };

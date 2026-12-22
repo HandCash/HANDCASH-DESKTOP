@@ -79,7 +79,7 @@ pub(crate) fn resolve_migration_entry_action(
 ) -> Result<AuthFormMode, String> {
     if recovery_only {
         services.cancel_cloud_migration_intent();
-        return Ok(AuthFormMode::Phrase);
+        return Ok(AuthFormMode::Shares);
     }
     if !services.arm_cloud_migration_intent() {
         return Err("The migration checkpoint could not be saved. Check device storage and try again.".into());
@@ -549,7 +549,7 @@ pub fn AuthFlow(
     let chain = use_signal(|| "main".to_string());
     let mut pending_onboard = use_signal(|| Option::<PendingOnboard>::None);
     let mut phrase_copied = use_signal(|| false);
-    let mut backup_kind = use_signal(|| "phrase");
+    let mut backup_kind = use_signal(|| "split");
     let mut onboard_shares = use_signal(|| Option::<Brc140IssuedSet>::None);
     let mut saved_slices = use_signal(BTreeSet::<usize>::new);
     let mut accept_choice = use_signal(|| AcceptedCoins::Bitcoin);
@@ -717,22 +717,6 @@ pub fn AuthFlow(
                                     button {
                                         r#type: "button",
                                         role: "tab",
-                                        aria_selected: if cur_kind == "phrase" { "true" } else { "false" },
-                                        class: if cur_kind == "phrase" {
-                                            "btn btn-primary keys-backup-tab"
-                                        } else {
-                                            "btn btn-ghost keys-backup-tab"
-                                        },
-                                        onclick: move |_| {
-                                            backup_kind.set("phrase");
-                                            onboard_shares.set(None);
-                                            saved_slices.set(BTreeSet::new());
-                                        },
-                                        "Phrase"
-                                    }
-                                    button {
-                                        r#type: "button",
-                                        role: "tab",
                                         aria_selected: if cur_kind == "split" { "true" } else { "false" },
                                         class: if cur_kind == "split" {
                                             "btn btn-primary keys-backup-tab"
@@ -753,7 +737,23 @@ pub fn AuthFlow(
                                                 })),
                                             }
                                         },
-                                        "Key slices"
+                                        "Key slices (Recommended)"
+                                    }
+                                    button {
+                                        r#type: "button",
+                                        role: "tab",
+                                        aria_selected: if cur_kind == "phrase" { "true" } else { "false" },
+                                        class: if cur_kind == "phrase" {
+                                            "btn btn-primary keys-backup-tab"
+                                        } else {
+                                            "btn btn-ghost keys-backup-tab"
+                                        },
+                                        onclick: move |_| {
+                                            backup_kind.set("phrase");
+                                            onboard_shares.set(None);
+                                            saved_slices.set(BTreeSet::new());
+                                        },
+                                        "24-word phrase"
                                     }
                                 }
                             }
@@ -849,7 +849,7 @@ pub fn AuthFlow(
                                         next.step = OnboardStep::Accept;
                                         pending_onboard.set(Some(next));
                                     },
-                                    button::Label { "I’ll do this later" }
+                                    button::Label { "Set up keys later" }
                                 }
                             }
                         }
@@ -1286,11 +1286,11 @@ pub fn AuthFlow(
                     },
                     on_other_ways: move |_| {
                         error_msg.set(None);
-                        auth_mode.set(AuthFormMode::Phrase);
+                        auth_mode.set(AuthFormMode::Shares);
                     },
                     on_recovery: move |_| {
                         error_msg.set(None);
-                        auth_mode.set(AuthFormMode::Phrase);
+                        auth_mode.set(AuthFormMode::Shares);
                     },
                     on_cancel: move |_| {
                         error_msg.set(None);
@@ -1318,7 +1318,7 @@ pub fn AuthFlow(
             "Enter your recovery phrase, 12 or 24 words. Same phrase = same identity on Desktop or Mobile."
         }
         AuthFormMode::Shares => {
-            "Paste every BRC-140 key slice you have, one per line. HandCash finds two from the same set."
+            "Recommended — paste at least 2 BRC-140 key slices from the same set, one per line. HandCash matches them automatically."
         }
         AuthFormMode::Key => "Paste your emergency root key (64 hex chars).",
         AuthFormMode::Create if migration_armed => {
@@ -1435,6 +1435,17 @@ pub fn AuthFlow(
                                 Ok((sum, phrase, wrap_pw)) => {
                                     fresh_mnemonic.set(phrase.clone());
                                     phrase_copied.set(false);
+                                    saved_slices.set(BTreeSet::new());
+                                    match svc_submit.load_or_issue_brc140_set() {
+                                        Ok(set) => {
+                                            onboard_shares.set(Some(set));
+                                            backup_kind.set("split");
+                                        }
+                                        Err(_) => {
+                                            onboard_shares.set(None);
+                                            backup_kind.set("phrase");
+                                        }
+                                    }
                                     unlock_chart.send(UnlockEvent::Success);
                                     let snap = svc_submit.read_snapshot();
                                     let sats = snap.balance.displayed_sats;
@@ -1620,7 +1631,7 @@ pub fn AuthFlow(
                             "data-aeon-state": if is_restore { "selected" } else { "idle" },
                             onclick: move |_| {
                                 error_msg.set(None);
-                                auth_mode.set(AuthFormMode::Phrase);
+                                auth_mode.set(AuthFormMode::Shares);
                             },
                             "Restore"
                         }
@@ -1873,9 +1884,15 @@ pub fn CreateKeysBackupPanel(
     #[props(default)] on_done: Option<EventHandler<()>>,
 ) -> Element {
     let services = try_use_context::<Arc<AppServices>>();
-    let mut backup_kind = use_signal(|| "phrase");
+    let initial_share_set = if let Some(ref svc) = services {
+        svc.load_or_issue_brc140_set().ok()
+    } else {
+        issue_brc140_set_from_mnemonic(&mnemonic).ok()
+    };
+    let initial_kind = if initial_share_set.is_some() { "split" } else { "phrase" };
+    let mut backup_kind = use_signal(move || initial_kind);
     let mut phrase_copied = use_signal(|| false);
-    let mut share_set = use_signal(|| Option::<Brc140IssuedSet>::None);
+    let mut share_set = use_signal(move || initial_share_set);
     let mut split_error = use_signal(|| Option::<String>::None);
     let mut saved_slices = use_signal(BTreeSet::<usize>::new);
     let toast = use_signal(|| Option::<ToastNotice>::None);
@@ -1906,17 +1923,6 @@ pub fn CreateKeysBackupPanel(
                     button {
                         r#type: "button",
                         role: "tab",
-                        aria_selected: if cur_kind == "phrase" { "true" } else { "false" },
-                        class: if cur_kind == "phrase" { "btn btn-primary keys-backup-tab" } else { "btn btn-ghost keys-backup-tab" },
-                        onclick: move |_| {
-                            split_error.set(None);
-                            backup_kind.set("phrase");
-                        },
-                        "Phrase"
-                    }
-                    button {
-                        r#type: "button",
-                        role: "tab",
                         aria_selected: if cur_kind == "split" { "true" } else { "false" },
                         class: if cur_kind == "split" { "btn btn-primary keys-backup-tab" } else { "btn btn-ghost keys-backup-tab" },
                         onclick: move |_| {
@@ -1937,7 +1943,18 @@ pub fn CreateKeysBackupPanel(
                             }
                             backup_kind.set("split");
                         },
-                        "Key slices"
+                        "Key slices (Recommended)"
+                    }
+                    button {
+                        r#type: "button",
+                        role: "tab",
+                        aria_selected: if cur_kind == "phrase" { "true" } else { "false" },
+                        class: if cur_kind == "phrase" { "btn btn-primary keys-backup-tab" } else { "btn btn-ghost keys-backup-tab" },
+                        onclick: move |_| {
+                            split_error.set(None);
+                            backup_kind.set("phrase");
+                        },
+                        "24-word phrase"
                     }
                 }
             }

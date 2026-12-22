@@ -294,6 +294,10 @@ pub fn CoinDepositDetails(
             t.to_string()
         }
     });
+    let deposit_identity = try_use_context::<std::sync::Arc<crate::state::AppServices>>()
+        .as_deref()
+        .and_then(crate::ui_helpers::resolve_connect_identity);
+    let is_confirming = txid.is_some() && counted < needed;
     rsx! {
         div {
             class: "nav-child-panel payment-details",
@@ -303,6 +307,16 @@ pub fn CoinDepositDetails(
             div { class: "payment-details-hero",
                 div { class: "history-icon-wrap",
                     div { class: "history-icon", TickerCoinMark { coin: chain.clone(), size: 20 } }
+                    if is_confirming {
+                        span {
+                            class: "history-pending-mark",
+                            aria_live: "polite",
+                            aria_label: "Confirming",
+                            title: "Confirming",
+                            crate::ui::primitives::LoadingSpinner { size: "sm" }
+                        }
+                    }
+                    crate::ui::activity::HistoryActionMarkBadge { mark: "receive".to_string() }
                 }
                 div { class: "payment-details-copy",
                     div { class: "payment-details-title-row",
@@ -352,6 +366,24 @@ pub fn CoinDepositDetails(
                         div { class: "wallet-detail",
                             span { "{net_label} block" }
                             span { class: "wallet-detail-value", "{h}" }
+                        }
+                    }
+                    if let Some(ref id_info) = deposit_identity {
+                        div { class: "wallet-detail",
+                            span { "Identity" }
+                            span { class: "wallet-detail-value",
+                                span { class: "payment-details-identity-inline",
+                                    span { "{id_info.shared_name}" }
+                                    if let Some(ref h) = id_info.shared_handle {
+                                        span { class: "connect-identity-key", "{h}" }
+                                    }
+                                    span {
+                                        class: "mono connect-identity-key",
+                                        title: "{id_info.shared_key}",
+                                        "{crate::state::truncate_mid(&id_info.shared_key, 10)}"
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -2111,6 +2143,11 @@ pub fn SwapDetailPanel(
         };
     };
     let route_label = if v.route == "direct" { "Wallet to wallet" } else { "Exolix" };
+    let swap_identity = try_use_context::<std::sync::Arc<crate::state::AppServices>>()
+        .as_deref()
+        .and_then(crate::ui_helpers::resolve_connect_identity);
+    let swap_pending = matches!(v.tone.as_str(), "pending" | "active" | "progress" | "sending");
+    let swap_failed = v.tone == "failed";
     rsx! {
         div {
             class: "nav-child-panel payment-details",
@@ -2120,6 +2157,18 @@ pub fn SwapDetailPanel(
             div { class: "payment-details-hero",
                 div { class: "history-icon-wrap",
                     SwapPairMark { from: v.from_asset.clone(), to: v.to_asset.clone(), size: 22 }
+                    if swap_pending {
+                        span {
+                            class: "history-pending-mark",
+                            aria_live: "polite",
+                            aria_label: "In progress",
+                            title: "In progress",
+                            crate::ui::primitives::LoadingSpinner { size: "sm" }
+                        }
+                    }
+                    if swap_failed {
+                        crate::ui::activity::HistoryActionMarkBadge { mark: "failed".to_string() }
+                    }
                 }
                 div { class: "payment-details-copy",
                     div { class: "payment-details-title-row",
@@ -2174,6 +2223,24 @@ pub fn SwapDetailPanel(
                         span { class: "wallet-detail-value", "data-aeon-part": "route",
                             SwapRouteBadge { kind: v.route.clone() }
                             "{route_label}"
+                        }
+                    }
+                    if let Some(ref id_info) = swap_identity {
+                        div { class: "wallet-detail",
+                            span { "Identity" }
+                            span { class: "wallet-detail-value",
+                                span { class: "payment-details-identity-inline",
+                                    span { "{id_info.shared_name}" }
+                                    if let Some(ref h) = id_info.shared_handle {
+                                        span { class: "connect-identity-key", "{h}" }
+                                    }
+                                    span {
+                                        class: "mono connect-identity-key",
+                                        title: "{id_info.shared_key}",
+                                        "{crate::state::truncate_mid(&id_info.shared_key, 10)}"
+                                    }
+                                }
+                            }
                         }
                     }
                 }

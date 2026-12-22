@@ -33,6 +33,7 @@ pub const VAULT_ACCOUNT_PROTOCOL_LEVEL: u8 = 2;
 
 const WALLET_ASSET_PROTOCOLS: &[&str] = &[
     "3241645161d8",
+    "handcash app identity",
     "certificate signature",
     "certificate field encryption",
     "bnt holder",
@@ -1776,6 +1777,10 @@ mod tests {
         );
         assert_eq!(
             reserved_key_refusal_with_for_self("createSignature", Some("3241645161d8"), Some(peer_pk), Some(own_pk), false),
+            Some("asset-protocol")
+        );
+        assert_eq!(
+            reserved_key_refusal("getPublicKey", Some("handcash app identity"), Some("self"), None),
             Some("asset-protocol")
         );
         assert_eq!(

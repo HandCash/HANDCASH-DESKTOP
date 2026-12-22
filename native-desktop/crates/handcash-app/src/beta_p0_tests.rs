@@ -493,7 +493,7 @@ fn p0_7_migration_entry_and_key_slices_backup_work() {
 
     // Under recovery_only=true, migration entry MUST NEVER route to Create or arm cloud create.
     let recovery_mode = resolve_migration_entry_action(&svc, true).unwrap();
-    assert_eq!(recovery_mode, AuthFormMode::Phrase);
+    assert_eq!(recovery_mode, AuthFormMode::Shares);
     assert!(!svc.peek_cloud_migration_intent());
 
     // Under normal onboarding, migration entry arms the durable checkpoint before entering Create.

@@ -320,7 +320,7 @@ pub fn format_retry_meta_line(meta: Option<&ActivityDisplayMeta>, now_ms_val: i6
 }
 
 /// TS `activityActionMark` (`src/wallet/activityActionMark.ts`).
-fn action_mark(row: &ActivityRow, meta: Option<&ActivityDisplayMeta>) -> Option<&'static str> {
+pub(crate) fn action_mark(row: &ActivityRow, meta: Option<&ActivityDisplayMeta>) -> Option<&'static str> {
     let raw_method = meta
         .and_then(|m| m.method.as_deref())
         .filter(|s| !s.trim().is_empty())
@@ -368,7 +368,7 @@ fn is_pending(row: &ActivityRow) -> bool {
 }
 
 /// TS `showSending` label in `HistoryIconCluster`.
-fn pending_mark_label(row: &ActivityRow, mark: Option<&str>) -> Option<&'static str> {
+pub(crate) fn pending_mark_label(row: &ActivityRow, mark: Option<&str>) -> Option<&'static str> {
     if !is_pending(row) || is_failed(row) {
         return None;
     }
@@ -445,7 +445,7 @@ fn is_event(row: &ActivityRow) -> bool {
     row.satoshis == 0 && !is_spent(row)
 }
 
-fn action_mark_label(mark: &str) -> &'static str {
+pub(crate) fn action_mark_label(mark: &str) -> &'static str {
     match mark {
         "failed" => "Failed",
         "list" => "Listing",
@@ -510,7 +510,7 @@ pub fn verify_mark_phase(
 /// TS `HistoryIconCluster`: subject mark plus all 4 corner subscripts:
 /// - top-left: `.history-batch-count` (when `batch_count > 1`)
 /// - top-right: `.history-pending-mark` (sending/burning/listing) or `.collectable-verify-mark`
-/// - bottom-left: `.history-app-badge` (app avatar for BRC-100 apps, sender/own profile avatar for wallet actions)
+/// - bottom-left: `.history-app-badge` (app-based icon subscript for BRC-100 app activity)
 /// - bottom-right: `.history-action-badge` (send/receive/mint/burn/list/cancel/sale/purchase/failed)
 #[component]
 pub fn HistoryIconCluster(
@@ -518,12 +518,13 @@ pub fn HistoryIconCluster(
     #[props(default)] meta: Option<ActivityDisplayMeta>,
     #[props(default)] own_profile: Option<AccountProfileView>,
 ) -> Element {
+    let _ = own_profile;
     let event = is_event(&row) && !meta.as_ref().is_some_and(|m| m.is_item);
     let mark = action_mark(&row, meta.as_ref());
     let origin = row
         .app_origin
         .clone()
-        .filter(|o| !o.is_empty() && o != "wallet");
+        .filter(|o| !is_wallet_origin(Some(o)));
     let bsv = bsv_logo_png_data_uri();
     let pending_label = pending_mark_label(&row, mark);
     let is_item = meta.as_ref().is_some_and(|m| m.is_item);
@@ -583,29 +584,6 @@ pub fn HistoryIconCluster(
         meta.as_ref().is_some_and(|m| m.item_proven),
         check_hidden,
     );
-
-    // Bottom-left wallet profile badge (mirrors TS `HistoryAppBadge`).
-    // Only show a sender badge when the peer has a resolved identity profile
-    // (`meta.sender_name`), never falling back to a raw hex pubkey counterparty
-    // (whose `02`/`03` prefix would render a bogus "0" subscript).
-    let profile_badge: Option<(String, String, Option<String>)> = if !event && origin.is_none() {
-        if !is_spent(&row) {
-            let name = meta
-                .as_ref()
-                .and_then(|m| m.sender_name.as_deref())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string);
-            let avatar = meta.as_ref().and_then(|m| m.sender_avatar.clone());
-            name.map(|n| (format!("From: {n}"), n, avatar))
-        } else {
-            own_profile
-                .as_ref()
-                .map(|p| (format!("Profile: {}", p.name), p.name.clone(), p.image_data_url.clone()))
-        }
-    } else {
-        None
-    };
 
     let swap_pair = crate::activity_display::activity_swap_pair(&row, meta.as_ref());
     let network_coin: Option<&'static str> = match activity_network_label(&row, meta.as_ref()) {
@@ -701,40 +679,19 @@ pub fn HistoryIconCluster(
                     "{batch_label}"
                 }
             }
-            if !event {
-                if let Some(ref name) = origin {
-                    span {
-                        class: "history-app-badge",
-                        aria_label: "App: {name}",
-                        title: "{name}",
-                        div {
-                            class: "app-avatar app-avatar-sm app-avatar-embedded",
-                            "data-aeon-part": "avatar",
-                            "data-aeon-state": "fallback",
-                            title: "{name}",
-                            span { class: "app-avatar-fallback", AppsIcon { size: 8 } }
-                        }
-                    }
-                } else if let Some((aria, name, avatar)) = profile_badge {
-                    {
-                        let initial: String = name
-                            .trim()
-                            .chars()
-                            .next()
-                            .map(|c| c.to_uppercase().collect())
-                            .unwrap_or_else(|| "?".into());
-                        rsx! {
-                            span {
-                                class: "history-app-badge",
-                                aria_label: "{aria}",
-                                title: "{name}",
-                                span { "data-aeon-part": "avatar",
-                                    if let Some(src) = avatar {
-                                        ArtworkImage { src, width: 12, height: 12 }
-                                    } else {
-                                        "{initial}"
-                                    }
-                                }
+            if let Some(ref orig) = origin {
+                {
+                    let app_label = activity_app_display_name(orig);
+                    rsx! {
+                        span {
+                            class: "history-app-badge",
+                            aria_label: "App: {app_label}",
+                            title: "{app_label}",
+                            crate::ui::apps::AppAvatar {
+                                origin: orig.clone(),
+                                name: app_label.clone(),
+                                size: "xs",
+                                embedded: true,
                             }
                         }
                     }
@@ -847,14 +804,14 @@ pub fn format_bsv_significant(sats: u64, max_significant: usize) -> String {
     }
 }
 
-fn is_wallet_origin(origin: Option<&str>) -> bool {
+pub(crate) fn is_wallet_origin(origin: Option<&str>) -> bool {
     match origin.map(str::trim) {
         None | Some("") => true,
         Some(o) => o.eq_ignore_ascii_case("handcash") || o.eq_ignore_ascii_case("wallet"),
     }
 }
 
-fn activity_app_display_name(origin: &str) -> String {
+pub(crate) fn activity_app_display_name(origin: &str) -> String {
     let trimmed = origin.trim();
     let without_scheme = trimmed
         .strip_prefix("https://")
@@ -2632,6 +2589,11 @@ pub fn PaymentDetailsPanel(
                 dt { "Type" }
                 dd { "{row.kind}" }
 
+                if let Some(m) = action_mark(&row, meta.as_ref()) {
+                    dt { "Action" }
+                    dd { "data-aeon-part": "tx-action", "{action_mark_label(m)}" }
+                }
+
                 dt { "Direction" }
                 dd {
                     if spent { "Sent" } else if row.satoshis > 0 { "Received" } else { "Action" }
@@ -2640,8 +2602,106 @@ pub fn PaymentDetailsPanel(
                 dt { "Status" }
                 dd { "data-aeon-part": "tx-status", "data-aeon-state": "{lc_state}", "{status_label}" }
 
+                if let Some(p_lbl) = pending_mark_label(&row, action_mark(&row, meta.as_ref())) {
+                    dt { "Progress" }
+                    dd { "{p_lbl}" }
+                }
+
+                if let Some(bc) = meta.as_ref().map(|m| m.batch_count).filter(|&c| c > 1) {
+                    dt { "Batch" }
+                    dd { "{bc} items" }
+                }
+
                 dt { "Network" }
                 dd { "{network_label}" }
+
+                {
+                    let wallet_id = services_ctx
+                        .as_deref()
+                        .and_then(crate::ui_helpers::resolve_connect_identity);
+                    let own_prof = snap.own_profile.as_ref();
+                    if let Some(ref id_info) = wallet_id {
+                        rsx! {
+                            dt { "Identity" }
+                            dd { "data-aeon-part": "tx-identity",
+                                span { class: "payment-details-identity-inline",
+                                    span { class: "payment-details-identity-avatar", "aria-hidden": "true",
+                                        if let Some(ref src) = id_info.shared_avatar {
+                                            ArtworkImage { src: src.clone(), width: 16, height: 16 }
+                                        } else {
+                                            crate::ui::primitives::ProfileIdenticon { id: id_info.shared_key.clone(), size: 16 }
+                                        }
+                                    }
+                                    span { "{id_info.shared_name}" }
+                                    if let Some(ref h) = id_info.shared_handle {
+                                        span { class: "connect-identity-key", "{h}" }
+                                    }
+                                    span {
+                                        class: "mono connect-identity-key",
+                                        title: "{id_info.shared_key}",
+                                        "{truncate_mid(&id_info.shared_key, 10)}"
+                                    }
+                                }
+                            }
+                            if !id_info.issuer_is_shared() {
+                                dt { "Issuer" }
+                                dd {
+                                    span {
+                                        title: "{id_info.issuer_key}",
+                                        "{id_info.issuer_name} · {truncate_mid(&id_info.issuer_key, 10)}"
+                                    }
+                                }
+                            }
+                        }
+                    } else if let Some(prof) = own_prof {
+                        rsx! {
+                            dt { "Identity" }
+                            dd { "data-aeon-part": "tx-identity",
+                                span { class: "payment-details-identity-inline",
+                                    span { class: "payment-details-identity-avatar", "aria-hidden": "true",
+                                        if let Some(ref src) = prof.image_data_url {
+                                            ArtworkImage { src: src.clone(), width: 16, height: 16 }
+                                        } else {
+                                            crate::ui::primitives::ProfileIdenticon { id: prof.identity_key.clone(), size: 16 }
+                                        }
+                                    }
+                                    span { "{prof.name}" }
+                                    if !prof.identity_key.trim().is_empty() {
+                                        span {
+                                            class: "mono connect-identity-key",
+                                            title: "{prof.identity_key}",
+                                            "{truncate_mid(&prof.identity_key, 10)}"
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        rsx! {}
+                    }
+                }
+
+                if let Some(ref sender_name) = meta.as_ref().and_then(|m| m.sender_name.as_deref()).map(str::trim).filter(|s| !s.is_empty()) {
+                    {
+                        let sender_avatar = meta.as_ref().and_then(|m| m.sender_avatar.clone());
+                        let sender_id_seed = row.counterparty.clone().unwrap_or_else(|| sender_name.to_string());
+                        rsx! {
+                            dt { "From" }
+                            dd { "data-aeon-part": "tx-sender",
+                                span { class: "payment-details-identity-inline",
+                                    span { class: "payment-details-identity-avatar", "aria-hidden": "true",
+                                        if let Some(ref src) = sender_avatar {
+                                            ArtworkImage { src: src.clone(), width: 16, height: 16 }
+                                        } else {
+                                            crate::ui::primitives::ProfileIdenticon { id: sender_id_seed, size: 16 }
+                                        }
+                                    }
+                                    span { "{sender_name}" }
+                                }
+                            }
+                        }
+                    }
+                }
 
                 if !is_item && !is_token {
                     if let (Some((target, lbl)), Some(mut nav_sig)) = (primary_held_target.clone(), nav_child) {
@@ -2670,11 +2730,20 @@ pub fn PaymentDetailsPanel(
                             dt { "Counterparty" }
                             dd {
                                 if let (Some(friend), Some(mut nav_sig)) = (matched_friend, nav_child) {
-                                    button {
-                                        r#type: "button",
-                                        class: "payment-tx-id is-link",
-                                        onclick: move |_| nav_sig.set(Some(NavChild::FriendDetails(friend.id.clone()))),
-                                        "{friend.label}"
+                                    span { class: "payment-details-identity-inline",
+                                        button {
+                                            r#type: "button",
+                                            class: "payment-tx-id is-link",
+                                            onclick: move |_| nav_sig.set(Some(NavChild::FriendDetails(friend.id.clone()))),
+                                            "{friend.label}"
+                                        }
+                                        if !friend.identity_key.trim().is_empty() {
+                                            span {
+                                                class: "mono connect-identity-key",
+                                                title: "{friend.identity_key}",
+                                                "{truncate_mid(&friend.identity_key, 10)}"
+                                            }
+                                        }
                                     }
                                 } else {
                                     span { class: "mono", "{cp}" }
@@ -2688,19 +2757,27 @@ pub fn PaymentDetailsPanel(
                     {
                         let orig_nav = origin.clone();
                         let is_external_app = !is_wallet_origin(Some(origin));
+                        let app_label = activity_app_display_name(origin);
                         rsx! {
                             dt { "App" }
-                            dd {
+                            dd { "data-aeon-part": "tx-app",
                                 if is_external_app {
-                                    if let Some(mut nav_sig) = nav_child {
-                                        button {
-                                            r#type: "button",
-                                            class: "payment-tx-id is-link",
-                                            onclick: move |_| nav_sig.set(Some(NavChild::AppDetails(orig_nav.clone()))),
+                                    span { class: "payment-details-app-inline",
+                                        crate::ui::apps::AppAvatar {
+                                            origin: origin.clone(),
+                                            name: app_label.clone(),
+                                            size: "xs",
+                                        }
+                                        if let Some(mut nav_sig) = nav_child {
+                                            button {
+                                                r#type: "button",
+                                                class: "payment-tx-id is-link",
+                                                onclick: move |_| nav_sig.set(Some(NavChild::AppDetails(orig_nav.clone()))),
+                                                "{origin}"
+                                            }
+                                        } else {
                                             "{origin}"
                                         }
-                                    } else {
-                                        "{origin}"
                                     }
                                 } else {
                                     "{origin}"
@@ -2763,6 +2840,11 @@ pub fn PaymentDetailsPanel(
                                     let img = asset.image.clone();
                                     let name = asset.name.clone();
                                     let tok_amt = asset.token_amount_display.clone();
+                                    let item_origin_badge = row
+                                        .app_origin
+                                        .clone()
+                                        .filter(|o| !is_wallet_origin(Some(o)));
+                                    let item_action_mark = action_mark(&row, meta.as_ref());
                                     rsx! {
                                         li { key: "asset-{idx}", class: "history-row",
                                             div { class: "history-icon-wrap",
@@ -2774,6 +2856,27 @@ pub fn PaymentDetailsPanel(
                                                             CollectablesIcon { size: 16 }
                                                         }
                                                     }
+                                                }
+                                                if let Some(ref orig) = item_origin_badge {
+                                                    {
+                                                        let app_label = activity_app_display_name(orig);
+                                                        rsx! {
+                                                            span {
+                                                                class: "history-app-badge",
+                                                                aria_label: "App: {app_label}",
+                                                                title: "{app_label}",
+                                                                crate::ui::apps::AppAvatar {
+                                                                    origin: orig.clone(),
+                                                                    name: app_label.clone(),
+                                                                    size: "xs",
+                                                                    embedded: true,
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                if let Some(m) = item_action_mark {
+                                                    HistoryActionMarkBadge { mark: m.to_string() }
                                                 }
                                             }
                                             div { class: "history-body",
@@ -3439,7 +3542,7 @@ mod activity_subcomponent_tests {
                 status: "pending".into(),
                 title: "Sent 5 Pixel Foxes".into(),
                 counterparty: None,
-                app_origin: None,
+                app_origin: Some("https://market.example".into()),
                 sort_ts_ms: 1,
             };
             let meta = ActivityDisplayMeta {
@@ -3663,8 +3766,83 @@ mod activity_subcomponent_tests {
         let mut dom2 = VirtualDom::new(NamedSenderScene);
         dom2.rebuild_in_place();
         let html2 = dioxus_ssr::render(&dom2);
-        assert!(html2.contains("history-app-badge"), "resolved sender_name must render sender badge: {html2}");
-        assert!(html2.contains("From: Alice"), "sender badge must label resolved sender: {html2}");
+        assert!(!html2.contains("history-app-badge"), "bottom-left subscript must be app-based, not sender profile: {html2}");
+
+        #[component]
+        fn AppOriginScene() -> Element {
+            let row = ActivityRow {
+                activity_id: "act-app-1".into(),
+                txid: Some("e".repeat(64)),
+                kind: "spent".into(),
+                direction: "out".into(),
+                satoshis: -5_000,
+                status: "completed".into(),
+                title: "Paid app".into(),
+                counterparty: None,
+                app_origin: Some("https://app.example".into()),
+                sort_ts_ms: 1,
+            };
+            rsx! { HistoryIconCluster { row, meta: None, own_profile: None } }
+        }
+        let mut dom3 = VirtualDom::new(AppOriginScene);
+        dom3.rebuild_in_place();
+        let html3 = dioxus_ssr::render(&dom3);
+        assert!(html3.contains("history-app-badge"), "app_origin must render app-based subscript: {html3}");
+        assert!(html3.contains("App: app.example"), "app subscript must label app origin: {html3}");
+
+        #[component]
+        fn DetailsIdentityScene() -> Element {
+            let mut snap = WalletSnapshot::default();
+            snap.own_profile = Some(AccountProfileView {
+                identity_key: format!("03{}", "cd".repeat(32)),
+                name: "Bob".into(),
+                description: String::new(),
+                image_data_url: None,
+            });
+            let row = ActivityRow {
+                activity_id: "tx:id1".into(),
+                txid: Some("f".repeat(64)),
+                kind: "earned".into(),
+                direction: "in".into(),
+                satoshis: 100_000,
+                status: "completed".into(),
+                title: "Received 100000 sats".into(),
+                counterparty: Some(format!("02{}", "ab".repeat(32))),
+                app_origin: Some("https://app.example".into()),
+                sort_ts_ms: 1_700_000_000_000,
+            };
+            let mut meta_map = std::collections::HashMap::new();
+            meta_map.insert(
+                "tx:id1".to_string(),
+                ActivityDisplayMeta {
+                    sender_name: Some("Alice".into()),
+                    batch_count: 3,
+                    ..Default::default()
+                },
+            );
+            snap.activity = std::sync::Arc::new(vec![row]);
+            snap.activity_meta = std::sync::Arc::new(meta_map);
+            let toast = use_signal(|| Option::<ToastNotice>::None);
+            rsx! {
+                PaymentDetailsPanel {
+                    entry_id: "tx:id1".to_string(),
+                    chain: "main".to_string(),
+                    snap,
+                    currency: DisplayCurrency::Usd,
+                    fiat_code: FiatCode::Usd,
+                    fx_rates: FxRates::default(),
+                    toast,
+                }
+            }
+        }
+        let mut dom4 = VirtualDom::new(DetailsIdentityScene);
+        dom4.rebuild_in_place();
+        let html4 = dioxus_ssr::render(&dom4);
+        assert!(html4.contains("Identity") && html4.contains("Bob"), "tx details must show wallet identity: {html4}");
+        assert!(html4.contains("From") && html4.contains("Alice"), "tx details must show sender identity: {html4}");
+        assert!(html4.contains("Action") && html4.contains("Receive"), "tx details must show action subscript label: {html4}");
+        assert!(html4.contains("Batch") && html4.contains("3 items"), "tx details must show batch subscript count: {html4}");
+        assert!(html4.contains("app.example") && html4.contains("app-avatar-xs"), "tx details must show app icon and origin: {html4}");
     }
 
     #[test]

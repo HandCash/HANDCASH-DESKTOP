@@ -519,6 +519,140 @@ pub struct ImportBrowserItem {
     pub shelf_label: String,
 }
 
+/// Resolved wallet identity shown on the Connect permissions page and transaction details.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConnectIdentityInfo {
+    /// Display name of the identity whose profile/key is shared with the app.
+    pub shared_name: String,
+    /// Optional `$handle` for the active account when distinct from `shared_name`.
+    pub shared_handle: Option<String>,
+    /// Compressed pubkey of the shared/presented identity.
+    pub shared_key: String,
+    /// Optional avatar image data URL for the shared identity.
+    pub shared_avatar: Option<String>,
+    /// Display name of the selected issuer identity.
+    pub issuer_name: String,
+    /// Compressed pubkey of the selected issuer identity.
+    pub issuer_key: String,
+    /// Whether issuance is signed (`true`) or unsigned (`false`).
+    pub signs_issuance: bool,
+}
+
+impl ConnectIdentityInfo {
+    pub fn issuer_is_shared(&self) -> bool {
+        self.issuer_key.eq_ignore_ascii_case(&self.shared_key)
+    }
+
+    pub fn heading_label(&self) -> &'static str {
+        if self.issuer_is_shared() {
+            if self.signs_issuance {
+                "Sharing & issuing identity"
+            } else {
+                "Sharing identity (unsigned issuance)"
+            }
+        } else {
+            "Sharing identity"
+        }
+    }
+}
+
+/// Resolve which wallet identity is currently sharing profile info and issuing for connected apps.
+pub fn resolve_connect_identity(
+    services: &crate::state::AppServices,
+) -> Option<ConnectIdentityInfo> {
+    let summary = services.current_session_summary()?;
+    let pub_view = services.list_public_identities_view(&summary);
+    let own_prof = services.account_profile_for(
+        &summary.chain,
+        summary.account_index,
+        &summary.identity_key,
+    );
+    let raw_handle = summary.handle.trim();
+    let formatted_handle = if raw_handle.is_empty() {
+        None
+    } else if raw_handle.starts_with('$') {
+        Some(raw_handle.to_string())
+    } else {
+        Some(format!("${raw_handle}"))
+    };
+
+    let presented_row = pub_view
+        .presented_key
+        .as_deref()
+        .and_then(|pk| {
+            pub_view
+                .rows
+                .iter()
+                .find(|r| r.identity_key.eq_ignore_ascii_case(pk))
+        })
+        .or_else(|| pub_view.rows.iter().find(|r| r.is_presented))
+        .or_else(|| {
+            pub_view
+                .rows
+                .iter()
+                .find(|r| r.identity_key.eq_ignore_ascii_case(&summary.identity_key))
+        });
+
+    let issuer_row = pub_view
+        .rows
+        .iter()
+        .find(|r| r.is_selected_issuer)
+        .or_else(|| {
+            pub_view
+                .rows
+                .iter()
+                .find(|r| r.identity_key.eq_ignore_ascii_case(&pub_view.selected_issuer))
+        });
+
+    let fallback_account_name = format!("Account #{}", summary.account_index + 1);
+
+    let shared_key = presented_row
+        .map(|r| r.identity_key.clone())
+        .filter(|k| !k.trim().is_empty())
+        .unwrap_or_else(|| summary.identity_key.clone());
+    let shared_name = presented_row
+        .and_then(|r| r.name.clone())
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| own_prof.as_ref().map(|p| p.name.clone()).filter(|s| !s.trim().is_empty()))
+        .or_else(|| formatted_handle.clone())
+        .unwrap_or_else(|| fallback_account_name.clone());
+    let shared_handle = formatted_handle.filter(|h| !h.eq_ignore_ascii_case(&shared_name));
+    let shared_avatar = presented_row
+        .and_then(|r| r.image_data_url.clone())
+        .or_else(|| own_prof.as_ref().and_then(|p| p.image_data_url.clone()));
+
+    let issuer_key = issuer_row
+        .map(|r| r.identity_key.clone())
+        .filter(|k| !k.trim().is_empty())
+        .unwrap_or_else(|| {
+            if !pub_view.selected_issuer.trim().is_empty() {
+                pub_view.selected_issuer.clone()
+            } else {
+                shared_key.clone()
+            }
+        });
+    let issuer_name = issuer_row
+        .and_then(|r| r.name.clone())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| {
+            if issuer_key.eq_ignore_ascii_case(&shared_key) {
+                shared_name.clone()
+            } else {
+                fallback_account_name.clone()
+            }
+        });
+
+    Some(ConnectIdentityInfo {
+        shared_name,
+        shared_handle,
+        shared_key,
+        shared_avatar,
+        issuer_name,
+        issuer_key,
+        signs_issuance: pub_view.signs_issuance,
+    })
+}
+
 /// Summary of one saved legacy import source for `ImportSourceView`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ImportedSourceView {

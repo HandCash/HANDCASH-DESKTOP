@@ -2146,8 +2146,8 @@ textarea,
   color: var(--hc-nav-selected-ink, #141814);
 }}
 .what-is-bsv[data-aeon-state="choosing"] {{
-  padding: 6px;
   gap: 0;
+  overflow: hidden;
 }}
 [data-aeon-scope="ticker-coins"] {{
   width: 100%;
@@ -4864,9 +4864,10 @@ button.collection-grid-main *,
   width: 100%;
   box-sizing: border-box;
 }}
-/* Side column WhatIsBsvPanel: keep trigger unclipped and scroll only long explanation body */
+/* Side column WhatIsBsvPanel: keep fixed flex height and scroll inside choosing/lede */
 .dashboard-side > .what-is-bsv {{
-  flex-shrink: 0;
+  min-height: 280px;
+  overflow: hidden;
 }}
 .what-is-bsv-lede {{
   max-height: 180px;
