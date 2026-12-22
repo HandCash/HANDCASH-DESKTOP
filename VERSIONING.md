@@ -49,6 +49,20 @@ The migrate / wallet download site resolves the **newest GitHub release automati
 | Linux | `HandCash-*-linux.zip` — **built on GitHub Actions** (thin shell; auto-update stubbed) |
 | Windows | zip via `package:win` |
 
+## Nightly dev branch & promotion
+
+Daily development lands on the `nightly` branch:
+
+1. Pushing to `nightly` triggers `.github/workflows/release-nightly.yml`, which builds `v<NEXT_PATCH>-nightly.<run_number>` (e.g. `v1.3.735-nightly.42`) as a GitHub prerelease.
+2. Stable installs ignore `-nightly.*` releases. Users can opt in on a device via **Settings → Labs → Nightly updates** (`LabFeature::NightlyUpdater`).
+3. When ready to bump and ship, promote `nightly` into `master`:
+
+```bash
+./scripts/promote-nightly.sh patch   # or minor / major (add --push to push master, nightly, and tag)
+```
+
+Promoting merges `nightly` into `master`, bumps `VERSION` (`1.3.734` → `1.3.735`), tags `v1.3.735`, and realigns `nightly` to `master`. Because SemVer orders `1.3.734 < 1.3.735-nightly.N < 1.3.735`, both stable and nightly installs upgrade cleanly to the promoted release.
+
 ## Do not
 
 - Rely on GitHub `/releases/latest/` for BETA downloads — that endpoint ignores **prerelease** tags. The website uses the GitHub Releases API instead (includes prereleases).

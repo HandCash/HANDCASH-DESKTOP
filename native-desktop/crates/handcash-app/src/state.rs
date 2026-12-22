@@ -131,10 +131,11 @@ pub enum LabFeature {
     InAppBrowser,
     P2pAtomicSwaps,
     DeveloperTools,
+    NightlyUpdater,
 }
 
 impl LabFeature {
-    pub const ALL: [LabFeature; 7] = [
+    pub const ALL: [LabFeature; 8] = [
         Self::LocalHandCashHosts,
         Self::ArcUsdc,
         Self::Solana,
@@ -142,6 +143,7 @@ impl LabFeature {
         Self::InAppBrowser,
         Self::P2pAtomicSwaps,
         Self::DeveloperTools,
+        Self::NightlyUpdater,
     ];
 
     pub const fn key(self) -> &'static str {
@@ -153,6 +155,7 @@ impl LabFeature {
             Self::InAppBrowser => "inAppBrowser",
             Self::P2pAtomicSwaps => "p2pAtomicSwaps",
             Self::DeveloperTools => "developerTools",
+            Self::NightlyUpdater => "nightlyUpdater",
         }
     }
 
@@ -165,6 +168,7 @@ impl LabFeature {
             Self::InAppBrowser => "In-app browser",
             Self::P2pAtomicSwaps => "P2P atomic swaps",
             Self::DeveloperTools => "Developer tools",
+            Self::NightlyUpdater => "Nightly updates",
         }
     }
 
@@ -177,6 +181,7 @@ impl LabFeature {
             Self::InAppBrowser => "Experimental: open connected apps and web links inside HandCash’s isolated in-app browser instead of your system browser.",
             Self::P2pAtomicSwaps => "Experimental: direct wallet-to-wallet HTLC swap offer book and standing offers. Standard Exolix swaps stay in core.",
             Self::DeveloperTools => "Internal diagnostics: live statechart inspector and signed chart apps in Settings.",
+            Self::NightlyUpdater => "Receive prerelease builds from the nightly dev branch in addition to stable releases. Off by default; on this device only.",
         }
     }
 }
@@ -2186,6 +2191,7 @@ pub struct AppServices {
     fx_tx: watch::Sender<FxRates>,
     market_tx: watch::Sender<crate::coin_market::MarketBoard>,
     health_tx: watch::Sender<crate::health::DependencyHealthSnapshot>,
+    updater_tx: watch::Sender<Value>,
 }
 
 impl AppServices {
@@ -2203,6 +2209,7 @@ impl AppServices {
         let svc = Self::open_with_progress(user_data_dir, durable, false, &mut on_phase)?;
         on_phase("Starting local bridge…", 3, 3);
         svc.start_theme_watcher();
+        svc.updater.start();
         svc.host_log.append(
             "info",
             "startup",
@@ -2245,6 +2252,16 @@ impl AppServices {
         let _ = brc39_archive.sweep_temps();
         let platform = crate::platform::PLATFORM;
         let updater = ReleaseUpdater::new(Arc::clone(&durable), APP_VERSION, platform);
+        if lab_flag_in(durable.get(LABS_STORAGE_KEY).as_deref(), LabFeature::NightlyUpdater) {
+            let _ = updater.set_channel("nightly");
+        }
+        let (updater_tx, _) = watch::channel(updater.status());
+        {
+            let tx = updater_tx.clone();
+            updater.set_push(move |status| {
+                let _ = tx.send(status);
+            });
+        }
         let (patch_tx, _) = watch::channel(0u64);
         let (theme_tx, _) = watch::channel(read_resolved_theme());
         let mut initial_fx = durable
@@ -2300,6 +2317,7 @@ impl AppServices {
             fx_tx,
             market_tx,
             health_tx,
+            updater_tx,
         });
         crate::brc100_native::install_direct_handler(&services);
         crate::device_peer::install_direct_device_peer_handler(&services);
@@ -2312,6 +2330,10 @@ impl AppServices {
 
     pub fn subscribe_fx(&self) -> watch::Receiver<FxRates> {
         self.fx_tx.subscribe()
+    }
+
+    pub fn subscribe_updater(&self) -> watch::Receiver<Value> {
+        self.updater_tx.subscribe()
     }
 
     /// Reload FX rates from durable storage and broadcast them to subscribers.
@@ -2986,6 +3008,11 @@ impl AppServices {
             enabled,
         );
         let _ = self.durable.set(LABS_STORAGE_KEY, &next, false);
+        if feature == LabFeature::NightlyUpdater {
+            let _ = self
+                .updater
+                .set_channel(if enabled { "nightly" } else { "stable" });
+        }
         self.bump_patch();
     }
 

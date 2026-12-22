@@ -49,6 +49,33 @@ impl InstanceLock {
         Self::acquire(crate::paths::user_data_dir())
     }
 
+    /// Acquire the exclusive single-instance lock for the default wallet data directory,
+    /// retrying briefly while a relaunching predecessor exits.
+    pub fn acquire_default_with_wait(max_wait: std::time::Duration) -> Result<Self, String> {
+        Self::acquire_with_wait(crate::paths::user_data_dir(), max_wait)
+    }
+
+    /// Acquire an exclusive OS advisory lock inside `data_dir`, retrying with short backoff
+    /// up to `max_wait` when another instance is currently releasing it (e.g. during in-place
+    /// updater relaunch).
+    pub fn acquire_with_wait(
+        data_dir: impl AsRef<Path>,
+        max_wait: std::time::Duration,
+    ) -> Result<Self, String> {
+        let deadline = std::time::Instant::now() + max_wait;
+        loop {
+            match Self::acquire(&data_dir) {
+                Ok(lock) => return Ok(lock),
+                Err(err) => {
+                    if std::time::Instant::now() >= deadline {
+                        return Err(err);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+            }
+        }
+    }
+
     /// Acquire an exclusive non-blocking OS advisory lock inside `data_dir`.
     /// Fails cleanly with a user-facing error if another instance already holds the lock.
     pub fn acquire(data_dir: impl AsRef<Path>) -> Result<Self, String> {

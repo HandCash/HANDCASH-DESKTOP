@@ -183,7 +183,7 @@ pub fn handle_brc100_request(
             connection_grants()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .insert(session_grant_key);
+                .insert(session_grant_key.clone());
         } else {
             let now = crate::state::now_ms();
             let record = crate::state::ConnectedAppRecord {
@@ -209,6 +209,45 @@ pub fn handle_brc100_request(
     }
     if let Some(refusal_reply) = pre_dispatch_refusal(services, &owner, &origin, &caller_host, caller_identity.as_ref(), endpoint, &body_val) {
         return refusal_reply;
+    }
+    // #74: Validate identityScope and prompt once per origin before disclosing the account identity key.
+    if endpoint == "getPublicKey"
+        && body_val
+            .get("identityKey")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    {
+        let scope = match resolve_requested_identity_scope(&body_val, headers) {
+            Ok(s) => s,
+            Err(reply) => return reply,
+        };
+        if scope != Some("pairwise") {
+            let already_granted = identity_key_grants()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&session_grant_key);
+            if !already_granted {
+                let outcome = request_consent(services, &origin, "getPublicKey", &body_val, true);
+                if !outcome.approved {
+                    services.record_wallet_event(
+                        &owner,
+                        Some(&origin),
+                        "deny",
+                        &action_activity_note("getPublicKey", &body_val),
+                        None,
+                    );
+                    return err_reply(
+                        403,
+                        "IDENTITY_KEY_DENIED",
+                        "Account identity key disclosure was not approved. Pass identityScope: 'pairwise' for an unlinkable key.",
+                    );
+                }
+                identity_key_grants()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(session_grant_key.clone());
+            }
+        }
     }
     // Auto-accept receive applies ONLY to persisted apps explicitly opted into
     // `accept_incoming_funds` AND strictly when every output uses `wallet payment`
@@ -872,6 +911,7 @@ fn action_activity_note(method: &str, body: &Value) -> String {
         "proveCertificate" => "Prove certificate".to_string(),
         "relinquishCertificate" => "Release certificate".to_string(),
         "getBalance" => "View BSV balance".to_string(),
+        "getPublicKey" => "Share identity key".to_string(),
         "listActions" => "View activity history".to_string(),
         "listCertificates" => "View certificates".to_string(),
         "discoverByIdentityKey" | "discoverByAttributes" => "Discover identity certificates".to_string(),
@@ -1072,10 +1112,10 @@ fn budget_allows_locked(
             }
         }
     }
-    // 2. Check BRC-73/116 monthly spendingAuthorization grant (30-day rolling window).
+    // 2. Check BRC-73/116 monthly spendingAuthorization grant (UTC calendar month).
     if let Some((grant_sats, _desc, _granted_at)) = services.get_spending_authorization_grant(origin) {
-        let since_30d = now.saturating_sub(30i64 * 24 * 3_600_000);
-        let spent = spent_sats_locked(services, runtime, scope_key, canon, since_30d);
+        let since_month = utc_calendar_month_start_ms(now);
+        let spent = spent_sats_locked(services, runtime, scope_key, canon, since_month);
         if spent.saturating_add(cost_sats) <= grant_sats {
             return true;
         }
@@ -1713,6 +1753,11 @@ fn pre_dispatch_refusal(
             return Some(err_reply(400, "INVALID_IDENTITY_PROOF", &reason));
         }
     }
+    if matches!(endpoint, "sendCoins" | "withdrawLtc" | "sendArcUsd") {
+        if let Some(err) = validate_coin_send_params(endpoint, body) {
+            return Some(err);
+        }
+    }
     if endpoint == "listOutputs" {
         let raw_basket = body
             .get("basket")
@@ -2000,11 +2045,170 @@ fn connection_grants() -> &'static std::sync::Mutex<std::collections::HashSet<St
     GRANTS.get_or_init(Default::default)
 }
 
+fn identity_key_grants() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
+    static GRANTS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> = std::sync::OnceLock::new();
+    GRANTS.get_or_init(Default::default)
+}
+
+/// Parse requested `identityScope` from JSON body or `X-HandCash-Identity-Scope` header (#74).
+fn resolve_requested_identity_scope(
+    body: &Value,
+    headers: &HashMap<String, String>,
+) -> Result<Option<&'static str>, BridgeReply> {
+    let body_scope = body.get("identityScope").and_then(Value::as_str);
+    let header_scope = headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("x-handcash-identity-scope"))
+        .map(|(_, v)| v.as_str());
+    let raw = body_scope.or(header_scope).map(str::trim).filter(|s| !s.is_empty());
+    match raw {
+        None => Ok(None),
+        Some(s) if s.eq_ignore_ascii_case("pairwise") => Ok(Some("pairwise")),
+        Some(s) if s.eq_ignore_ascii_case("account") => Ok(Some("account")),
+        Some(_) => Err(err_reply(
+            400,
+            "BAD_REQUEST",
+            "identityScope must be 'account' or 'pairwise'.",
+        )),
+    }
+}
+
+/// UTC calendar-month start timestamp (00:00:00.000 UTC on day 1 of the current month).
+fn utc_calendar_month_start_ms(now_ms: i64) -> i64 {
+    const MS_PER_DAY: i64 = 86_400_000;
+    let days = now_ms.div_euclid(MS_PER_DAY);
+    // Howard Hinnant's civil_from_days / days_from_civil (exact UTC Gregorian calendar).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    // First day of (year, m, 1) back to days since Unix epoch:
+    let y2 = if m <= 2 { year - 1 } else { year };
+    let era2 = y2.div_euclid(400);
+    let yoe2 = y2 - era2 * 400;
+    let mp2 = if m > 2 { m - 3 } else { m + 9 };
+    let doy2 = (153 * mp2 + 2) / 5; // day=1 => +0
+    let doe2 = yoe2 * 365 + yoe2 / 4 - yoe2 / 100 + doy2;
+    let start_days = era2 * 146_097 + doe2 - 719_468;
+    start_days.saturating_mul(MS_PER_DAY)
+}
+
+/// Pre-consent argument validation for BRC-213 `sendCoins`, `withdrawLtc`, and `sendArcUsd` (#70/#71).
+fn validate_coin_reference_field(body: &Value) -> Result<(), BridgeReply> {
+    if let Some(raw) = body.get("reference") {
+        if raw.is_null() {
+            return Ok(());
+        }
+        let Some(s) = raw.as_str() else {
+            return Err(err_reply(400, "COIN_BAD_ARGS", "reference must be a string"));
+        };
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            return Err(err_reply(400, "COIN_BAD_ARGS", "reference must not be empty"));
+        }
+        if trimmed.len() > 128 {
+            return Err(err_reply(400, "COIN_BAD_ARGS", "reference must be at most 128 characters"));
+        }
+        if trimmed.chars().any(char::is_control) {
+            return Err(err_reply(400, "COIN_BAD_ARGS", "reference must not contain control characters"));
+        }
+    }
+    Ok(())
+}
+
+fn validate_coin_send_params(endpoint: &str, body: &Value) -> Option<BridgeReply> {
+    if let Err(reply) = validate_coin_reference_field(body) {
+        return Some(reply);
+    }
+    match endpoint {
+        "sendCoins" => {
+            let coin = match crate::coin_wallet::parse_brc213_chain(body.get("chain").and_then(Value::as_str)) {
+                Ok(c) => c,
+                Err(e) => return Some(err_reply(400, "COIN_UNSUPPORTED_CHAIN", &e)),
+            };
+            let address = body.get("address").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+            let identity_key = body.get("identityKey").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+            if address.is_some() && identity_key.is_some() {
+                return Some(err_reply(400, "COIN_BAD_ARGS", "Provide either address or identityKey, not both."));
+            }
+            let Some(addr) = address else {
+                if identity_key.is_some() {
+                    return Some(err_reply(
+                        400,
+                        "COIN_BAD_ARGS",
+                        "Direct identityKey coin sends are not yet supported; provide a destination address (and optional recipientIdentityKey for peer notification).",
+                    ));
+                }
+                return Some(err_reply(400, "COIN_BAD_ARGS", "address is required"));
+            };
+            if let Err(e) = crate::multicoin::validate_coin_address(coin, addr) {
+                return Some(err_reply(400, "COIN_BAD_ARGS", &e));
+            }
+            let amount = body
+                .get("amount")
+                .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok())));
+            if !amount.is_some_and(|a| a > 0) {
+                return Some(err_reply(400, "COIN_BAD_ARGS", "amount (positive integer base units) is required"));
+            }
+            None
+        }
+        "withdrawLtc" => {
+            let Some(addr) = body.get("address").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
+                return Some(err_reply(400, "COIN_BAD_ARGS", "address is required"));
+            };
+            if let Err(e) = crate::multicoin::validate_coin_address(crate::machines::MarketCoin::Ltc, addr) {
+                return Some(err_reply(400, "COIN_BAD_ARGS", &e));
+            }
+            let amount = body
+                .get("litoshi")
+                .or_else(|| body.get("amount"))
+                .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok())));
+            if !amount.is_some_and(|a| a > 0) {
+                return Some(err_reply(400, "COIN_BAD_ARGS", "litoshi (positive integer) is required"));
+            }
+            None
+        }
+        "sendArcUsd" => {
+            let Some(_to) = body
+                .get("to")
+                .or_else(|| body.get("address"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return Some(err_reply(400, "INVALID_PARAM", "to (0x address) is required"));
+            };
+            let Some(raw_amt) = body.get("amount").or_else(|| body.get("atoms")) else {
+                return Some(err_reply(400, "INVALID_PARAM", "amount (atoms) is required"));
+            };
+            let atoms_str = match raw_amt {
+                Value::String(s) => s.clone(),
+                Value::Number(n) => n.to_string(),
+                _ => return Some(err_reply(400, "INVALID_PARAM", "amount must be integer atoms")),
+            };
+            if let Err(e) = crate::arc_usd::parse_positive_atoms(&atoms_str) {
+                return Some(err_reply(400, "INVALID_PARAM", &e));
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
 /// Immediately clear any in-memory session grant for `origin` when disconnected.
 pub fn revoke_session_grant(origin: &str) {
     let grant_key = canonical_origin_grant_key(origin);
     let suffix = format!("|{grant_key}");
     connection_grants()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|k| !k.ends_with(&suffix));
+    identity_key_grants()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .retain(|k| !k.ends_with(&suffix));
@@ -2206,6 +2410,28 @@ fn dispatch_brc100_request_with_caller(
                 .and_then(Value::as_bool)
                 .unwrap_or(false)
             {
+                let scope = match resolve_requested_identity_scope(&body, headers) {
+                    Ok(s) => s,
+                    Err(reply) => return reply,
+                };
+                if scope == Some("pairwise") {
+                    let origin_host = request_origin(headers)
+                        .map(|o| normalize_origin_host(&o))
+                        .unwrap_or_else(|| "unknown".to_string());
+                    let key_id = format!("pairwise:{origin_host}");
+                    return match deriver.derive_public_key(
+                        (2, "handcash app identity"),
+                        &key_id,
+                        Counterparty::SelfParty,
+                        true,
+                    ) {
+                        Ok(pk) => json_reply(
+                            200,
+                            json!({ "publicKey": encode_hex(&pk), "identityScope": "pairwise" }),
+                        ),
+                        Err(e) => err_reply(400, "KEY_DERIVATION_ERROR", &e.to_string()),
+                    };
+                }
                 return json_reply(200, json!({ "publicKey": summary.identity_key }));
             }
             let (level, proto) = match parse_protocol(&body) {
@@ -4705,6 +4931,7 @@ pub fn cancel_all_pending_permissions() {
     }
     set_pending_permission(None);
     connection_grants().lock().unwrap_or_else(|e| e.into_inner()).clear();
+    identity_key_grants().lock().unwrap_or_else(|e| e.into_inner()).clear();
 }
 
 pub fn set_pending_permission(modal: Option<PendingPermissionModal>) {
@@ -4863,6 +5090,7 @@ fn build_prompt_view(
         }
         "internalizeAction" => "Accept incoming funds".into(),
         "getBalance" => "View BSV balance".into(),
+        "getPublicKey" => "Share identity key".into(),
         "listCoins" => format!("View {} balance", coin_label_from_chain(body.get("chain").and_then(Value::as_str))),
         "listLtcDeposits" => "View Litecoin balance".into(),
         "listArcUsd" => "View USDC balance".into(),
@@ -4954,6 +5182,26 @@ fn build_prompt_view(
         describe_list_outputs_scope(body).1
     } else if method == "getBalance" {
         "See your BSV balance".to_string()
+    } else if method == "getPublicKey" {
+        format!("Share your account identity key with {app_name}")
+    } else if method == "proveCertificate" {
+        let verifier = body
+            .get("verifier")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let fields: Vec<&str> = body
+            .get("fieldsToReveal")
+            .and_then(Value::as_array)
+            .map(|arr| arr.iter().filter_map(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).collect())
+            .unwrap_or_default();
+        let short_v = verifier.map(|v| if v.len() > 16 { format!("{}…{}", &v[..8], &v[v.len() - 6..]) } else { v.to_string() });
+        match (fields.is_empty(), short_v) {
+            (false, Some(v)) => format!("Reveal {} to {v}", fields.join(", ")),
+            (false, None) => format!("Reveal certificate fields: {}", fields.join(", ")),
+            (true, Some(v)) => format!("Prove certificate to {v}"),
+            (true, None) => format!("{app_name} wants to verify a certificate."),
+        }
     } else if method == "listCoins" {
         format!("See your {} balance", coin_label_from_chain(body.get("chain").and_then(Value::as_str)))
     } else if method == "listLtcDeposits" {
@@ -5004,6 +5252,23 @@ fn build_prompt_view(
         details.extend(describe_list_outputs_scope(body).2);
     } else if method == "getBalance" {
         details.push("Scope: BSV balance (read-only)".to_string());
+    } else if method == "getPublicKey" {
+        details.push("Scope: Account identity key (same key across connected sites)".to_string());
+        details.push("Apps can request identityScope: 'pairwise' for an unlinkable key".to_string());
+    } else if method == "proveCertificate" {
+        if let Some(v) = body.get("verifier").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+            let short_v = if v.len() > 16 { format!("{}…{}", &v[..8], &v[v.len() - 6..]) } else { v.to_string() };
+            details.push(format!("Verifier: {short_v}"));
+        }
+        if let Some(arr) = body.get("fieldsToReveal").and_then(Value::as_array) {
+            let fields: Vec<&str> = arr.iter().filter_map(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).collect();
+            if !fields.is_empty() {
+                details.push(format!("Fields to reveal: {}", fields.join(", ")));
+            }
+        }
+        if let Some(ct) = body.get("certificate").and_then(|c| c.get("type")).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+            details.push(format!("Certificate type: {ct}"));
+        }
     } else if method == "listCoins" {
         details.push(format!("Scope: {} balance (read-only)", coin_label_from_chain(body.get("chain").and_then(Value::as_str))));
     } else if method == "listLtcDeposits" {
@@ -11733,6 +11998,92 @@ mod brc100_extended_tests {
         );
         assert_eq!(scheme_res.status, 400);
         assert!(scheme_res.body.contains("INVALID_IDENTITY_PROOF"), "scheme={}", scheme_res.body);
+
+        svc.lock();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn github_issues_70_71_73_74_regression_suite() {
+        let _perm_lock = lock_pending_permissions_for_test();
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("hc-brc100-issues-{nanos}"));
+        let svc = Arc::new(AppServices::open_in(dir.clone(), false).unwrap());
+        let (summary, _) = svc.create_vault("IssueTest", "Strong-test-password-99!", "main").unwrap();
+
+        // #74: Pairwise identity key is deterministic per origin, unlinkable across origins, and distinct from account key.
+        let h_a = HashMap::from([("origin".into(), "https://alpha.example".into())]);
+        let h_b = HashMap::from([("origin".into(), "https://beta.example".into())]);
+        let r_a1 = super::dispatch_brc100_request(&svc, "POST", "/getPublicKey", &h_a, &json!({"identityKey": true, "identityScope": "pairwise"}).to_string());
+        let r_a2 = super::dispatch_brc100_request(&svc, "POST", "/getPublicKey", &HashMap::from([("origin".into(), "https://alpha.example".into()), ("X-HandCash-Identity-Scope".into(), "pairwise".into())]), &json!({"identityKey": true}).to_string());
+        let r_b = super::dispatch_brc100_request(&svc, "POST", "/getPublicKey", &h_b, &json!({"identityKey": true, "identityScope": "pairwise"}).to_string());
+        assert_eq!(r_a1.status, 200);
+        assert_eq!(r_a2.status, 200);
+        assert_eq!(r_b.status, 200);
+        let pk_a1 = serde_json::from_str::<Value>(&r_a1.body).unwrap()["publicKey"].as_str().unwrap().to_string();
+        let pk_a2 = serde_json::from_str::<Value>(&r_a2.body).unwrap()["publicKey"].as_str().unwrap().to_string();
+        let pk_b = serde_json::from_str::<Value>(&r_b.body).unwrap()["publicKey"].as_str().unwrap().to_string();
+        assert_eq!(pk_a1, pk_a2, "pairwise key must be deterministic");
+        assert_ne!(pk_a1, pk_b, "pairwise keys must differ across origins");
+        assert_ne!(pk_a1, summary.identity_key, "pairwise key must differ from account identity key");
+        let r_bad_scope = super::dispatch_brc100_request(&svc, "POST", "/getPublicKey", &h_a, &json!({"identityKey": true, "identityScope": "bogus"}).to_string());
+        assert_eq!(r_bad_scope.status, 400);
+
+        // #70: proveCertificate prompt surfaces verifier and fieldsToReveal.
+        let prove_view = super::build_prompt_view(
+            &svc,
+            99,
+            "https://alpha.example",
+            "proveCertificate",
+            &json!({
+                "verifier": "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+                "fieldsToReveal": ["email", "handle"],
+                "certificate": { "type": "brc169-handle" }
+            }),
+            true,
+        );
+        assert!(prove_view.summary.contains("email, handle"), "summary={}", prove_view.summary);
+        assert!(prove_view.details.iter().any(|d| d.contains("Verifier: 0279be66")), "details={:?}", prove_view.details);
+        assert!(prove_view.details.iter().any(|d| d.contains("Fields to reveal: email, handle")), "details={:?}", prove_view.details);
+        assert!(prove_view.details.iter().any(|d| d.contains("Certificate type: brc169-handle")), "details={:?}", prove_view.details);
+
+        // #70/#71: sendCoins prompt and pre-consent validation.
+        let coin_view = super::build_prompt_view(
+            &svc,
+            100,
+            "https://alpha.example",
+            "sendCoins",
+            &json!({
+                "chain": "ltc",
+                "address": "ltc1qw508d6qejxtdg4y5r3zarvary0c5xw7kgmn4n9",
+                "amount": 50_000_000,
+                "reference": "order-7",
+                "description": "Claim reward"
+            }),
+            true,
+        );
+        assert!(coin_view.amount_primary.is_some());
+        assert!(coin_view.details.iter().any(|d| d.contains("ltc1qw508")));
+        assert!(coin_view.details.iter().any(|d| d.contains("Reference: order-7")));
+
+        // Invalid reference (empty, overlong, control char), both address+identityKey, and identityKey-only return 400 COIN_BAD_ARGS.
+        for bad_body in [
+            json!({"chain": "ltc", "address": "ltc1qw508d6qejxtdg4y5r3zarvary0c5xw7kgmn4n9", "amount": 1000, "reference": "   "}),
+            json!({"chain": "ltc", "address": "ltc1qw508d6qejxtdg4y5r3zarvary0c5xw7kgmn4n9", "amount": 1000, "reference": "a".repeat(129)}),
+            json!({"chain": "ltc", "address": "ltc1qw508d6qejxtdg4y5r3zarvary0c5xw7kgmn4n9", "amount": 1000, "reference": "ord\n1"}),
+            json!({"chain": "ltc", "address": "ltc1qw508d6qejxtdg4y5r3zarvary0c5xw7kgmn4n9", "identityKey": summary.identity_key, "amount": 1000}),
+            json!({"chain": "ltc", "identityKey": summary.identity_key, "amount": 1000}),
+        ] {
+            let err = super::validate_coin_send_params("sendCoins", &bad_body).expect("must fail validation");
+            assert_eq!(err.status, 400);
+            assert!(err.body.contains("COIN_BAD_ARGS"), "body={}", err.body);
+        }
+
+        // #73: UTC calendar month start helper.
+        // 2026-12-22T15:30:00Z = 1797953400000 ms -> 2026-12-01T00:00:00Z = 1796083200000 ms
+        assert_eq!(super::utc_calendar_month_start_ms(1_797_953_400_000), 1_796_083_200_000);
+        // 2024-02-29T23:59:59Z (leap year) = 1709251199000 ms -> 2024-02-01T00:00:00Z = 1706745600000 ms
+        assert_eq!(super::utc_calendar_month_start_ms(1_709_251_199_000), 1_706_745_600_000);
 
         svc.lock();
         let _ = std::fs::remove_dir_all(&dir);

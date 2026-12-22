@@ -219,10 +219,10 @@ pub fn transition_vault_rotation(
                     state.phase.as_str()
                 ));
             }
-            if state.paused_from.is_some() {
+            if let Some(paused_from) = state.paused_from {
                 return Err(format!(
                     "Already paused at \"{}\".",
-                    state.paused_from.unwrap().as_str()
+                    paused_from.as_str()
                 ));
             }
             let mut next = state.clone();
@@ -460,7 +460,11 @@ impl HandCashChart for VaultRotationMachine {
     ) -> (Snapshot<Self::State, Self::Context>, Vec<Self::Effect>) {
         match transition_vault_rotation(&snapshot.context, event) {
             Ok(next) => (Snapshot::new(next.phase, next), Vec::new()),
-            Err(_) => (snapshot.clone(), Vec::new()),
+            Err(err) => {
+                let mut ctx = snapshot.context.clone();
+                ctx.error = Some(err);
+                (Snapshot::new(snapshot.value, ctx), Vec::new())
+            }
         }
     }
 }
@@ -702,7 +706,145 @@ pub fn transition_inbound_transfer(
             }
             Ok(InboundTransferStatus::Expired)
         }
+    }
 }
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OutboundTransferContext {
+    pub error: Option<String>,
+}
+
+/// `Statechart` / `HandCashChart` adapter for `OutboundTransferStatus`.
+pub struct OutboundTransferMachine;
+
+impl Statechart for OutboundTransferMachine {
+    type State = OutboundTransferStatus;
+    type Context = OutboundTransferContext;
+    type Event = OutboundTransferEvent;
+    type Input = ();
+
+    const ID: &'static str = "outboundTransfer";
+
+    fn initial(_input: Self::Input) -> Snapshot<Self::State, Self::Context> {
+        Snapshot::new(
+            OutboundTransferStatus::Draft,
+            OutboundTransferContext::default(),
+        )
+    }
+
+    fn transition(
+        snapshot: &Snapshot<Self::State, Self::Context>,
+        event: Self::Event,
+    ) -> Snapshot<Self::State, Self::Context> {
+        Self::step(snapshot, event).0
+    }
+
+    fn state_value(state: &Self::State) -> StateValue {
+        StateValue::leaf(state.as_str())
+    }
+}
+
+impl HandCashChart for OutboundTransferMachine {
+    const MANIFEST_ID: &'static str = "outboundTransfer";
+    const TOP_LEVEL_STATES: &'static [&'static str] = &[
+        "draft",
+        "awaitingRecipient",
+        "accepted",
+        "transferring",
+        "completed",
+        "declined",
+        "cancelled",
+        "expired",
+    ];
+    type Effect = ();
+
+    fn is_done(state: &Self::State) -> bool {
+        state.is_terminal()
+    }
+
+    fn step(
+        snapshot: &Snapshot<Self::State, Self::Context>,
+        event: Self::Event,
+    ) -> (Snapshot<Self::State, Self::Context>, Vec<Self::Effect>) {
+        match transition_outbound_transfer(snapshot.value, event) {
+            Ok(next) => (
+                Snapshot::new(next, OutboundTransferContext { error: None }),
+                Vec::new(),
+            ),
+            Err(err) => (
+                Snapshot::new(snapshot.value, OutboundTransferContext { error: Some(err) }),
+                Vec::new(),
+            ),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct InboundTransferContext {
+    pub error: Option<String>,
+}
+
+/// `Statechart` / `HandCashChart` adapter for `InboundTransferStatus`.
+pub struct InboundTransferMachine;
+
+impl Statechart for InboundTransferMachine {
+    type State = InboundTransferStatus;
+    type Context = InboundTransferContext;
+    type Event = InboundTransferEvent;
+    type Input = ();
+
+    const ID: &'static str = "inboundTransfer";
+
+    fn initial(_input: Self::Input) -> Snapshot<Self::State, Self::Context> {
+        Snapshot::new(
+            InboundTransferStatus::PendingApproval,
+            InboundTransferContext::default(),
+        )
+    }
+
+    fn transition(
+        snapshot: &Snapshot<Self::State, Self::Context>,
+        event: Self::Event,
+    ) -> Snapshot<Self::State, Self::Context> {
+        Self::step(snapshot, event).0
+    }
+
+    fn state_value(state: &Self::State) -> StateValue {
+        StateValue::leaf(state.as_str())
+    }
+}
+
+impl HandCashChart for InboundTransferMachine {
+    const MANIFEST_ID: &'static str = "inboundTransfer";
+    const TOP_LEVEL_STATES: &'static [&'static str] = &[
+        "pendingApproval",
+        "approved",
+        "importing",
+        "active",
+        "declined",
+        "expired",
+    ];
+    type Effect = ();
+
+    fn is_done(state: &Self::State) -> bool {
+        state.is_terminal()
+    }
+
+    fn step(
+        snapshot: &Snapshot<Self::State, Self::Context>,
+        event: Self::Event,
+    ) -> (Snapshot<Self::State, Self::Context>, Vec<Self::Effect>) {
+        match transition_inbound_transfer(snapshot.value, event) {
+            Ok(next) => (
+                Snapshot::new(next, InboundTransferContext { error: None }),
+                Vec::new(),
+            ),
+            Err(err) => (
+                Snapshot::new(snapshot.value, InboundTransferContext { error: Some(err) }),
+                Vec::new(),
+            ),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -852,5 +994,61 @@ mod tests {
         let st = transition_inbound_transfer(st, InboundTransferEvent::CompleteImport).unwrap();
         assert_eq!(st, InboundTransferStatus::Active);
         assert!(transition_inbound_transfer(st, InboundTransferEvent::Decline).is_err());
+    }
+
+    #[test]
+    fn vault_rotation_machine_preserves_refusal_error_in_context() {
+        let mut actor = crate::EffectActor::<VaultRotationMachine>::default();
+        actor.send(VaultRotationEvent::StartPreflight {
+            old_identity_key: "02aaa".into(),
+            new_identity_key: "02bbb".into(),
+        });
+        assert_eq!(*actor.state(), VaultRotationPhase::Preflight);
+        assert!(actor.context().error.is_none());
+        actor.send(VaultRotationEvent::FreezeAccounts {
+            all_accounts_held_here: true,
+        });
+        assert_eq!(*actor.state(), VaultRotationPhase::Preflight);
+        assert!(actor.context().error.is_some());
+    }
+
+    #[test]
+    fn outbound_transfer_machine_walks_happy_path_and_preserves_errors() {
+        let mut actor = crate::EffectActor::<OutboundTransferMachine>::default();
+        assert_eq!(actor.state_attr(), "draft");
+        actor.send(OutboundTransferEvent::StartTransfer);
+        assert_eq!(actor.state_attr(), "draft");
+        assert!(actor.context().error.is_some());
+        actor.send(OutboundTransferEvent::Send);
+        assert_eq!(actor.state_attr(), "awaitingRecipient");
+        assert!(actor.context().error.is_none());
+        actor.send(OutboundTransferEvent::RecipientAccepted);
+        actor.send(OutboundTransferEvent::StartTransfer);
+        actor.send(OutboundTransferEvent::Complete);
+        assert_eq!(actor.state_attr(), "completed");
+        assert!(OutboundTransferMachine::is_done(actor.state()));
+    }
+
+    #[test]
+    fn inbound_transfer_machine_enforces_explicit_approval_and_preserves_errors() {
+        let mut actor = crate::EffectActor::<InboundTransferMachine>::default();
+        assert_eq!(actor.state_attr(), "pendingApproval");
+        actor.send(InboundTransferEvent::StartImport);
+        assert_eq!(actor.state_attr(), "pendingApproval");
+        assert!(actor.context().error.is_some());
+        actor.send(InboundTransferEvent::Approve {
+            user_confirmed: false,
+        });
+        assert_eq!(actor.state_attr(), "pendingApproval");
+        assert!(actor.context().error.is_some());
+        actor.send(InboundTransferEvent::Approve {
+            user_confirmed: true,
+        });
+        assert_eq!(actor.state_attr(), "approved");
+        assert!(actor.context().error.is_none());
+        actor.send(InboundTransferEvent::StartImport);
+        actor.send(InboundTransferEvent::CompleteImport);
+        assert_eq!(actor.state_attr(), "active");
+        assert!(InboundTransferMachine::is_done(actor.state()));
     }
 }

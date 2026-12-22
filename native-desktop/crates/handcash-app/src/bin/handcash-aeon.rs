@@ -36,7 +36,15 @@ fn install_crash_log() {
 }
 
 fn acquire_instance_lock() -> handcash_shell::durable::InstanceLock {
-    match handcash_shell::durable::InstanceLock::acquire_default() {
+    let is_relaunch = std::env::var_os("HANDCASH_RELAUNCH").is_some();
+    let res = if is_relaunch {
+        handcash_shell::durable::InstanceLock::acquire_default_with_wait(
+            std::time::Duration::from_secs(5),
+        )
+    } else {
+        handcash_shell::durable::InstanceLock::acquire_default()
+    };
+    match res {
         Ok(lock) => lock,
         Err(err) => {
             eprintln!("[startup] {err}");

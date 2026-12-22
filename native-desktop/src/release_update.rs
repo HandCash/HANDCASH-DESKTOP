@@ -1,8 +1,10 @@
-//! Portable release downloads only: never replace an executable or touch wallet data.
+//! Verified release updates with Ed25519 manifest signatures, SHA-256 checksums,
+//! atomic in-place binary replacement, and relaunch — while keeping wallet data isolated.
 //!
 //! Security (HC-S10-02): every release update MUST carry a pinned GitHub release URL,
 //! a valid Ed25519 signature over `handcash-release-manifest.json`, and a matching
-//! SHA-256 checksum for the downloaded platform archive before offering or saving it.
+//! SHA-256 checksum for the downloaded platform archive before staging, replacing,
+//! or revealing it.
 use crate::durable::DurableStore;
 use base64::Engine as _;
 use ring::signature::{UnparsedPublicKey, ED25519};
@@ -54,6 +56,7 @@ type Push = Arc<dyn Fn(Value) + Send + Sync>;
 type Fetch = Arc<dyn Fn() -> Result<Value, String> + Send + Sync>;
 type FetchBytes = Arc<dyn Fn(&str, u64) -> Result<Vec<u8>, String> + Send + Sync>;
 type OpenArtifact = Arc<dyn Fn(&Path) -> Result<(), String> + Send + Sync>;
+type Relaunch = Arc<dyn Fn(&Path) -> Result<(), String> + Send + Sync>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ReleaseCandidate {
@@ -74,10 +77,22 @@ struct PendingRelease {
     expected_sha256: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct StagedRelease {
+    version: String,
+    archive_sha256: String,
+    primary_bin_name: String,
+    primary_sha256: String,
+    webview_bin_name: Option<String>,
+}
+
 struct State {
     status: Value,
     pending: Option<PendingRelease>,
+    staged: Option<StagedRelease>,
     checking: bool,
+    downloading: bool,
+    installing: bool,
     generation: u64,
 }
 
@@ -89,26 +104,118 @@ pub struct ReleaseUpdater {
     fetch: Fetch,
     fetch_bytes: FetchBytes,
     open_artifact: OpenArtifact,
+    relaunch_fn: Relaunch,
     signing_public_key: Mutex<[u8; 32]>,
     download_dir: PathBuf,
+    staging_dir: PathBuf,
     os: String,
     arch: String,
 }
 
-fn version(s: &str) -> Option<[u64; 3]> {
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PreIdent {
+    Num(u64),
+    Text(String),
+}
+
+impl Ord for PreIdent {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        match (self, other) {
+            (Self::Num(a), Self::Num(b)) => a.cmp(b),
+            (Self::Num(_), Self::Text(_)) => std::cmp::Ordering::Less,
+            (Self::Text(_), Self::Num(_)) => std::cmp::Ordering::Greater,
+            (Self::Text(a), Self::Text(b)) => a.cmp(b),
+        }
+    }
+}
+
+impl PartialOrd for PreIdent {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ParsedVersion {
+    core: [u64; 3],
+    prerelease: Vec<PreIdent>,
+}
+
+impl Ord for ParsedVersion {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        match self.core.cmp(&other.core) {
+            std::cmp::Ordering::Equal => match (self.prerelease.is_empty(), other.prerelease.is_empty()) {
+                (true, true) => std::cmp::Ordering::Equal,
+                // Stable release ranks higher than prerelease of the same core version
+                // (e.g. 1.3.736 > 1.3.736-nightly.42).
+                (true, false) => std::cmp::Ordering::Greater,
+                (false, true) => std::cmp::Ordering::Less,
+                (false, false) => self.prerelease.cmp(&other.prerelease),
+            },
+            ord => ord,
+        }
+    }
+}
+
+impl PartialOrd for ParsedVersion {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+pub fn is_nightly_version(s: &str) -> bool {
+    let trimmed = s.trim();
+    let stripped = trimmed.strip_prefix('v').unwrap_or(trimmed);
+    let Some((_, suffix)) = stripped.split_once('-') else {
+        return false;
+    };
+    suffix
+        .split('.')
+        .next()
+        .is_some_and(|head| head.eq_ignore_ascii_case("nightly"))
+}
+
+fn parse_version(s: &str) -> Option<ParsedVersion> {
     let s = s.trim().strip_prefix('v').unwrap_or(s.trim());
     let mut parts = s.splitn(2, '-');
     let numbers = parts.next()?;
+    let mut prerelease = Vec::new();
     if let Some(suffix) = parts.next() {
-        if suffix.is_empty() || !suffix.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-') {
+        if suffix.is_empty()
+            || !suffix
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+        {
             return None;
+        }
+        for seg in suffix.split('.') {
+            if seg.is_empty() {
+                return None;
+            }
+            if seg.bytes().all(|b| b.is_ascii_digit()) {
+                prerelease.push(PreIdent::Num(seg.parse().ok()?));
+            } else {
+                prerelease.push(PreIdent::Text(seg.to_ascii_lowercase()));
+            }
         }
     }
     let values: Vec<_> = numbers.split('.').collect();
-    if values.len() != 3 || values.iter().any(|s| s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit())) {
+    if values.len() != 3
+        || values
+            .iter()
+            .any(|s| s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()))
+    {
         return None;
     }
-    Some([values[0].parse().ok()?, values[1].parse().ok()?, values[2].parse().ok()?])
+    Some(ParsedVersion {
+        core: [values[0].parse().ok()?, values[1].parse().ok()?, values[2].parse().ok()?],
+        prerelease,
+    })
+}
+
+#[cfg(test)]
+fn version(s: &str) -> Option<[u64; 3]> {
+    parse_version(s).map(|v| v.core)
 }
 
 fn parse_hex_32(hex_str: &str, label: &str) -> Result<[u8; 32], String> {
@@ -264,9 +371,15 @@ pub fn verify_artifact_sha256(
     Ok(out)
 }
 
-fn select_candidate(releases: &Value, current: &str, os: &str, arch: &str) -> Option<ReleaseCandidate> {
-    let current = version(current)?;
-    let mut best: Option<([u64; 3], ReleaseCandidate)> = None;
+fn select_candidate(
+    releases: &Value,
+    current: &str,
+    os: &str,
+    arch: &str,
+    include_nightly: bool,
+) -> Option<ReleaseCandidate> {
+    let current = parse_version(current)?;
+    let mut best: Option<(ParsedVersion, ReleaseCandidate)> = None;
     for release in releases.as_array()? {
         if release["draft"] == true {
             continue;
@@ -276,7 +389,10 @@ fn select_candidate(releases: &Value, current: &str, os: &str, arch: &str) -> Op
         };
         let tag = tag.trim();
         let v = tag.strip_prefix('v').unwrap_or(tag);
-        let Some(parsed) = version(v) else {
+        if !include_nightly && is_nightly_version(v) {
+            continue;
+        }
+        let Some(parsed) = parse_version(v) else {
             continue;
         };
         if parsed <= current || best.as_ref().is_some_and(|b| parsed <= b.0) {
@@ -472,6 +588,396 @@ fn write_verified_artifact(dir: &Path, asset_name: &str, bytes: &[u8]) -> Result
     Ok(dest)
 }
 
+struct ExtractedBinaries {
+    primary_name: String,
+    primary_bytes: Vec<u8>,
+    webview: Option<(String, Vec<u8>)>,
+}
+
+fn expected_binary_names(os: &str) -> Option<(&'static str, &'static str)> {
+    match os {
+        "linux" => Some(("handcash-aeon", "handcash-webview")),
+        "win" => Some(("handcash-aeon.exe", "handcash-webview.exe")),
+        _ => None,
+    }
+}
+
+fn is_safe_zip_entry_name(name: &str) -> bool {
+    if name.is_empty()
+        || name.starts_with('/')
+        || name.bytes().any(|b| b == 0 || b == 0x5c)
+    {
+        return false;
+    }
+    for part in name.split('/') {
+        if part == ".." {
+            return false;
+        }
+    }
+    true
+}
+
+fn read_u16_le(buf: &[u8], off: usize) -> Option<u16> {
+    let b: [u8; 2] = buf.get(off..off.checked_add(2)?)?.try_into().ok()?;
+    Some(u16::from_le_bytes(b))
+}
+
+fn read_u32_le(buf: &[u8], off: usize) -> Option<u32> {
+    let b: [u8; 4] = buf.get(off..off.checked_add(4)?)?.try_into().ok()?;
+    Some(u32::from_le_bytes(b))
+}
+
+/// Extracts the verified HandCash Desktop executable (and optional `handcash-webview`
+/// companion) from a SHA-256-verified ZIP archive. Pure Rust (Stored + Deflate via
+/// `flate2`), rejecting zip-slip paths, symlinks, and oversized entries.
+///
+/// Returns `Ok(None)` when the archive is not an in-place-replaceable ZIP (for example
+/// macOS `.app` bundles or non-zip sideload packages), so the caller can fall back to
+/// revealing the verified archive.
+fn extract_verified_release_binaries(
+    zip_bytes: &[u8],
+    os: &str,
+) -> Result<Option<ExtractedBinaries>, String> {
+    let Some((primary_name, webview_name)) = expected_binary_names(os) else {
+        return Ok(None);
+    };
+    if zip_bytes.len() < 22 {
+        return Ok(None);
+    }
+    let min_pos = zip_bytes.len().saturating_sub(22 + 65535);
+    let mut eocd_pos = None;
+    let mut i = zip_bytes.len() - 22;
+    loop {
+        if read_u32_le(zip_bytes, i) == Some(0x0605_4b50) {
+            let comment_len = read_u16_le(zip_bytes, i + 20).unwrap_or(0) as usize;
+            if i + 22 + comment_len == zip_bytes.len() {
+                eocd_pos = Some(i);
+                break;
+            }
+        }
+        if i == min_pos {
+            break;
+        }
+        i -= 1;
+    }
+    let Some(eocd) = eocd_pos else {
+        return Ok(None);
+    };
+    let cd_entries = read_u16_le(zip_bytes, eocd + 10).ok_or("Malformed release zip EOCD")? as usize;
+    let cd_size = read_u32_le(zip_bytes, eocd + 12).ok_or("Malformed release zip EOCD")? as usize;
+    let cd_offset = read_u32_le(zip_bytes, eocd + 16).ok_or("Malformed release zip EOCD")? as usize;
+    let cd_end = cd_offset
+        .checked_add(cd_size)
+        .filter(|&end| end <= eocd)
+        .ok_or("Malformed release zip central directory")?;
+
+    let primary_nested = format!("HandCash/{primary_name}");
+    let webview_nested = format!("HandCash/{webview_name}");
+
+    let mut primary_bytes: Option<Vec<u8>> = None;
+    let mut webview_bytes: Option<Vec<u8>> = None;
+    let mut cursor = cd_offset;
+    for _ in 0..cd_entries {
+        if cursor + 46 > cd_end || read_u32_le(zip_bytes, cursor) != Some(0x0201_4b50) {
+            return Err("Malformed release zip central directory entry".into());
+        }
+        let method = read_u16_le(zip_bytes, cursor + 10).ok_or("Malformed zip entry")?;
+        let comp_size = read_u32_le(zip_bytes, cursor + 20).ok_or("Malformed zip entry")? as usize;
+        let uncomp_size = read_u32_le(zip_bytes, cursor + 24).ok_or("Malformed zip entry")? as usize;
+        let name_len = read_u16_le(zip_bytes, cursor + 28).ok_or("Malformed zip entry")? as usize;
+        let extra_len = read_u16_le(zip_bytes, cursor + 30).ok_or("Malformed zip entry")? as usize;
+        let comment_len = read_u16_le(zip_bytes, cursor + 32).ok_or("Malformed zip entry")? as usize;
+        let ext_attrs = read_u32_le(zip_bytes, cursor + 38).ok_or("Malformed zip entry")?;
+        let local_off = read_u32_le(zip_bytes, cursor + 42).ok_or("Malformed zip entry")? as usize;
+
+        let name_start = cursor + 46;
+        let name_end = name_start
+            .checked_add(name_len)
+            .filter(|&e| e <= cd_end)
+            .ok_or("Malformed zip filename bounds")?;
+        let entry_name = std::str::from_utf8(&zip_bytes[name_start..name_end])
+            .map_err(|_| "Non-UTF-8 release zip entry".to_string())?;
+        if !is_safe_zip_entry_name(entry_name) {
+            return Err("Refusing unsafe path in release zip".into());
+        }
+        let unix_mode = (ext_attrs >> 16) & 0o170000;
+        let is_symlink = unix_mode == 0o120000;
+
+        let is_primary = entry_name == primary_nested || entry_name == primary_name;
+        let is_webview = entry_name == webview_nested || entry_name == webview_name;
+        if is_primary || is_webview {
+            if is_symlink {
+                return Err("Refusing symlinked executable in release zip".into());
+            }
+            if uncomp_size == 0 || (uncomp_size as u64) > MAX_ARTIFACT_BYTES {
+                return Err("Release executable size out of bounds".into());
+            }
+            if local_off + 30 > cd_offset || read_u32_le(zip_bytes, local_off) != Some(0x0403_4b50) {
+                return Err("Malformed release zip local header".into());
+            }
+            let l_name_len = read_u16_le(zip_bytes, local_off + 26).ok_or("Malformed local header")? as usize;
+            let l_extra_len = read_u16_le(zip_bytes, local_off + 28).ok_or("Malformed local header")? as usize;
+            let data_start = local_off
+                .checked_add(30)
+                .and_then(|v| v.checked_add(l_name_len))
+                .and_then(|v| v.checked_add(l_extra_len))
+                .ok_or("Malformed local header offset")?;
+            let data_end = data_start
+                .checked_add(comp_size)
+                .filter(|&e| e <= cd_offset)
+                .ok_or("Release zip compressed data out of bounds")?;
+            let comp_slice = &zip_bytes[data_start..data_end];
+            let extracted = match method {
+                0 => {
+                    if comp_slice.len() != uncomp_size {
+                        return Err("Stored release binary length mismatch".into());
+                    }
+                    comp_slice.to_vec()
+                }
+                8 => {
+                    let mut decoder = flate2::read::DeflateDecoder::new(comp_slice);
+                    let mut out = Vec::with_capacity(uncomp_size.min(8 * 1024 * 1024));
+                    decoder
+                        .by_ref()
+                        .take(MAX_ARTIFACT_BYTES.saturating_add(1))
+                        .read_to_end(&mut out)
+                        .map_err(|_| "Could not decompress release binary".to_string())?;
+                    if (out.len() as u64) > MAX_ARTIFACT_BYTES || out.len() != uncomp_size {
+                        return Err("Decompressed release binary size mismatch".into());
+                    }
+                    out
+                }
+                _ => return Err(format!("Unsupported zip compression method ({method})")),
+            };
+            if is_primary {
+                primary_bytes = Some(extracted);
+            } else {
+                webview_bytes = Some(extracted);
+            }
+        }
+        cursor = name_end
+            .checked_add(extra_len)
+            .and_then(|v| v.checked_add(comment_len))
+            .filter(|&e| e <= cd_end)
+            .ok_or("Malformed zip central directory cursor")?;
+    }
+
+    let Some(primary_bytes) = primary_bytes else {
+        return Ok(None);
+    };
+    Ok(Some(ExtractedBinaries {
+        primary_name: primary_name.to_string(),
+        primary_bytes,
+        webview: webview_bytes.map(|b| (webview_name.to_string(), b)),
+    }))
+}
+
+fn reject_symlink(path: &Path, label: &str) -> Result<(), String> {
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(format!("Refusing symlinked {label}"));
+        }
+    }
+    Ok(())
+}
+
+/// Atomically stages extracted verified binaries into `staging_dir` (`update-ready/`).
+fn stage_verified_binaries(
+    staging_dir: &Path,
+    ver: &str,
+    archive_sha256: &str,
+    bins: &ExtractedBinaries,
+) -> Result<StagedRelease, String> {
+    let parent = staging_dir
+        .parent()
+        .ok_or_else(|| "Invalid update staging path".to_string())?;
+    reject_symlink(parent, "update staging parent")?;
+    reject_symlink(staging_dir, "update staging directory")?;
+    std::fs::create_dir_all(parent)
+        .map_err(|_| "Could not prepare update staging parent".to_string())?;
+
+    let next = parent.join("update-ready.next");
+    reject_symlink(&next, "update staging temp dir")?;
+    let _ = std::fs::remove_dir_all(&next);
+    std::fs::create_dir_all(&next)
+        .map_err(|_| "Could not create update staging directory".to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&next, std::fs::Permissions::from_mode(0o700));
+    }
+
+    let primary_dest = next.join(&bins.primary_name);
+    std::fs::write(&primary_dest, &bins.primary_bytes)
+        .map_err(|_| "Could not write staged update binary".to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&primary_dest, std::fs::Permissions::from_mode(0o755));
+    }
+    let primary_sha256 = hex::encode(Sha256::digest(&bins.primary_bytes));
+
+    let mut webview_bin_name = None;
+    if let Some((ref wv_name, ref wv_bytes)) = bins.webview {
+        let wv_dest = next.join(wv_name);
+        std::fs::write(&wv_dest, wv_bytes)
+            .map_err(|_| "Could not write staged webview binary".to_string())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&wv_dest, std::fs::Permissions::from_mode(0o755));
+        }
+        webview_bin_name = Some(wv_name.clone());
+    }
+
+    write_atomic(&next.join("version.txt"), &format!("{ver}\n"))
+        .map_err(|_| "Could not write staged version metadata".to_string())?;
+    write_atomic(&next.join("archive-sha256.txt"), &format!("{archive_sha256}\n"))
+        .map_err(|_| "Could not write staged archive checksum".to_string())?;
+    write_atomic(&next.join("primary-sha256.txt"), &format!("{primary_sha256}\n"))
+        .map_err(|_| "Could not write staged binary checksum".to_string())?;
+
+    if staging_dir.exists() {
+        let stale = parent.join(format!("update-ready.stale-{}", now_ms()));
+        std::fs::rename(staging_dir, &stale)
+            .map_err(|_| "Could not rotate previous staged update".to_string())?;
+        let _ = std::fs::remove_dir_all(&stale);
+    }
+    if std::fs::rename(&next, staging_dir).is_err() {
+        let _ = std::fs::remove_dir_all(&next);
+        return Err("Could not finalize staged update".into());
+    }
+    Ok(StagedRelease {
+        version: ver.to_string(),
+        archive_sha256: archive_sha256.to_string(),
+        primary_bin_name: bins.primary_name.clone(),
+        primary_sha256,
+        webview_bin_name,
+    })
+}
+
+/// Inspects an existing `staging_dir` on startup: removes it if already installed
+/// (`staged <= current`), or restores a verified `StagedRelease` only when its
+/// `primary-sha256.txt` matches the staged binary on disk.
+fn load_or_clean_staged_release(
+    staging_dir: &Path,
+    current: &str,
+    os: &str,
+) -> Option<StagedRelease> {
+    let (primary_name, webview_name) = expected_binary_names(os)?;
+    let primary_path = staging_dir.join(primary_name);
+    if !primary_path.is_file() {
+        return None;
+    }
+    let staged_ver = std::fs::read_to_string(staging_dir.join("version.txt"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())?;
+    if let (Some(sv), Some(cv)) = (parse_version(&staged_ver), parse_version(current)) {
+        if sv <= cv {
+            let _ = std::fs::remove_dir_all(staging_dir);
+            return None;
+        }
+    }
+    let expected_primary_sha = std::fs::read_to_string(staging_dir.join("primary-sha256.txt"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())?;
+    let archive_sha256 = std::fs::read_to_string(staging_dir.join("archive-sha256.txt"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    let bytes = std::fs::read(&primary_path).ok()?;
+    if verify_artifact_sha256(bytes.as_slice(), &expected_primary_sha, MAX_ARTIFACT_BYTES).is_err() {
+        return None;
+    }
+    let webview_bin_name = staging_dir
+        .join(webview_name)
+        .is_file()
+        .then(|| webview_name.to_string());
+    Some(StagedRelease {
+        version: staged_ver,
+        archive_sha256,
+        primary_bin_name: primary_name.to_string(),
+        primary_sha256: expected_primary_sha,
+        webview_bin_name,
+    })
+}
+
+/// Ensures the target binary path is isolated from wallet data directories and files.
+fn ensure_isolated_target_bin(target_bin: &Path, store_dir: &Path) -> Result<(), String> {
+    let target_parent = target_bin
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| "Target binary has no parent directory".to_string())?;
+    let file_name = target_bin
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    let lower = file_name.to_ascii_lowercase();
+    if lower.is_empty()
+        || lower.ends_with(".sqlite")
+        || lower.ends_with(".db")
+        || lower.ends_with(".json")
+        || lower == "instance.lock"
+        || lower == "durable"
+    {
+        return Err("Refusing to replace a wallet data path".into());
+    }
+    let canon_store = std::fs::canonicalize(store_dir).unwrap_or_else(|_| store_dir.to_path_buf());
+    let canon_parent =
+        std::fs::canonicalize(target_parent).unwrap_or_else(|_| target_parent.to_path_buf());
+    if canon_parent.starts_with(&canon_store) {
+        return Err("Refusing to install binary inside wallet data directory".into());
+    }
+    if let Some(wallet_root) = canon_store
+        .file_name()
+        .filter(|n| *n == "durable")
+        .and_then(|_| canon_store.parent())
+    {
+        if canon_parent.starts_with(wallet_root) {
+            return Err("Refusing to install binary inside wallet data directory".into());
+        }
+    }
+    Ok(())
+}
+
+fn swap_one_binary(staged_src: &Path, target: &Path) -> Result<(), String> {
+    let parent = target
+        .parent()
+        .ok_or_else(|| "Target binary has no parent directory".to_string())?;
+    let name = target
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| "Invalid target binary name".to_string())?;
+    let new_tmp = parent.join(format!("{name}.new"));
+    let prev = parent.join(format!("{name}.previous"));
+    reject_symlink(&new_tmp, "temporary update binary")?;
+    reject_symlink(&prev, "backup binary")?;
+    reject_symlink(target, "target binary")?;
+    std::fs::copy(staged_src, &new_tmp)
+        .map_err(|e| format!("Failed to copy staged binary into install dir: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&new_tmp, std::fs::Permissions::from_mode(0o755));
+    }
+    let had_target = target.exists();
+    if had_target {
+        let _ = std::fs::remove_file(&prev);
+        std::fs::rename(target, &prev)
+            .map_err(|e| format!("Failed to back up current binary: {e}"))?;
+    }
+    if let Err(err) = std::fs::rename(&new_tmp, target) {
+        let _ = std::fs::remove_file(&new_tmp);
+        if had_target && prev.exists() {
+            let _ = std::fs::rename(&prev, target);
+        }
+        return Err(format!("Failed to move new binary into place: {err}"));
+    }
+    Ok(())
+}
+
 impl ReleaseUpdater {
     pub fn new(store: Arc<DurableStore>, current: &str, platform: &str) -> Arc<Self> {
         let mode = store
@@ -481,20 +987,55 @@ impl ReleaseUpdater {
         let signing_public_key = parse_signing_public_key(active_default_signing_public_key_hex())
             .expect("pinned release signing public key must be valid 32-byte hex");
         let download_dir = store.dir().join("verified-updates");
+        let staging_dir = store.dir().join("update-ready");
+        let os = match platform {
+            "win32" => "win",
+            "darwin" => "mac",
+            "android" => "android",
+            "ios" => "ios",
+            _ => "linux",
+        }
+        .to_string();
+        let initial_staged = if mode == "none" {
+            None
+        } else {
+            load_or_clean_staged_release(&staging_dir, current, &os)
+        };
+        let (initial_phase, initial_avail, initial_can_install, initial_sha, initial_pct) =
+            if let Some(ref st) = initial_staged {
+                (
+                    "ready",
+                    json!(st.version),
+                    true,
+                    if st.archive_sha256.is_empty() {
+                        Value::Null
+                    } else {
+                        json!(st.archive_sha256)
+                    },
+                    json!(100),
+                )
+            } else {
+                ("idle", Value::Null, false, Value::Null, Value::Null)
+            };
         Arc::new(Self {
             state: Mutex::new(State {
                 status: json!({
-                    "phase": "idle",
+                    "phase": initial_phase,
                     "mode": mode,
+                    "channel": "stable",
                     "currentVersion": current,
-                    "availableVersion": null,
-                    "percent": null,
+                    "availableVersion": initial_avail,
+                    "percent": initial_pct,
                     "error": null,
-                    "canInstall": false,
-                    "verifiedSha256": null
+                    "canInstall": initial_can_install,
+                    "verifiedSha256": initial_sha,
+                    "sideloadManual": false
                 }),
                 pending: None,
+                staged: initial_staged,
                 checking: false,
+                downloading: false,
+                installing: false,
                 generation: 0,
             }),
             push: Mutex::new(None),
@@ -502,17 +1043,12 @@ impl ReleaseUpdater {
             fetch: Arc::new(fetch),
             fetch_bytes: Arc::new(fetch_pinned_bytes),
             open_artifact: Arc::new(default_open_artifact),
+            relaunch_fn: Arc::new(|p| relaunch(p).map_err(|e| e.to_string())),
             signing_public_key: Mutex::new(signing_public_key),
             download_dir,
+            staging_dir,
             started: std::sync::atomic::AtomicBool::new(false),
-            os: match platform {
-                "win32" => "win",
-                "darwin" => "mac",
-                "android" => "android",
-                "ios" => "ios",
-                _ => "linux",
-            }
-            .into(),
+            os,
             arch: if cfg!(target_arch = "aarch64") { "arm64" } else { "x64" }.into(),
         })
     }
@@ -544,6 +1080,51 @@ impl ReleaseUpdater {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).status.clone()
     }
 
+    pub fn channel(&self) -> String {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .status["channel"]
+            .as_str()
+            .unwrap_or("stable")
+            .to_string()
+    }
+
+    /// Switch update channel between `"stable"` (default) and `"nightly"` (Labs opt-in).
+    /// Switching back to `"stable"` clears any pending or staged nightly release.
+    pub fn set_channel(&self, channel: &str) -> Result<Value, String> {
+        if !matches!(channel, "stable" | "nightly") {
+            return Err("Invalid update channel".into());
+        }
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if s.status["channel"] == channel {
+            return Ok(s.status.clone());
+        }
+        s.generation += 1;
+        s.status["channel"] = json!(channel);
+        s.pending = None;
+        let drop_staged = channel == "stable"
+            && s.staged
+                .as_ref()
+                .is_some_and(|st| is_nightly_version(&st.version));
+        if drop_staged {
+            s.staged = None;
+            let _ = std::fs::remove_dir_all(&self.staging_dir);
+        }
+        if s.staged.is_none() {
+            s.status["phase"] = json!("idle");
+            s.status["availableVersion"] = Value::Null;
+            s.status["percent"] = Value::Null;
+            s.status["canInstall"] = json!(false);
+            s.status["verifiedSha256"] = Value::Null;
+            s.status["sideloadManual"] = json!(false);
+            s.status["error"] = Value::Null;
+        }
+        let status = s.status.clone();
+        drop(s);
+        Ok(self.publish(status))
+    }
+
     pub fn mode(&self, mode: &str) -> Result<Value, String> {
         if !["default", "manual", "none"].contains(&mode) {
             return Err("Invalid update mode".into());
@@ -555,10 +1136,13 @@ impl ReleaseUpdater {
         s.generation += 1;
         s.status["mode"] = json!(mode);
         s.pending = None;
+        s.staged = None;
         s.status["phase"] = json!("idle");
         s.status["availableVersion"] = Value::Null;
+        s.status["percent"] = Value::Null;
         s.status["canInstall"] = json!(false);
         s.status["verifiedSha256"] = Value::Null;
+        s.status["sideloadManual"] = json!(false);
         s.status["error"] = Value::Null;
         let status = s.status.clone();
         drop(s);
@@ -567,7 +1151,7 @@ impl ReleaseUpdater {
 
     pub fn check(&self, auto: bool) -> Value {
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if s.checking || (auto && s.status["mode"] != "default") {
+        if s.checking || s.downloading || s.installing || (auto && s.status["mode"] != "default") {
             return s.status.clone();
         }
         if s.status["mode"] == "none" {
@@ -585,6 +1169,7 @@ impl ReleaseUpdater {
         s.status["availableVersion"] = Value::Null;
         s.status["verifiedSha256"] = Value::Null;
         let current_version = s.status["currentVersion"].as_str().unwrap_or("").to_string();
+        let include_nightly = s.status["channel"] == "nightly";
         let generation = s.generation;
         let status = s.status.clone();
         drop(s);
@@ -593,7 +1178,13 @@ impl ReleaseUpdater {
         // No wallet/storage lock, or updater mutex, is held during HTTP or signature verification.
         let verify_key = *self.signing_public_key.lock().unwrap_or_else(|e| e.into_inner());
         let verified: Result<Option<PendingRelease>, String> = (self.fetch)().and_then(|releases| {
-            let Some(cand) = select_candidate(&releases, &current_version, &self.os, &self.arch) else {
+            let Some(cand) = select_candidate(
+                &releases,
+                &current_version,
+                &self.os,
+                &self.arch,
+                include_nightly,
+            ) else {
                 return Ok(None);
             };
             let manifest_bytes = (self.fetch_bytes)(&cand.manifest_url, MAX_MANIFEST_BYTES)?;
@@ -650,57 +1241,240 @@ impl ReleaseUpdater {
     }
 
     /// Download the verified release artifact, verify its SHA-256 against the signed manifest
-    /// before persisting or revealing it, and fail closed on any mismatch.
+    /// before staging or revealing it, and fail closed on any mismatch.
+    ///
+    /// When the verified archive contains a desktop binary (`handcash-aeon` / `handcash-aeon.exe`),
+    /// it is atomically staged into `<store_dir>/update-ready/` and phase transitions to `ready`
+    /// for in-place replacement via [`Self::install`]. Otherwise (e.g. macOS `.app` archives),
+    /// the verified archive is saved and revealed via `open_artifact`.
     pub fn download(&self) -> Value {
-        let s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if s.downloading || s.installing {
+            return s.status.clone();
+        }
         let generation = s.generation;
         let pending = if s.status["mode"] == "none" {
             None
         } else {
             s.pending.clone()
         };
-        drop(s);
-        let result: Result<String, String> = if let Some(pending) = pending {
-            if !pending.url.starts_with(PREFIX) {
-                Err("Release URL is outside the pinned repository prefix.".into())
-            } else {
-                (self.fetch_bytes)(&pending.url, MAX_ARTIFACT_BYTES)
-                    .and_then(|raw| {
-                        verify_artifact_sha256(
-                            raw.as_slice(),
-                            &pending.expected_sha256,
-                            MAX_ARTIFACT_BYTES,
-                        )
-                    })
-                    .and_then(|verified_bytes| {
-                        write_verified_artifact(&self.download_dir, &pending.asset_name, &verified_bytes)
-                    })
-                    .and_then(|saved_path| {
-                        (self.open_artifact)(&saved_path)?;
-                        Ok(format!(
-                            "Verified download saved to {} (SHA-256 verified) — unzip it over this install, then reopen HandCash.",
-                            saved_path.display()
-                        ))
-                    })
-            }
-        } else {
-            Err("Check for updates first.".into())
+        let Some(pending) = pending else {
+            s.status["error"] = json!("Check for updates first.");
+            let status = s.status.clone();
+            drop(s);
+            return self.publish(status);
         };
+        s.downloading = true;
+        s.status["phase"] = json!("downloading");
+        s.status["percent"] = json!(0);
+        s.status["error"] = Value::Null;
+        let status = s.status.clone();
+        drop(s);
+        self.publish(status);
+
+        enum DownloadOutcome {
+            Staged(StagedRelease),
+            ManualFallback(String),
+        }
+
+        let result: Result<DownloadOutcome, String> = if !pending.url.starts_with(PREFIX) {
+            Err("Release URL is outside the pinned repository prefix.".into())
+        } else {
+            (self.fetch_bytes)(&pending.url, MAX_ARTIFACT_BYTES)
+                .and_then(|raw| {
+                    verify_artifact_sha256(
+                        raw.as_slice(),
+                        &pending.expected_sha256,
+                        MAX_ARTIFACT_BYTES,
+                    )
+                })
+                .and_then(|verified_bytes| {
+                    let saved_path = write_verified_artifact(
+                        &self.download_dir,
+                        &pending.asset_name,
+                        &verified_bytes,
+                    )?;
+                    match extract_verified_release_binaries(&verified_bytes, &self.os)? {
+                        Some(bins) => {
+                            let staged = stage_verified_binaries(
+                                &self.staging_dir,
+                                &pending.version,
+                                &pending.expected_sha256,
+                                &bins,
+                            )?;
+                            Ok(DownloadOutcome::Staged(staged))
+                        }
+                        None => {
+                            (self.open_artifact)(&saved_path)?;
+                            Ok(DownloadOutcome::ManualFallback(format!(
+                                "Verified download saved to {} (SHA-256 verified) — unzip it over this install, then reopen HandCash.",
+                                saved_path.display()
+                            )))
+                        }
+                    }
+                })
+        };
+
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        s.downloading = false;
         if generation != s.generation {
             return s.status.clone();
         }
         match result {
-            Ok(msg) => {
+            Ok(DownloadOutcome::Staged(staged)) => {
+                s.status["phase"] = json!("ready");
+                s.status["percent"] = json!(100);
+                s.status["canInstall"] = json!(true);
+                s.status["sideloadManual"] = json!(false);
+                s.status["error"] = Value::Null;
+                s.staged = Some(staged);
+            }
+            Ok(DownloadOutcome::ManualFallback(msg)) => {
+                s.status["phase"] = json!("available");
+                s.status["percent"] = Value::Null;
+                s.status["sideloadManual"] = json!(true);
                 s.status["error"] = json!(msg);
             }
             Err(err) => {
+                s.status["phase"] = json!("error");
+                s.status["percent"] = Value::Null;
+                s.status["canInstall"] = json!(false);
                 s.status["error"] = json!(err);
             }
         }
         let status = s.status.clone();
         drop(s);
         self.publish(status)
+    }
+
+    /// Atomically replace the running HandCash Desktop binary with the staged verified
+    /// release (preserving `<bin>.previous` for rollback) and relaunch the new build.
+    /// Never touches wallet data directories or files.
+    pub fn install(&self) -> Result<Value, String> {
+        let target_bin = std::env::var_os("HANDCASH_INSTALL_BIN")
+            .map(PathBuf::from)
+            .or_else(|| std::env::current_exe().ok())
+            .ok_or_else(|| "Could not determine installed binary path".to_string())?;
+        self.install_to(&target_bin)
+    }
+
+    /// Atomically replace `target_bin` (and optional companion `handcash-webview`) with the
+    /// staged verified release and invoke the relaunch hook. Preserves `.previous` backups
+    /// and refuses any path inside wallet data.
+    pub fn install_to(&self, target_bin: &Path) -> Result<Value, String> {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if s.installing {
+            return Ok(s.status.clone());
+        }
+        if s.status["mode"] == "none" {
+            let err = "Updates are off.".to_string();
+            s.status["phase"] = json!("error");
+            s.status["error"] = json!(err);
+            let status = s.status.clone();
+            drop(s);
+            self.publish(status);
+            return Err(err);
+        }
+        let current_ver = s.status["currentVersion"]
+            .as_str()
+            .unwrap_or("0.0.0")
+            .to_string();
+        let staged = s.staged.clone().or_else(|| {
+            load_or_clean_staged_release(&self.staging_dir, &current_ver, &self.os)
+        });
+        let Some(staged) = staged else {
+            let err = "No verified update is staged to install.".to_string();
+            s.status["phase"] = json!("error");
+            s.status["canInstall"] = json!(false);
+            s.status["error"] = json!(err);
+            let status = s.status.clone();
+            drop(s);
+            self.publish(status);
+            return Err(err);
+        };
+        let generation = s.generation;
+        s.installing = true;
+        s.status["phase"] = json!("installing");
+        s.status["canInstall"] = json!(false);
+        s.status["error"] = Value::Null;
+        let status = s.status.clone();
+        drop(s);
+        self.publish(status);
+
+        let apply_res: Result<(), String> = (|| {
+            ensure_isolated_target_bin(target_bin, self.store.dir())?;
+            let staged_primary = self.staging_dir.join(&staged.primary_bin_name);
+            reject_symlink(&staged_primary, "staged primary binary")?;
+            let primary_bytes = std::fs::read(&staged_primary)
+                .map_err(|_| "Staged update binary is missing.".to_string())?;
+            verify_artifact_sha256(
+                primary_bytes.as_slice(),
+                &staged.primary_sha256,
+                MAX_ARTIFACT_BYTES,
+            )
+            .map_err(|_| "Staged update binary integrity check failed.".to_string())?;
+
+            let target_parent = target_bin
+                .parent()
+                .ok_or_else(|| "Target binary has no parent directory".to_string())?;
+            std::fs::create_dir_all(target_parent)
+                .map_err(|e| format!("Failed to create target dir: {e}"))?;
+
+            swap_one_binary(&staged_primary, target_bin)?;
+
+            if let Some(ref wv_name) = staged.webview_bin_name {
+                let staged_wv = self.staging_dir.join(wv_name);
+                if staged_wv.is_file() {
+                    let target_wv = target_parent.join(wv_name);
+                    if let Err(err) = swap_one_binary(&staged_wv, &target_wv) {
+                        // Roll back primary binary if companion swap fails.
+                        if let Some(primary_name) = target_bin.file_name().and_then(|n| n.to_str()) {
+                            let prev = target_parent.join(format!("{primary_name}.previous"));
+                            if prev.exists() {
+                                let _ = std::fs::rename(&prev, target_bin);
+                            }
+                        }
+                        return Err(err);
+                    }
+                }
+            }
+
+            let _ = std::fs::remove_dir_all(&self.staging_dir);
+            (self.relaunch_fn)(target_bin).map_err(|e| {
+                format!(
+                    "Update installed, but HandCash could not restart itself ({e}). Open HandCash again to finish."
+                )
+            })?;
+            Ok(())
+        })();
+
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        s.installing = false;
+        if generation != s.generation {
+            return Ok(s.status.clone());
+        }
+        match apply_res {
+            Ok(()) => {
+                s.pending = None;
+                s.staged = None;
+                s.status["phase"] = json!("installing");
+                s.status["percent"] = json!(100);
+                s.status["canInstall"] = json!(false);
+                s.status["error"] = Value::Null;
+                let status = s.status.clone();
+                drop(s);
+                Ok(self.publish(status))
+            }
+            Err(err) => {
+                s.status["phase"] = json!("error");
+                s.status["canInstall"] = json!(false);
+                s.status["error"] = json!(err);
+                let status = s.status.clone();
+                drop(s);
+                self.publish(status);
+                Err(err)
+            }
+        }
     }
 
     pub fn start(self: &Arc<Self>) {
@@ -1313,13 +2087,19 @@ impl UpdaterHost {
 
 /// Starts the freshly installed build in its own session so it outlives this process.
 fn relaunch(target_bin: &Path) -> std::io::Result<()> {
-    let wrapper = target_bin.parent().map(|d| d.join("HandCash"));
+    let wrapper_name = if cfg!(target_os = "windows") {
+        "HandCash.cmd"
+    } else {
+        "HandCash"
+    };
+    let wrapper = target_bin.parent().map(|d| d.join(wrapper_name));
     let program = match wrapper {
         Some(w) if w.is_file() => w,
         _ => target_bin.to_path_buf(),
     };
     let mut cmd = std::process::Command::new(program);
     cmd.env_remove("HANDCASH_PID")
+        .env("HANDCASH_RELAUNCH", "1")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
@@ -1487,11 +2267,11 @@ mod tests {
                 {"name": RELEASE_MANIFEST_SIG_ASSET, "browser_download_url": sig_url},
             ]
         }]);
-        let cand = select_candidate(&releases, "1.9.0", "linux", "arm64").unwrap();
+        let cand = select_candidate(&releases, "1.9.0", "linux", "arm64", false).unwrap();
         assert_eq!(cand.version, "1.10.0");
         assert_eq!(cand.asset_url, asset_url);
-        assert_eq!(select_candidate(&releases, "1.9.0", "linux", "x64"), None);
-        assert_eq!(select_candidate(&releases, "1.10.0", "linux", "arm64"), None);
+        assert_eq!(select_candidate(&releases, "1.9.0", "linux", "x64", false), None);
+        assert_eq!(select_candidate(&releases, "1.10.0", "linux", "arm64", false), None);
 
         // Missing signature asset fails closed.
         let unsigned = json!([{
@@ -1501,12 +2281,12 @@ mod tests {
                 {"name": RELEASE_MANIFEST_ASSET, "browser_download_url": manifest_url},
             ]
         }]);
-        assert_eq!(select_candidate(&unsigned, "1.9.0", "linux", "arm64"), None);
+        assert_eq!(select_candidate(&unsigned, "1.9.0", "linux", "arm64", false), None);
 
         // Non-pinned download URL fails closed.
         let mut bad = releases;
         bad[0]["assets"][0]["browser_download_url"] = json!("https://evil.example/update.zip");
-        assert_eq!(select_candidate(&bad, "1.9.0", "linux", "arm64"), None);
+        assert_eq!(select_candidate(&bad, "1.9.0", "linux", "arm64", false), None);
     }
 
     fn fixture(label: &str, fetch: Fetch) -> (PathBuf, Arc<ReleaseUpdater>) {
@@ -1902,5 +2682,286 @@ mod tests {
         assert!(div_status.detail.unwrap_or_default().contains("deadbeef"));
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Builds a minimal valid ZIP archive (Stored or Deflate) for testing without external crates.
+    fn make_test_zip(entries: &[(&str, &[u8], bool, u32)]) -> Vec<u8> {
+        use flate2::write::DeflateEncoder;
+        use flate2::Compression;
+        use std::io::Write;
+
+        let mut out = Vec::new();
+        let mut central = Vec::new();
+        for &(name, data, deflate, ext_attrs) in entries {
+            let local_off = out.len() as u32;
+            let (method, comp): (u16, Vec<u8>) = if deflate {
+                let mut enc = DeflateEncoder::new(Vec::new(), Compression::default());
+                enc.write_all(data).unwrap();
+                (8, enc.finish().unwrap())
+            } else {
+                (0, data.to_vec())
+            };
+            let name_bytes = name.as_bytes();
+            // Local file header
+            out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&method.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&(comp.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(name_bytes);
+            out.extend_from_slice(&comp);
+
+            // Central directory header
+            central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+            central.extend_from_slice(&0x031eu16.to_le_bytes()); // Unix creator
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&method.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u32.to_le_bytes());
+            central.extend_from_slice(&(comp.len() as u32).to_le_bytes());
+            central.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            central.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&ext_attrs.to_le_bytes());
+            central.extend_from_slice(&local_off.to_le_bytes());
+            central.extend_from_slice(name_bytes);
+        }
+        let cd_off = out.len() as u32;
+        let cd_size = central.len() as u32;
+        out.extend_from_slice(&central);
+        // EOCD
+        out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_off.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn verified_zip_stages_replaces_in_place_with_backup_and_relaunches() {
+        let (kp, _, pub_hex) = test_keypair();
+        let new_aeon = b"ELF-new-handcash-aeon-v1.4.0";
+        let new_webview = b"ELF-new-handcash-webview-v1.4.0";
+        let zip_bytes = make_test_zip(&[
+            ("HandCash/handcash-aeon", new_aeon, true, 0o100755 << 16),
+            ("HandCash/handcash-webview", new_webview, false, 0o100755 << 16),
+        ]);
+        let (releases, files, _sha) = signed_release_bundle(&kp, "1.4.0", "linux", "arm64", &zip_bytes);
+        let files = Arc::new(files);
+        let relaunched = Arc::new(Mutex::new(Vec::<PathBuf>::new()));
+        let relaunched_cap = Arc::clone(&relaunched);
+
+        let (path, mut updater) = fixture("inplace-ok", Arc::new(move || Ok(releases.clone())));
+        let install_dir = path.parent().unwrap().join(format!("hc-install-{}", now_ms()));
+        std::fs::create_dir_all(&install_dir).unwrap();
+        let target_bin = install_dir.join("handcash-aeon");
+        let target_wv = install_dir.join("handcash-webview");
+        std::fs::write(&target_bin, b"OLD-aeon-v1.0.0").unwrap();
+        std::fs::write(&target_wv, b"OLD-webview-v1.0.0").unwrap();
+
+        {
+            let u = Arc::get_mut(&mut updater).unwrap();
+            u.arch = "arm64".into();
+            u.fetch_bytes = Arc::new(move |url, _| {
+                files.get(url).cloned().ok_or_else(|| "not found".into())
+            });
+            u.relaunch_fn = Arc::new(move |p| {
+                relaunched_cap.lock().unwrap().push(p.to_path_buf());
+                Ok(())
+            });
+        }
+        updater.set_signing_public_key(&pub_hex).unwrap();
+
+        assert_eq!(updater.check(false)["phase"], "available");
+        let dl = updater.download();
+        assert_eq!(dl["phase"], "ready", "{dl}");
+        assert_eq!(dl["canInstall"], true);
+        assert_eq!(dl["percent"], 100);
+        assert_eq!(dl["error"], Value::Null);
+        assert!(updater.staging_dir.join("handcash-aeon").is_file());
+
+        let applied = updater.install_to(&target_bin).expect("in-place install should succeed");
+        assert_eq!(applied["phase"], "installing");
+        assert_eq!(applied["canInstall"], false);
+        assert_eq!(std::fs::read(&target_bin).unwrap(), new_aeon);
+        assert_eq!(std::fs::read(install_dir.join("handcash-aeon.previous")).unwrap(), b"OLD-aeon-v1.0.0");
+        assert_eq!(std::fs::read(&target_wv).unwrap(), new_webview);
+        assert_eq!(std::fs::read(install_dir.join("handcash-webview.previous")).unwrap(), b"OLD-webview-v1.0.0");
+        assert!(!updater.staging_dir.exists(), "staging dir should be cleaned up after install");
+        assert_eq!(*relaunched.lock().unwrap(), vec![target_bin.clone()]);
+
+        drop(updater);
+        let _ = std::fs::remove_dir_all(&path);
+        let _ = std::fs::remove_dir_all(&install_dir);
+    }
+
+    #[test]
+    fn tampered_staged_binary_and_wallet_data_target_are_rejected() {
+        let (kp, _, pub_hex) = test_keypair();
+        let zip_bytes = make_test_zip(&[
+            ("HandCash/handcash-aeon", b"ELF-legit-v1.5.0", true, 0o100755 << 16),
+        ]);
+        let (releases, files, _) = signed_release_bundle(&kp, "1.5.0", "linux", "arm64", &zip_bytes);
+        let files = Arc::new(files);
+        let relaunched = Arc::new(Mutex::new(false));
+        let relaunched_flag = Arc::clone(&relaunched);
+
+        let (path, mut updater) = fixture("isolation", Arc::new(move || Ok(releases.clone())));
+        {
+            let u = Arc::get_mut(&mut updater).unwrap();
+            u.arch = "arm64".into();
+            u.fetch_bytes = Arc::new(move |url, _| {
+                files.get(url).cloned().ok_or_else(|| "not found".into())
+            });
+            u.relaunch_fn = Arc::new(move |_| {
+                *relaunched_flag.lock().unwrap() = true;
+                Ok(())
+            });
+        }
+        updater.set_signing_public_key(&pub_hex).unwrap();
+        assert_eq!(updater.check(false)["phase"], "available");
+        assert_eq!(updater.download()["phase"], "ready");
+
+        // 1. Wallet-data isolation: refusing targets inside store dir or named vault.json.
+        let wallet_target = path.join("handcash-aeon");
+        std::fs::write(&wallet_target, b"wallet-sentinel").unwrap();
+        let err = updater.install_to(&wallet_target).unwrap_err();
+        assert!(err.contains("wallet data"), "{err}");
+        assert_eq!(std::fs::read(&wallet_target).unwrap(), b"wallet-sentinel");
+        assert!(!*relaunched.lock().unwrap());
+
+        // 2. Tampering with the staged binary on disk fails closed before swap.
+        let outside_dir = path.parent().unwrap().join(format!("hc-tamper-install-{}", now_ms()));
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        let target_bin = outside_dir.join("handcash-aeon");
+        std::fs::write(&target_bin, b"ORIGINAL-BIN").unwrap();
+        std::fs::write(updater.staging_dir.join("handcash-aeon"), b"TAMPERED-BIN").unwrap();
+        let err2 = updater.install_to(&target_bin).unwrap_err();
+        assert!(err2.contains("integrity check failed"), "{err2}");
+        assert_eq!(std::fs::read(&target_bin).unwrap(), b"ORIGINAL-BIN");
+        assert!(!*relaunched.lock().unwrap());
+
+        drop(updater);
+        let _ = std::fs::remove_dir_all(&path);
+        let _ = std::fs::remove_dir_all(&outside_dir);
+    }
+
+    #[test]
+    fn zip_slip_and_symlink_entries_are_rejected() {
+        let slip_zip = make_test_zip(&[
+            ("../evil-bin", b"bad", false, 0o100755 << 16),
+            ("HandCash/handcash-aeon", b"bin", false, 0o100755 << 16),
+        ]);
+        assert!(extract_verified_release_binaries(&slip_zip, "linux").is_err());
+
+        let symlink_zip = make_test_zip(&[
+            ("HandCash/handcash-aeon", b"/etc/passwd", false, 0o120777 << 16),
+        ]);
+        assert!(extract_verified_release_binaries(&symlink_zip, "linux").is_err());
+    }
+
+    #[test]
+    fn startup_restores_verified_staged_release_and_cleans_obsolete_one() {
+        let (kp, _, pub_hex) = test_keypair();
+        let zip_bytes = make_test_zip(&[
+            ("HandCash/handcash-aeon", b"ELF-v2.0.0", true, 0o100755 << 16),
+        ]);
+        let (releases, files, _) = signed_release_bundle(&kp, "2.0.0", "linux", "arm64", &zip_bytes);
+        let files = Arc::new(files);
+        let (path, mut updater) = fixture("resume-staged", Arc::new(move || Ok(releases.clone())));
+        {
+            let u = Arc::get_mut(&mut updater).unwrap();
+            u.arch = "arm64".into();
+            u.fetch_bytes = Arc::new(move |url, _| {
+                files.get(url).cloned().ok_or_else(|| "not found".into())
+            });
+        }
+        updater.set_signing_public_key(&pub_hex).unwrap();
+        assert_eq!(updater.check(false)["phase"], "available");
+        assert_eq!(updater.download()["phase"], "ready");
+        drop(updater);
+
+        // Reopening on 1.0.0 restores the verified staged update as ready.
+        let resumed = ReleaseUpdater::new(DurableStore::open(path.clone()).unwrap(), "1.0.0", "linux");
+        assert_eq!(resumed.status()["phase"], "ready");
+        assert_eq!(resumed.status()["availableVersion"], "2.0.0");
+        assert_eq!(resumed.status()["canInstall"], true);
+        drop(resumed);
+
+        // Reopening on 2.0.0 cleans up the obsolete staging dir and starts idle.
+        let upgraded = ReleaseUpdater::new(DurableStore::open(path.clone()).unwrap(), "2.0.0", "linux");
+        assert_eq!(upgraded.status()["phase"], "idle");
+        assert!(!path.join("update-ready").exists());
+        drop(upgraded);
+        let _ = std::fs::remove_dir_all(&path);
+    }
+
+    #[test]
+    fn stable_channel_skips_nightly_releases_and_nightly_channel_selects_and_promotes_to_stable() {
+        let (kp, _, pub_hex) = test_keypair();
+        let zip_n1 = make_test_zip(&[("HandCash/handcash-aeon", b"ELF-n1", true, 0o100755 << 16)]);
+        let zip_n2 = make_test_zip(&[("HandCash/handcash-aeon", b"ELF-n2", true, 0o100755 << 16)]);
+        let zip_stable = make_test_zip(&[("HandCash/handcash-aeon", b"ELF-s", true, 0o100755 << 16)]);
+
+        let (rel_n1, files_n1, _) = signed_release_bundle(&kp, "1.0.1-nightly.1", "linux", "arm64", &zip_n1);
+        let (rel_n2, files_n2, _) = signed_release_bundle(&kp, "1.0.1-nightly.2", "linux", "arm64", &zip_n2);
+        let (rel_s, files_s, _) = signed_release_bundle(&kp, "1.0.1", "linux", "arm64", &zip_stable);
+
+        let mut all_files = files_n1;
+        all_files.extend(files_n2);
+        all_files.extend(files_s);
+        let all_files = Arc::new(all_files);
+
+        // 1. Only nightly.1 published: stable channel skips it, nightly channel picks it up.
+        let only_n1 = rel_n1.clone();
+        let (path, mut updater) = fixture("nightly-channel", Arc::new(move || Ok(only_n1.clone())));
+        {
+            let files = Arc::clone(&all_files);
+            let u = Arc::get_mut(&mut updater).unwrap();
+            u.arch = "arm64".into();
+            u.fetch_bytes = Arc::new(move |url, _| files.get(url).cloned().ok_or_else(|| "not found".into()));
+        }
+        updater.set_signing_public_key(&pub_hex).unwrap();
+        assert_eq!(updater.channel(), "stable");
+        assert!(updater.set_channel("beta").is_err());
+        assert_eq!(updater.check(false)["phase"], "not-available");
+
+        assert_eq!(updater.set_channel("nightly").unwrap()["channel"], "nightly");
+        let avail = updater.check(false);
+        assert_eq!(avail["phase"], "available");
+        assert_eq!(avail["availableVersion"], "1.0.1-nightly.1");
+        assert_eq!(updater.download()["phase"], "ready");
+
+        // Switching back to stable discards the staged nightly update.
+        let back = updater.set_channel("stable").unwrap();
+        assert_eq!(back["channel"], "stable");
+        assert_eq!(back["phase"], "idle");
+        assert!(!path.join("update-ready").exists());
+        drop(updater);
+        let _ = std::fs::remove_dir_all(&path);
+
+        // 2. Running 1.0.1-nightly.1 upgrades to 1.0.1-nightly.2, and then to promoted stable 1.0.1.
+        let both_nightlies = json!([rel_n1[0], rel_n2[0]]);
+        let c2 = select_candidate(&both_nightlies, "1.0.1-nightly.1", "linux", "arm64", true).unwrap();
+        assert_eq!(c2.version, "1.0.1-nightly.2");
+
+        let promoted = json!([rel_n1[0], rel_n2[0], rel_s[0]]);
+        let cs = select_candidate(&promoted, "1.0.1-nightly.2", "linux", "arm64", true).unwrap();
+        assert_eq!(cs.version, "1.0.1");
     }
 }

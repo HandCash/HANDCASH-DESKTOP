@@ -10,7 +10,9 @@ use aeon_ui::{button, dialog, prompt, toast};
 use dioxus::prelude::*;
 use handcash_machines::call::CallMachine;
 use handcash_machines::call_view::CallViewMachine;
-use handcash_machines::update::{UpdateEvent, UpdateMachine, UpdateMode, UpdatePhase, UpdateStatus};
+use handcash_machines::update::{
+    update_state_attr, UpdateEvent, UpdateMachine, UpdateMode, UpdatePhase, UpdateStatus,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UpdateToastCopy {
@@ -41,6 +43,13 @@ pub fn update_toast_copy(
             body: format!("{product_with_ver} is ready to install."),
             action: Some("restart"),
             dismissable: true,
+            sticky: true,
+        }),
+        "installing" => Some(UpdateToastCopy {
+            title: "Installing update…".to_string(),
+            body: format!("Restarting {product_with_ver}…"),
+            action: None,
+            dismissable: false,
             sticky: true,
         }),
         "downloading" => Some(UpdateToastCopy {
@@ -107,9 +116,11 @@ pub fn update_toast_copy(
 #[component]
 pub fn UpdatePrompt(
     #[props(default = "idle".to_string())] phase: String,
+    #[props(default = "default".to_string())] mode: String,
     #[props(default)] available_version: Option<String>,
     #[props(default)] percent: Option<u8>,
     #[props(default)] error: Option<String>,
+    #[props(default)] can_install: bool,
     #[props(default)] prompt_open: bool,
     #[props(default)] from_check: bool,
     #[props(default)] sideload_manual: bool,
@@ -122,31 +133,26 @@ pub fn UpdatePrompt(
         .clone()
         .unwrap_or_else(|| phase.clone());
     let sync_phase = phase.clone();
-    let sync_key = dismiss_key.clone();
-    use_hook(move || {
-        let mapped_phase = match sync_phase.as_str() {
-            "checking" => UpdatePhase::Checking,
-            "available" => UpdatePhase::Available,
-            "not-available" => UpdatePhase::NotAvailable,
-            "downloading" => UpdatePhase::Downloading,
-            "ready" => UpdatePhase::Ready,
-            "error" => UpdatePhase::Error,
-            _ => UpdatePhase::Idle,
-        };
+    let sync_mode = mode.clone();
+    let sync_ver = available_version.clone().or_else(|| Some(dismiss_key.clone()));
+    let sync_err = error.clone();
+    use_effect(move || {
         update_chart.send(UpdateEvent::Sync {
             status: UpdateStatus {
-                phase: mapped_phase,
-                mode: UpdateMode::Default,
-                current_version: String::new(),
-                available_version: Some(sync_key),
-                percent: None,
-                error: None,
-                can_install: false,
+                phase: UpdatePhase::parse(&sync_phase),
+                mode: UpdateMode::parse(&sync_mode),
+                current_version: crate::state::APP_VERSION.to_string(),
+                available_version: sync_ver.clone(),
+                percent: percent.map(i32::from),
+                error: sync_err.clone(),
+                can_install,
             },
         });
     });
-    let is_dismissed = update_chart
-        .context()
+    let chart_ctx = update_chart.context();
+    let chart_state = update_chart.state();
+    let scope_state_attr = update_state_attr(chart_state, &chart_ctx);
+    let is_dismissed = chart_ctx
         .prompt_dismissed_version
         .as_deref()
         == Some(dismiss_key.as_str());
@@ -160,7 +166,7 @@ pub fn UpdatePrompt(
         "HandCash Desktop",
     );
     rsx! {
-        div { "data-aeon-scope": "app-update", "data-aeon-state": "{phase}",
+        div { "data-aeon-scope": "app-update", "data-aeon-state": "{scope_state_attr}",
             if !is_dismissed {
                 if let Some(c) = copy {
                     toast::Viewport {
@@ -183,6 +189,7 @@ pub fn UpdatePrompt(
                                             variant: button::ButtonVariant::Solid,
                                             class: "btn btn-primary",
                                             onclick: move |_| {
+                                                update_chart.send(UpdateEvent::Download);
                                                 if let Some(cb) = on_download { cb.call(()); }
                                             },
                                             button::Label { if sideload_manual { "Get update" } else { "Update" } }
@@ -192,6 +199,7 @@ pub fn UpdatePrompt(
                                             variant: button::ButtonVariant::Solid,
                                             class: "btn btn-primary",
                                             onclick: move |_| {
+                                                update_chart.send(UpdateEvent::Install);
                                                 if let Some(cb) = on_install { cb.call(()); }
                                             },
                                             button::Label { "Restart to Update" }
@@ -263,6 +271,7 @@ pub fn UpdatePrompt(
                                     prompt::Primary {
                                         class: "btn btn-primary",
                                         onclick: move |_| {
+                                            update_chart.send(UpdateEvent::Install);
                                             if let Some(cb) = on_install { cb.call(()); }
                                         },
                                         "Restart to Update"

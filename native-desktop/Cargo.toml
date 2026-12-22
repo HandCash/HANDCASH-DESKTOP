@@ -108,6 +108,7 @@ dev-origins = []
 aes-gcm.workspace = true
 base64.workspace = true
 directories.workspace = true
+flate2.workspace = true
 hex.workspace = true
 if-addrs.workspace = true
 rand.workspace = true

@@ -2303,6 +2303,7 @@ fn update_phase_label(phase: &str, error: Option<&str>) -> String {
         "available" => "Update available".to_string(),
         "downloading" => "Downloading…".to_string(),
         "ready" => "Ready to restart".to_string(),
+        "installing" => "Restarting…".to_string(),
         "not-available" | "notAvailable" => error.unwrap_or("Up to date").to_string(),
         "error" => error.unwrap_or("Check failed").to_string(),
         _ => String::new(),
@@ -2340,9 +2341,24 @@ pub fn SettingsPanel(
     let sfx_now = prefs_chart.context().sound;
     let in_app_browser_now = prefs_chart.context().in_app_browser;
     let in_app_browser_available = crate::embedded_webview::is_embedded_webview_available();
-    let mut updater_rev = use_signal(|| 0u64);
-    let _ = *updater_rev.read();
-    let updater_status = services.updater.status();
+    let mut updater_status_sig = use_signal(|| services.updater.status());
+    {
+        let svc_upd = Arc::clone(&services);
+        use_future(move || {
+            let svc = Arc::clone(&svc_upd);
+            async move {
+                let mut rx = svc.subscribe_updater();
+                while rx.changed().await.is_ok() {
+                    updater_status_sig.set(rx.borrow().clone());
+                }
+            }
+        });
+    }
+    let updater_status = updater_status_sig.read().clone();
+    let upd_can_install = updater_status
+        .get("canInstall")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     let upd_phase = updater_status
         .get("phase")
         .and_then(|v| v.as_str())
@@ -2352,6 +2368,11 @@ pub fn SettingsPanel(
         .get("mode")
         .and_then(|v| v.as_str())
         .unwrap_or("default")
+        .to_string();
+    let upd_channel = updater_status
+        .get("channel")
+        .and_then(|v| v.as_str())
+        .unwrap_or("stable")
         .to_string();
     let upd_error = updater_status
         .get("error")
@@ -2363,6 +2384,9 @@ pub fn SettingsPanel(
         .map(ToString::to_string);
     let upd_percent = updater_status.get("percent").and_then(|v| v.as_u64());
     let mut version_parts: Vec<String> = Vec::new();
+    if upd_channel == "nightly" {
+        version_parts.push("Nightly channel".to_string());
+    }
     let phase_text = update_phase_label(&upd_phase, upd_error.as_deref());
     if !phase_text.is_empty() {
         version_parts.push(phase_text);
@@ -2650,8 +2674,6 @@ pub fn SettingsPanel(
                                     let svc_mode = Arc::clone(&services);
                                     move |next: String| {
                                         let _ = svc_mode.updater.mode(&next);
-                                        let rev = *updater_rev.read() + 1;
-                                        updater_rev.set(rev);
                                     }
                                 },
                                 options: vec![
@@ -2688,8 +2710,13 @@ pub fn SettingsPanel(
                                 list_row::Trailing {
                                     {
                                         let svc_upd = Arc::clone(&services);
+                                        let is_ready = upd_phase == "ready" && upd_can_install;
+                                        let is_installing = upd_phase == "installing";
                                         let has_avail = upd_avail_ver.is_some() && upd_phase == "available";
-                                        let btn_disabled = upd_mode == "none" || checking_update || upd_phase == "downloading";
+                                        let btn_disabled = upd_mode == "none"
+                                            || checking_update
+                                            || upd_phase == "downloading"
+                                            || is_installing;
                                         rsx! {
                                             button::Root {
                                                 variant: button::ButtonVariant::Solid,
@@ -2698,20 +2725,30 @@ pub fn SettingsPanel(
                                                 onclick: move |_| {
                                                     let svc_bg = Arc::clone(&svc_upd);
                                                     spawn(async move {
-                                                        let _ = tokio::task::spawn_blocking(move || {
-                                                            if has_avail {
+                                                        let res = tokio::task::spawn_blocking(move || {
+                                                            if is_ready {
+                                                                svc_bg.updater.install().map(|_| true)
+                                                            } else if has_avail {
                                                                 svc_bg.updater.download();
+                                                                Ok(false)
                                                             } else {
                                                                 svc_bg.updater.check(false);
+                                                                Ok(false)
                                                             }
                                                         })
                                                         .await;
-                                                        let next = *updater_rev.read() + 1;
-                                                        updater_rev.set(next);
+                                                        if matches!(res, Ok(Ok(true))) {
+                                                            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                                                            std::process::exit(0);
+                                                        }
                                                     });
                                                 },
                                                 button::Label {
-                                                    if has_avail {
+                                                    if is_installing {
+                                                        "Restarting…"
+                                                    } else if is_ready {
+                                                        "Restart to update"
+                                                    } else if has_avail {
                                                         "Download"
                                                     } else if checking_update {
                                                         "Checking…"

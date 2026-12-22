@@ -2533,6 +2533,10 @@ impl HandCashTreeApp {
                             crate::state::validate_bsv_p2pkh_for_chain(&addr, chain).err()
                         }
                         Some(_) => None,
+                        None if to.contains('@') => Some(
+                            "PayMail is not supported yet. Use a BSV address, peerpay: URI, $handle, or wallet key."
+                                .to_string(),
+                        ),
                         None => Some(
                             "Enter a valid BSV address, peerpay: URI, $handle, or wallet key."
                                 .to_string(),
@@ -5884,8 +5888,8 @@ mod tests {
         crate::brc100_native::cancel_all_pending_permissions();
         let (dir, svc, mut host) = setup_unlocked_host("m3_labs_cut_list");
 
-        // 1. All 7 LabFeature flags default off in clean handcash.labs.v1.
-        assert_eq!(LabFeature::ALL.len(), 7);
+        // 1. All 8 LabFeature flags default off in clean handcash.labs.v1.
+        assert_eq!(LabFeature::ALL.len(), 8);
         for feat in LabFeature::ALL {
             assert!(!svc.lab_enabled(feat), "{feat:?} must default off");
             assert!(!crate::state::lab_flag_in(None, feat));
@@ -5895,6 +5899,7 @@ mod tests {
         assert_eq!(LabFeature::InAppBrowser.key(), "inAppBrowser");
         assert_eq!(LabFeature::P2pAtomicSwaps.key(), "p2pAtomicSwaps");
         assert_eq!(LabFeature::DeveloperTools.key(), "developerTools");
+        assert_eq!(LabFeature::NightlyUpdater.key(), "nightlyUpdater");
 
         // 2. Friends stays in core, but Messages/Message buttons are hidden behind P2pChatCalls.
         let _friend = svc

@@ -10,7 +10,7 @@ Wallet-to-wallet atomic swaps settle asynchronously: the taker locks first (72 h
 
 ## Architecture & Statechart (Aeon Chart-First)
 
-- **Machine:** `makerTrackRecord` registered in `src/machines/machineManifest.ts`, `src/wallet/appStatecharts.ts`, and `native-desktop/crates/handcash-machines/src/manifest.rs` (57 / 57 migrated charts).
+- **Machine:** `makerTrackRecord` registered in `src/machines/machineManifest.ts`, `src/wallet/appStatecharts.ts`, and `native-desktop/crates/handcash-machines/src/manifest.rs` (58 / 58 migrated charts).
 - **Top-level states:** `idle`, `loading`, `ready`, `degraded`, `publishing`.
 - **Events:** `LOAD`, `REFRESH`, `PUBLISH_PENDING`, `RESET` (plus `LoadDone`/`LoadError`/`PublishDone`/`PublishError` in Rust).
 - **Composition:** `SwapOffersPanel` and `SwapPanel` drive track-record loading through `makerTrackRecordMachine` and `swapOffersMachine` (zero new `useState` workflow flags; Aeon adherence allowlist unchanged).

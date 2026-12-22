@@ -81,7 +81,7 @@ const fn entry<M: HandCashChart>() -> ChartEntry {
 }
 
 /// All statecharts migrated into `handcash-machines` so far.
-/// Every wave appends here until all 56 entries of [`TS_MANIFEST_IDS`] are present.
+/// Every wave appends here until all 58 entries of [`TS_MANIFEST_IDS`] are present.
 pub fn migrated_charts() -> Vec<ChartEntry> {
     vec![
         // Wave 1 (15 / 15)
@@ -122,7 +122,7 @@ pub fn migrated_charts() -> Vec<ChartEntry> {
         entry::<crate::update::UpdateMachine>(),
         entry::<crate::dev_keys_panel::DevKeysPanelMachine>(),
         entry::<crate::notes::NotesMachine>(),
-        // Wave 4 (11 / 11)
+        // Wave 4 (10 / 10)
         entry::<crate::legacy_import::LegacyImportMachine>(),
         entry::<crate::import_item_browser::ImportItemBrowserMachine>(),
         entry::<crate::import_queue::ImportQueueMachine>(),
@@ -133,7 +133,7 @@ pub fn migrated_charts() -> Vec<ChartEntry> {
         entry::<crate::chart_apps::ChartAppsMachine>(),
         entry::<crate::call::CallMachine>(),
         entry::<crate::call_view::CallViewMachine>(),
-        // Wave 5 (11 / 11)
+        // Wave 5 (13 / 13)
         entry::<crate::offer::OfferMachine>(),
         entry::<crate::market_purchase::MarketPurchaseMachine>(),
         entry::<crate::market_seller_settlement::MarketSellerSettlementMachine>(),
@@ -150,6 +150,17 @@ pub fn migrated_charts() -> Vec<ChartEntry> {
     ]
 }
 
+/// Rust-native `HandCashChart`s authored directly in `handcash-machines`
+/// (not mirrored from `src/machines/machineManifest.ts`).
+pub fn rust_native_charts() -> Vec<ChartEntry> {
+    vec![
+        entry::<crate::support_assistant::SupportAssistantMachine>(),
+        entry::<crate::vault_migration::VaultRotationMachine>(),
+        entry::<crate::vault_migration::OutboundTransferMachine>(),
+        entry::<crate::vault_migration::InboundTransferMachine>(),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -162,7 +173,7 @@ mod tests {
     }
 
     #[test]
-    fn every_migrated_chart_matches_ts_manifest_and_all_56_are_present() {
+    fn every_migrated_chart_matches_ts_manifest_and_all_58_are_present() {
         let allowed: BTreeSet<&str> = TS_MANIFEST_IDS.iter().copied().collect();
         let mut seen = BTreeSet::new();
         for chart in migrated_charts() {
@@ -182,8 +193,30 @@ mod tests {
         assert_eq!(
             seen,
             allowed,
-            "all 56 TS statecharts must be registered in handcash-machines"
+            "all 58 TS statecharts must be registered in handcash-machines"
         );
+    }
+
+    #[test]
+    fn rust_native_charts_are_unique_and_disjoint_from_ts_manifest() {
+        let ts_ids: BTreeSet<&str> = TS_MANIFEST_IDS.iter().copied().collect();
+        let mut seen = BTreeSet::new();
+        let native = rust_native_charts();
+        assert!(!native.is_empty());
+        for chart in native {
+            assert!(
+                !ts_ids.contains(chart.manifest_id),
+                "rust-native chart overlaps TS_MANIFEST_IDS: {}",
+                chart.manifest_id
+            );
+            assert!(
+                seen.insert(chart.manifest_id),
+                "duplicate rust-native manifest id: {}",
+                chart.manifest_id
+            );
+            assert!(!chart.machine_id.is_empty());
+            assert!(!chart.top_level_states.is_empty());
+        }
     }
 
 }

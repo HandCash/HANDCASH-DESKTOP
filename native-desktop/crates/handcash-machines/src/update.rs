@@ -19,6 +19,14 @@ impl UpdateMode {
             Self::None => "none",
         }
     }
+
+    pub fn parse(raw: &str) -> Self {
+        match raw {
+            "manual" => Self::Manual,
+            "none" => Self::None,
+            _ => Self::Default,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -30,6 +38,7 @@ pub enum UpdatePhase {
     NotAvailable,
     Downloading,
     Ready,
+    Installing,
     Error,
 }
 
@@ -42,7 +51,21 @@ impl UpdatePhase {
             Self::NotAvailable => "not-available",
             Self::Downloading => "downloading",
             Self::Ready => "ready",
+            Self::Installing => "installing",
             Self::Error => "error",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Self {
+        match raw {
+            "checking" => Self::Checking,
+            "available" => Self::Available,
+            "not-available" | "notAvailable" => Self::NotAvailable,
+            "downloading" => Self::Downloading,
+            "ready" => Self::Ready,
+            "installing" | "restarting" => Self::Installing,
+            "error" => Self::Error,
+            _ => Self::Idle,
         }
     }
 
@@ -54,6 +77,7 @@ impl UpdatePhase {
             Self::NotAvailable => UpdateState::NotAvailable,
             Self::Downloading => UpdateState::Downloading,
             Self::Ready => UpdateState::Ready,
+            Self::Installing => UpdateState::Installing,
             Self::Error => UpdateState::Error,
         }
     }
@@ -66,6 +90,7 @@ pub enum UpdateState {
     Available,
     Downloading,
     Ready,
+    Installing,
     NotAvailable,
     Error,
 }
@@ -78,6 +103,7 @@ impl UpdateState {
             Self::Available => "available",
             Self::Downloading => "downloading",
             Self::Ready => "ready",
+            Self::Installing => "installing",
             Self::NotAvailable => "notAvailable",
             Self::Error => "error",
         }
@@ -174,6 +200,7 @@ impl HandCashChart for UpdateMachine {
         "available",
         "downloading",
         "ready",
+        "installing",
         "notAvailable",
         "error",
     ];
@@ -225,6 +252,11 @@ impl HandCashChart for UpdateMachine {
                 ctx.percent = Some(ctx.percent.unwrap_or(0));
                 ctx.error = None;
                 UpdateState::Downloading
+            }
+            (UpdateState::Ready, UpdateEvent::Install) if ctx.can_install => {
+                ctx.phase = UpdatePhase::Installing;
+                ctx.error = None;
+                UpdateState::Installing
             }
             _ => return (snapshot.clone(), Vec::new()),
         };
@@ -314,6 +346,13 @@ pub fn update_view(
             label: "Restart to update".to_string(),
             title: None,
             action: Some(UpdateViewAction::Install),
+            progress: None,
+            escapes: Vec::new(),
+        }),
+        UpdateState::Installing => Some(UpdateView {
+            label: "Restarting…".to_string(),
+            title: None,
+            action: None,
             progress: None,
             escapes: Vec::new(),
         }),
@@ -419,5 +458,54 @@ mod tests {
         assert_eq!(view.label, "Update failed");
         assert!(view.title.as_deref().unwrap().contains("403"));
         assert_eq!(view.action, Some(UpdateViewAction::Check));
+    }
+
+    #[test]
+    fn install_transitions_ready_to_installing_only_when_can_install() {
+        let snap = UpdateMachine::initial(());
+        // Cannot install from idle or when can_install is false.
+        let still_idle = UpdateMachine::transition(&snap, UpdateEvent::Install);
+        assert_eq!(still_idle.value, UpdateState::Idle);
+
+        let ready_blocked = UpdateMachine::transition(
+            &snap,
+            UpdateEvent::Sync {
+                status: UpdateStatus {
+                    phase: UpdatePhase::Ready,
+                    mode: UpdateMode::Default,
+                    current_version: "1.0.0".into(),
+                    available_version: Some("1.2.0".into()),
+                    percent: Some(100),
+                    error: None,
+                    can_install: false,
+                },
+            },
+        );
+        assert_eq!(
+            UpdateMachine::transition(&ready_blocked, UpdateEvent::Install).value,
+            UpdateState::Ready
+        );
+
+        let ready_ok = UpdateMachine::transition(
+            &snap,
+            UpdateEvent::Sync {
+                status: UpdateStatus {
+                    phase: UpdatePhase::Ready,
+                    mode: UpdateMode::Default,
+                    current_version: "1.0.0".into(),
+                    available_version: Some("1.2.0".into()),
+                    percent: Some(100),
+                    error: None,
+                    can_install: true,
+                },
+            },
+        );
+        let installing = UpdateMachine::transition(&ready_ok, UpdateEvent::Install);
+        assert_eq!(installing.value, UpdateState::Installing);
+        assert_eq!(installing.context.phase, UpdatePhase::Installing);
+        assert!(!update_state_attr(installing.value, &installing.context).contains("prompt-open"));
+        let view = update_view(installing.value, &installing.context, false).unwrap();
+        assert_eq!(view.label, "Restarting…");
+        assert!(view.action.is_none());
     }
 }
