@@ -70,6 +70,13 @@ pub struct ChainFetcher {
     chain: &'static str,
 }
 
+/// Parse integer-seconds `Retry-After` header (capped at 60s).
+fn parse_retry_after_header(resp: &reqwest::Response) -> Option<Duration> {
+    let raw = resp.headers().get(reqwest::header::RETRY_AFTER)?.to_str().ok()?.trim();
+    let secs: u64 = raw.parse().ok()?;
+    Some(Duration::from_secs(secs.min(60)))
+}
+
 impl ChainFetcher {
     pub fn new(testnet: bool) -> Result<Self, FetchError> {
         let client = Client::builder()
@@ -478,7 +485,7 @@ impl ChainFetcher {
         (found, missing)
     }
 
-    /// Fetch unspent UTXOs for a P2PKH `address` (Bitails primary, WhatsOnChain fallback).
+    /// Fetch unspent UTXOs for a P2PKH `address` (BRC-CLOUD worker primary, Bitails secondary, rate-limited WhatsOnChain fallback).
     pub async fn fetch_address_unspent(
         &self,
         address: &str,
@@ -487,10 +494,58 @@ impl ChainFetcher {
         if addr.is_empty() {
             return Err(FetchError::InvalidTxid("empty address".into()));
         }
+        if let Ok(rows) = self
+            .fetch_brc_cloud_address_unspent(handcash_primitives::PUBLIC_BRC_CLOUD_ORIGIN, addr)
+            .await
+        {
+            return Ok(rows);
+        }
         if let Ok(rows) = self.fetch_bitails_address_unspent(addr).await {
             return Ok(rows);
         }
         self.fetch_woc_address_unspent(addr).await
+    }
+
+    pub async fn fetch_brc_cloud_address_unspent(
+        &self,
+        base_url: &str,
+        address: &str,
+    ) -> Result<Vec<AddressUnspentRow>, FetchError> {
+        let base = base_url.trim_end_matches('/');
+        let host = base
+            .split("://")
+            .nth(1)
+            .unwrap_or(base)
+            .split('/')
+            .next()
+            .unwrap_or(base);
+        let _permit = self
+            .limiter
+            .acquire(host, Duration::from_secs(6))
+            .await
+            .map_err(|_| FetchError::Transport("brc-cloud rate-limited".into()))?;
+        let url = format!("{base}/v1/chain/address/{address}/unspent?chain={}", self.chain);
+        let resp = self
+            .client
+            .get(&url)
+            .send()
+            .await
+            .map_err(|e| FetchError::Transport(e.to_string()))?;
+        if resp.status().as_u16() == 429 || resp.status().is_server_error() {
+            let retry_after = parse_retry_after_header(&resp);
+            self.limiter.note_rate_limited(host, retry_after).await;
+            return Err(FetchError::Transport(format!("brc-cloud unspent {}", resp.status())));
+        }
+        if !resp.status().is_success() {
+            return Err(FetchError::Transport(format!("brc-cloud unspent {}", resp.status())));
+        }
+        self.limiter.note_success(host).await;
+        let val: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| FetchError::Transport(e.to_string()))?;
+        parse_brc_cloud_unspent_json(&val)
+            .ok_or_else(|| FetchError::Transport("brc-cloud unspent invalid json".into()))
     }
 
     async fn fetch_bitails_address_unspent(
@@ -515,7 +570,8 @@ impl ChainFetcher {
             .await
             .map_err(|e| FetchError::Transport(e.to_string()))?;
         if resp.status().as_u16() == 429 || resp.status().is_server_error() {
-            self.limiter.note_rate_limited(host, None).await;
+            let retry_after = parse_retry_after_header(&resp);
+            self.limiter.note_rate_limited(host, retry_after).await;
             return Err(FetchError::Transport(format!("bitails unspent {}", resp.status())));
         }
         if !resp.status().is_success() {
@@ -547,7 +603,8 @@ impl ChainFetcher {
             .await
             .map_err(|e| FetchError::Transport(e.to_string()))?;
         if resp.status().as_u16() == 429 || resp.status().is_server_error() {
-            self.limiter.note_rate_limited(host, None).await;
+            let retry_after = parse_retry_after_header(&resp);
+            self.limiter.note_rate_limited(host, retry_after).await;
             return Err(FetchError::Transport(format!("woc unspent {}", resp.status())));
         }
         if !resp.status().is_success() {
@@ -574,6 +631,41 @@ fn dedup_unspent_rows(rows: Vec<AddressUnspentRow>) -> Vec<AddressUnspentRow> {
         }
     }
     out
+}
+
+pub fn parse_brc_cloud_unspent_json(val: &serde_json::Value) -> Option<Vec<AddressUnspentRow>> {
+    let arr = val.get("utxos")?.as_array()?;
+    let rows = arr
+        .iter()
+        .filter_map(|item| {
+            let txid = item
+                .get("txid")
+                .or_else(|| item.get("tx_hash"))
+                .and_then(|v| v.as_str())?
+                .trim()
+                .to_ascii_lowercase();
+            let vout = item
+                .get("vout")
+                .or_else(|| item.get("tx_pos"))
+                .and_then(|v| v.as_u64())? as u32;
+            let satoshis = item
+                .get("satoshis")
+                .or_else(|| item.get("value"))
+                .and_then(|v| v.as_u64())?;
+            let height = item
+                .get("height")
+                .or_else(|| item.get("blockheight"))
+                .and_then(|v| v.as_u64())
+                .filter(|&h| h > 0);
+            Some(AddressUnspentRow {
+                txid,
+                vout,
+                satoshis,
+                height,
+            })
+        })
+        .collect();
+    Some(dedup_unspent_rows(rows))
 }
 
 pub fn parse_bitails_unspent_json(val: &serde_json::Value) -> Vec<AddressUnspentRow> {
@@ -682,5 +774,20 @@ mod unspent_tests {
         assert_eq!(w[0].vout, 0);
         assert_eq!(w[0].satoshis, 1200);
         assert_eq!(w[0].height, None);
+
+        let cloud = serde_json::json!({
+            "address": "1abc",
+            "chain": "main",
+            "sats": 2500,
+            "utxos": [
+                {"outpoint": format!("{txid}.0"), "txid": txid, "vout": 0, "satoshis": 2500, "height": 900200}
+            ],
+            "source": "bitails"
+        });
+        let c = parse_brc_cloud_unspent_json(&cloud).expect("valid cloud payload");
+        assert_eq!(c.len(), 1);
+        assert_eq!(c[0].satoshis, 2500);
+        assert_eq!(c[0].height, Some(900200));
+        assert!(parse_brc_cloud_unspent_json(&serde_json::json!({"error": "unavailable"})).is_none());
     }
 }

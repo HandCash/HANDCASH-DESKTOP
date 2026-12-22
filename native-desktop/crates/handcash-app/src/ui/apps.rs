@@ -1432,10 +1432,11 @@ pub fn DevKeysPanel(mut toast: Signal<Option<ToastNotice>>) -> Element {
                             let is_revealed = revealed_key == Some(n) && key.legacy_stub.is_none();
                             let is_active_sign = key.sign.as_ref().is_some_and(|s| s.active);
                             let revealed_secret = if is_revealed {
-                                crate::dev_keys::export_dev_key_private_key(&services, n).unwrap_or_default()
+                                crate::dev_keys::export_dev_key_private_key(&services, n).ok()
                             } else {
-                                String::new()
+                                None
                             };
+                            let showing_secret = revealed_secret.is_some();
                             let pub_target = format!("pub:{key_id}");
                             let priv_target = format!("priv:{n}");
                             let env_target = format!("env:{n}");
@@ -1552,11 +1553,9 @@ pub fn DevKeysPanel(mut toast: Signal<Option<ToastNotice>>) -> Element {
                                             let pub_tgt = pub_target.clone();
                                             let priv_tgt = priv_target.clone();
                                             let priv_risk = sign_risk_note.clone();
-                                            let secret_display = if is_revealed {
-                                                revealed_secret.clone()
-                                            } else {
-                                                DEV_KEY_MASKED_SECRET.to_string()
-                                            };
+                                            let secret_display = revealed_secret
+                                                .clone()
+                                                .unwrap_or_else(|| DEV_KEY_MASKED_SECRET.to_string());
                                             rsx! {
                                                 div { "data-aeon-part": "credentials",
                                                     div { "data-aeon-part": "credential-row",
@@ -1605,12 +1604,12 @@ pub fn DevKeysPanel(mut toast: Signal<Option<ToastNotice>>) -> Element {
                                                                     button {
                                                                         r#type: "button",
                                                                         "data-aeon-part": "credential-btn",
-                                                                        aria_pressed: is_revealed,
+                                                                        aria_pressed: showing_secret,
                                                                         onclick: move |_| {
                                                                             dev_keys_chart.send(DevKeysPanelEvent::ToggleReveal { n });
                                                                         },
-                                                                        if is_revealed { EyeOffIcon { size: 13 } } else { EyeIcon { size: 13 } }
-                                                                        span { {if is_revealed { "Hide" } else { "Reveal" }} }
+                                                                        if showing_secret { EyeOffIcon { size: 13 } } else { EyeIcon { size: 13 } }
+                                                                        span { {if showing_secret { "Hide" } else { "Reveal" }} }
                                                                     }
                                                                     button {
                                                                         r#type: "button",
@@ -1665,11 +1664,11 @@ pub fn DevKeysPanel(mut toast: Signal<Option<ToastNotice>>) -> Element {
                                                             }
                                                             input {
                                                                 id: "dev-key-secret-{n}",
-                                                                r#type: if is_revealed { "text" } else { "password" },
+                                                                r#type: if showing_secret { "text" } else { "password" },
                                                                 readonly: true,
                                                                 value: "{secret_display}",
                                                                 "data-aeon-part": "credential-value",
-                                                                "data-aeon-state": if is_revealed { "revealed" } else { "masked" },
+                                                                "data-aeon-state": if showing_secret { "revealed" } else { "masked" },
                                                                 aria_label: "Key {n} SERVER_PRIVATE_KEY",
                                                             }
                                                         }

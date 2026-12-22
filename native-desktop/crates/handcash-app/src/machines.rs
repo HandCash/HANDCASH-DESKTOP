@@ -571,7 +571,7 @@ impl SettingSubpage {
             Self::Backup => "Recovery backup",
             Self::HistoryBackup => "History",
             Self::DeviceHandoff => "Device backup",
-            Self::VaultRotation => "Vault rotation & transfers",
+            Self::VaultRotation => "Vault rotation",
             Self::Import => "Import",
             Self::Unlock => "Unlock",
             Self::WipeWallet => "Wipe wallet",

@@ -214,7 +214,6 @@ pub fn DeferredModelViewer(
     let cur_pitch = viewer.context().pitch_deg;
     let cur_zoom = viewer.context().zoom_pct;
     let mut drag_state = use_signal(|| Option::<(f64, f64, f64, f64)>::None);
-    let is_moved = cur_yaw != 24 || cur_pitch != -12 || cur_zoom != 100;
     let is_remote = src.starts_with("http://") || src.starts_with("https://");
     let is_allowed_remote =
         is_remote && handcash_shell::bridge_protocol::is_allowed_https_or_loopback_url(&src);
@@ -353,22 +352,6 @@ pub fn DeferredModelViewer(
                     }
                     div { class: "collectable-model-hud",
                         span { class: "collectable-model-hint", "Drag · Scroll · 2× click reset" }
-                        if is_moved {
-                            button::Root {
-                                variant: button::ButtonVariant::Ghost,
-                                class: "btn btn-ghost collectable-model-reset",
-                                onclick: move |_| viewer.send(ModelViewerEvent::ResetView),
-                                button::Label { "Reset" }
-                            }
-                        }
-                        if let Some(cb) = on_open_external {
-                            button::Root {
-                                variant: button::ButtonVariant::Ghost,
-                                class: "btn btn-ghost collectable-model-reset",
-                                onclick: move |_| cb.call(open_src.clone()),
-                                button::Label { "Open externally" }
-                            }
-                        }
                     }
                 } else if let (Some(ref svg_uri), Some(ref summary)) = (f.wireframe_svg_uri.as_ref(), f.wireframe_summary.as_ref()) {
                     div { class: "collectable-model-preview",
@@ -2840,6 +2823,8 @@ mod tests {
         assert!(html.contains("data:image/png;base64,"));
         assert!(html.contains("collectable-model-hud"));
         assert!(html.contains("Drag"));
+        assert!(!html.contains("collectable-model-reset"));
+        assert!(!html.contains("Open externally"));
         assert!(!html.contains("Rotate left"));
         assert!(!html.contains("Rotate right"));
 

@@ -3002,7 +3002,7 @@ const SECURITY_ITEMS: [(SettingSubpage, &str, &str); 7] = [
     ),
     (
         SettingSubpage::VaultRotation,
-        "Vault rotation & transfers",
+        "Vault rotation",
         "Rotate root keys or review pending account transfers",
     ),
     (

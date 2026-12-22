@@ -1,7 +1,7 @@
 // Copyright HandCash. Licensed under the Apache License, Version 2.0.
 //! Pure-Rust legacy wallet import backend:
 //! - Secret parsing & key derivation for WIF, BIP39 phrase, Twetch, HandCash legacy xprvs, and Yours JSON
-//! - WhatsOnChain UTXO scanning (separating spendable BSV coins from 1-sat items)
+//! - UTXO scanning via BRC-CLOUD worker primary, Bitails secondary, and throttled WhatsOnChain fallback (separating spendable BSV coins from 1-sat items)
 //! - Real P2PKH coin sweeping signed with `handcash_bitcoin::signer::build_and_sign_p2pkh_tx`
 
 use crate::state::{AppServices, SessionSummary};
@@ -21,19 +21,30 @@ use handcash_engine::send::DEFAULT_SAT_PER_KB;
 use handcash_primitives::encoding::encode_hex;
 use handcash_primitives::keys::{
     decode_p2pkh_address, decrypt_brc2, derive_mnemonic_hd_path, hash160,
-    parse_mnemonic, Bip32Node, SecretKeyBytes,
+    parse_mnemonic, sign_ecdsa_der, Bip32Node, SecretKeyBytes,
 };
+use flate2::read::GzDecoder;
+use ring::agreement::{self, EphemeralPrivateKey, UnparsedPublicKey, ECDH_P256};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Read;
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const LEGACY_IMPORT_STORE_PREFIX: &str = "handcash.brc100.vault.legacy_imports";
 const JS_IMPORT_STORE_KEY: &str = "handcash.import.sources.v1";
 const LEGACY_IMPORT_ENVELOPE_VERSION: u32 = 1;
 const LEGACY_IMPORT_ENVELOPE_V2: u32 = 2;
-const SCAN_CONCURRENCY: usize = 4;
+const SCAN_CONCURRENCY: usize = 2;
+const WOC_MIN_SPACING: Duration = Duration::from_millis(400);
+const WOC_MAX_RETRIES: u32 = 3;
+const WOC_RETRY_BASE_BACKOFF: Duration = Duration::from_secs(1);
+const WOC_RETRY_MAX_BACKOFF: Duration = Duration::from_secs(30);
+pub const HANDCASH_UTXO_SET_PROTOCOL: &str = "HandCash-utxos-v1";
+const HANDCASH_UTXO_SET_PAGE: u32 = 5_000;
+const HANDCASH_UTXO_SET_MAX_PAGES: usize = 40;
+const HANDCASH_UTXO_SET_TIMEOUT: Duration = Duration::from_secs(45);
 
 /// Account boundary captured before any async scan/sweep or persistence write.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1724,28 +1735,208 @@ pub fn parse_import_secret(
     })
 }
 
-fn scan_address_chunk(net: &str, addresses: &[String]) -> Result<(Vec<LegacyUtxo>, Vec<LegacyUtxo>), String> {
-    let client = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(12))
-        .build()
-        .map_err(|e| format!("HTTP client init failed: {e}"))?;
+struct ScanEndpoints {
+    brc_cloud_base: String,
+    bitails_base: String,
+    woc_base: String,
+}
+
+impl ScanEndpoints {
+    fn for_net(net: &str) -> Self {
+        let bitails_host = if net == "test" { "test-api.bitails.io" } else { "api.bitails.io" };
+        Self {
+            brc_cloud_base: crate::health::PUBLIC_BRC_CLOUD_ORIGIN.trim_end_matches('/').to_string(),
+            bitails_base: format!("https://{bitails_host}"),
+            woc_base: format!("https://api.whatsonchain.com/v1/bsv/{net}"),
+        }
+    }
+}
+
+fn parse_retry_after_secs(header_value: Option<&str>) -> Option<Duration> {
+    let secs: u64 = header_value?.trim().parse().ok()?;
+    Some(Duration::from_secs(secs).min(WOC_RETRY_MAX_BACKOFF))
+}
+
+fn woc_backoff_delay(attempt: u32, base: Duration, retry_after: Option<Duration>) -> Duration {
+    if let Some(ra) = retry_after {
+        return ra.min(WOC_RETRY_MAX_BACKOFF);
+    }
+    let mult = 1u32.checked_shl(attempt.min(5)).unwrap_or(32);
+    base.saturating_mul(mult).min(WOC_RETRY_MAX_BACKOFF)
+}
+
+fn pace_woc_request(gate: &Mutex<Option<Instant>>, min_spacing: Duration) {
+    let sleep_for = {
+        let mut next_allowed = gate.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        let target = next_allowed.map_or(now, |t| t.max(now));
+        *next_allowed = Some(target + min_spacing);
+        target.saturating_duration_since(now)
+    };
+    if !sleep_for.is_zero() {
+        std::thread::sleep(sleep_for);
+    }
+}
+
+fn split_unspent_rows(addr: &str, rows: Vec<handcash_net::AddressUnspentRow>) -> (Vec<LegacyUtxo>, Vec<LegacyUtxo>) {
+    let mut cash = Vec::new();
+    let mut items = Vec::new();
+    for row in rows {
+        if row.satoshis == 0 {
+            continue;
+        }
+        let utxo = LegacyUtxo {
+            txid: row.txid,
+            vout: row.vout,
+            satoshis: row.satoshis,
+            address: addr.to_string(),
+        };
+        if row.satoshis == 1 {
+            items.push(utxo);
+        } else {
+            cash.push(utxo);
+        }
+    }
+    (cash, items)
+}
+
+fn fetch_unspent_brc_cloud(
+    client: &reqwest::blocking::Client,
+    base: &str,
+    net: &str,
+    addr: &str,
+) -> Result<Vec<handcash_net::AddressUnspentRow>, String> {
+    let url = format!("{}/v1/chain/address/{addr}/unspent?chain={net}", base.trim_end_matches('/'));
+    let resp = client.get(&url).send().map_err(|e| format!("BRC-CLOUD scan failed for {addr}: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("BRC-CLOUD returned HTTP {} for {addr}", resp.status().as_u16()));
+    }
+    let val: serde_json::Value = resp.json().map_err(|e| format!("Invalid BRC-CLOUD UTXO response: {e}"))?;
+    handcash_net::fetcher::parse_brc_cloud_unspent_json(&val)
+        .ok_or_else(|| format!("Invalid BRC-CLOUD UTXO payload for {addr}"))
+}
+
+fn fetch_unspent_bitails(
+    client: &reqwest::blocking::Client,
+    base: &str,
+    addr: &str,
+) -> Result<Vec<handcash_net::AddressUnspentRow>, String> {
+    let url = format!("{}/address/{addr}/unspent", base.trim_end_matches('/'));
+    let resp = client.get(&url).send().map_err(|e| format!("Bitails scan failed for {addr}: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("Bitails returned HTTP {} for {addr}", resp.status().as_u16()));
+    }
+    let val: serde_json::Value = resp.json().map_err(|e| format!("Invalid Bitails UTXO response: {e}"))?;
+    let valid_shape = val.get("unspent").and_then(|v| v.as_array()).is_some() || val.as_array().is_some();
+    if !valid_shape {
+        return Err(format!("Invalid Bitails UTXO payload for {addr}"));
+    }
+    Ok(handcash_net::fetcher::parse_bitails_unspent_json(&val))
+}
+
+fn fetch_unspent_woc_with_retry(
+    client: &reqwest::blocking::Client,
+    base: &str,
+    addr: &str,
+    woc_gate: &Mutex<Option<Instant>>,
+    min_spacing: Duration,
+    max_retries: u32,
+    base_backoff: Duration,
+) -> Result<Vec<handcash_net::AddressUnspentRow>, String> {
+    let url = format!("{}/address/{addr}/unspent", base.trim_end_matches('/'));
+    let mut last_err = String::new();
+    for attempt in 0..=max_retries {
+        pace_woc_request(woc_gate, min_spacing);
+        match client.get(&url).send() {
+            Ok(resp) if resp.status().is_success() => {
+                let val: serde_json::Value = resp.json().map_err(|e| format!("Invalid WhatsOnChain UTXO response: {e}"))?;
+                if !val.is_array() {
+                    return Err(format!("Invalid WhatsOnChain UTXO payload for {addr}"));
+                }
+                return Ok(handcash_net::fetcher::parse_woc_unspent_json(&val));
+            }
+            Ok(resp) if resp.status().as_u16() == 429 => {
+                let retry_after = parse_retry_after_secs(
+                    resp.headers().get(reqwest::header::RETRY_AFTER).and_then(|v| v.to_str().ok()),
+                );
+                last_err = format!("WhatsOnChain rate-limited (HTTP 429) for {addr}. Please wait a moment and retry the scan.");
+                if attempt < max_retries {
+                    std::thread::sleep(woc_backoff_delay(attempt, base_backoff, retry_after));
+                    continue;
+                }
+                return Err(last_err);
+            }
+            Ok(resp) => {
+                return Err(format!("WhatsOnChain returned HTTP {} for {addr}", resp.status().as_u16()));
+            }
+            Err(e) => {
+                last_err = format!("WhatsOnChain scan failed for {addr}: {e}");
+                return Err(last_err);
+            }
+        }
+    }
+    Err(last_err)
+}
+
+fn scan_address_utxos_with_endpoints(
+    client: &reqwest::blocking::Client,
+    net: &str,
+    addr: &str,
+    endpoints: &ScanEndpoints,
+    woc_gate: &Mutex<Option<Instant>>,
+    woc_min_spacing: Duration,
+    woc_max_retries: u32,
+    woc_base_backoff: Duration,
+) -> Result<(Vec<LegacyUtxo>, Vec<LegacyUtxo>), String> {
+    // 1. Primary: HandCash BRC-CLOUD worker endpoint (rotates providers server-side).
+    let cloud_err = match fetch_unspent_brc_cloud(client, &endpoints.brc_cloud_base, net, addr) {
+        Ok(rows) => return Ok(split_unspent_rows(addr, rows)),
+        Err(e) => e,
+    };
+    // 2. Secondary: Bitails explorer.
+    let bitails_err = match fetch_unspent_bitails(client, &endpoints.bitails_base, addr) {
+        Ok(rows) => return Ok(split_unspent_rows(addr, rows)),
+        Err(e) => e,
+    };
+    // 3. Fallback: throttled WhatsOnChain with HTTP 429 exponential backoff.
+    match fetch_unspent_woc_with_retry(
+        client,
+        &endpoints.woc_base,
+        addr,
+        woc_gate,
+        woc_min_spacing,
+        woc_max_retries,
+        woc_base_backoff,
+    ) {
+        Ok(rows) => Ok(split_unspent_rows(addr, rows)),
+        Err(woc_err) => Err(format!(
+            "{woc_err} (fallbacks tried: {cloud_err}; {bitails_err})"
+        )),
+    }
+}
+
+fn scan_address_chunk(
+    client: &reqwest::blocking::Client,
+    net: &str,
+    addresses: &[String],
+    endpoints: &ScanEndpoints,
+    woc_gate: &Mutex<Option<Instant>>,
+) -> Result<(Vec<LegacyUtxo>, Vec<LegacyUtxo>), String> {
     let mut cash = Vec::new();
     let mut items = Vec::new();
     for addr in addresses {
-        let url = format!("https://api.whatsonchain.com/v1/bsv/{net}/address/{addr}/unspent");
-        let resp = client.get(&url).send().map_err(|e| format!("Chain scan failed for {addr}: {e}"))?;
-        if !resp.status().is_success() {
-            return Err(format!("WhatsOnChain returned HTTP {} for {addr}", resp.status().as_u16()));
-        }
-        let rows: Vec<serde_json::Value> = resp.json().map_err(|e| format!("Invalid UTXO response: {e}"))?;
-        for row in rows {
-            let Some(txid) = row.get("tx_hash").and_then(|v| v.as_str()) else { continue; };
-            let vout = row.get("tx_pos").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-            let value = row.get("value").and_then(|v| v.as_u64()).unwrap_or(0);
-            if value == 0 { continue; }
-            let utxo = LegacyUtxo { txid: txid.to_ascii_lowercase(), vout, satoshis: value, address: addr.clone() };
-            if value == 1 { items.push(utxo); } else { cash.push(utxo); }
-        }
+        let (c, i) = scan_address_utxos_with_endpoints(
+            client,
+            net,
+            addr,
+            endpoints,
+            woc_gate,
+            WOC_MIN_SPACING,
+            WOC_MAX_RETRIES,
+            WOC_RETRY_BASE_BACKOFF,
+        )?;
+        cash.extend(c);
+        items.extend(i);
     }
     Ok((cash, items))
 }
@@ -1787,18 +1978,296 @@ pub fn retry_pending_signed_sweeps(services: &AppServices, scope: &AccountScope,
     recovered
 }
 
-/// Scan all derived addresses of a legacy source against WhatsOnChain using bounded concurrency
-/// (`SCAN_CONCURRENCY`), persisting checkpoints to the captured `AccountScope`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UtxoSetFetchError {
+    UnknownKeys(String),
+    Unavailable(String),
+    BadResponse(String),
+}
+
+impl std::fmt::Display for UtxoSetFetchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UnknownKeys(d) => write!(f, "HandCash UTXO worker: unknown keys ({d})"),
+            Self::Unavailable(d) => write!(f, "HandCash UTXO worker unavailable ({d})"),
+            Self::BadResponse(d) => write!(f, "HandCash UTXO worker bad response ({d})"),
+        }
+    }
+}
+
+/// Must match `BRC-CLOUD/workers/handcash-utxos/src/proof.js` byte for byte.
+pub fn utxo_set_preimage(
+    timestamp: i64,
+    nonce: &str,
+    response_key: &str,
+    after: Option<&str>,
+    limit: u32,
+) -> String {
+    serde_json::to_string(&serde_json::json!([
+        HANDCASH_UTXO_SET_PROTOCOL,
+        timestamp,
+        nonce,
+        response_key,
+        after.unwrap_or(""),
+        limit,
+    ]))
+    .unwrap_or_default()
+}
+
+fn is_hex_len(s: &str, len: usize) -> bool {
+    s.len() == len && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn parse_handcash_utxo_row(val: &serde_json::Value) -> Option<HandCashUtxoRow> {
+    let obj = val.as_object()?;
+    let txid = obj.get("txid")?.as_str()?;
+    if !is_hex_len(txid, 64) {
+        return None;
+    }
+    let vout_u64 = obj.get("vout")?.as_u64()?;
+    let vout = u32::try_from(vout_u64).ok()?;
+    let satoshis = obj.get("satoshis")?.as_u64()?;
+    let address = obj.get("address")?.as_str()?.to_string();
+    let path = obj.get("path")?.as_str()?.to_string();
+    let script = obj.get("script").and_then(|v| v.as_str()).unwrap_or("").to_ascii_lowercase();
+    let utxo_type = obj.get("type").and_then(|v| v.as_str()).unwrap_or("standard").to_string();
+    let status = obj.get("status").and_then(|v| v.as_str()).unwrap_or("available").to_string();
+    let height = obj.get("height").and_then(|v| v.as_u64());
+    Some(HandCashUtxoRow {
+        txid: txid.to_ascii_lowercase(),
+        vout,
+        satoshis,
+        script,
+        address,
+        path,
+        utxo_type,
+        status,
+        height,
+    })
+}
+
+fn open_sealed_utxo_response(
+    sealed: &serde_json::Value,
+    ephemeral_priv: EphemeralPrivateKey,
+    nonce: &str,
+) -> Result<serde_json::Value, String> {
+    let obj = sealed.as_object().ok_or_else(|| "not a sealed answer".to_string())?;
+    if obj.get("v").and_then(|v| v.as_u64()) != Some(1) {
+        return Err("unsupported sealed version".into());
+    }
+    let key_b64 = obj.get("key").and_then(|v| v.as_str()).ok_or_else(|| "missing sealed key".to_string())?;
+    let iv_b64 = obj.get("iv").and_then(|v| v.as_str()).ok_or_else(|| "missing sealed iv".to_string())?;
+    let data_b64 = obj.get("data").and_then(|v| v.as_str()).ok_or_else(|| "missing sealed data".to_string())?;
+    let peer_key = BASE64.decode(key_b64).map_err(|e| format!("invalid sealed key: {e}"))?;
+    let iv_bytes = BASE64.decode(iv_b64).map_err(|e| format!("invalid sealed iv: {e}"))?;
+    if iv_bytes.len() != 12 {
+        return Err("invalid sealed iv length".into());
+    }
+    let ciphertext = BASE64.decode(data_b64).map_err(|e| format!("invalid sealed data: {e}"))?;
+    let info = format!("{HANDCASH_UTXO_SET_PROTOCOL} response");
+    let aes_key = agreement::agree_ephemeral(
+        ephemeral_priv,
+        &UnparsedPublicKey::new(&ECDH_P256, &peer_key),
+        |shared| {
+            let mut okm = [0u8; 32];
+            let hk = Hkdf::<Sha256>::new(Some(nonce.as_bytes()), shared);
+            hk.expand(info.as_bytes(), &mut okm).map(|()| okm)
+        },
+    )
+    .map_err(|_| "ECDH agreement failed".to_string())?
+    .map_err(|_| "HKDF expand failed".to_string())?;
+    let cipher = Aes256Gcm::new_from_slice(&aes_key).map_err(|_| "AES key init failed".to_string())?;
+    let plain_gz = cipher
+        .decrypt(
+            Nonce::from_slice(&iv_bytes),
+            Payload { msg: &ciphertext, aad: nonce.as_bytes() },
+        )
+        .map_err(|_| "AES-GCM decrypt failed".to_string())?;
+    let mut decoder = GzDecoder::new(plain_gz.as_slice());
+    let mut json_bytes = Vec::new();
+    decoder.read_to_end(&mut json_bytes).map_err(|e| format!("gzip decode failed: {e}"))?;
+    serde_json::from_slice(&json_bytes).map_err(|e| format!("invalid decrypted JSON: {e}"))
+}
+
+/// Fetch every page of a HandCash account's indexed UTXO set from the
+/// `handcash-utxos` worker/DB using key-proof signatures and sealed responses.
+pub fn fetch_handcash_utxo_set_with_base(
+    client: &reqwest::blocking::Client,
+    keyring: &mut HandCashKeyring,
+    base_url: &str,
+    now_ms_val: i64,
+) -> Result<Vec<HandCashUtxoRow>, UtxoSetFetchError> {
+    let mut probe_keys = Vec::with_capacity(HANDCASH_UTXO_SET_PROBE_PATHS.len());
+    for &path in HANDCASH_UTXO_SET_PROBE_PATHS {
+        let sk = keyring
+            .private_key_at(path)
+            .map_err(|e| UtxoSetFetchError::Unavailable(format!("probe key derivation failed: {e}")))?;
+        let pk = sk
+            .public_key_compressed()
+            .map_err(|e| UtxoSetFetchError::Unavailable(format!("probe pubkey failed: {e}")))?;
+        probe_keys.push((sk, encode_hex(&pk)));
+    }
+    let endpoint = format!("{}/v1/utxos", base_url.trim_end_matches('/'));
+    let ring_rng = ring::rand::SystemRandom::new();
+    let mut all_utxos = Vec::new();
+    let mut after: Option<String> = None;
+
+    for _page in 0..HANDCASH_UTXO_SET_MAX_PAGES {
+        let ephem_priv = EphemeralPrivateKey::generate(&ECDH_P256, &ring_rng)
+            .map_err(|_| UtxoSetFetchError::Unavailable("ephemeral P-256 keygen failed".into()))?;
+        let ephem_pub = ephem_priv
+            .compute_public_key()
+            .map_err(|_| UtxoSetFetchError::Unavailable("ephemeral P-256 pubkey failed".into()))?;
+        let response_key = BASE64.encode(ephem_pub.as_ref());
+        let mut nonce_bytes = [0u8; 16];
+        rand::thread_rng().fill_bytes(&mut nonce_bytes);
+        let nonce = encode_hex(&nonce_bytes);
+        let preimage = utxo_set_preimage(
+            now_ms_val,
+            &nonce,
+            &response_key,
+            after.as_deref(),
+            HANDCASH_UTXO_SET_PAGE,
+        );
+        let digest: [u8; 32] = Sha256::digest(preimage.as_bytes()).into();
+        let mut proofs = Vec::with_capacity(probe_keys.len());
+        for (sk, pk_hex) in &probe_keys {
+            let sig = sign_ecdsa_der(sk, &digest)
+                .map_err(|e| UtxoSetFetchError::Unavailable(format!("proof signing failed: {e}")))?;
+            proofs.push(serde_json::json!({
+                "publicKey": pk_hex,
+                "signature": encode_hex(&sig),
+            }));
+        }
+        let body = serde_json::json!({
+            "v": 1,
+            "timestamp": now_ms_val,
+            "nonce": nonce,
+            "responseKey": response_key,
+            "after": after,
+            "limit": HANDCASH_UTXO_SET_PAGE,
+            "proofs": proofs,
+        });
+        let resp = client
+            .post(&endpoint)
+            .header(reqwest::header::ACCEPT, "application/json")
+            .json(&body)
+            .send()
+            .map_err(|e| UtxoSetFetchError::Unavailable(e.to_string()))?;
+        let status = resp.status();
+        let answer: serde_json::Value = resp.json().map_err(|_| {
+            if status.is_success() {
+                UtxoSetFetchError::BadResponse(format!("HTTP {}", status.as_u16()))
+            } else {
+                UtxoSetFetchError::Unavailable(format!("HTTP {}", status.as_u16()))
+            }
+        })?;
+        if !status.is_success() {
+            let code = answer
+                .get("error")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| format!("HTTP {}", status.as_u16()));
+            return if code == "unknown-keys" {
+                Err(UtxoSetFetchError::UnknownKeys(code))
+            } else {
+                Err(UtxoSetFetchError::Unavailable(code))
+            };
+        }
+        let opened = open_sealed_utxo_response(&answer, ephem_priv, &nonce)
+            .map_err(UtxoSetFetchError::BadResponse)?;
+        let rows = opened
+            .get("utxos")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| UtxoSetFetchError::BadResponse("no utxos".into()))?;
+        for row in rows {
+            let parsed = parse_handcash_utxo_row(row)
+                .ok_or_else(|| UtxoSetFetchError::BadResponse("invalid utxo row".into()))?;
+            all_utxos.push(parsed);
+        }
+        match opened.get("next") {
+            None | Some(serde_json::Value::Null) => return Ok(all_utxos),
+            Some(serde_json::Value::String(s)) if is_hex_len(s, 24) => {
+                after = Some(s.to_ascii_lowercase());
+            }
+            Some(_) => return Err(UtxoSetFetchError::BadResponse("invalid next cursor".into())),
+        }
+    }
+    Err(UtxoSetFetchError::BadResponse(format!(
+        "more than {HANDCASH_UTXO_SET_MAX_PAGES} pages"
+    )))
+}
+
+/// Scan all derived addresses of a legacy source using:
+/// 1. Primary (HandCash mainnet): `handcash-utxos` worker/DB (`HANDCASH_UTXO_SET_URL`)
+/// 2. Secondary: `BRC-CLOUD` `/v1/chain/address/{addr}/unspent` worker
+/// 3. Tertiary: Bitails explorer
+/// 4. Fallback: throttled WhatsOnChain with HTTP 429 exponential backoff
+/// persisting checkpoints to the captured `AccountScope`.
 pub fn scan_source_on_chain(services: &AppServices, scope: &AccountScope, source_id: &str) -> Result<StoredLegacySource, String> {
     let mut src = get_source_for_account(services, scope, source_id)
         .ok_or_else(|| "Legacy source not found for this account.".to_string())?;
     let net = if src.testnet { "test" } else { "main" };
     let _ = retry_pending_signed_sweeps(services, scope, &mut src);
+    if !src.testnet && src.handcash_shares.is_some() {
+        if let Ok(Some(mut keyring)) = src.handcash_keyring() {
+            if let Ok(utxo_client) = reqwest::blocking::Client::builder()
+                .timeout(HANDCASH_UTXO_SET_TIMEOUT)
+                .build()
+            {
+                match fetch_handcash_utxo_set_with_base(
+                    &utxo_client,
+                    &mut keyring,
+                    handcash_primitives::HANDCASH_UTXO_SET_URL,
+                    now_ms(),
+                ) {
+                    Ok(rows) => {
+                        let verified = verify_handcash_utxo_set(&mut keyring, &rows, &BTreeMap::new(), false);
+                        let mut known_addrs: BTreeSet<String> =
+                            src.keys.iter().map(|k| k.address.clone()).collect();
+                        for dk in verified.addresses {
+                            if known_addrs.insert(dk.address.clone()) {
+                                src.keys.push(dk);
+                            }
+                        }
+                        let mut cash = verified.cash_utxos;
+                        cash.retain(|u| !src.checkpoint.swept_outpoints.contains(&format!("{}_{}", u.txid, u.vout)));
+                        src.cash_utxos = cash;
+                        src.item_utxos = verified.item_utxos;
+                        src.cached_cash_sats = 0;
+                        src.cached_item_count = 0;
+                        src.has_scan = true;
+                        src.scan_complete = true;
+                        src.scan_error = None;
+                        src.checkpoint.updated_at_ms = now_ms();
+                        save_source_for_account(services, scope, src.clone())?;
+                        return Ok(src);
+                    }
+                    Err(err) => {
+                        // Fall through to BRC-CLOUD / Bitails / throttled WhatsOnChain fallback.
+                        eprintln!("[legacy_import] {err}; falling back to per-address scan");
+                    }
+                }
+            }
+        }
+    }
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(12))
+        .build()
+        .map_err(|e| format!("HTTP client init failed: {e}"))?;
+    let endpoints = ScanEndpoints::for_net(net);
+    let woc_gate: Mutex<Option<Instant>> = Mutex::new(None);
     let all_addrs: Vec<String> = src.keys.iter().map(|k| k.address.clone()).collect();
     let chunk_size = ((all_addrs.len() + SCAN_CONCURRENCY - 1) / SCAN_CONCURRENCY).max(1);
     let chunks: Vec<&[String]> = all_addrs.chunks(chunk_size).collect();
     let results: Vec<Result<(Vec<LegacyUtxo>, Vec<LegacyUtxo>), String>> = std::thread::scope(|s| {
-        let handles: Vec<_> = chunks.into_iter().map(|chunk| s.spawn(move || scan_address_chunk(net, chunk))).collect();
+        let client = &client;
+        let endpoints = &endpoints;
+        let woc_gate = &woc_gate;
+        let handles: Vec<_> = chunks
+            .into_iter()
+            .map(|chunk| s.spawn(move || scan_address_chunk(client, net, chunk, endpoints, woc_gate)))
+            .collect();
         handles.into_iter().map(|h| h.join().unwrap_or_else(|_| Err("Scan worker panicked.".into()))).collect()
     });
     let mut cash = Vec::new();
@@ -2326,6 +2795,269 @@ mod tests {
         // 5. Invalid handle input returns Err
         assert!(probe_handcash_handle_with_base("", &mut keyring, &base).is_err());
 
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn scan_prefers_brc_cloud_then_bitails_then_retries_woc_429() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        assert_eq!(parse_retry_after_secs(Some("3")), Some(Duration::from_secs(3)));
+        assert_eq!(parse_retry_after_secs(Some("999")), Some(WOC_RETRY_MAX_BACKOFF));
+        assert_eq!(parse_retry_after_secs(Some("invalid")), None);
+        assert_eq!(woc_backoff_delay(0, Duration::from_millis(100), None), Duration::from_millis(100));
+        assert_eq!(woc_backoff_delay(2, Duration::from_millis(100), None), Duration::from_millis(400));
+        assert_eq!(woc_backoff_delay(2, Duration::from_millis(100), Some(Duration::from_secs(2))), Duration::from_secs(2));
+
+        let txid = "b".repeat(64);
+        let addr = "1LegacyAddr";
+        let client = reqwest::blocking::Client::builder().timeout(Duration::from_secs(5)).build().unwrap();
+        let gate = Mutex::new(None);
+
+        let start_server = |mode: &'static str, txid: String| {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let listen_addr = listener.local_addr().unwrap();
+            let hits = Arc::new(AtomicUsize::new(0));
+            let hits_srv = Arc::clone(&hits);
+            let handle = std::thread::spawn(move || {
+                for _ in 0..4 {
+                    let Ok((mut stream, _)) = listener.accept() else { break; };
+                    let mut buf = [0u8; 2048];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req.lines().next().unwrap_or("").split_whitespace().nth(1).unwrap_or("");
+                    let hit = hits_srv.fetch_add(1, Ordering::SeqCst);
+                    let (status, extra, body) = match (mode, path) {
+                        ("cloud_ok", p) if p.contains("/v1/chain/address/") => (
+                            "200 OK",
+                            "",
+                            serde_json::json!({
+                                "utxos": [
+                                    { "txid": txid, "vout": 0, "satoshis": 5000, "height": 900001 },
+                                    { "txid": txid, "vout": 1, "satoshis": 1, "height": 900001 }
+                                ]
+                            }).to_string(),
+                        ),
+                        ("cloud_503_bitails_ok", p) if p.contains("/v1/chain/address/") => (
+                            "503 Service Unavailable",
+                            "",
+                            "{\"error\":\"unspent-unavailable\"}".to_string(),
+                        ),
+                        ("cloud_503_bitails_ok", p) if p.contains("/address/") && !p.contains("/v1/") => (
+                            "200 OK",
+                            "",
+                            serde_json::json!({
+                                "unspent": [{ "txid": txid, "vout": 2, "satoshis": 3333, "blockheight": 900002 }]
+                            }).to_string(),
+                        ),
+                        ("woc_retry_ok", p) if p.contains("/v1/chain/address/") => (
+                            "503 Service Unavailable", "", "{}".to_string()
+                        ),
+                        ("woc_retry_ok", p) if p.contains("/woc/") => {
+                            if hit == 2 {
+                                ("429 Too Many Requests", "Retry-After: 0\r\n", "{}".to_string())
+                            } else {
+                                (
+                                    "200 OK",
+                                    "",
+                                    serde_json::json!([{ "tx_hash": txid, "tx_pos": 3, "value": 7777, "height": 900003 }]).to_string(),
+                                )
+                            }
+                        }
+                        ("woc_429_exhausted", _) => (
+                            "429 Too Many Requests", "Retry-After: 0\r\n", "{}".to_string()
+                        ),
+                        _ => ("503 Service Unavailable", "", "{}".to_string()),
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    if mode == "cloud_ok" || (mode == "cloud_503_bitails_ok" && hit >= 1) || (mode == "woc_retry_ok" && hit >= 3) {
+                        break;
+                    }
+                }
+            });
+            (listen_addr, hits, handle)
+        };
+
+        // 1. BRC-CLOUD primary succeeds without touching Bitails or WhatsOnChain.
+        let (a1, h1, t1) = start_server("cloud_ok", txid.clone());
+        let ep1 = ScanEndpoints {
+            brc_cloud_base: format!("http://{a1}"),
+            bitails_base: format!("http://{a1}/bitails"),
+            woc_base: format!("http://{a1}/woc"),
+        };
+        let (cash, items) = scan_address_utxos_with_endpoints(&client, "main", addr, &ep1, &gate, Duration::ZERO, 2, Duration::ZERO).unwrap();
+        assert_eq!(cash.len(), 1);
+        assert_eq!(cash[0].satoshis, 5000);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].satoshis, 1);
+        assert_eq!(h1.load(Ordering::SeqCst), 1);
+        t1.join().unwrap();
+
+        // 2. BRC-CLOUD 503 falls through to Bitails.
+        let (a2, h2, t2) = start_server("cloud_503_bitails_ok", txid.clone());
+        let ep2 = ScanEndpoints {
+            brc_cloud_base: format!("http://{a2}"),
+            bitails_base: format!("http://{a2}"),
+            woc_base: format!("http://{a2}/woc"),
+        };
+        let (cash, items) = scan_address_utxos_with_endpoints(&client, "main", addr, &ep2, &gate, Duration::ZERO, 2, Duration::ZERO).unwrap();
+        assert_eq!(cash.len(), 1);
+        assert_eq!(cash[0].satoshis, 3333);
+        assert!(items.is_empty());
+        assert_eq!(h2.load(Ordering::SeqCst), 2);
+        t2.join().unwrap();
+
+        // 3. BRC-CLOUD + Bitails fail -> WhatsOnChain 429 retries and succeeds.
+        let (a3, h3, t3) = start_server("woc_retry_ok", txid.clone());
+        let ep3 = ScanEndpoints {
+            brc_cloud_base: format!("http://{a3}"),
+            bitails_base: format!("http://{a3}/bitails"),
+            woc_base: format!("http://{a3}/woc"),
+        };
+        let (cash, items) = scan_address_utxos_with_endpoints(&client, "main", addr, &ep3, &gate, Duration::ZERO, 2, Duration::ZERO).unwrap();
+        assert_eq!(cash.len(), 1);
+        assert_eq!(cash[0].satoshis, 7777);
+        assert!(items.is_empty());
+        assert_eq!(h3.load(Ordering::SeqCst), 4);
+        t3.join().unwrap();
+
+        // 4. All providers failing / WoC 429 exhausted returns clear retryable error.
+        let (a4, _h4, t4) = start_server("woc_429_exhausted", txid);
+        let ep4 = ScanEndpoints {
+            brc_cloud_base: format!("http://{a4}"),
+            bitails_base: format!("http://{a4}/bitails"),
+            woc_base: format!("http://{a4}/woc"),
+        };
+        let err = scan_address_utxos_with_endpoints(&client, "main", addr, &ep4, &gate, Duration::ZERO, 1, Duration::ZERO).unwrap_err();
+        assert!(err.contains("429") && err.to_lowercase().contains("retry"), "unexpected err: {err}");
+        t4.join().unwrap();
+    }
+
+    #[test]
+    fn handcash_utxo_set_worker_roundtrip_verifies_signatures_and_unseals_gzip() {
+        use flate2::write::GzEncoder;
+        use flate2::Compression;
+        use handcash_primitives::keys::verify_ecdsa_der;
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let mut keyring = HandCashKeyring::from_extended_keys(SHARE_ONE, SHARE_TWO).unwrap();
+        let sk0 = keyring.private_key_at("m/0/0").unwrap();
+        let addr0 = sk0.p2pkh_address(false).unwrap();
+        let (lock0, _) = p2pkh_lock_for_address(&addr0).unwrap();
+        let txid = "aa".repeat(32);
+        let cursor = "11".repeat(12);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let listen_addr = listener.local_addr().unwrap();
+        let addr0_srv = addr0.clone();
+        let lock0_srv = lock0.clone();
+        let txid_srv = txid.clone();
+        let cursor_srv = cursor.clone();
+        let server = std::thread::spawn(move || {
+            let ring_rng = ring::rand::SystemRandom::new();
+            for page_idx in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = vec![0u8; 16_384];
+                let n = stream.read(&mut buf).unwrap();
+                let raw = String::from_utf8_lossy(&buf[..n]);
+                let body_str = raw.split("\r\n\r\n").nth(1).unwrap_or("");
+                let req: serde_json::Value = serde_json::from_str(body_str).unwrap();
+                assert_eq!(req["v"], 1);
+                let ts = req["timestamp"].as_i64().unwrap();
+                let nonce = req["nonce"].as_str().unwrap();
+                let response_key = req["responseKey"].as_str().unwrap();
+                let after = req["after"].as_str();
+                let limit = req["limit"].as_u64().unwrap() as u32;
+                let preimage = utxo_set_preimage(ts, nonce, response_key, after, limit);
+                let digest: [u8; 32] = Sha256::digest(preimage.as_bytes()).into();
+                let proofs = req["proofs"].as_array().unwrap();
+                assert_eq!(proofs.len(), HANDCASH_UTXO_SET_PROBE_PATHS.len());
+                for p in proofs {
+                    let pk = hex::decode(p["publicKey"].as_str().unwrap()).unwrap();
+                    let sig = hex::decode(p["signature"].as_str().unwrap()).unwrap();
+                    assert!(verify_ecdsa_der(&pk, &digest, &sig).unwrap(), "proof signature must verify");
+                }
+
+                let (status, resp_body) = if page_idx == 2 {
+                    ("404 Not Found", serde_json::json!({ "error": "unknown-keys" }).to_string())
+                } else {
+                    let payload = if page_idx == 0 {
+                        assert!(after.is_none());
+                        serde_json::json!({
+                            "utxos": [{
+                                "txid": txid_srv, "vout": 0, "satoshis": 12345,
+                                "script": lock0_srv, "address": addr0_srv,
+                                "path": "m/0/0", "type": "standard", "status": "available", "height": 850000
+                            }],
+                            "next": cursor_srv,
+                        })
+                    } else {
+                        assert_eq!(after, Some(cursor_srv.as_str()));
+                        serde_json::json!({
+                            "utxos": [{
+                                "txid": txid_srv, "vout": 1, "satoshis": 1,
+                                "script": format!("{lock0_srv}0063036f726468"), "address": addr0_srv,
+                                "path": "m/0/0", "type": "ordinal", "status": "available", "height": 850001
+                            }],
+                            "next": serde_json::Value::Null,
+                        })
+                    };
+                    let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+                    gz.write_all(&serde_json::to_vec(&payload).unwrap()).unwrap();
+                    let plain_gz = gz.finish().unwrap();
+                    let ephem = EphemeralPrivateKey::generate(&ECDH_P256, &ring_rng).unwrap();
+                    let ephem_pub = ephem.compute_public_key().unwrap();
+                    let peer_raw = BASE64.decode(response_key).unwrap();
+                    let info = format!("{HANDCASH_UTXO_SET_PROTOCOL} response");
+                    let aes_key = agreement::agree_ephemeral(
+                        ephem,
+                        &UnparsedPublicKey::new(&ECDH_P256, &peer_raw),
+                        |shared| {
+                            let mut okm = [0u8; 32];
+                            Hkdf::<Sha256>::new(Some(nonce.as_bytes()), shared)
+                                .expand(info.as_bytes(), &mut okm)
+                                .unwrap();
+                            okm
+                        },
+                    ).unwrap();
+                    let iv = [7u8; 12];
+                    let cipher = Aes256Gcm::new_from_slice(&aes_key).unwrap();
+                    let ct = cipher.encrypt(Nonce::from_slice(&iv), Payload { msg: &plain_gz, aad: nonce.as_bytes() }).unwrap();
+                    (
+                        "200 OK",
+                        serde_json::json!({
+                            "v": 1,
+                            "key": BASE64.encode(ephem_pub.as_ref()),
+                            "iv": BASE64.encode(iv),
+                            "data": BASE64.encode(ct),
+                        }).to_string(),
+                    )
+                };
+                let resp = format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}", resp_body.len());
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let client = reqwest::blocking::Client::builder().timeout(Duration::from_secs(5)).build().unwrap();
+        let base = format!("http://{listen_addr}");
+        let rows = fetch_handcash_utxo_set_with_base(&client, &mut keyring, &base, 1_700_000_000_000).unwrap();
+        assert_eq!(rows.len(), 2);
+        let verified = verify_handcash_utxo_set(&mut keyring, &rows, &BTreeMap::new(), false);
+        assert_eq!(verified.cash_utxos.len(), 1);
+        assert_eq!(verified.cash_utxos[0].satoshis, 12345);
+        assert_eq!(verified.item_utxos.len(), 1);
+        assert_eq!(verified.rejected, 0);
+
+        let err = fetch_handcash_utxo_set_with_base(&client, &mut keyring, &base, 1_700_000_000_000).unwrap_err();
+        assert!(matches!(err, UtxoSetFetchError::UnknownKeys(_)));
         server.join().unwrap();
     }
 }

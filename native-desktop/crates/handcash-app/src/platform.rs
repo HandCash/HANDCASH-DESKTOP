@@ -599,6 +599,11 @@ pub fn copy_secret_to_clipboard(text: &str) -> Result<(), String> {
 pub fn copy_secret_to_clipboard_with_ttl(text: &str, ttl: Duration) -> Result<(), String> {
     copy_to_clipboard(text)?;
     let expected_digest = handcash_primitives::encoding::sha256(text.as_bytes());
+    // `wl-paste --no-newline` strips a single trailing LF, so match that digest too
+    // when the copied secret (e.g. a `.env` snippet) ends with `\n`.
+    let expected_digest_no_nl = text
+        .strip_suffix('\n')
+        .map(|s| handcash_primitives::encoding::sha256(s.as_bytes()));
     let gen = SECRET_CLIPBOARD_GEN.fetch_add(1, Ordering::AcqRel) + 1;
     let _ = std::thread::Builder::new()
         .name("hc-clip-clear".into())
@@ -610,7 +615,8 @@ pub fn copy_secret_to_clipboard_with_ttl(text: &str, ttl: Duration) -> Result<()
                 return;
             }
             if let Ok(current) = read_clipboard_text() {
-                if handcash_primitives::encoding::sha256(current.as_bytes()) == expected_digest {
+                let cur_digest = handcash_primitives::encoding::sha256(current.as_bytes());
+                if cur_digest == expected_digest || expected_digest_no_nl == Some(cur_digest) {
                     let _ = copy_to_clipboard("");
                 }
             }
@@ -924,5 +930,24 @@ mod tests {
         set_prompt_window_dominant(false);
         assert!(!is_window_dominant());
         assert_eq!(dominant_events.lock().unwrap().last().copied(), Some(false));
+    }
+
+    #[test]
+    fn secret_clipboard_clears_trailing_newline_stripped_env_payload() {
+        let _lock = CLIPBOARD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                set_test_clipboard(None);
+            }
+        }
+        let _reset = Reset;
+        set_test_clipboard(Some(String::new()));
+        let env_secret = "SERVER_PRIVATE_KEY=1111\nBSV_NETWORK=main\n";
+        copy_secret_to_clipboard_with_ttl(env_secret, Duration::from_millis(25)).unwrap();
+        // Simulate wl-paste --no-newline returning the clipboard without its trailing LF.
+        set_test_clipboard(Some(env_secret.strip_suffix('\n').unwrap().to_string()));
+        std::thread::sleep(Duration::from_millis(80));
+        assert_eq!(get_test_clipboard().as_deref(), Some(""));
     }
 }

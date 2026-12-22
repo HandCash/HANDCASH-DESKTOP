@@ -673,7 +673,7 @@ pub fn project_send_collectables(
         .input(panel)
         .class("field-input")
         .attr("type", "text")
-        .attr("placeholder", "Recipient handle, paymail, or identity key")
+        .attr("placeholder", "Recipient $handle or identity key")
         .attr("aria-label", "Collectable recipient")
         .input_value(st.send_recipient.clone())
         .listener("input")
@@ -1824,12 +1824,13 @@ pub fn project_settings_section(
                 {
                     continue;
                 }
-                let id = b
-                    .button(grid)
-                    .class("btn btn-ghost")
-                    .clickable()
-                    .text(sub.label())
-                    .finish();
+                    let id = b
+                        .button(grid)
+                        .class("btn btn-ghost")
+                        .inline_style("white-space:normal;max-width:100%;")
+                        .clickable()
+                        .text(sub.label())
+                        .finish();
                 actions.on_click(id, TreeAction::OpenChild(NavChild::Setting(sub)));
             }
         });
@@ -1998,169 +1999,7 @@ pub fn project_setting_subpage(
                 .finish();
             actions.on_click(lock_btn, TreeAction::LockWallet);
         }
-        SettingSubpage::VaultRotation => {
-            builder
-                .h2(panel)
-                .inline_style("margin:0;font-size:16px;")
-                .text("Vault rotation & transfers");
-            builder
-                .p(panel)
-                .text("Rotate your vault root key with mandatory backup, holding, and chain-confirmation gates. Incoming account transfers never auto-activate and always require explicit approval.");
-
-            builder
-                .h3(panel)
-                .inline_style("margin:8px 0 4px;font-size:13px;")
-                .text("Root key rotation");
-            if let Some(journal) = crate::vault_rotation::read_vault_migration_journal(vm.services) {
-                let phase_line = if let Some(reason) = journal.state.pause_reason {
-                    format!(
-                        "Status: {} (paused: {}) · {} journaled sweep item(s)",
-                        journal.state.phase.label(),
-                        reason.as_str(),
-                        journal.items.len()
-                    )
-                } else {
-                    format!(
-                        "Status: {} · {} journaled sweep item(s)",
-                        journal.state.phase.label(),
-                        journal.items.len()
-                    )
-                };
-                builder.p(panel).text(phase_line);
-                if let Some(err) = journal.state.error.as_deref() {
-                    builder.p(panel).text(format!("Note: {err}"));
-                }
-                if !journal.uneconomical_outpoints.is_empty() {
-                    builder.p(panel).text(format!(
-                        "Dust / uneconomical UTXOs left on retired vault: {}",
-                        journal.uneconomical_outpoints.len()
-                    ));
-                }
-                if journal.state.phase != handcash_machines::vault_migration::VaultRotationPhase::Idle
-                    && !journal.state.is_terminal()
-                {
-                    builder
-                        .div(panel)
-                        .inline_style("display:flex;gap:8px;flex-wrap:wrap;")
-                        .children(|b, row| {
-                            if journal.state.is_paused() {
-                                let resume_btn = b
-                                    .button(row)
-                                    .class("btn btn-primary")
-                                    .clickable()
-                                    .text("Resume")
-                                    .finish();
-                                actions.on_click(resume_btn, TreeAction::VaultRotationResume);
-                            } else if journal.state.phase.is_pausable() {
-                                let pause_btn = b
-                                    .button(row)
-                                    .class("btn btn-ghost")
-                                    .clickable()
-                                    .text("Pause")
-                                    .finish();
-                                actions.on_click(pause_btn, TreeAction::VaultRotationPause);
-                            }
-                            let abort_btn = b
-                                .button(row)
-                                .class("btn btn-ghost")
-                                .clickable()
-                                .text("Abort rotation")
-                                .finish();
-                            actions.on_click(abort_btn, TreeAction::VaultRotationAbort);
-                        });
-                }
-            } else {
-                builder
-                    .p(panel)
-                    .text("No vault root key rotation in progress. Sweep execution and wizard promotion run in Rust once your backup and holding checks pass.");
-            }
-
-            builder
-                .h3(panel)
-                .inline_style("margin:12px 0 4px;font-size:13px;")
-                .text("Retired vaults (read-only)");
-            let retired = crate::vault_rotation::list_retired_vault_keys(vm.services);
-            if retired.is_empty() {
-                builder.p(panel).text("No retired vaults on this device.");
-            } else {
-                for ik in retired {
-                    let short: String = ik.chars().take(16).collect();
-                    builder
-                        .p(panel)
-                        .text(format!("{short}… — read-only (cannot spend or sign)"));
-                }
-            }
-
-            builder
-                .h3(panel)
-                .inline_style("margin:12px 0 4px;font-size:13px;")
-                .text("Pending incoming account transfers");
-            let now_ms = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis() as u64)
-                .unwrap_or(0);
-            match crate::vault_rotation::try_list_pending_incoming_transfers(vm.services, now_ms) {
-                Err(err) => {
-                    builder
-                        .p(panel)
-                        .inline_style("color:var(--danger,#c0392b);font-size:12px;")
-                        .text(err);
-                }
-                Ok(pending) if pending.is_empty() => {
-                    builder
-                        .p(panel)
-                        .text("No pending incoming account transfers.");
-                }
-                Ok(pending) => {
-                for offer in pending {
-                    let from_short: String = offer.from_identity_key.chars().take(16).collect();
-                    let summary = offer
-                        .asset_summary
-                        .as_deref()
-                        .unwrap_or("No asset summary provided");
-                    builder
-                        .div(panel)
-                        .inline_style("display:flex;flex-direction:column;gap:6px;padding:10px;border-radius:10px;border:1px solid var(--border);")
-                        .children(|b, card| {
-                            b.p(card).text(format!(
-                                "{} · from {from_short}… ({summary})",
-                                offer.account_name
-                            ));
-                            b.div(card)
-                                .inline_style("display:flex;gap:8px;")
-                                .children(|b2, row| {
-                                    let accept_id = b2
-                                        .button(row)
-                                        .class("btn btn-primary")
-                                        .clickable()
-                                        .text("Accept")
-                                        .finish();
-                                    actions.on_click(
-                                        accept_id,
-                                        TreeAction::DecideIncomingTransfer {
-                                            transfer_id: offer.transfer_id.clone(),
-                                            accept: true,
-                                        },
-                                    );
-                                    let decline_id = b2
-                                        .button(row)
-                                        .class("btn btn-ghost")
-                                        .clickable()
-                                        .text("Decline")
-                                        .finish();
-                                    actions.on_click(
-                                        decline_id,
-                                        TreeAction::DecideIncomingTransfer {
-                                            transfer_id: offer.transfer_id.clone(),
-                                            accept: false,
-                                        },
-                                    );
-                                });
-                        });
-                }
-                }
-            }
-        }
+        SettingSubpage::VaultRotation => project_vault_rotation_panel(builder, panel, vm, actions),
         SettingSubpage::WalletHealth => {
             let health = vm.services.dependency_health();
             builder
@@ -2522,6 +2361,476 @@ pub fn project_setting_subpage(
 }
 
 // ---------------------------------------------------------------------------
+// Vault Rotation & Transfers (`SettingSubpage::VaultRotation`)
+// ---------------------------------------------------------------------------
+
+fn vault_badge_style(tone: &str) -> &'static str {
+    match tone {
+        "ok" => "display:inline-flex;align-items:center;padding:3px 9px;border-radius:999px;font-size:11px;font-weight:600;line-height:1.2;background:rgba(34,197,94,0.14);color:var(--hc-accent,#22c55e);border:1px solid rgba(34,197,94,0.28);flex-shrink:0;",
+        "warn" => "display:inline-flex;align-items:center;padding:3px 9px;border-radius:999px;font-size:11px;font-weight:600;line-height:1.2;background:rgba(245,158,11,0.14);color:#f59e0b;border:1px solid rgba(245,158,11,0.3);flex-shrink:0;",
+        "danger" => "display:inline-flex;align-items:center;padding:3px 9px;border-radius:999px;font-size:11px;font-weight:600;line-height:1.2;background:rgba(239,68,68,0.14);color:var(--hc-danger,#ef4444);border:1px solid rgba(239,68,68,0.3);flex-shrink:0;",
+        _ => "display:inline-flex;align-items:center;padding:3px 9px;border-radius:999px;font-size:11px;font-weight:600;line-height:1.2;background:var(--hc-sunken,rgba(148,163,184,0.12));color:var(--hc-muted,rgba(245,245,247,0.72));border:1px solid var(--hc-border,rgba(148,163,184,0.22));flex-shrink:0;",
+    }
+}
+
+fn vault_short_key(ik: &str) -> String {
+    let trimmed = ik.trim();
+    if trimmed.len() > 16 {
+        format!("{}…{}", &trimmed[..8], &trimmed[trimmed.len() - 6..])
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn project_vault_prereq_row(
+    b: &mut TreeBuilder<'_>,
+    parent: NodeId,
+    label: &str,
+    detail: &str,
+    badge_text: &str,
+    badge_tone: &str,
+) {
+    b.div(parent)
+        .inline_style("display:flex;align-items:center;justify-content:space-between;gap:12px;padding:8px 0;border-top:1px solid var(--hc-border,rgba(148,163,184,0.14));min-width:0;")
+        .children(|b, row| {
+            b.div(row)
+                .inline_style("display:flex;flex-direction:column;gap:2px;min-width:0;flex:1;")
+                .children(|b, copy| {
+                    b.span(copy)
+                        .inline_style("font-size:12px;font-weight:600;color:var(--hc-text,#f5f5f7);line-height:1.3;")
+                        .text(label);
+                    b.span(copy)
+                        .inline_style("font-size:11px;line-height:1.35;opacity:0.68;")
+                        .text(detail);
+                });
+            b.span(row)
+                .inline_style(vault_badge_style(badge_tone))
+                .text(badge_text);
+        });
+}
+
+pub fn project_vault_rotation_panel(
+    builder: &mut TreeBuilder<'_>,
+    panel: NodeId,
+    vm: &DashboardViewModel<'_>,
+    actions: &mut ActionRegistry,
+) {
+    const CARD_STYLE: &str = "display:flex;flex-direction:column;gap:12px;padding:14px 16px;border-radius:12px;border:1px solid var(--hc-border,rgba(148,163,184,0.2));background:var(--hc-surface-2,rgba(255,255,255,0.03));width:100%;min-width:0;box-sizing:border-box;";
+    const CARD_HEAD_STYLE: &str = "display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;min-width:0;";
+    const CARD_TITLE_STYLE: &str = "margin:0;font-size:14px;font-weight:600;line-height:1.3;color:var(--hc-text,#f5f5f7);white-space:normal;overflow-wrap:break-word;";
+    const EMPTY_BOX_STYLE: &str = "display:flex;flex-direction:column;gap:4px;padding:12px 14px;border-radius:10px;border:1px solid var(--hc-border,rgba(148,163,184,0.16));background:var(--hc-sunken-soft,rgba(0,0,0,0.14));width:100%;min-width:0;box-sizing:border-box;";
+
+    let journal = crate::vault_rotation::read_vault_migration_journal(vm.services);
+    let retired = crate::vault_rotation::list_retired_vault_keys(vm.services);
+    let backup_confirmed = vm.services.is_keys_backup_confirmed();
+    let active_retired = crate::vault_rotation::is_vault_retired(vm.services, &vm.profile.identity_key);
+    let history_prefs = vm.services.load_history_backup_prefs();
+    let local_archive_count = vm.services.list_local_brc39_archive().len();
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let pending_transfers =
+        crate::vault_rotation::try_list_pending_incoming_transfers(vm.services, now_ms);
+
+    builder
+        .div(panel)
+        .class("nav-section-body settings-detail settings-scroll")
+        .scope("vault-rotation")
+        .inline_style("display:flex;flex-direction:column;gap:14px;width:100%;min-width:0;box-sizing:border-box;")
+        .children(|b, root| {
+            // Header (never truncates)
+            b.div(root)
+                .attr("data-aeon-part", "header")
+                .inline_style("display:flex;flex-direction:column;gap:4px;min-width:0;width:100%;")
+                .children(|b, hdr| {
+                    b.h2(hdr)
+                        .attr("data-aeon-part", "title")
+                        .inline_style("margin:0;font-size:18px;font-weight:700;line-height:1.25;color:var(--hc-text,#f5f5f7);white-space:normal;overflow-wrap:break-word;")
+                        .text("Vault rotation & transfers");
+                    b.p(hdr)
+                        .attr("data-aeon-part", "explainer")
+                        .inline_style("margin:0;font-size:12px;line-height:1.45;opacity:0.74;white-space:normal;")
+                        .text("Rotate your vault root key with mandatory backup, holding, and chain-confirmation gates. Incoming transfers always require explicit approval.");
+                });
+
+            // Card 1: Root key rotation
+            b.div(root)
+                .attr("data-aeon-part", "rotation-card")
+                .inline_style(CARD_STYLE)
+                .children(|b, card| {
+                    let (badge_label, badge_tone) = match journal.as_ref() {
+                        Some(j)
+                            if j.state.phase
+                                != handcash_machines::vault_migration::VaultRotationPhase::Idle =>
+                        {
+                            if j.state.is_paused() {
+                                ("Paused", "warn")
+                            } else if j.state.phase
+                                == handcash_machines::vault_migration::VaultRotationPhase::Promoted
+                            {
+                                ("Promoted", "ok")
+                            } else if j.state.phase
+                                == handcash_machines::vault_migration::VaultRotationPhase::Aborted
+                            {
+                                ("Aborted", "muted")
+                            } else {
+                                (j.state.phase.label(), "ok")
+                            }
+                        }
+                        _ if active_retired => ("Read-only", "danger"),
+                        _ if !backup_confirmed => ("Backup required", "warn"),
+                        _ => ("Ready", "ok"),
+                    };
+
+                    b.div(card).inline_style(CARD_HEAD_STYLE).children(|b, head| {
+                        b.h3(head).inline_style(CARD_TITLE_STYLE).text("Root key rotation");
+                        b.span(head)
+                            .inline_style(vault_badge_style(badge_tone))
+                            .text(badge_label);
+                    });
+
+                    if let Some(j) = journal.as_ref().filter(|j| {
+                        j.state.phase
+                            != handcash_machines::vault_migration::VaultRotationPhase::Idle
+                    }) {
+                        let phase_line = if let Some(reason) = j.state.pause_reason {
+                            format!(
+                                "Phase: {} (paused: {}) · {} journaled sweep item(s)",
+                                j.state.phase.label(),
+                                reason.as_str(),
+                                j.items.len()
+                            )
+                        } else {
+                            format!(
+                                "Phase: {} · {} journaled sweep item(s)",
+                                j.state.phase.label(),
+                                j.items.len()
+                            )
+                        };
+                        b.p(card)
+                            .inline_style("margin:0;font-size:13px;line-height:1.45;opacity:0.9;")
+                            .text(phase_line);
+
+                        if let Some(err) = j.state.error.as_deref() {
+                            b.div(card)
+                                .inline_style("padding:10px 12px;border-radius:10px;border:1px solid rgba(239,68,68,0.3);background:rgba(239,68,68,0.1);font-size:12px;line-height:1.4;color:var(--hc-danger,#ef4444);")
+                                .text(format!("Note: {err}"));
+                        }
+
+                        if !j.uneconomical_outpoints.is_empty() {
+                            b.p(card)
+                                .inline_style("margin:0;font-size:12px;line-height:1.4;opacity:0.78;")
+                                .text(format!(
+                                    "Dust / uneconomical UTXOs left on retired vault: {}",
+                                    j.uneconomical_outpoints.len()
+                                ));
+                        }
+
+                        if !j.state.is_terminal() {
+                            b.div(card)
+                                .inline_style("display:flex;gap:8px;flex-wrap:wrap;padding-top:2px;")
+                                .children(|b, row| {
+                                    if j.state.is_paused() {
+                                        let resume_btn = b
+                                            .button(row)
+                                            .class("btn btn-primary")
+                                            .clickable()
+                                            .text("Resume rotation")
+                                            .finish();
+                                        actions.on_click(resume_btn, TreeAction::VaultRotationResume);
+                                    } else if j.state.phase.is_pausable() {
+                                        let pause_btn = b
+                                            .button(row)
+                                            .class("btn btn-ghost")
+                                            .clickable()
+                                            .text("Pause")
+                                            .finish();
+                                        actions.on_click(pause_btn, TreeAction::VaultRotationPause);
+                                    }
+                                    let abort_btn = b
+                                        .button(row)
+                                        .class("btn btn-danger")
+                                        .clickable()
+                                        .text("Abort rotation")
+                                        .finish();
+                                    actions.on_click(abort_btn, TreeAction::VaultRotationAbort);
+                                });
+                        }
+                    } else {
+                        b.p(card)
+                            .inline_style("margin:0;font-size:13px;line-height:1.45;opacity:0.84;")
+                            .text("No rotation in progress. Rotating moves all accounts to a new root key and keeps your previous vault read-only for audit and recovery.");
+
+                        b.div(card)
+                            .inline_style("display:flex;flex-direction:column;width:100%;min-width:0;")
+                            .children(|b, list| {
+                                project_vault_prereq_row(
+                                    b,
+                                    list,
+                                    "Recovery backup",
+                                    if backup_confirmed {
+                                        "Current recovery backup is confirmed on this device."
+                                    } else {
+                                        "Confirm your recovery phrase or key slices before rotating."
+                                    },
+                                    if backup_confirmed { "Confirmed" } else { "Required" },
+                                    if backup_confirmed { "ok" } else { "warn" },
+                                );
+                                project_vault_prereq_row(
+                                    b,
+                                    list,
+                                    "Active vault",
+                                    if active_retired {
+                                        "This vault is retired (read-only) and cannot sign or spend."
+                                    } else {
+                                        "Active vault can sign and prepare a staged replacement."
+                                    },
+                                    if active_retired { "Retired" } else { "Writable" },
+                                    if active_retired { "danger" } else { "ok" },
+                                );
+                                let history_detail = if !history_prefs.base_url.is_empty() {
+                                    format!("Cloud URL configured · {local_archive_count} local snapshot(s).")
+                                } else if local_archive_count > 0 {
+                                    format!("File-only mode · {local_archive_count} local snapshot(s).")
+                                } else {
+                                    "No local BRC-39 snapshots saved yet.".to_string()
+                                };
+                                let (history_badge, history_tone) = if !history_prefs.base_url.is_empty() {
+                                    ("Configured", "ok")
+                                } else if local_archive_count > 0 {
+                                    ("Local only", "muted")
+                                } else {
+                                    ("Optional", "muted")
+                                };
+                                project_vault_prereq_row(
+                                    b,
+                                    list,
+                                    "History backup (BRC-39)",
+                                    &history_detail,
+                                    history_badge,
+                                    history_tone,
+                                );
+                                project_vault_prereq_row(
+                                    b,
+                                    list,
+                                    "Automated sweep wizard",
+                                    "Sweep execution and promotion are gated until holding & confirmation checks run in Rust.",
+                                    "Coming soon",
+                                    "muted",
+                                );
+                            });
+
+                        b.div(card)
+                            .inline_style("display:flex;gap:8px;flex-wrap:wrap;padding-top:2px;")
+                            .children(|b, row| {
+                                if !backup_confirmed {
+                                    let backup_btn = b
+                                        .button(row)
+                                        .class("btn btn-primary")
+                                        .clickable()
+                                        .text("Confirm recovery backup")
+                                        .finish();
+                                    actions.on_click(
+                                        backup_btn,
+                                        TreeAction::OpenChild(NavChild::Setting(SettingSubpage::Backup)),
+                                    );
+                                    let health_btn = b
+                                        .button(row)
+                                        .class("btn btn-ghost")
+                                        .clickable()
+                                        .text("Check wallet health")
+                                        .finish();
+                                    actions.on_click(
+                                        health_btn,
+                                        TreeAction::OpenChild(NavChild::Setting(SettingSubpage::WalletHealth)),
+                                    );
+                                } else {
+                                    let health_btn = b
+                                        .button(row)
+                                        .class("btn btn-primary")
+                                        .clickable()
+                                        .text("Check wallet health")
+                                        .finish();
+                                    actions.on_click(
+                                        health_btn,
+                                        TreeAction::OpenChild(NavChild::Setting(SettingSubpage::WalletHealth)),
+                                    );
+                                    let history_btn = b
+                                        .button(row)
+                                        .class("btn btn-ghost")
+                                        .clickable()
+                                        .text("History backup")
+                                        .finish();
+                                    actions.on_click(
+                                        history_btn,
+                                        TreeAction::OpenChild(NavChild::Setting(SettingSubpage::HistoryBackup)),
+                                    );
+                                }
+                            });
+                    }
+                });
+
+            // Card 2: Retired vaults (read-only)
+            b.div(root)
+                .attr("data-aeon-part", "retired-vaults-card")
+                .inline_style(CARD_STYLE)
+                .children(|b, card| {
+                    let count_text = retired.len().to_string();
+                    b.div(card).inline_style(CARD_HEAD_STYLE).children(|b, head| {
+                        b.h3(head)
+                            .inline_style(CARD_TITLE_STYLE)
+                            .text("Retired vaults (read-only)");
+                        b.span(head)
+                            .inline_style(vault_badge_style("muted"))
+                            .text(count_text);
+                    });
+
+                    if retired.is_empty() {
+                        b.div(card)
+                            .attr("data-aeon-part", "empty")
+                            .inline_style(EMPTY_BOX_STYLE)
+                            .children(|b, empty| {
+                                b.span(empty)
+                                    .inline_style("font-size:13px;font-weight:600;color:var(--hc-text,#f5f5f7);")
+                                    .text("No retired vaults on this device");
+                                b.span(empty)
+                                    .inline_style("font-size:12px;line-height:1.4;opacity:0.7;")
+                                    .text("Completed rotations keep your previous vault here read-only for audit and recovery. Retired vaults are never auto-wiped and cannot spend or sign.");
+                            });
+                    } else {
+                        b.div(card)
+                            .inline_style("display:flex;flex-direction:column;gap:8px;width:100%;min-width:0;")
+                            .children(|b, list| {
+                                for ik in &retired {
+                                    let short = vault_short_key(ik);
+                                    b.div(list)
+                                        .inline_style("display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px 12px;border-radius:10px;border:1px solid var(--hc-border,rgba(148,163,184,0.16));background:var(--hc-sunken-soft,rgba(0,0,0,0.14));")
+                                        .children(|b, row| {
+                                            b.div(row)
+                                                .inline_style("display:flex;flex-direction:column;gap:2px;min-width:0;")
+                                                .children(|b, copy| {
+                                                    b.span(copy)
+                                                        .inline_style("font-size:12px;font-weight:600;font-family:monospace;color:var(--hc-text,#f5f5f7);")
+                                                        .text(short);
+                                                    b.span(copy)
+                                                        .inline_style("font-size:11px;opacity:0.68;")
+                                                        .text("Kept for audit · cannot spend or sign");
+                                                });
+                                            b.span(row)
+                                                .inline_style(vault_badge_style("muted"))
+                                                .text("Read-only");
+                                        });
+                                }
+                            });
+                    }
+                });
+
+            // Card 3: Pending incoming account transfers
+            b.div(root)
+                .attr("data-aeon-part", "pending-transfers-card")
+                .inline_style(CARD_STYLE)
+                .children(|b, card| {
+                    let (count_text, count_tone) = match &pending_transfers {
+                        Ok(list) if !list.is_empty() => (list.len().to_string(), "warn"),
+                        Ok(_) => ("0".to_string(), "muted"),
+                        Err(_) => ("Error".to_string(), "danger"),
+                    };
+                    b.div(card).inline_style(CARD_HEAD_STYLE).children(|b, head| {
+                        b.h3(head)
+                            .inline_style(CARD_TITLE_STYLE)
+                            .text("Pending incoming account transfers");
+                        b.span(head)
+                            .inline_style(vault_badge_style(count_tone))
+                            .text(count_text);
+                    });
+
+                    match pending_transfers {
+                        Err(err) => {
+                            b.div(card)
+                                .inline_style("padding:10px 12px;border-radius:10px;border:1px solid rgba(239,68,68,0.3);background:rgba(239,68,68,0.1);font-size:12px;line-height:1.4;color:var(--hc-danger,#ef4444);")
+                                .text(err);
+                        }
+                        Ok(pending) if pending.is_empty() => {
+                            b.div(card)
+                                .attr("data-aeon-part", "empty")
+                                .inline_style(EMPTY_BOX_STYLE)
+                                .children(|b, empty| {
+                                    b.span(empty)
+                                        .inline_style("font-size:13px;font-weight:600;color:var(--hc-text,#f5f5f7);")
+                                        .text("No pending incoming transfers");
+                                    b.span(empty)
+                                        .inline_style("font-size:12px;line-height:1.4;opacity:0.7;")
+                                        .text("Account transfers sent by another identity wait here for your explicit Accept or Decline decision. They never auto-activate.");
+                                });
+                        }
+                        Ok(pending) => {
+                            b.div(card)
+                                .inline_style("display:flex;flex-direction:column;gap:8px;width:100%;min-width:0;")
+                                .children(|b, list| {
+                                    for offer in pending {
+                                        let from_short = vault_short_key(&offer.from_identity_key);
+                                        let summary = offer
+                                            .asset_summary
+                                            .as_deref()
+                                            .unwrap_or("No asset summary provided");
+                                        b.div(list)
+                                            .attr("data-aeon-part", "transfer-offer")
+                                            .inline_style("display:flex;flex-direction:column;gap:10px;padding:12px 14px;border-radius:10px;border:1px solid var(--hc-border,rgba(148,163,184,0.22));background:var(--hc-sunken-soft,rgba(0,0,0,0.14));")
+                                            .children(|b, offer_card| {
+                                                b.div(offer_card)
+                                                    .inline_style(CARD_HEAD_STYLE)
+                                                    .children(|b, oh| {
+                                                        b.span(oh)
+                                                            .inline_style("font-size:13px;font-weight:600;color:var(--hc-text,#f5f5f7);")
+                                                            .text(offer.account_name.clone());
+                                                        b.span(oh)
+                                                            .inline_style(vault_badge_style("warn"))
+                                                            .text("Pending approval");
+                                                    });
+                                                b.p(offer_card)
+                                                    .inline_style("margin:0;font-size:12px;line-height:1.4;opacity:0.78;")
+                                                    .text(format!("From {from_short} · {summary}"));
+                                                b.div(offer_card)
+                                                    .inline_style("display:flex;gap:8px;flex-wrap:wrap;")
+                                                    .children(|b2, row| {
+                                                        let accept_id = b2
+                                                            .button(row)
+                                                            .class("btn btn-primary")
+                                                            .clickable()
+                                                            .text("Accept")
+                                                            .finish();
+                                                        actions.on_click(
+                                                            accept_id,
+                                                            TreeAction::DecideIncomingTransfer {
+                                                                transfer_id: offer.transfer_id.clone(),
+                                                                accept: true,
+                                                            },
+                                                        );
+                                                        let decline_id = b2
+                                                            .button(row)
+                                                            .class("btn btn-ghost")
+                                                            .clickable()
+                                                            .text("Decline")
+                                                            .finish();
+                                                        actions.on_click(
+                                                            decline_id,
+                                                            TreeAction::DecideIncomingTransfer {
+                                                                transfer_id: offer.transfer_id.clone(),
+                                                                accept: false,
+                                                            },
+                                                        );
+                                                    });
+                                            });
+                                    }
+                                });
+                        }
+                    }
+                });
+        });
+}
+
+// ---------------------------------------------------------------------------
 // Developer Keys (`NavChild::DevKeys`)
 // ---------------------------------------------------------------------------
 
@@ -2532,6 +2841,7 @@ const DEV_KEY_FUND_USD_PRESETS_CENTS: [u64; 3] = [10, 100, 500];
 pub enum DevKeysPendingAction {
     CopyConfig(u32),
     CopyPrivateKey(u32),
+    RevealPrivateKey(u32),
     Fund {
         n: u32,
         satoshis: u64,
@@ -2602,6 +2912,25 @@ impl DevKeysState {
     pub fn revealed_key(&self) -> Option<u32> {
         self.panel_machine.context().revealed_key
     }
+
+    /// Clear revealed secrets, stale confirmation modals, and transient drafts
+    /// when navigating away, locking, or pressing Escape.
+    pub fn clear_ephemeral(&mut self) {
+        self.panel_machine.send(handcash_machines::dev_keys_panel::DevKeysPanelEvent::HideReveal);
+        if *self.panel_machine.state() == DevKeysPanelState::Funding {
+            self.panel_machine.send(handcash_machines::dev_keys_panel::DevKeysPanelEvent::Cancel);
+        }
+        if *self.panel_machine.state() == DevKeysPanelState::Inspecting {
+            self.panel_machine.send(handcash_machines::dev_keys_panel::DevKeysPanelEvent::CloseCert);
+        }
+        self.fund_amount.clear();
+        self.pending_action = None;
+        if matches!(self.action_machine.state(), AsyncActionState::Confirming) {
+            self.action_machine.send(handcash_machines::async_action::AsyncActionEvent::Cancel);
+        }
+        self.copied_target = None;
+        self.copied_gen = self.copied_gen.wrapping_add(1);
+    }
 }
 
 fn format_dev_primary(sats: u64, vm: &DashboardViewModel<'_>) -> String {
@@ -2627,12 +2956,18 @@ pub fn project_dev_keys_panel(
             if !is_revoked {
                 return true;
             }
-            // Keep a revoked key visible only if it still holds recoverable funds or assets.
-            k.wallet.as_ref().is_some_and(|w| {
-                matches!(w.status, DevWalletStatus::Settling { funding, recovering, .. } if funding > 0 || recovering > 0)
-                    || dev_wallet_holdings(&w.status)
-                        .is_some_and(|s| s.money > 0 || s.items > 0 || s.tokens > 0)
-            })
+            // Keep a revoked key visible unless storage confirms it is completely empty.
+            match k.wallet.as_ref() {
+                None => false,
+                Some(w) => match &w.status {
+                    DevWalletStatus::Ready { summary } => {
+                        summary.money > 0 || summary.items > 0 || summary.tokens > 0
+                    }
+                    DevWalletStatus::Loading
+                    | DevWalletStatus::Settling { .. }
+                    | DevWalletStatus::Unreachable { .. } => true,
+                },
+            }
         })
         .collect();
     let panel_state = vm.dev_keys.panel_machine.state().as_str();
@@ -2978,12 +3313,12 @@ fn project_dev_key_card(
                             });
 
                         if key.legacy_stub.is_none() {
-                            let secret_val = if is_revealed {
-                                crate::dev_keys::export_dev_key_private_key(vm.services, key.n)
-                                    .unwrap_or_default()
-                            } else {
-                                DEV_KEY_MASKED_SECRET.to_string()
-                            };
+                            let revealed_secret = is_revealed
+                                .then(|| crate::dev_keys::export_dev_key_private_key(vm.services, key.n).ok())
+                                .flatten();
+                            let showing_secret = revealed_secret.is_some();
+                            let secret_val = revealed_secret
+                                .unwrap_or_else(|| DEV_KEY_MASKED_SECRET.to_string());
                             b.div(creds)
                                 .attr("data-aeon-part", "credential-row")
                                 .children(|b, row| {
@@ -3000,7 +3335,7 @@ fn project_dev_key_card(
                                                         .button(act)
                                                         .attr("data-aeon-part", "credential-btn")
                                                         .clickable()
-                                                        .text(if is_revealed { "Hide" } else { "Reveal" })
+                                                        .text(if showing_secret { "Hide" } else { "Reveal" })
                                                         .finish();
                                                     actions.on_click(rev_btn, TreeAction::DevKeyToggleReveal(key.n));
                                                     let copy_sk = b
@@ -3017,10 +3352,10 @@ fn project_dev_key_card(
                                         });
                                     b.input(row)
                                         .attr("id", format!("dev-key-secret-{}", key.n))
-                                        .attr("type", if is_revealed { "text" } else { "password" })
+                                        .attr("type", if showing_secret { "text" } else { "password" })
                                         .attr("readonly", "")
                                         .attr("data-aeon-part", "credential-value")
-                                        .state(if is_revealed { "revealed" } else { "masked" })
+                                        .state(if showing_secret { "revealed" } else { "masked" })
                                         .attr("aria-label", format!("Key {} SERVER_PRIVATE_KEY", key.n))
                                         .input_value(secret_val)
                                         .finish();

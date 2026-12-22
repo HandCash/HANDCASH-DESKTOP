@@ -550,3 +550,69 @@ fn app_launcher_grid_and_inline_action_bar_parity() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn app_launcher_icons_stay_centered_when_sibling_is_open() {
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let _guard = rt.enter();
+    let (dir, services) = temp_services("app-launcher-center");
+    let _ = services.create_vault("alice", "rsi-fixture-pass", "main").expect("create_vault");
+    for (origin, name) in [
+        ("https://alpha.example", "Alpha"),
+        ("https://indelible.one", "indelible.one"),
+        ("https://doge.example", "Doge"),
+        ("app://fallback-local", "Fallback"),
+    ] {
+        let _ = services.save_connected_app(handcash_app::state::ConnectedAppRecord {
+            origin: origin.to_string(),
+            name: name.to_string(),
+            connected_at: 1_700_000_000_000,
+            expires_at: None,
+            accept_incoming_funds: None,
+        });
+    }
+    let dom = VirtualDom::new(handcash_app::HandCashApp);
+    dom.provide_root_context(Arc::clone(&services));
+    let mut session = AeonNativeSession::from_virtual_dom(dom, 1120.0, 760.0);
+    for _ in 0..4 { session.sync(); }
+    let click = |s: &mut AeonNativeSession, label: &str, pred: &dyn Fn(&aeon_native::NodeData) -> bool| {
+        let id = s.tree.nodes.iter().flatten().find(|n| pred(n) && s.layout.get(n.id).is_some_and(|l| l.abs_rect.width > 0.0 && l.abs_rect.height > 0.0)).map(|n| n.id).unwrap_or_else(|| panic!("click target not found: {label}"));
+        let r = s.layout.get(id).expect("rect").abs_rect;
+        s.dispatch_pointer_down(r.x + r.width / 2.0, r.y + r.height / 2.0, dioxus::html::input_data::MouseButton::Primary);
+        s.dispatch_pointer_up(r.x + r.width / 2.0, r.y + r.height / 2.0, dioxus::html::input_data::MouseButton::Primary);
+        for _ in 0..4 { s.sync(); }
+    };
+    click(&mut session, "Apps tab", &|n| (n.attr("aria-label") == Some("Connect") || n.attr("title") == Some("Connect")) && n.attr("class").is_some_and(|c| c.contains("wallet-nav-tab")));
+    let dump = |s: &AeonNativeSession, phase: &str| {
+        let mut offsets = Vec::new();
+        for n in s.tree.nodes.iter().flatten() {
+            if n.attr("data-aeon-part") == Some("tile") {
+                let Some(tl) = s.layout.get(n.id) else { continue };
+                let tr = tl.abs_rect;
+                if tr.width <= 0.0 || tr.height <= 0.0 { continue; }
+                for &cid in &n.children {
+                    let Some(child) = s.tree.nodes.get(cid.0).and_then(|x| x.as_ref()) else { continue };
+                    let Some(cl) = s.layout.get(cid) else { continue };
+                    let cr = cl.abs_rect;
+                    let dx = (cr.x + cr.width / 2.0) - (tr.x + tr.width / 2.0);
+                    let dy = (cr.y + cr.height / 2.0) - (tr.y + tr.height / 2.0);
+                    eprintln!("[{phase}] tile={:?} ({:.1},{:.1} {:.1}x{:.1}) disp={:?} jc={:?} ai={:?} bw={:?} child={:?} class={:?} ({:.1},{:.1} {:.1}x{:.1}) c_disp={:?} c_m={:?} c_ma={:?} dx={dx:.2} dy={dy:.2}",
+                        n.attr("title"), tr.x, tr.y, tr.width, tr.height,
+                        tl.style.display, tl.style.justify_content, tl.style.align_items, tl.style.border_widths,
+                        child.tag(), child.attr("class"), cr.x, cr.y, cr.width, cr.height,
+                        cl.style.display, cl.style.margin, cl.style.margin_auto);
+                    offsets.push((n.attr("title").unwrap_or("").to_string(), dx, dy));
+                }
+            }
+        }
+        offsets
+    };
+    let _before = dump(&session, "before");
+    click(&mut session, "indelible.one tile", &|n| n.attr("data-aeon-part") == Some("tile") && n.attr("title") == Some("indelible.one"));
+    let after = dump(&session, "after");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(!after.is_empty(), "expected collapsed tiles after focusing one");
+    for (title, dx, dy) in after {
+        assert!(dx.abs() <= 1.0 && dy.abs() <= 1.0, "tile `{title}` icon not centered when sibling is open: dx={dx:.2}, dy={dy:.2}");
+    }
+}
+

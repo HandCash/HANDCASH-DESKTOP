@@ -790,7 +790,12 @@ fn legacy_stub_storage_keys(services: &AppServices) -> Vec<String> {
     if let Some(scoped) = services.account_local_key(LEGACY_RUST_DEV_KEYS_KEY) {
         keys.push(scoped);
     }
-    keys.push(LEGACY_RUST_DEV_KEYS_KEY.to_string());
+    if services
+        .current_session_summary()
+        .is_some_and(|s| s.account_index == 0)
+    {
+        keys.push(LEGACY_RUST_DEV_KEYS_KEY.to_string());
+    }
     keys
 }
 
@@ -803,7 +808,11 @@ pub fn read_dev_key_ledger(services: &AppServices) -> DevKeyLedger {
     let mut ledger = services
         .account_local_key(DEV_KEYS_LEDGER_KEY)
         .and_then(|k| services.durable.get(&k))
-        .or_else(|| services.durable.get(DEV_KEYS_LEDGER_KEY))
+        .or_else(|| {
+            (summary.account_index == 0)
+                .then(|| services.durable.get(DEV_KEYS_LEDGER_KEY))
+                .flatten()
+        })
         .and_then(|raw| parse_dev_key_ledger_json(&raw, &summary.chain, &summary.identity_key))
         .unwrap_or_default();
 
@@ -1185,6 +1194,81 @@ pub fn serialize_dev_server_certificate(cert: &DevServerCertificate) -> String {
     serde_json::to_string(cert).unwrap_or_default()
 }
 
+/// Validate a BRC-52 certificate against the exact wire contract expected by
+/// `BRC-CLOUD`'s `serverCertificateFromEnv` before emitting `SERVER_CERTIFICATE=`.
+fn validate_dev_server_certificate_for_export(
+    cert: &DevServerCertificate,
+    expected_subject_pubkey: &str,
+) -> Result<String, String> {
+    if cert.cert_type.trim().is_empty()
+        || cert.serial_number.trim().is_empty()
+        || cert.revocation_outpoint.trim().is_empty()
+        || cert.signature.trim().is_empty()
+    {
+        return Err("Active BRC-52 certificate is missing required fields.".into());
+    }
+    if !crate::service_directory::is_compressed_secp256k1_hex(&cert.subject) {
+        return Err("Active BRC-52 certificate subject is not a valid compressed public key.".into());
+    }
+    if !crate::service_directory::is_compressed_secp256k1_hex(&cert.certifier) {
+        return Err("Active BRC-52 certificate certifier is not a valid compressed public key.".into());
+    }
+    if !cert.subject.trim().eq_ignore_ascii_case(expected_subject_pubkey.trim()) {
+        return Err("Active BRC-52 certificate subject does not match this developer key.".into());
+    }
+    let mut normalized = cert.clone();
+    normalized.cert_type = normalized.cert_type.trim().to_string();
+    normalized.serial_number = normalized.serial_number.trim().to_string();
+    normalized.subject = normalized.subject.trim().to_ascii_lowercase();
+    normalized.certifier = normalized.certifier.trim().to_ascii_lowercase();
+    normalized.revocation_outpoint = normalized.revocation_outpoint.trim().to_string();
+    normalized.signature = normalized.signature.trim().to_string();
+    let serialized = serde_json::to_string(&normalized)
+        .map_err(|e| format!("Could not serialize BRC-52 certificate: {e}"))?;
+    sanitize_env_value("SERVER_CERTIFICATE", &serialized)?;
+    Ok(serialized)
+}
+
+fn sanitize_env_value(name: &str, value: &str) -> Result<String, String> {
+    if value.chars().any(|c| c == '\r' || c == '\n' || c == '\0') {
+        return Err(format!("{name} contains invalid control characters."));
+    }
+    Ok(value.to_string())
+}
+
+/// Format a `SecretKeyBytes` as exact 64-char lowercase hex matching
+/// `BRC-CLOUD/src/serverDevKey.js` (`HEX_KEY_RE = /^[0-9a-f]{64}$/i`).
+fn format_server_private_key_hex(key: &SecretKeyBytes) -> Result<zeroize::Zeroizing<String>, String> {
+    let hex = key.to_hex();
+    let lower = zeroize::Zeroizing::new(hex.trim().to_ascii_lowercase());
+    if lower.len() != 64 || !lower.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return Err("Derived developer private key is not valid 64-character hex.".into());
+    }
+    let _ = SecretKeyBytes::from_hex(&lower)
+        .map_err(|_| "Derived developer private key is not a valid secp256k1 scalar.".to_string())?;
+    Ok(lower)
+}
+
+fn next_available_dev_key_n(ledger: &DevKeyLedger) -> Result<u32, String> {
+    let mut next = ledger.next.max(1);
+    for rec in &ledger.keys {
+        let after = rec
+            .n
+            .checked_add(1)
+            .ok_or_else(|| "Developer key index space exhausted.".to_string())?;
+        next = next.max(after);
+    }
+    for key in ledger.removed.keys() {
+        if let Ok(removed_n) = key.trim().parse::<u32>() {
+            let after = removed_n
+                .checked_add(1)
+                .ok_or_else(|| "Developer key index space exhausted.".to_string())?;
+            next = next.max(after);
+        }
+    }
+    Ok(next)
+}
+
 // ── Core key management operations ──────────────────────────────────────────
 
 fn cache_slot(
@@ -1287,7 +1371,10 @@ pub fn generate_dev_key(services: &AppServices) -> Result<u32, String> {
     let certifier_key = SecretKeyBytes::from_hex(&root_hex).map_err(|e| e.to_string())?;
 
     let mut ledger = read_dev_key_ledger(services);
-    let n = ledger.next.max(1);
+    let n = next_available_dev_key_n(&ledger)?;
+    let next_after = n
+        .checked_add(1)
+        .ok_or_else(|| "Developer key index space exhausted.".to_string())?;
     let server_key = derived_dev_key(&root_hex, n)?;
     let subject_pubkey = server_key.public_key_hex().map_err(|e| e.to_string())?;
     let certificate = issue_dev_server_certificate(&certifier_key, &subject_pubkey, n)?;
@@ -1299,7 +1386,7 @@ pub fn generate_dev_key(services: &AppServices) -> Result<u32, String> {
         pending_recover: None,
     };
     ledger.v = 3;
-    ledger.next = n.saturating_add(1);
+    ledger.next = next_after;
     ledger.keys.push(DevKeyRecord {
         n,
         material: DevKeyMaterial::Derived,
@@ -1321,7 +1408,7 @@ pub fn export_dev_key_private_key(services: &AppServices, n: u32) -> Result<Stri
     let record = require_record(services, n)?;
     let key = private_key_for_record(services, &record)?
         .ok_or_else(|| format!("Present the identity Key {n} signs as to use it."))?;
-    Ok(format!("{:0>64}", key.to_hex().as_str()))
+    Ok(format_server_private_key_hex(&key)?.to_string())
 }
 
 /// Export `.env` server config (`SERVER_PRIVATE_KEY`, `WALLET_STORAGE_URL`, `BSV_NETWORK`,
@@ -1333,28 +1420,39 @@ pub fn export_dev_key_config(services: &AppServices, n: u32) -> Result<String, S
     let record = require_record(services, n)?;
     let key = private_key_for_record(services, &record)?
         .ok_or_else(|| format!("Present the identity Key {n} signs as to use it."))?;
-    let sk_hex = key.to_hex();
+    let sk_hex = format_server_private_key_hex(&key)?;
+    let subject_pubkey = key
+        .public_key_hex()
+        .map_err(|e| e.to_string())?
+        .to_ascii_lowercase();
     let mut lines = Vec::new();
-    lines.push(format!("SERVER_PRIVATE_KEY={:0>64}", sk_hex.as_str()));
+    lines.push(format!("SERVER_PRIVATE_KEY={}", sk_hex.as_str()));
     if let Some(ref w) = record.wallet {
         let resolved = resolved_dev_wallet_storage_endpoint(services, w, &summary.chain);
         if let Some(ref ik) = resolved.identity_key {
-            lines.push(format!("WALLET_STORAGE_IDENTITY_KEY={ik}"));
+            lines.push(format!(
+                "WALLET_STORAGE_IDENTITY_KEY={}",
+                sanitize_env_value("WALLET_STORAGE_IDENTITY_KEY", ik)?
+            ));
         }
         if !resolved.url.is_empty() {
-            lines.push(format!("WALLET_STORAGE_URL={}", resolved.url));
+            lines.push(format!(
+                "WALLET_STORAGE_URL={}",
+                sanitize_env_value("WALLET_STORAGE_URL", &resolved.url)?
+            ));
         }
     }
     lines.push(format!("BSV_NETWORK={}", if summary.chain == "main" { "main" } else { "test" }));
     if let DevKeyMaterial::Bap { ref bap_id, .. } = record.material {
-        lines.push(format!("BAP_ID={bap_id}"));
+        lines.push(format!(
+            "BAP_ID={}",
+            sanitize_env_value("BAP_ID", bap_id)?
+        ));
     }
     if let Some(ref cert) = record.certificate {
         if record.revoked_at.is_none() {
-            lines.push(format!(
-                "SERVER_CERTIFICATE={}",
-                serialize_dev_server_certificate(cert)
-            ));
+            let serialized = validate_dev_server_certificate_for_export(cert, &subject_pubkey)?;
+            lines.push(format!("SERVER_CERTIFICATE={serialized}"));
         }
     }
     lines.push(String::new());
@@ -1422,6 +1520,21 @@ pub async fn remove_dev_key_async(services: &AppServices, n: u32) -> Result<(), 
         }
     }
     let mut ledger = read_dev_key_ledger(services);
+    if let Some(current) = ledger.keys.iter().find(|k| k.n == n) {
+        if let DevKeyMaterial::Bap { ref bap_id, seq } = current.material {
+            let st = evaluate_bap_sign_status(services, &summary.chain, bap_id, seq);
+            if st.active || !st.verified_retired {
+                return Err(format!(
+                    "Key {n} still signs. Rotate the identity key to retire it first."
+                ));
+            }
+        }
+        if let Some(ref w) = current.wallet {
+            if !w.pending_funds.is_empty() || w.pending_recover.is_some() {
+                return Err(format!("Finish Key {n}'s pending payment first."));
+            }
+        }
+    }
     ledger.keys.retain(|k| k.n != n);
     ledger.next = ledger.next.max(n.saturating_add(1));
     ledger.removed.insert(n.to_string(), now_ms());
@@ -1541,19 +1654,34 @@ pub fn serialize_brc104_request(
 
 fn split_url_parts(url: &str) -> Result<(String, String, String), String> {
     let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(format!("Invalid storage URL: {trimmed}"));
+    }
     let (scheme, rest) = trimmed
         .split_once("://")
         .ok_or_else(|| format!("Invalid storage URL: {trimmed}"))?;
+    let scheme_lower = scheme.to_ascii_lowercase();
     let (authority, path_and_query) = match rest.find('/') {
         Some(idx) => (&rest[..idx], &rest[idx..]),
         None => (rest, "/"),
     };
+    if authority.is_empty() {
+        return Err(format!("Invalid storage URL: {trimmed}"));
+    }
+    let host_only = authority
+        .strip_prefix('[')
+        .and_then(|s| s.split_once(']').map(|(h, _)| h))
+        .unwrap_or_else(|| authority.split(':').next().unwrap_or(authority));
+    let is_loopback = matches!(host_only, "127.0.0.1" | "localhost" | "::1");
+    if scheme_lower != "https" && !(scheme_lower == "http" && is_loopback) {
+        return Err(format!("Refusing insecure non-HTTPS storage URL: {trimmed}"));
+    }
     let (pathname, search) = match path_and_query.find('?') {
         Some(idx) => (&path_and_query[..idx], &path_and_query[idx..]),
         None => (path_and_query, ""),
     };
     Ok((
-        format!("{scheme}://{authority}"),
+        format!("{scheme_lower}://{authority}"),
         pathname.to_string(),
         search.to_string(),
     ))
@@ -2335,7 +2463,9 @@ impl ToolboxStorageClient {
             let script_hex = out
                 .get("lockingScript")
                 .and_then(Value::as_str)
-                .unwrap_or_default();
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "Missing lockingScript in recovery output".to_string())?;
             let script = decode_hex(script_hex).map_err(|e| e.to_string())?;
             tx.outputs.push(handcash_bitcoin::tx::TxOutput {
                 satoshis: sats,
@@ -2738,59 +2868,69 @@ pub async fn recover_dev_wallet_async(
     let sender_pubkey = server_key.public_key_hex().map_err(|e| e.to_string())?;
 
     let resolved = resolved_dev_wallet_storage_endpoint(services, &wallet, &summary.chain);
-    let mut client = ToolboxStorageClient::connect_resolved(server_key, &resolved).await?;
-    let wallet_summary = if wallet.pending_recover.is_some() {
-        DevWalletSummary::default()
-    } else {
-        client.summarize().await?
-    };
-    let plan = plan_dev_wallet_recover(&wallet, &wallet_summary);
-    let machine_plan = match &plan {
-        DevWalletRecoverPlan::Recover { satoshis } => MachineRecoverPlan::Recover {
-            satoshis: *satoshis,
-        },
-        DevWalletRecoverPlan::Finish { pending } => MachineRecoverPlan::Finish {
-            pending: MachinePendingRecover {
-                txid: pending.txid.clone(),
-                atomic_beef_b64: pending.atomic_beef_b64.clone(),
-                satoshis: pending.satoshis,
-                derivation_prefix: pending.derivation_prefix.clone(),
-                derivation_suffix: pending.derivation_suffix.clone(),
-            },
-        },
-        DevWalletRecoverPlan::Refuse { reason } => MachineRecoverPlan::Refuse {
-            reason: (*reason).to_string(),
-        },
-    };
     let mut actor = EffectActor::<ServerWalletRecoverMachine>::default();
-    actor.send(ServerWalletRecoverEvent::Start { plan: machine_plan });
-
-    let pending = match plan {
-        DevWalletRecoverPlan::Refuse { reason } => {
-            let msg = if reason == "uneconomical" {
-                "Its money does not cover the network fee"
-            } else {
-                "Its wallet holds no money"
-            };
-            return Err(msg.into());
+    let pending = if let Some(existing_pending) = wallet.pending_recover.clone() {
+        actor.send(ServerWalletRecoverEvent::Start {
+            plan: MachineRecoverPlan::Finish {
+                pending: MachinePendingRecover {
+                    txid: existing_pending.txid.clone(),
+                    atomic_beef_b64: existing_pending.atomic_beef_b64.clone(),
+                    satoshis: existing_pending.satoshis,
+                    derivation_prefix: existing_pending.derivation_prefix.clone(),
+                    derivation_suffix: existing_pending.derivation_suffix.clone(),
+                },
+            },
+        });
+        existing_pending
+    } else {
+        let mut client = ToolboxStorageClient::connect_resolved(server_key, &resolved).await?;
+        let wallet_summary = client.summarize().await?;
+        let plan = plan_dev_wallet_recover(&wallet, &wallet_summary);
+        let machine_plan = match &plan {
+            DevWalletRecoverPlan::Recover { satoshis } => MachineRecoverPlan::Recover {
+                satoshis: *satoshis,
+            },
+            DevWalletRecoverPlan::Finish { pending } => MachineRecoverPlan::Finish {
+                pending: MachinePendingRecover {
+                    txid: pending.txid.clone(),
+                    atomic_beef_b64: pending.atomic_beef_b64.clone(),
+                    satoshis: pending.satoshis,
+                    derivation_prefix: pending.derivation_prefix.clone(),
+                    derivation_suffix: pending.derivation_suffix.clone(),
+                },
+            },
+            DevWalletRecoverPlan::Refuse { reason } => MachineRecoverPlan::Refuse {
+                reason: (*reason).to_string(),
+            },
+        };
+        actor.send(ServerWalletRecoverEvent::Start { plan: machine_plan });
+        match plan {
+            DevWalletRecoverPlan::Refuse { reason } => {
+                let msg = if reason == "uneconomical" {
+                    "Its money does not cover the network fee"
+                } else {
+                    "Its wallet holds no money"
+                };
+                return Err(msg.into());
+            }
+            DevWalletRecoverPlan::Recover { satoshis } => {
+                let spent = match client.spend_recover_to(&summary.identity_key, satoshis).await {
+                    Ok(p) => p,
+                    Err(e) => {
+                        actor.send(ServerWalletRecoverEvent::Fail { error: e.clone() });
+                        return Err(e);
+                    }
+                };
+                update_wallet(services, n, |w| {
+                    w.pending_recover = Some(spent.clone());
+                })?;
+                actor.send(ServerWalletRecoverEvent::Spent {
+                    txid: spent.txid.clone(),
+                });
+                spent
+            }
+            DevWalletRecoverPlan::Finish { pending } => pending,
         }
-        DevWalletRecoverPlan::Recover { satoshis } => {
-            let spent = match client.spend_recover_to(&summary.identity_key, satoshis).await {
-                Ok(p) => p,
-                Err(e) => {
-                    actor.send(ServerWalletRecoverEvent::Fail { error: e.clone() });
-                    return Err(e);
-                }
-            };
-            update_wallet(services, n, |w| {
-                w.pending_recover = Some(spent.clone());
-            })?;
-            actor.send(ServerWalletRecoverEvent::Spent {
-                txid: spent.txid.clone(),
-            });
-            spent
-        }
-        DevWalletRecoverPlan::Finish { pending } => pending,
     };
 
     // Internalize the recovery AtomicBEEF back into this wallet's engine
@@ -2802,10 +2942,36 @@ pub async fn recover_dev_wallet_async(
     let tx = beef
         .find_tx(&pending.txid)
         .ok_or_else(|| "Recovery AtomicBEEF missing transaction".to_string())?;
+    let recovery_vout = {
+        let expected_script = {
+            let guard = services.session.lock().unwrap_or_else(|e| e.into_inner());
+            guard.as_ref().and_then(|active| {
+                let key_id = format!("{} {}", pending.derivation_prefix, pending.derivation_suffix);
+                active
+                    .deriver
+                    .derive_public_key(
+                        BRC29_PROTOCOL,
+                        &key_id,
+                        Counterparty::PublicKeyHex(sender_pubkey.clone()),
+                        true,
+                    )
+                    .ok()
+                    .map(|pk| p2pkh_locking_script_from_pubkey(&pk))
+            })
+        };
+        match expected_script {
+            Some(ref script) => find_output_index_by_script(&beef_bytes, &pending.txid, script)
+                .ok_or_else(|| {
+                    "Recovery transaction does not contain an output locked to this wallet".to_string()
+                })?,
+            None if tx.outputs.len() == 1 => 0,
+            None => return Err("Could not locate recovery output in transaction".into()),
+        }
+    };
     let tx_out = tx
         .outputs
-        .first()
-        .ok_or_else(|| "Recovery transaction has no outputs".to_string())?;
+        .get(recovery_vout as usize)
+        .ok_or_else(|| "Recovery transaction has no matching output".to_string())?;
 
     let _ = services
         .engine
@@ -2837,9 +3003,9 @@ pub async fn recover_dev_wallet_async(
     })
     .to_string();
     let utxo = handcash_storage::UtxoRecord {
-        outpoint: format!("{}.0", pending.txid),
+        outpoint: format!("{}.{recovery_vout}", pending.txid),
         txid: pending.txid.clone(),
-        vout: 0,
+        vout: recovery_vout,
         satoshis: tx_out.satoshis,
         basket: "default".into(),
         state: handcash_storage::UtxoState::Spendable,
@@ -3820,5 +3986,224 @@ mod tests {
             find_output_index_by_script(&atomic, &txid, &[0x6a, 0x01, 0xff]),
             None
         );
+    }
+
+    #[test]
+    fn export_matches_brc_cloud_contract_and_rejects_corrupt_cert_or_injection() {
+        let dir = temp_dir("export-contract");
+        let svc = AppServices::open_in(dir.clone(), false).unwrap();
+        let _ = svc.create_vault("alice", "supersecret123", "main").unwrap();
+        let n = generate_dev_key(&svc).unwrap();
+
+        let raw_sk = export_dev_key_private_key(&svc, n).unwrap();
+        assert_eq!(raw_sk.len(), 64);
+        assert!(raw_sk.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+        let parsed_sk = SecretKeyBytes::from_hex(&raw_sk).unwrap();
+        let expected_pub = parsed_sk.public_key_hex().unwrap().to_ascii_lowercase();
+
+        let env = export_dev_key_config(&svc, n).unwrap();
+        assert!(env.ends_with('\n'));
+        let mut map = BTreeMap::new();
+        for line in env.lines() {
+            let (k, v) = line.split_once('=').expect("valid KEY=value line");
+            assert!(!k.is_empty());
+            map.insert(k.to_string(), v.to_string());
+        }
+        assert_eq!(map.get("SERVER_PRIVATE_KEY").map(String::as_str), Some(raw_sk.as_str()));
+        assert_eq!(map.get("BSV_NETWORK").map(String::as_str), Some("main"));
+        let cert_json: Value =
+            serde_json::from_str(map.get("SERVER_CERTIFICATE").expect("cert emitted")).unwrap();
+        for field in [
+            "type",
+            "serialNumber",
+            "subject",
+            "certifier",
+            "revocationOutpoint",
+            "fields",
+            "keyring",
+            "signature",
+        ] {
+            assert!(cert_json.get(field).is_some(), "missing cert field {field}");
+        }
+        assert_eq!(cert_json["subject"].as_str(), Some(expected_pub.as_str()));
+
+        // Subject mismatch must fail closed instead of exporting a broken SERVER_CERTIFICATE.
+        let mut ledger = read_dev_key_ledger(&svc);
+        let orig_cert = ledger.keys[0].certificate.clone().unwrap();
+        ledger.keys[0].certificate.as_mut().unwrap().subject =
+            SecretKeyBytes::from_hex(&"44".repeat(32)).unwrap().public_key_hex().unwrap();
+        write_dev_key_ledger(&svc, &ledger).unwrap();
+        let err = export_dev_key_config(&svc, n).unwrap_err();
+        assert!(err.contains("subject"), "{err}");
+
+        // Missing signature must fail closed.
+        ledger.keys[0].certificate = Some(orig_cert.clone());
+        ledger.keys[0].certificate.as_mut().unwrap().signature = "   ".into();
+        write_dev_key_ledger(&svc, &ledger).unwrap();
+        let err_sig = export_dev_key_config(&svc, n).unwrap_err();
+        assert!(err_sig.contains("missing required"), "{err_sig}");
+
+        // Newline injection in custom storageUrl must fail closed.
+        ledger.keys[0].certificate = Some(orig_cert);
+        ledger.keys[0].wallet.as_mut().unwrap().storage_identity_key = None;
+        ledger.keys[0].wallet.as_mut().unwrap().storage_url =
+            "https://storage.example\nSERVER_PRIVATE_KEY=deadbeef".into();
+        write_dev_key_ledger(&svc, &ledger).unwrap();
+        let err_inj = export_dev_key_config(&svc, n).unwrap_err();
+        assert!(err_inj.contains("control characters"), "{err_inj}");
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn next_available_dev_key_n_skips_stale_next_and_tombstones() {
+        let dir = temp_dir("monotonic-n");
+        let svc = AppServices::open_in(dir.clone(), false).unwrap();
+        let _ = svc.create_vault("alice", "supersecret123", "main").unwrap();
+
+        let mut ledger = DevKeyLedger {
+            v: 3,
+            next: 1, // deliberately stale
+            keys: vec![DevKeyRecord {
+                n: 3,
+                material: DevKeyMaterial::Derived,
+                wallet: None,
+                created_at: 1000,
+                certificate: None,
+                revoked_at: None,
+            }],
+            removed: BTreeMap::from([("5".into(), 2000)]),
+            settled_funds: BTreeMap::new(),
+            settled_recovers: BTreeMap::new(),
+        };
+        write_dev_key_ledger(&svc, &ledger).unwrap();
+        assert_eq!(generate_dev_key(&svc).unwrap(), 6);
+        ledger = read_dev_key_ledger(&svc);
+        assert_eq!(ledger.next, 7);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn split_url_parts_allows_https_and_loopback_only() {
+        assert!(split_url_parts("https://handcash-wallet-storage.bcryderman.workers.dev").is_ok());
+        assert!(split_url_parts("http://127.0.0.1:8080/rpc").is_ok());
+        assert!(split_url_parts("http://localhost:3000/").is_ok());
+        assert!(split_url_parts("http://[::1]:9000/").is_ok());
+        assert!(split_url_parts("http://storage.example.com/").is_err());
+        assert!(split_url_parts("ftp://storage.example.com/").is_err());
+        assert!(split_url_parts("https://storage.example.com\nX=1").is_err());
+        assert!(split_url_parts("https:///missing-host").is_err());
+    }
+
+    #[test]
+    fn multi_account_does_not_leak_unscoped_legacy_ledger_or_stubs() {
+        let dir = temp_dir("acct-isolation");
+        let svc = AppServices::open_in(dir.clone(), false).unwrap();
+        let _ = svc.create_vault("alice", "supersecret123", "main").unwrap();
+
+        // Seed unscoped legacy keys (belonging to account 0 migration only).
+        let unscoped_ledger = json!({
+            "v": 3,
+            "next": 2,
+            "keys": [{
+                "n": 1,
+                "material": {"kind": "derived"},
+                "wallet": null,
+                "createdAt": 1000
+            }]
+        })
+        .to_string();
+        svc.durable.set(DEV_KEYS_LEDGER_KEY, &unscoped_ledger, false);
+        let unscoped_stub = json!([{
+            "id": "dk-legacy",
+            "publicKey": "02".to_string() + &"aa".repeat(32),
+            "createdAt": 1000,
+            "label": "Legacy A0"
+        }])
+        .to_string();
+        svc.durable.set(LEGACY_RUST_DEV_KEYS_KEY, &unscoped_stub, false);
+
+        // Account 0 sees both legacy records.
+        assert_eq!(read_dev_key_ledger(&svc).keys.len(), 1);
+        assert_eq!(read_legacy_stub_dev_keys(&svc).len(), 1);
+
+        // Switch active session summary to account_index = 1.
+        {
+            let mut guard = svc.session.lock().unwrap();
+            let active = guard.as_mut().unwrap();
+            active.summary.account_index = 1;
+            active.summary.identity_key = SecretKeyBytes::from_hex(&"77".repeat(32))
+                .unwrap()
+                .public_key_hex()
+                .unwrap();
+        }
+        assert!(read_dev_key_ledger(&svc).keys.is_empty());
+        assert!(read_legacy_stub_dev_keys(&svc).is_empty());
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn recover_dev_wallet_finishes_pending_recover_offline_with_shuffled_output() {
+        use handcash_bitcoin::tx::TxOutput;
+        let dir = temp_dir("recover-offline-shuffled");
+        let svc = AppServices::open_in(dir.clone(), false).unwrap();
+        let (summary, _) = svc.create_vault("alice", "supersecret123", "main").unwrap();
+        let n = generate_dev_key(&svc).unwrap();
+        let rec = require_record(&svc, n).unwrap();
+        let server_sk = private_key_for_record(&svc, &rec).unwrap().unwrap();
+        let server_pub = server_sk.public_key_hex().unwrap();
+
+        let prefix = base64::engine::general_purpose::STANDARD.encode([0x11u8; 16]);
+        let suffix = base64::engine::general_purpose::STANDARD.encode([0x22u8; 16]);
+        let key_id = format!("{prefix} {suffix}");
+        let rec_pub = KeyDeriver::new(server_sk)
+            .derive_public_key(
+                BRC29_PROTOCOL,
+                &key_id,
+                Counterparty::PublicKeyHex(summary.identity_key.clone()),
+                false,
+            )
+            .unwrap();
+        let rec_script = p2pkh_locking_script_from_pubkey(&rec_pub);
+        let decoy_script = vec![0x76, 0xa9, 0x14, 0x00, 0x11, 0x22, 0x88, 0xac];
+        let tx = Transaction {
+            version: 1,
+            inputs: Vec::new(),
+            outputs: vec![
+                TxOutput { satoshis: 1_000, locking_script: decoy_script },
+                TxOutput { satoshis: 4_500, locking_script: rec_script },
+            ],
+            lock_time: 0,
+        };
+        let txid = tx.txid_hex().unwrap();
+        let mut beef = Beef::default();
+        beef.merge_raw_tx(&tx.to_bytes().unwrap()).unwrap();
+        let atomic = beef.to_atomic_bytes(&txid).unwrap();
+
+        // Point storage at an unreachable closed local port to prove offline finish works.
+        let mut ledger = read_dev_key_ledger(&svc);
+        let w = ledger.keys[0].wallet.as_mut().unwrap();
+        w.storage_identity_key = None;
+        w.storage_url = "http://127.0.0.1:1".into();
+        w.pending_recover = Some(PendingDevRecover {
+            txid: txid.clone(),
+            atomic_beef_b64: base64::engine::general_purpose::STANDARD.encode(&atomic),
+            satoshis: 4_500,
+            derivation_prefix: prefix,
+            derivation_suffix: suffix,
+        });
+        write_dev_key_ledger(&svc, &ledger).unwrap();
+
+        let (done_txid, done_sats) = recover_dev_wallet_async(&svc, n).await.unwrap();
+        assert_eq!(done_txid, txid);
+        assert_eq!(done_sats, 4_500);
+        let after = read_dev_key_ledger(&svc);
+        assert!(after.keys[0].wallet.as_ref().unwrap().pending_recover.is_none());
+        assert!(after.settled_recovers.contains_key(&txid));
+        let _ = server_pub;
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

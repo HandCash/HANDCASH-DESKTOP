@@ -846,6 +846,21 @@ pub fn reserved_key_refusal(
     counterparty: Option<&str>,
     identity_key: Option<&str>,
 ) -> Option<&'static str> {
+    reserved_key_refusal_with_for_self(method, protocol_name, counterparty, identity_key, false)
+}
+
+/// Same as [`reserved_key_refusal`], also accounting for `forSelf` on `getPublicKey`.
+/// Allows `getPublicKey` on BRC-29 (`3241645161d8`) only when deriving a third-party
+/// payee's public key (`!for_self`, counterparty is a 66-hex compressed pubkey distinct
+/// from our own identity key), so standard BRC-29 / PeerPay senders can pay through
+/// the wallet without exposing inbound payment keys.
+pub fn reserved_key_refusal_with_for_self(
+    method: &str,
+    protocol_name: Option<&str>,
+    counterparty: Option<&str>,
+    identity_key: Option<&str>,
+    for_self: bool,
+) -> Option<&'static str> {
     if let Some(raw_name) = protocol_name {
         let lower = raw_name.trim().to_ascii_lowercase();
         if lower == VAULT_ACCOUNT_PROTOCOL_NAME {
@@ -859,6 +874,19 @@ pub fn reserved_key_refusal(
         }
         let collapsed = lower.split_whitespace().collect::<Vec<_>>().join(" ");
         if WALLET_ASSET_PROTOCOLS.contains(&collapsed.as_str()) {
+            if collapsed == "3241645161d8" && method == "getPublicKey" && !for_self {
+                if let Some(peer) = counterparty {
+                    let p = peer.trim().to_ascii_lowercase();
+                    let is_compressed_pubkey = p.len() == 66
+                        && (p.starts_with("02") || p.starts_with("03"))
+                        && p.bytes().all(|b| b.is_ascii_hexdigit());
+                    let is_own = identity_key
+                        .is_some_and(|ik| !ik.is_empty() && p == ik.trim().to_ascii_lowercase());
+                    if is_compressed_pubkey && !is_own {
+                        return None;
+                    }
+                }
+            }
             return Some("asset-protocol");
         }
     }
@@ -1729,6 +1757,25 @@ mod tests {
         );
         assert_eq!(
             reserved_key_refusal("getPublicKey", Some("  3241645161D8 "), Some("anyone"), None),
+            Some("asset-protocol")
+        );
+        // BRC-29 sender getPublicKey for a third-party payee pubkey is allowed (issue #72).
+        let peer_pk = "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
+        let own_pk = "02c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5";
+        assert_eq!(
+            reserved_key_refusal_with_for_self("getPublicKey", Some("3241645161d8"), Some(peer_pk), Some(own_pk), false),
+            None
+        );
+        assert_eq!(
+            reserved_key_refusal_with_for_self("getPublicKey", Some("3241645161d8"), Some(peer_pk), Some(own_pk), true),
+            Some("asset-protocol")
+        );
+        assert_eq!(
+            reserved_key_refusal_with_for_self("getPublicKey", Some("3241645161d8"), Some(own_pk), Some(own_pk), false),
+            Some("asset-protocol")
+        );
+        assert_eq!(
+            reserved_key_refusal_with_for_self("createSignature", Some("3241645161d8"), Some(peer_pk), Some(own_pk), false),
             Some("asset-protocol")
         );
         assert_eq!(

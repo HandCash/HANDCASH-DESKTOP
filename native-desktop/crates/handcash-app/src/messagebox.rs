@@ -2577,8 +2577,95 @@ pub fn parse_inbound_brc29_payment(inner: &str) -> Option<InboundBrc29Payment> {
     })
 }
 
+/// Encode a standard PeerPay (`@bsv/message-box-client`) JSON payment notice for `payment_inbox`.
+pub fn build_peerpay_wire_body(
+    notice: &StoredPeerBrc29Notice,
+    atomic_beef: Option<&[u8]>,
+) -> Option<String> {
+    let beef = atomic_beef.filter(|b| !b.is_empty() && b.len() <= MAX_INLINE_BEEF_BYTES)?;
+    let mut obj = serde_json::Map::new();
+    obj.insert("derivationPrefix".into(), Value::String(notice.derivation_prefix.clone()));
+    obj.insert("derivationSuffix".into(), Value::String(notice.derivation_suffix.clone()));
+    obj.insert(
+        "transaction".into(),
+        Value::String(base64::engine::general_purpose::STANDARD.encode(beef)),
+    );
+    if notice.satoshis > 0 {
+        obj.insert("amount".into(), json!(notice.satoshis));
+    }
+    obj.insert("outputIndex".into(), json!(notice.output_index));
+    serde_json::to_string(&Value::Object(obj)).ok()
+}
+
+/// Parse a standard PeerPay JSON payment notice from `payment_inbox`.
+pub fn parse_inbound_peerpay_payment(raw: &str) -> Option<InboundBrc29Payment> {
+    let trimmed = raw.trim();
+    if !trimmed.starts_with('{') {
+        return None;
+    }
+    let parsed = serde_json::from_str::<Value>(trimmed).ok()?;
+    // Reject HandCash envelopes (handled by parse_inbound_brc29_payment).
+    if parsed.get("version").is_some() && parsed.get("meta").is_some() {
+        return None;
+    }
+    let derivation_prefix = parsed.get("derivationPrefix")?.as_str()?.trim().to_string();
+    let derivation_suffix = parsed.get("derivationSuffix")?.as_str()?.trim().to_string();
+    if derivation_prefix.is_empty() || derivation_suffix.is_empty() {
+        return None;
+    }
+    let beef_bytes = match parsed.get("transaction")? {
+        Value::String(s) => base64::engine::general_purpose::STANDARD
+            .decode(s.trim())
+            .ok()?,
+        Value::Array(arr) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for v in arr {
+                out.push(u8::try_from(v.as_u64()?).ok()?);
+            }
+            out
+        }
+        _ => return None,
+    };
+    if beef_bytes.is_empty() {
+        return None;
+    }
+    let txid = parsed
+        .get("txid")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .or_else(|| {
+            handcash_bitcoin::beef::Beef::from_bytes(&beef_bytes)
+                .ok()
+                .and_then(|b| b.atomic_txid.map(|t| t.to_ascii_lowercase()))
+        })?;
+    let output_index = parsed
+        .get("outputIndex")
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+        .unwrap_or(0);
+    let satoshis = parsed.get("amount").and_then(Value::as_u64).filter(|&s| s > 0);
+    let memo = parsed
+        .get("memo")
+        .or_else(|| parsed.get("description"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    Some(InboundBrc29Payment {
+        txid,
+        satoshis,
+        derivation_prefix,
+        derivation_suffix,
+        output_index,
+        beef_bytes: Some(beef_bytes),
+        memo,
+    })
+}
+
 /// Seal and deliver a BRC-29 payment notice to the recipient's BRC-33 `inbox`.
 /// Retries without inline BEEF if the peer's box returns HTTP 413.
+/// Also best-effort posts a standard PeerPay JSON notice to `payment_inbox` when inline BEEF fits (#69).
 pub async fn deliver_brc29_payment_notice(
     services: &AppServices,
     sender_root: &SecretKeyBytes,
@@ -2636,6 +2723,18 @@ pub async fn deliver_brc29_payment_notice(
         }
     }
     if code.is_some_and(|c| (200..300).contains(&c)) {
+        // Best-effort interop: also post a standard PeerPay notice to `payment_inbox` when inline BEEF fits.
+        if let Some(peerpay_body) = build_peerpay_wire_body(notice, atomic_beef) {
+            let _ = send_message_status(
+                &client,
+                &base_url,
+                sender_root,
+                &notice.recipient_identity_key,
+                "payment_inbox",
+                &peerpay_body,
+            )
+            .await;
+        }
         mark_brc29_payment_notice_status(services, chain, own_ik, &notice.txid, "delivered");
         return true;
     }
@@ -3684,6 +3783,76 @@ async fn poll_active_account_brc29_inbox_inner(
             break;
         }
         acknowledge_messages(&client, &base_url, root, "inbox", &ack_ids).await;
+    }
+    // Also drain standard PeerPay `payment_inbox` for lossless cross-wallet interop (#69).
+    for _page in 0..MAX_INBOX_DRAIN_PAGES {
+        let Some(messages) = list_messages(&client, &base_url, root, "payment_inbox").await else {
+            break;
+        };
+        if messages.is_empty() {
+            break;
+        }
+        let mut ack_ids: Vec<String> = Vec::new();
+        for m in messages {
+            let msg_id = m.get("messageId").and_then(|v| {
+                v.as_str()
+                    .map(ToString::to_string)
+                    .or_else(|| v.as_i64().map(|n| n.to_string()))
+            });
+            let Some(body) = m.get("body").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(sender) = listed_sender(&m) else {
+                continue;
+            };
+            let inner = open_peer_message(root, body, Some(&sender))
+                .map(|(text, _)| text)
+                .unwrap_or_else(|| body.to_string());
+            let Some(payment) = parse_inbound_peerpay_payment(&inner)
+                .or_else(|| parse_inbound_brc29_payment(&inner))
+            else {
+                continue;
+            };
+            match ingest_inbound_brc29_payment(
+                services,
+                &summary,
+                &deriver,
+                &sender,
+                &payment,
+                broadcast_unconfirmed,
+            )
+            .await
+            {
+                Ok(newly_added) => {
+                    if newly_added {
+                        remote_ingested += 1;
+                    }
+                    if let Some(id) = msg_id {
+                        ack_ids.push(id);
+                    }
+                }
+                Err(e) if e.starts_with("PERMANENT_REJECTED:") => {
+                    if let Some(id) = msg_id {
+                        ack_ids.push(id);
+                    }
+                }
+                Err(e) => {
+                    services.host_log.append(
+                        "warn",
+                        "brc29-ingest",
+                        &format!(
+                            "payment_inbox {} deferred for a{}: {e}",
+                            &payment.txid[..payment.txid.len().min(12)],
+                            summary.account_index
+                        ),
+                    );
+                }
+            }
+        }
+        if ack_ids.is_empty() {
+            break;
+        }
+        acknowledge_messages(&client, &base_url, root, "payment_inbox", &ack_ids).await;
     }
     ingested += remote_ingested;
     if remote_ingested > 0 {
@@ -5451,5 +5620,43 @@ mod tests {
 
             server.abort();
         });
+    }
+
+    #[test]
+    fn peerpay_wire_roundtrip_and_byte_array_parse() {
+        let txid = "11".repeat(32);
+        let notice = StoredPeerBrc29Notice {
+            txid: txid.clone(),
+            recipient_identity_key: "02".to_string() + &"aa".repeat(32),
+            messagebox: None,
+            derivation_prefix: "pfx-1".into(),
+            derivation_suffix: "sfx-1".into(),
+            output_index: 1,
+            satoshis: 4200,
+            memo: "coffee".into(),
+            created_at_ms: 0,
+            delivered_at_ms: None,
+            status: "pending".into(),
+        };
+        let beef = vec![0x01, 0x02, 0x03, 0x04];
+        let encoded = build_peerpay_wire_body(&notice, Some(&beef)).expect("peerpay json");
+        // Without explicit txid on non-AtomicBEEF stub, returns None.
+        assert!(parse_inbound_peerpay_payment(&encoded).is_none());
+        // With explicit txid (or AtomicBEEF in production), parses cleanly.
+        let mut val: Value = serde_json::from_str(&encoded).unwrap();
+        val["txid"] = Value::String(txid.clone());
+        let parsed = parse_inbound_peerpay_payment(&val.to_string()).expect("parsed peerpay");
+        assert_eq!(parsed.txid, txid);
+        assert_eq!(parsed.derivation_prefix, "pfx-1");
+        assert_eq!(parsed.derivation_suffix, "sfx-1");
+        assert_eq!(parsed.output_index, 1);
+        assert_eq!(parsed.satoshis, Some(4200));
+        assert_eq!(parsed.beef_bytes, Some(beef.clone()));
+        // Also accepts `transaction` as JSON byte array.
+        val["transaction"] = json!([1, 2, 3, 4]);
+        let parsed_arr = parse_inbound_peerpay_payment(&val.to_string()).expect("parsed byte array");
+        assert_eq!(parsed_arr.beef_bytes, Some(beef));
+        // Rejects HandCash v1 envelopes.
+        assert!(parse_inbound_peerpay_payment(&build_brc29_payment_wire_body(&notice, None)).is_none());
     }
 }

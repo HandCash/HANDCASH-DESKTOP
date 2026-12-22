@@ -533,7 +533,7 @@ fn project_child(
             NavChild::Send(_) => {
                 let send_title = format!("Send {}", vm.selected_coin.code());
                 let rec_placeholder = if vm.selected_coin == MarketCoin::Bsv {
-                    "Recipient handle, paymail, or address"
+                    "Recipient $handle, peerpay: URI, or address"
                 } else {
                     coin_address_hint(vm.selected_coin)
                 };

@@ -11,7 +11,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
 use handcash_primitives::encoding::{decode_hex, encode_hex, sha256};
 use handcash_primitives::keys::{
-    anyone_private_key, reserved_key_refusal, sign_ecdsa_compact, verify_ecdsa_der, Counterparty,
+    anyone_private_key, reserved_key_refusal_with_for_self, sign_ecdsa_compact, verify_ecdsa_der, Counterparty,
     KeyDeriver, SecretKeyBytes,
 };
 use handcash_shell::bridge_protocol::BridgeReply;
@@ -154,7 +154,12 @@ pub fn handle_brc100_request(
         }
     };
     if !connected {
-        let outcome = request_consent(services, &origin, "waitForAuthentication", &body_val, false);
+        let monthly_cap = if endpoint == "solana:connect" {
+            None
+        } else {
+            fetch_app_spending_authorization(services, &origin)
+        };
+        let outcome = request_consent_with_cap(services, &origin, "waitForAuthentication", &body_val, false, monthly_cap.clone());
         if !outcome.approved {
             services.record_wallet_event(
                 &owner,
@@ -198,6 +203,9 @@ pub fn handle_brc100_request(
             &format!("Connected {}", app_display_name(&origin)),
             None,
         );
+        if let Some(cap) = monthly_cap {
+            services.set_spending_authorization_grant(&origin, cap.amount_sats, &cap.label);
+        }
     }
     if let Some(refusal_reply) = pre_dispatch_refusal(services, &owner, &origin, &caller_host, caller_identity.as_ref(), endpoint, &body_val) {
         return refusal_reply;
@@ -1686,7 +1694,8 @@ fn pre_dispatch_refusal(
         .and_then(|a| a.get(1))
         .and_then(Value::as_str);
     let cp = body.get("counterparty").and_then(Value::as_str);
-    if let Some(reason) = reserved_key_refusal(endpoint, proto_name, cp, Some(identity_key)) {
+    let for_self = body.get("forSelf").and_then(Value::as_bool).unwrap_or(false);
+    if let Some(reason) = reserved_key_refusal_with_for_self(endpoint, proto_name, cp, Some(identity_key), for_self) {
         return Some(err_reply(
             403,
             "RESERVED_KEY_REFUSED",
@@ -3780,8 +3789,14 @@ fn dispatch_brc100_request_with_caller(
             else {
                 return err_reply(400, "INVALID_PARAM", "amount (integer base units) is required");
             };
-            let reference = body.get("reference").and_then(Value::as_str);
-            let recipient_ik = body.get("recipientIdentityKey").and_then(Value::as_str);
+            let reference = body.get("reference").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+            if reference.is_some_and(|r| r.len() > 128) {
+                return err_reply(400, "COIN_BAD_ARGS", "reference must be at most 128 characters");
+            }
+            let recipient_ik = body
+                .get("recipientIdentityKey")
+                .or_else(|| body.get("identityKey"))
+                .and_then(Value::as_str);
             let origin = request_origin(headers).map(|o| normalize_origin_host(&o));
             match services
                 .engine
@@ -3791,8 +3806,8 @@ fn dispatch_brc100_request_with_caller(
                     coin,
                     address,
                     amount,
-                    reference,
                     recipient_ik,
+                    reference,
                     origin.as_deref(),
                     None,
                 )) {
@@ -3837,7 +3852,10 @@ fn dispatch_brc100_request_with_caller(
             else {
                 return err_reply(400, "INVALID_PARAM", "litoshi (integer) is required");
             };
-            let reference = body.get("reference").and_then(Value::as_str);
+            let reference = body.get("reference").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+            if reference.is_some_and(|r| r.len() > 128) {
+                return err_reply(400, "COIN_BAD_ARGS", "reference must be at most 128 characters");
+            }
             let origin = request_origin(headers).map(|o| normalize_origin_host(&o));
             match services
                 .engine
@@ -3847,8 +3865,8 @@ fn dispatch_brc100_request_with_caller(
                     crate::machines::MarketCoin::Ltc,
                     address,
                     amount,
-                    reference,
                     None,
+                    reference,
                     origin.as_deref(),
                     None,
                 )) {
@@ -4848,6 +4866,9 @@ fn build_prompt_view(
         "listCoins" => format!("View {} balance", coin_label_from_chain(body.get("chain").and_then(Value::as_str))),
         "listLtcDeposits" => "View Litecoin balance".into(),
         "listArcUsd" => "View USDC balance".into(),
+        "sendCoins" => format!("Send {} payment", coin_label_from_chain(body.get("chain").and_then(Value::as_str))),
+        "withdrawLtc" => "Withdraw Litecoin".into(),
+        "sendArcUsd" => "Send Arc USDC".into(),
         "listActions" => "View activity history".into(),
         "listCertificates" => "View certificates".into(),
         "discoverByIdentityKey" | "discoverByAttributes" => "Discover certificates".into(),
@@ -4939,6 +4960,24 @@ fn build_prompt_view(
         "See your Litecoin balance".to_string()
     } else if method == "listArcUsd" {
         "See your USDC balance".to_string()
+    } else if method == "sendCoins" || method == "withdrawLtc" || method == "sendArcUsd" {
+        let dest = body
+            .get("address")
+            .or_else(|| body.get("to"))
+            .or_else(|| body.get("recipientIdentityKey"))
+            .or_else(|| body.get("identityKey"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let coin_label = match method {
+            "withdrawLtc" => "LTC",
+            "sendArcUsd" => "USDC",
+            _ => coin_label_from_chain(body.get("chain").and_then(Value::as_str)),
+        };
+        match dest {
+            Some(d) => format!("Send {coin_label} to {d}"),
+            None => format!("Send {coin_label} payment"),
+        }
     } else if method == "listActions" {
         "See recent transactions in your wallet".to_string()
     } else if method == "listCertificates" {
@@ -4971,6 +5010,32 @@ fn build_prompt_view(
         details.push("Scope: Litecoin balance (read-only)".to_string());
     } else if method == "listArcUsd" {
         details.push("Scope: USDC balance (read-only)".to_string());
+    } else if method == "sendCoins" || method == "withdrawLtc" || method == "sendArcUsd" {
+        if let Some(d) = body
+            .get("address")
+            .or_else(|| body.get("to"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            details.push(format!("To: {d}"));
+        }
+        if let Some(ik) = body
+            .get("recipientIdentityKey")
+            .or_else(|| body.get("identityKey"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let short_ik = if ik.len() > 16 { format!("{}…{}", &ik[..8], &ik[ik.len() - 6..]) } else { ik.to_string() };
+            details.push(format!("Recipient identity: {short_ik}"));
+        }
+        if let Some(r) = body.get("reference").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+            details.push(format!("Reference: {r}"));
+        }
+        if let Some(d) = desc {
+            details.push(format!("App note: {d}"));
+        }
     } else if method == "createDirectOffer" {
         // Surface explicit give/want terms on direct-offer consent prompts (`HC-S22-04`).
         if let Some(give) = body.get("give") {
@@ -5071,7 +5136,31 @@ fn build_prompt_view(
         details.push(format!("App identity: {}…{}", &app_key[..8], &app_key[app_key.len() - 6..]));
     }
     let display_sats = if market_price_sats > 0 { market_price_sats } else { total_sats };
-    let (amount_primary, amount_secondary) = if display_sats > 0 {
+    let (amount_primary, amount_secondary) = if matches!(method, "sendCoins" | "withdrawLtc" | "sendArcUsd") {
+        let fx = services.current_fx_rates();
+        let fiat = services.load_fiat_currency();
+        let coin_opt = match method {
+            "withdrawLtc" => Some(crate::machines::MarketCoin::Ltc),
+            "sendArcUsd" => Some(crate::machines::MarketCoin::ArcUsd),
+            _ => crate::coin_wallet::parse_brc213_chain(body.get("chain").and_then(Value::as_str)).ok(),
+        };
+        let raw_units = body
+            .get("litoshi")
+            .or_else(|| body.get("atoms"))
+            .or_else(|| body.get("amount"))
+            .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok())));
+        match (coin_opt, raw_units) {
+            (Some(coin), Some(units)) if units > 0 => {
+                let coin_str = format!("{} {}", crate::multicoin::format_coin_units(coin, units as u128), coin.code());
+                let fiat_opt = fx.format_coin_fiat(coin, units, fiat);
+                match fiat_opt {
+                    Some(f) => (Some(f), Some(coin_str)),
+                    None => (Some(coin_str), None),
+                }
+            }
+            _ => (None, None),
+        }
+    } else if display_sats > 0 {
         let fx = services.current_fx_rates();
         let fiat = services.load_fiat_currency();
         let (pri, sec) = fx.format_fiat_or_sats_primary(display_sats, fiat);
@@ -5137,7 +5226,88 @@ pub(crate) fn request_consent(
     body: &Value,
     action: bool,
 ) -> ConsentOutcome {
-    request_consent_bounded(services, origin, method, body, action, std::time::Duration::from_secs(120)).0
+    request_consent_with_cap(services, origin, method, body, action, None)
+}
+
+/// Parse a BRC-73 `groupPermissions.spendingAuthorization` declaration from an app's `manifest.json` (#73).
+pub(crate) fn parse_spending_authorization_manifest(
+    val: &Value,
+) -> Option<crate::ui_helpers::SpendingAuthorizationDeclaration> {
+    let sa = val
+        .get("metanet")
+        .and_then(|m| m.get("groupPermissions"))
+        .and_then(|g| g.get("spendingAuthorization"))
+        .or_else(|| {
+            val.get("babbage")
+                .and_then(|m| m.get("groupPermissions"))
+                .and_then(|g| g.get("spendingAuthorization"))
+        })
+        .or_else(|| val.get("groupPermissions").and_then(|g| g.get("spendingAuthorization")))?;
+    let amount_sats = sa
+        .get("amount")
+        .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok())))
+        .filter(|&n| n > 0)?;
+    let label = sa
+        .get("description")
+        .or_else(|| sa.get("label"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Monthly spending authorization")
+        .to_string();
+    Some(crate::ui_helpers::SpendingAuthorizationDeclaration { amount_sats, label })
+}
+
+/// Fetch `<origin>/manifest.json` with a short timeout and 64 KiB body cap to read BRC-73 `spendingAuthorization`.
+fn fetch_app_spending_authorization(
+    services: &AppServices,
+    origin: &str,
+) -> Option<crate::ui_helpers::SpendingAuthorizationDeclaration> {
+    if services.is_network_disabled() {
+        return None;
+    }
+    let base = handcash_shell::bridge_protocol::parse_strict_https_or_loopback_url(origin)?;
+    let mut manifest_url = base;
+    manifest_url.set_path("/manifest.json");
+    manifest_url.set_query(None);
+    manifest_url.set_fragment(None);
+    let url_str = manifest_url.to_string();
+    services.engine.runtime_handle().block_on(async move {
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(3))
+            .build()
+            .ok()?;
+        let resp = client.get(&url_str).send().await.ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let bytes = resp.bytes().await.ok()?;
+        if bytes.is_empty() || bytes.len() > 65_536 {
+            return None;
+        }
+        let val: Value = serde_json::from_slice(&bytes).ok()?;
+        parse_spending_authorization_manifest(&val)
+    })
+}
+
+pub(crate) fn request_consent_with_cap(
+    services: &AppServices,
+    origin: &str,
+    method: &str,
+    body: &Value,
+    action: bool,
+    monthly_cap: Option<crate::ui_helpers::SpendingAuthorizationDeclaration>,
+) -> ConsentOutcome {
+    request_consent_bounded_with_cap(
+        services,
+        origin,
+        method,
+        body,
+        action,
+        monthly_cap,
+        std::time::Duration::from_secs(120),
+    )
+    .0
 }
 
 pub(crate) fn request_consent_bounded(
@@ -5146,6 +5316,18 @@ pub(crate) fn request_consent_bounded(
     method: &str,
     body: &Value,
     action: bool,
+    timeout: std::time::Duration,
+) -> (ConsentOutcome, bool) {
+    request_consent_bounded_with_cap(services, origin, method, body, action, None, timeout)
+}
+
+fn request_consent_bounded_with_cap(
+    services: &AppServices,
+    origin: &str,
+    method: &str,
+    body: &Value,
+    action: bool,
+    monthly_cap: Option<crate::ui_helpers::SpendingAuthorizationDeclaration>,
     timeout: std::time::Duration,
 ) -> (ConsentOutcome, bool) {
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -5173,7 +5355,8 @@ pub(crate) fn request_consent_bounded(
                     (queued.id, false)
                 } else {
                     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-                    let view = build_prompt_view(services, id, origin, method, body, false);
+                    let mut view = build_prompt_view(services, id, origin, method, body, false);
+                    view.monthly_cap = monthly_cap.clone();
                     state.queue.push_back(QueuedPrompt {
                         id,
                         origin_host,
@@ -5188,7 +5371,8 @@ pub(crate) fn request_consent_bounded(
                 }
             } else {
                 let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-                let view = build_prompt_view(services, id, origin, method, body, false);
+                let mut view = build_prompt_view(services, id, origin, method, body, false);
+                view.monthly_cap = monthly_cap;
                 state.queue.push_back(QueuedPrompt {
                     id,
                     origin_host,

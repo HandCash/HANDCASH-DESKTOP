@@ -24,6 +24,10 @@ pub const PUBLIC_BRC_CLOUD_HOST: &str = "brc-cloud.bcryderman.workers.dev";
 /// Default BRC-CLOUD messagebox URL derived from [`PUBLIC_BRC_CLOUD_ORIGIN`].
 pub const PUBLIC_BRC_CLOUD_MESSAGEBOX_URL: &str = "https://brc-cloud.bcryderman.workers.dev/v1/messagebox";
 
+/// Canonical HandCash UTXO set worker URL (`HANDCASH_UTXO_SET_URL` in `walletConfig.ts`).
+/// Queries HandCash's own indexed MongoDB UTXO set when proven by the export's keys.
+pub const HANDCASH_UTXO_SET_URL: &str = "https://handcash-utxos.bcryderman.workers.dev";
+
 #[cfg(test)]
 mod origin_tests {
     use super::*;

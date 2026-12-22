@@ -997,7 +997,7 @@ impl HandCashTreeApp {
             svc.lock();
         }
         self.settings_sub.clear_reveal();
-        self.dev_keys.panel_machine.send(DevKeysPanelEvent::HideReveal);
+        self.dev_keys.clear_ephemeral();
         self.session = None;
         self.nav_child = None;
         self.auth_form = AuthFormState::new(true);
@@ -2423,7 +2423,7 @@ impl HandCashTreeApp {
             TreeAction::SelectSection(sec) => {
                 if self.nav_section != sec || self.nav_child.is_some() {
                     self.settings_sub.clear_reveal();
-                    self.dev_keys.panel_machine.send(DevKeysPanelEvent::HideReveal);
+                    self.dev_keys.clear_ephemeral();
                     self.nav_section = sec;
                     self.nav_child = None;
                     true
@@ -2449,7 +2449,7 @@ impl HandCashTreeApp {
                     }
                 }
                 self.settings_sub.clear_reveal();
-                self.dev_keys.panel_machine.send(DevKeysPanelEvent::HideReveal);
+                self.dev_keys.clear_ephemeral();
                 if let NavChild::Send(ref prefill) = child {
                     self.send_draft = Default::default();
                     if let Some(target) = prefill {
@@ -2482,7 +2482,7 @@ impl HandCashTreeApp {
             TreeAction::CloseChild => {
                 if self.nav_child.is_some() {
                     self.settings_sub.clear_reveal();
-                    self.dev_keys.panel_machine.send(DevKeysPanelEvent::HideReveal);
+                    self.dev_keys.clear_ephemeral();
                     self.nav_child = None;
                     true
                 } else {
@@ -2567,7 +2567,7 @@ impl HandCashTreeApp {
                     svc.lock();
                 }
                 self.settings_sub.clear_reveal();
-                self.dev_keys.panel_machine.send(DevKeysPanelEvent::HideReveal);
+                self.dev_keys.clear_ephemeral();
                 self.session = None;
                 self.nav_child = None;
                 self.selected_coin = MarketCoin::Bsv;
@@ -3716,22 +3716,66 @@ impl HandCashTreeApp {
                 true
             }
             TreeAction::DevKeyToggleReveal(n) => {
-                self.dev_keys.panel_machine.send(DevKeysPanelEvent::ToggleReveal { n });
+                if self.dev_keys.revealed_key() == Some(n) {
+                    self.dev_keys.panel_machine.send(DevKeysPanelEvent::HideReveal);
+                    return true;
+                }
+                let Some(ref svc) = self.services else {
+                    return false;
+                };
+                let key_view = crate::dev_keys::list_dev_keys(svc)
+                    .into_iter()
+                    .find(|k| k.n == n && k.legacy_stub.is_none());
+                if key_view
+                    .as_ref()
+                    .is_some_and(|k| k.sign.as_ref().is_some_and(|s| s.active))
+                {
+                    let body = key_view
+                        .as_ref()
+                        .map(crate::dev_keys::dev_key_sign_note)
+                        .unwrap_or_default();
+                    self.dev_keys.pending_action = Some(DevKeysPendingAction::RevealPrivateKey(n));
+                    self.dev_keys.action_machine.send(AsyncActionEvent::Request {
+                        action: "revealKey".into(),
+                        confirm: AsyncActionConfirm {
+                            title: format!("Reveal Key {n} private key?"),
+                            body,
+                            confirm_label: "Reveal".into(),
+                            cancel_label: None,
+                            danger: false,
+                        },
+                    });
+                } else {
+                    match crate::dev_keys::export_dev_key_private_key(svc, n) {
+                        Ok(_) => {
+                            self.dev_keys.panel_machine.send(DevKeysPanelEvent::ToggleReveal { n });
+                        }
+                        Err(err) => {
+                            self.dev_keys.panel_machine.send(DevKeysPanelEvent::HideReveal);
+                            self.toast = Some(ToastNotice {
+                                title: "Developer key".into(),
+                                body: Some(err),
+                                tone: "error",
+                            });
+                        }
+                    }
+                }
                 true
             }
             TreeAction::DevKeyCopyPrivateKey(n) => {
                 let Some(ref svc) = self.services else {
                     return false;
                 };
-                let active_sign = crate::dev_keys::list_dev_keys(svc)
+                let key_view = crate::dev_keys::list_dev_keys(svc)
                     .into_iter()
-                    .find(|k| k.n == n && k.legacy_stub.is_none())
+                    .find(|k| k.n == n && k.legacy_stub.is_none());
+                let active_sign = key_view
+                    .as_ref()
                     .is_some_and(|k| k.sign.as_ref().is_some_and(|s| s.active));
                 if active_sign {
-                    let body = crate::dev_keys::list_dev_keys(svc)
-                        .into_iter()
-                        .find(|k| k.n == n && k.legacy_stub.is_none())
-                        .map(|k| crate::dev_keys::dev_key_sign_note(&k))
+                    let body = key_view
+                        .as_ref()
+                        .map(crate::dev_keys::dev_key_sign_note)
                         .unwrap_or_default();
                     self.dev_keys.pending_action = Some(DevKeysPendingAction::CopyPrivateKey(n));
                     self.dev_keys.action_machine.send(AsyncActionEvent::Request {
@@ -3889,9 +3933,9 @@ impl HandCashTreeApp {
                 self.dev_keys.action_machine.send(AsyncActionEvent::Request {
                     action: "copy".into(),
                     confirm: AsyncActionConfirm {
-                        title: format!("Copy Key {n}?"),
+                        title: format!("Copy Key {n} .env?"),
                         body,
-                        confirm_label: "Copy key".into(),
+                        confirm_label: "Copy .env".into(),
                         cancel_label: None,
                         danger: false,
                     },
@@ -4032,6 +4076,25 @@ impl HandCashTreeApp {
                                 }
                             }
                             Err(err) => {
+                                self.dev_keys.action_machine.send(AsyncActionEvent::Fail { error: err.clone() });
+                                self.toast = Some(ToastNotice {
+                                    title: "Developer key".into(),
+                                    body: Some(err),
+                                    tone: "error",
+                                });
+                            }
+                        }
+                    }
+                    DevKeysPendingAction::RevealPrivateKey(n) => {
+                        match crate::dev_keys::export_dev_key_private_key(&svc, n) {
+                            Ok(_) => {
+                                self.dev_keys.action_machine.send(AsyncActionEvent::Succeed);
+                                if self.dev_keys.revealed_key() != Some(n) {
+                                    self.dev_keys.panel_machine.send(DevKeysPanelEvent::ToggleReveal { n });
+                                }
+                            }
+                            Err(err) => {
+                                self.dev_keys.panel_machine.send(DevKeysPanelEvent::HideReveal);
                                 self.dev_keys.action_machine.send(AsyncActionEvent::Fail { error: err.clone() });
                                 self.toast = Some(ToastNotice {
                                     title: "Developer key".into(),
@@ -4483,9 +4546,19 @@ impl AeonTreeApp for HandCashTreeApp {
                     self.pending_permission = current_pending_permission();
                     return EventResponse::rebuild().with_prevent_default();
                 }
+                if self.nav_child == Some(NavChild::DevKeys)
+                    && matches!(
+                        self.dev_keys.action_machine.state(),
+                        handcash_machines::async_action::AsyncActionState::Confirming
+                    )
+                {
+                    self.dev_keys.pending_action = None;
+                    self.dev_keys.action_machine.send(AsyncActionEvent::Cancel);
+                    return EventResponse::rebuild().with_prevent_default();
+                }
                 if self.nav_child.is_some() {
                     self.settings_sub.clear_reveal();
-                    self.dev_keys.panel_machine.send(DevKeysPanelEvent::HideReveal);
+                    self.dev_keys.clear_ephemeral();
                     self.nav_child = None;
                     return EventResponse::rebuild().with_prevent_default();
                 }
@@ -6275,6 +6348,58 @@ mod tests {
         let sk_reentered_node = host.session.tree.get(sk_reentered).unwrap();
         assert!(sk_reentered_node.is_password());
         assert_ne!(sk_reentered_node.input_value, expected_sk);
+
+        svc.lock();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dev_keys_escape_cancels_modal_and_keeps_loading_revoked_key_visible() {
+        let _guard = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = temp_dir("dev-keys-escape-revoked");
+        let svc = AppServices::open_in(dir.clone(), false).unwrap();
+        let (_sum, _phrase) = svc.create_vault("alice", "StrongPass1234!", "main").unwrap();
+        let n = crate::dev_keys::generate_dev_key(&svc).unwrap();
+        let mut host = AeonTreeHost::new(HandCashTreeApp::with_services(svc.clone()), 1120.0, 1200.0);
+
+        assert!(host.app.apply_action(TreeAction::OpenChild(NavChild::DevKeys)));
+        assert!(host.app.apply_action(TreeAction::DevKeyRequestRevokeCert(n)));
+        assert_eq!(
+            *host.app.dev_keys.action_machine.state(),
+            handcash_machines::async_action::AsyncActionState::Confirming
+        );
+        // Pressing Escape while confirming cancels the modal without leaving DevKeys.
+        host.key_down(
+            aeon_native::Key::Escape,
+            aeon_native::Code::Escape,
+            None,
+            false,
+        );
+        assert_eq!(host.app.nav_child, Some(NavChild::DevKeys));
+        assert_eq!(
+            *host.app.dev_keys.action_machine.state(),
+            handcash_machines::async_action::AsyncActionState::Idle
+        );
+        assert!(host.app.dev_keys.pending_action.is_none());
+
+        // Navigating away clears any pending modal and fund draft.
+        assert!(host.app.apply_action(TreeAction::DevKeyStartFund(n)));
+        assert!(host.app.apply_action(TreeAction::DevKeySetFundUsdPreset(100)));
+        assert!(host.app.apply_action(TreeAction::DevKeyRequestRevokeCert(n)));
+        assert!(host.app.apply_action(TreeAction::CloseChild));
+        assert_eq!(
+            *host.app.dev_keys.action_machine.state(),
+            handcash_machines::async_action::AsyncActionState::Idle
+        );
+        assert!(host.app.dev_keys.pending_action.is_none());
+        assert!(host.app.dev_keys.fund_amount.is_empty());
+
+        // Revoking a key while its wallet balance is still Loading keeps the card visible.
+        crate::dev_keys::revoke_dev_key_certificate(&svc, n).unwrap();
+        assert!(host.app.apply_action(TreeAction::OpenChild(NavChild::DevKeys)));
+        host.rebuild_view();
+        assert!(tree_contains_text(&host, &format!("Key {n}")));
+        assert!(tree_contains_text(&host, "Revoked"));
 
         svc.lock();
         let _ = std::fs::remove_dir_all(&dir);

@@ -45,7 +45,7 @@ pub fn modal_allows_auto_pay(view: &crate::ui_helpers::PendingPromptView) -> boo
         return false;
     }
     match view.method.as_str() {
-        "sendCoins" | "withdrawLtc" | "sendArcUsd" => true,
+        "sendCoins" | "withdrawLtc" | "sendArcUsd" => view.amount_primary.is_some(),
         "createAction" => {
             view.amount_primary.is_some()
                 && crate::ui_helpers::is_auto_payable_action(

@@ -454,7 +454,7 @@ pub fn merge_dev_key_ledger_values(
             .get("storageIdentityKey")
             .and_then(Value::as_str)
             .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .filter(|s| crate::service_directory::is_compressed_secp256k1_hex(s))
             .map(str::to_ascii_lowercase);
         let raw_url = obj
             .get("storageUrl")
@@ -533,11 +533,18 @@ pub fn merge_dev_key_ledger_values(
                 } else {
                     created_a.max(created_b)
                 };
-                let cert = existing
-                    .get("certificate")
-                    .filter(|v| !v.is_null())
-                    .or_else(|| clean.get("certificate").filter(|v| !v.is_null()))
-                    .cloned();
+                let cert = match (
+                    existing.get("certificate").filter(|v| !v.is_null()),
+                    clean.get("certificate").filter(|v| !v.is_null()),
+                ) {
+                    (Some(ca), Some(cb)) => {
+                        let sa = ca.get("serialNumber").and_then(Value::as_str).unwrap_or("");
+                        let sb = cb.get("serialNumber").and_then(Value::as_str).unwrap_or("");
+                        Some(if sb < sa { cb.clone() } else { ca.clone() })
+                    }
+                    (Some(c), None) | (None, Some(c)) => Some(c.clone()),
+                    (None, None) => None,
+                };
                 // Merge wallets
                 let merged_wallet = match (
                     existing.get("wallet").filter(|v| !v.is_null()),
@@ -557,16 +564,24 @@ pub fn merge_dev_key_ledger_values(
                                 }
                             }
                         }
-                        let pr = wa
-                            .get("pendingRecover")
-                            .filter(|v| !v.is_null())
-                            .or_else(|| wb.get("pendingRecover").filter(|v| !v.is_null()))
-                            .filter(|v| {
-                                let txid = v.get("txid").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
-                                !settled_recovers.contains_key(&txid)
-                            })
-                            .cloned()
-                            .unwrap_or(Value::Null);
+                        let pr = match (
+                            wa.get("pendingRecover").filter(|v| !v.is_null()),
+                            wb.get("pendingRecover").filter(|v| !v.is_null()),
+                        ) {
+                            (Some(pa), Some(pb)) => {
+                                let ta = pa.get("txid").and_then(Value::as_str).unwrap_or("");
+                                let tb = pb.get("txid").and_then(Value::as_str).unwrap_or("");
+                                Some(if tb < ta { pb } else { pa })
+                            }
+                            (Some(p), None) | (None, Some(p)) => Some(p),
+                            (None, None) => None,
+                        }
+                        .filter(|v| {
+                            let txid = v.get("txid").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
+                            !settled_recovers.contains_key(&txid)
+                        })
+                        .cloned()
+                        .unwrap_or(Value::Null);
                         let key_a = wa
                             .get("storageIdentityKey")
                             .and_then(Value::as_str)
@@ -2517,6 +2532,52 @@ mod tests {
         assert_eq!(
             account_metadata_root(&export_account_metadata(&dev_a, "main", 0, &ik)),
             account_metadata_root(&export_account_metadata(&dev_c, "main", 0, &ik)),
+        );
+    }
+
+    #[test]
+    fn merge_dev_key_ledger_values_is_commutative_and_validates_storage_key() {
+        let a = json!({
+            "v": 3,
+            "next": 2,
+            "keys": [{
+                "n": 1,
+                "createdAt": 1000,
+                "certificate": { "serialNumber": "bbb" },
+                "wallet": {
+                    "storageIdentityKey": "not-a-pubkey",
+                    "storageUrl": "https://storage.example",
+                    "pendingFunds": [],
+                    "pendingRecover": { "txid": "ff".repeat(32) }
+                }
+            }]
+        });
+        let b = json!({
+            "v": 3,
+            "next": 2,
+            "keys": [{
+                "n": 1,
+                "createdAt": 1000,
+                "certificate": { "serialNumber": "aaa" },
+                "wallet": {
+                    "storageIdentityKey": "02".to_string() + &"11".repeat(32),
+                    "pendingFunds": [],
+                    "pendingRecover": { "txid": "00".repeat(32) }
+                }
+            }]
+        });
+        let ext = BTreeMap::new();
+        let ab = merge_dev_key_ledger_values(Some(&a), Some(&b), &ext).unwrap();
+        let ba = merge_dev_key_ledger_values(Some(&b), Some(&a), &ext).unwrap();
+        assert_eq!(ab, ba);
+        assert_eq!(ab["keys"][0]["certificate"]["serialNumber"].as_str(), Some("aaa"));
+        assert_eq!(
+            ab["keys"][0]["wallet"]["pendingRecover"]["txid"].as_str(),
+            Some("00".repeat(32).as_str())
+        );
+        assert_eq!(
+            ab["keys"][0]["wallet"]["storageIdentityKey"].as_str(),
+            Some(format!("02{}", "11".repeat(32)).as_str())
         );
     }
 }
