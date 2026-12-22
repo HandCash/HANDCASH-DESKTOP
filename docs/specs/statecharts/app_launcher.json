@@ -1,0 +1,13 @@
+{
+  "id": "appLauncher",
+  "name": "AppLauncher",
+  "initial": "Idle",
+  "states": ["Idle", "Focused"],
+  "events": ["Tap", "Dismiss"],
+  "transitions": [
+    { "from": "Idle", "event": "Tap", "to": "Focused" },
+    { "from": "Focused", "event": "Tap", "to": "Idle" },
+    { "from": "Focused", "event": "Tap", "to": "Focused" },
+    { "from": "Focused", "event": "Dismiss", "to": "Idle" }
+  ]
+}

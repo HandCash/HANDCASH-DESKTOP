@@ -1,0 +1,21 @@
+{
+  "id": "callView",
+  "name": "CallView",
+  "initial": "Stage",
+  "states": ["Stage", "Pip", "Popped"],
+  "events": ["Shrink", "Navigated", "Expand", "Move", "EnteredSystemPip", "LeftSystemPip", "Reset"],
+  "transitions": [
+    { "from": "Stage", "event": "Shrink", "to": "Pip" },
+    { "from": "Stage", "event": "Navigated", "to": "Pip" },
+    { "from": "Stage", "event": "EnteredSystemPip", "to": "Popped" },
+    { "from": "Pip", "event": "EnteredSystemPip", "to": "Popped" },
+    { "from": "Pip", "event": "Expand", "to": "Stage" },
+    { "from": "Popped", "event": "LeftSystemPip", "to": "Stage" },
+    { "from": "Stage", "event": "Reset", "to": "Stage" },
+    { "from": "Pip", "event": "Reset", "to": "Stage" },
+    { "from": "Popped", "event": "Reset", "to": "Stage" },
+    { "from": "Stage", "event": "Move", "to": "Stage" },
+    { "from": "Pip", "event": "Move", "to": "Pip" },
+    { "from": "Popped", "event": "Move", "to": "Popped" }
+  ]
+}

@@ -1,0 +1,15 @@
+{
+  "id": "ticker",
+  "name": "Ticker",
+  "initial": "Market",
+  "states": ["Market", "Choosing"],
+  "events": ["Choose", "Pick", "Close", "SetCompactShell"],
+  "transitions": [
+    { "from": "Market", "event": "Choose", "to": "Choosing" },
+    { "from": "Market", "event": "Choose", "to": "Market" },
+    { "from": "Choosing", "event": "Pick", "to": "Market" },
+    { "from": "Choosing", "event": "Close", "to": "Market" },
+    { "from": "Market", "event": "SetCompactShell", "to": "Market" },
+    { "from": "Choosing", "event": "SetCompactShell", "to": "Choosing" }
+  ]
+}

@@ -1,0 +1,12 @@
+{
+  "id": "permissionDecision",
+  "name": "PermissionDecision",
+  "initial": "Pending",
+  "states": ["Pending", "Committing"],
+  "events": ["Reset", "Approve", "Cancel"],
+  "transitions": [
+    { "from": "Pending", "event": "Approve", "to": "Committing" },
+    { "from": "Pending", "event": "Cancel", "to": "Committing" },
+    { "from": "Committing", "event": "Reset", "to": "Pending" }
+  ]
+}

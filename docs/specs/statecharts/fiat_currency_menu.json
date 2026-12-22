@@ -1,0 +1,13 @@
+{
+  "id": "fiatCurrencyMenu",
+  "name": "FiatCurrencyMenu",
+  "initial": "Closed",
+  "states": ["Closed", "Open"],
+  "events": ["Toggle", "Close", "Choose"],
+  "transitions": [
+    { "from": "Closed", "event": "Toggle", "to": "Open" },
+    { "from": "Open", "event": "Toggle", "to": "Closed" },
+    { "from": "Open", "event": "Close", "to": "Closed" },
+    { "from": "Open", "event": "Choose", "to": "Closed" }
+  ]
+}
