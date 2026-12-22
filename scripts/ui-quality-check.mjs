@@ -1,29 +1,33 @@
 #!/usr/bin/env node
 /**
- * Lightweight programmatic UI quality check harness for HANDCASH-DESKTOP.
+ * Unified objective UI quality gate for HANDCASH-DESKTOP.
  *
- * Reads `.state.json` layout snapshots and `.png` renders produced by
- * `handcash-rsi` (e.g. `.alignity/renders-screens/`) and runs:
- *   1. Layout & style assertions across desktop (1120px) and mobile (420px)
- *      in dark and light themes (overlaps, clipping, occlusions, overflows,
- *      collapsed/zero-size controls, misalignments, component/button issues,
- *      visual/contrast issues, rect bounds, landmark containment, theme luma).
- *   2. Zero-dependency golden screenshot diff check (PNG inflate + pixel delta)
- *      to flag unintended visual regressions.
+ * Combines the best deterministic checks from `handcash-rsi` (.state.json
+ * layout/DOM/style assertions across `screens`, `identity`, `permissions`,
+ * `onboarding`, and `ux-flows`), the 5 UX rubric geometry rules, pure-Node PNG
+ * pixel checks (blank/variance, dark-vs-light separation, interior dead-space
+ * bands), and optional golden pixel diffing.
+ *
+ * Emits an Alignity-compatible `scorecard.json` when `--scorecard <path>` is
+ * provided. Requires zero external dependencies, no browser, and no API keys.
  *
  * Usage:
- *   node scripts/ui-quality-check.mjs [options]
+ *   node scripts/ui-quality-check.mjs [options] [dir]
  *
  * Options:
  *   --dir <path>            Render directory (default: .alignity/renders-screens)
+ *   --group <prefix>        Only check files matching `<prefix>--*` (e.g. screens, identity)
  *   --baseline <path>       Golden PNG baseline directory (default: .alignity/golden-screens)
- *   --update-golden         Copy current PNGs into --baseline and exit
+ *   --scorecard <path>      Write Alignity-compatible scorecard JSON to this path
+ *   --update-golden         Copy matching PNGs into --baseline and exit
  *   --widths <list>         Comma-separated widths (default: 1120,420)
  *   --themes <list>         Comma-separated themes (default: dark,light)
  *   --threshold <n>         Per-channel pixel diff tolerance 0-255 (default: 8)
  *   --max-diff-pct <n>      Max allowed % of differing pixels (default: 0.5)
+ *   --max-dead-space <px>   Max interior flat vertical band in PNG (default: 220)
  *   --strict-coverage       Fail if any fixture is missing a width×theme shot
  *   --skip-diff             Skip golden screenshot diff even if baseline exists
+ *   --skip-png-checks       Skip pixel-level PNG sanity checks
  *   --json                  Emit machine-readable JSON report to stdout
  */
 import fs from 'node:fs'
@@ -31,35 +35,95 @@ import path from 'node:path'
 import zlib from 'node:zlib'
 import { fileURLToPath } from 'node:url'
 
-const LAYOUT_ISSUE_KEYS = [
-  'overlaps',
-  'clipping',
-  'occlusions',
-  'overflows',
-  'collapsed',
-  'misalignments',
-  'component_issues',
-  'nav_errors',
-  'visual_issues',
-]
+export const RUBRIC_CATEGORIES = Object.freeze([
+  { id: 'geometry', label: 'Geometry & overflow (no clipping, overlaps, occlusions, zero-size)', weight: 25 },
+  { id: 'spacing', label: 'Spacing & density (no excessive gaps or dead-space bands)', weight: 15 },
+  { id: 'alignment', label: 'Alignment & icon centering (rows, square tiles, chrome buttons)', weight: 15 },
+  { id: 'truncation', label: 'Typography & truncation (contained header/bar titles)', weight: 10 },
+  { id: 'wall_of_text', label: 'Structured layout (no wall-of-text blocks)', weight: 10 },
+  { id: 'actions', label: 'Action placement & nav (shared action bar, focus/tab/nav)', weight: 10 },
+  { id: 'visual_contrast', label: 'Visual & theme parity (non-blank, dark/light contrast)', weight: 10 },
+  { id: 'golden_diff', label: 'Golden screenshot diff (when baseline exists)', weight: 5 },
+])
+
+// Maps every recognized renderer/state issue key into one rubric category.
+const ISSUE_KEY_CATEGORY = Object.freeze({
+  // screens / permissions / onboarding
+  overflows: 'geometry',
+  clipping: 'geometry',
+  occlusions: 'geometry',
+  overlaps: 'geometry',
+  collapsed: 'geometry',
+  misalignments: 'alignment',
+  component_issues: 'alignment',
+  nav_errors: 'actions',
+  visual_issues: 'visual_contrast',
+  // identity
+  section_overlaps: 'geometry',
+  card_issues: 'geometry',
+  hero_issues: 'geometry',
+  metadata_issues: 'truncation',
+  public_id_issues: 'actions',
+  // ux-flows
+  layout_overflows: 'geometry',
+  sibling_overlaps: 'geometry',
+  collapsed_controls: 'geometry',
+  unpainted_images: 'visual_contrast',
+  action_errors: 'actions',
+  focus_safety_issues: 'actions',
+  tab_selection_issues: 'actions',
+  state_errors: 'actions',
+})
+
+const KIND_CATEGORY = Object.freeze({
+  ...ISSUE_KEY_CATEGORY,
+  zero_size_rect: 'geometry',
+  invalid_rects: 'geometry',
+  rect_overflow: 'geometry',
+  clipped_label: 'geometry',
+  landmark_overlap: 'geometry',
+  excessive_vertical_spacing: 'spacing',
+  excessive_dead_space: 'spacing',
+  tile_icon_off_center: 'alignment',
+  truncated_title: 'truncation',
+  wall_of_text: 'wall_of_text',
+  misplaced_action: 'actions',
+  contrast_theme: 'visual_contrast',
+  blank_frame: 'visual_contrast',
+  theme_luma_inversion: 'visual_contrast',
+  theme_png_inversion: 'visual_contrast',
+  golden_regression: 'golden_diff',
+})
+
+const DEFAULT_MAX_DEAD_SPACE_PX = 220
+const DEFAULT_MIN_LUMA_STD = 1.5
+const DEFAULT_MIN_THEME_LUMA_DELTA = 25
+const DEFAULT_WALL_OF_TEXT_CHARS = 320
+const DEFAULT_WALL_OF_TEXT_LINES = 6
 
 export function parseArgs(argv) {
   const opts = {
     dir: '.alignity/renders-screens',
+    group: null,
     baseline: '.alignity/golden-screens',
+    scorecard: null,
     updateGolden: false,
     widths: [1120, 420],
     themes: ['dark', 'light'],
     threshold: 8,
     maxDiffPct: 0.5,
+    maxDeadSpacePx: DEFAULT_MAX_DEAD_SPACE_PX,
     strictCoverage: false,
     skipDiff: false,
+    skipPngChecks: false,
     json: false,
   }
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]
     if (a === '--dir' && argv[i + 1]) opts.dir = argv[++i]
+    else if (a === '--group' && argv[i + 1]) opts.group = argv[++i].trim() || null
     else if (a === '--baseline' && argv[i + 1]) opts.baseline = argv[++i]
+    else if (a === '--scorecard' && argv[i + 1]) opts.scorecard = argv[++i]
     else if (a === '--update-golden') opts.updateGolden = true
     else if (a === '--widths' && argv[i + 1]) {
       opts.widths = argv[++i].split(',').map((s) => Number(s.trim())).filter(Number.isFinite)
@@ -67,11 +131,18 @@ export function parseArgs(argv) {
       opts.themes = argv[++i].split(',').map((s) => s.trim()).filter(Boolean)
     } else if (a === '--threshold' && argv[i + 1]) opts.threshold = Number(argv[++i])
     else if (a === '--max-diff-pct' && argv[i + 1]) opts.maxDiffPct = Number(argv[++i])
+    else if (a === '--max-dead-space' && argv[i + 1]) opts.maxDeadSpacePx = Number(argv[++i])
     else if (a === '--strict-coverage') opts.strictCoverage = true
     else if (a === '--skip-diff') opts.skipDiff = true
+    else if (a === '--skip-png-checks') opts.skipPngChecks = true
     else if (a === '--json') opts.json = true
+    else if (!a.startsWith('-')) opts.dir = a
   }
   return opts
+}
+
+function categoryForKind(kind) {
+  return KIND_CATEGORY[kind] ?? 'geometry'
 }
 
 function rectsOverlap(a, b, tolerance = 1) {
@@ -92,17 +163,24 @@ function rectContains(outer, inner, tolerance = 2) {
   )
 }
 
-function isValidRect(r) {
+function isRectShape(r) {
   return (
     r &&
     typeof r === 'object' &&
+    !Array.isArray(r) &&
     typeof r.x === 'number' &&
     typeof r.y === 'number' &&
     typeof r.width === 'number' &&
     typeof r.height === 'number' &&
-    r.width > 0 &&
-    r.height > 0
+    Number.isFinite(r.x) &&
+    Number.isFinite(r.y) &&
+    Number.isFinite(r.width) &&
+    Number.isFinite(r.height)
   )
+}
+
+function isValidRect(r) {
+  return isRectShape(r) && r.width > 0 && r.height > 0
 }
 
 function checkTileIconCentering(tile, icon, label, centerTolerance = 4) {
@@ -121,126 +199,104 @@ function checkTileIconCentering(tile, icon, label, centerTolerance = 4) {
 }
 
 /**
- * Evaluate layout, geometry, and theme/contrast assertions for a single `.state.json`.
+ * Normalize both nested (`{ declared, layout }`) and flat (`ux-flows`) `.state.json` shapes.
+ */
+function normalizeState(state, fileName) {
+  if (state && typeof state.layout === 'object' && state.layout !== null) {
+    return {
+      declared: state.declared ?? {},
+      layout: state.layout,
+    }
+  }
+  const s = state ?? {}
+  const fallbackFixture = s.flow ? `ux-flows/${s.flow}${s.step ? `/${s.step}` : ''}` : fileName.replace(/\.state\.json$/, '')
+  return {
+    declared: {
+      fixture: s.fixture ?? fallbackFixture,
+      theme: s.theme ?? 'unknown',
+      width: s.width ?? 0,
+      height: s.height ?? 0,
+    },
+    layout: s,
+  }
+}
+
+/**
+ * Evaluate layout, geometry, rubric, and theme/contrast assertions for a single `.state.json`.
  */
 export function checkStateSnapshot(state, fileName) {
   const issues = []
-  const declared = state?.declared ?? {}
-  const layout = state?.layout ?? {}
+  const { declared, layout } = normalizeState(state, fileName)
   const width = Number(declared.width ?? 0)
   const height = Number(declared.height ?? 0)
   const theme = String(declared.theme ?? 'unknown')
+  const fixture = String(declared.fixture ?? fileName)
 
-  for (const key of LAYOUT_ISSUE_KEYS) {
+  const push = (kind, detail) => {
+    issues.push({
+      file: fileName,
+      fixture,
+      theme,
+      width,
+      category: categoryForKind(kind),
+      kind,
+      detail,
+    })
+  }
+
+  for (const key of Object.keys(ISSUE_KEY_CATEGORY)) {
     const entries = Array.isArray(layout[key]) ? layout[key] : []
     for (const item of entries) {
-      issues.push({
-        file: fileName,
-        fixture: declared.fixture ?? fileName,
-        theme,
-        width,
-        kind: key,
-        detail: typeof item === 'string' ? item : JSON.stringify(item),
-      })
+      push(key, typeof item === 'string' ? item : JSON.stringify(item))
     }
+  }
+
+  if (typeof layout.invalid_rects === 'number' && layout.invalid_rects > 0) {
+    push('invalid_rects', `${layout.invalid_rects} invalid layout rect(s)`)
   }
 
   const rects = layout.rects && typeof layout.rects === 'object' ? layout.rects : {}
   for (const [name, r] of Object.entries(rects)) {
-    if (!r || typeof r !== 'object') continue
+    // Skip non-rect metadata that some handcash-rsi groups place inside `layout.rects`
+    // (e.g., `receive_qr_luma` number or `receive_qr_spread` array).
+    if (!isRectShape(r)) continue
     if (r.width <= 0 || r.height <= 0) {
-      issues.push({
-        file: fileName,
-        fixture: declared.fixture ?? fileName,
-        theme,
-        width,
-        kind: 'zero_size_rect',
-        detail: `${name} has non-positive size ${r.width}x${r.height}`,
-      })
+      push('zero_size_rect', `${name} has non-positive size ${r.width}x${r.height}`)
       continue
     }
     if (width > 0 && (r.x < -1 || r.x + r.width > width + 1)) {
-      issues.push({
-        file: fileName,
-        fixture: declared.fixture ?? fileName,
-        theme,
-        width,
-        kind: 'rect_overflow',
-        detail: `${name} horizontally outside viewport (${r.x}..${r.x + r.width} vs ${width})`,
-      })
+      push('rect_overflow', `${name} horizontally outside viewport (${r.x}..${r.x + r.width} vs ${width})`)
     }
     if (height > 0 && r.y < -1) {
-      issues.push({
-        file: fileName,
-        fixture: declared.fixture ?? fileName,
-        theme,
-        width,
-        kind: 'rect_overflow',
-        detail: `${name} starts above viewport (y=${r.y})`,
-      })
+      push('rect_overflow', `${name} starts above viewport (y=${r.y})`)
     }
   }
 
-  if (rects.status_pill && rects.status_pill_label) {
+  if (isValidRect(rects.status_pill) && isValidRect(rects.status_pill_label)) {
     if (!rectContains(rects.status_pill, rects.status_pill_label)) {
-      issues.push({
-        file: fileName,
-        fixture: declared.fixture ?? fileName,
-        theme,
-        width,
-        kind: 'clipped_label',
-        detail: `status_pill_label extends outside status_pill`,
-      })
+      push('clipped_label', 'status_pill_label extends outside status_pill')
     }
   }
 
-  if (rects.status_pill && rects.wallet_balance && rectsOverlap(rects.status_pill, rects.wallet_balance)) {
-    issues.push({
-      file: fileName,
-      fixture: declared.fixture ?? fileName,
-      theme,
-      width,
-      kind: 'landmark_overlap',
-      detail: `status_pill overlaps wallet_balance`,
-    })
+  if (isValidRect(rects.status_pill) && isValidRect(rects.wallet_balance) && rectsOverlap(rects.status_pill, rects.wallet_balance)) {
+    push('landmark_overlap', 'status_pill overlaps wallet_balance')
   }
 
   if (
     width >= 900 &&
-    rects.wallet_nav_stage &&
-    rects.bsv_carousel &&
+    isValidRect(rects.wallet_nav_stage) &&
+    isValidRect(rects.bsv_carousel) &&
     rectsOverlap(rects.wallet_nav_stage, rects.bsv_carousel)
   ) {
-    issues.push({
-      file: fileName,
-      fixture: declared.fixture ?? fileName,
-      theme,
-      width,
-      kind: 'landmark_overlap',
-      detail: `wallet_nav_stage overlaps bsv_carousel`,
-    })
+    push('landmark_overlap', 'wallet_nav_stage overlaps bsv_carousel')
   }
 
   // Contrast / theme luma sanity when renderer emits border_luma.
   if (typeof layout.border_luma === 'number' && Number.isFinite(layout.border_luma)) {
     if (theme === 'dark' && layout.border_luma > 180) {
-      issues.push({
-        file: fileName,
-        fixture: declared.fixture ?? fileName,
-        theme,
-        width,
-        kind: 'contrast_theme',
-        detail: `dark theme border_luma unexpectedly bright (${layout.border_luma.toFixed(1)})`,
-      })
+      push('contrast_theme', `dark theme border_luma unexpectedly bright (${layout.border_luma.toFixed(1)})`)
     } else if (theme === 'light' && layout.border_luma < 80) {
-      issues.push({
-        file: fileName,
-        fixture: declared.fixture ?? fileName,
-        theme,
-        width,
-        kind: 'contrast_theme',
-        detail: `light theme border_luma unexpectedly dark (${layout.border_luma.toFixed(1)})`,
-      })
+      push('contrast_theme', `light theme border_luma unexpectedly dark (${layout.border_luma.toFixed(1)})`)
     }
   }
 
@@ -249,16 +305,7 @@ export function checkStateSnapshot(state, fileName) {
   for (const entry of collapsedTiles) {
     if (!entry || !isValidRect(entry.tile) || !isValidRect(entry.icon)) continue
     const msg = checkTileIconCentering(entry.tile, entry.icon, entry.id ?? 'collapsed_tile')
-    if (msg) {
-      issues.push({
-        file: fileName,
-        fixture: declared.fixture ?? fileName,
-        theme,
-        width,
-        kind: 'tile_icon_off_center',
-        detail: msg,
-      })
-    }
+    if (msg) push('tile_icon_off_center', msg)
   }
   for (const [name, tileRect] of Object.entries(rects)) {
     if (!isValidRect(tileRect) || !/collapsed.*tile|tile.*collapsed/i.test(name)) continue
@@ -266,16 +313,7 @@ export function checkStateSnapshot(state, fileName) {
     const iconRect = rects[`${name}_icon`] ?? rects[`${name}_avatar`]
     if (!isValidRect(iconRect)) continue
     const msg = checkTileIconCentering(tileRect, iconRect, name)
-    if (msg) {
-      issues.push({
-        file: fileName,
-        fixture: declared.fixture ?? fileName,
-        theme,
-        width,
-        kind: 'tile_icon_off_center',
-        detail: msg,
-      })
-    }
+    if (msg) push('tile_icon_off_center', msg)
   }
 
   // (2) Excessive vertical spacing / loose density inside expand details panels.
@@ -287,14 +325,7 @@ export function checkStateSnapshot(state, fileName) {
     for (let i = 1; i < sorted.length; i++) {
       const gap = sorted[i].y - (sorted[i - 1].y + sorted[i - 1].height)
       if (gap > maxGap) {
-        issues.push({
-          file: fileName,
-          fixture: declared.fixture ?? fileName,
-          theme,
-          width,
-          kind: 'excessive_vertical_spacing',
-          detail: `${panel.name ?? 'details_panel'} row gap ${gap.toFixed(1)}px exceeds ${maxGap}px`,
-        })
+        push('excessive_vertical_spacing', `${panel.name ?? 'details_panel'} row gap ${gap.toFixed(1)}px exceeds ${maxGap}px`)
       }
     }
   }
@@ -302,28 +333,36 @@ export function checkStateSnapshot(state, fileName) {
     const panelH = rects.expand_details.height
     const contentH = rects.expand_details_content.height
     if (panelH >= 160 && contentH / panelH < 0.45) {
-      issues.push({
-        file: fileName,
-        fixture: declared.fixture ?? fileName,
-        theme,
-        width,
-        kind: 'excessive_vertical_spacing',
-        detail: `expand_details_content uses only ${((contentH / panelH) * 100).toFixed(0)}% of expand_details height (${contentH}px / ${panelH}px)`,
-      })
+      push(
+        'excessive_vertical_spacing',
+        `expand_details_content uses only ${((contentH / panelH) * 100).toFixed(0)}% of expand_details height (${contentH}px / ${panelH}px)`,
+      )
+    }
+  }
+
+  // (3) Wall-of-text / unstructured paragraph blocks.
+  const wallItems = Array.isArray(layout.wall_of_text) ? layout.wall_of_text : []
+  for (const item of wallItems) {
+    push('wall_of_text', typeof item === 'string' ? item : JSON.stringify(item))
+  }
+  const textBlocks = Array.isArray(layout.text_blocks) ? layout.text_blocks : []
+  for (const block of textBlocks) {
+    if (!block || typeof block !== 'object') continue
+    const chars = typeof block.chars === 'number' ? block.chars : 0
+    const lines = typeof block.lines === 'number' ? block.lines : 0
+    const hasStructure = Boolean(block.has_heading || block.has_controls || block.in_card)
+    if (!hasStructure && (chars > DEFAULT_WALL_OF_TEXT_CHARS || lines > DEFAULT_WALL_OF_TEXT_LINES)) {
+      push(
+        'wall_of_text',
+        `${block.id ?? 'text_block'} is an unstructured paragraph (${chars} chars, ${lines} lines)`,
+      )
     }
   }
 
   // (4) Truncated titles in top bars/headers.
   const truncatedTitles = Array.isArray(layout.truncated_titles) ? layout.truncated_titles : []
   for (const item of truncatedTitles) {
-    issues.push({
-      file: fileName,
-      fixture: declared.fixture ?? fileName,
-      theme,
-      width,
-      kind: 'truncated_title',
-      detail: typeof item === 'string' ? item : JSON.stringify(item),
-    })
+    push('truncated_title', typeof item === 'string' ? item : JSON.stringify(item))
   }
   for (const [containerName, titleName] of [
     ['header', 'header_title'],
@@ -332,14 +371,7 @@ export function checkStateSnapshot(state, fileName) {
   ]) {
     if (isValidRect(rects[containerName]) && isValidRect(rects[titleName])) {
       if (!rectContains(rects[containerName], rects[titleName])) {
-        issues.push({
-          file: fileName,
-          fixture: declared.fixture ?? fileName,
-          theme,
-          width,
-          kind: 'truncated_title',
-          detail: `${titleName} extends outside ${containerName}`,
-        })
+        push('truncated_title', `${titleName} extends outside ${containerName}`)
       }
     }
   }
@@ -350,14 +382,7 @@ export function checkStateSnapshot(state, fileName) {
       if (!isValidRect(actionRect)) continue
       if (/(^|_)(drop|confirm)(_action|_btn|_button)?$/i.test(name)) {
         if (!rectContains(rects.action_bar, actionRect)) {
-          issues.push({
-            file: fileName,
-            fixture: declared.fixture ?? fileName,
-            theme,
-            width,
-            kind: 'misplaced_action',
-            detail: `${name} sits outside shared action_bar`,
-          })
+          push('misplaced_action', `${name} sits outside shared action_bar`)
         }
       }
     }
@@ -446,6 +471,91 @@ export function decodePng(buffer) {
   return { width, height, pixels }
 }
 
+/**
+ * Fast deterministic pixel sanity metrics on a decoded PNG buffer:
+ * mean luma, row-mean luma stddev (blank detection), and longest interior flat
+ * vertical band (dead-space detection between top-most and bottom-most active rows).
+ */
+export function analyzePngBuffer(buffer) {
+  const { width, height, pixels } = decodePng(buffer)
+  const rowStep = height > 4 ? 2 : 1
+  const colStep = width > 8 ? 4 : 1
+  const rowMeans = []
+  const rowStds = []
+  let lumaSum = 0
+
+  for (let y = 0; y < height; y += rowStep) {
+    let rSum = 0
+    let count = 0
+    const rowStart = y * width * 4
+    for (let x = 0; x < width; x += colStep) {
+      const i = rowStart + x * 4
+      const l = 0.2126 * pixels[i] + 0.7152 * pixels[i + 1] + 0.0722 * pixels[i + 2]
+      rSum += l
+      count++
+    }
+    const mean = count > 0 ? rSum / count : 0
+    let varSum = 0
+    for (let x = 0; x < width; x += colStep) {
+      const i = rowStart + x * 4
+      const l = 0.2126 * pixels[i] + 0.7152 * pixels[i + 1] + 0.0722 * pixels[i + 2]
+      const d = l - mean
+      varSum += d * d
+    }
+    const std = count > 0 ? Math.sqrt(varSum / count) : 0
+    rowMeans.push(mean)
+    rowStds.push(std)
+    lumaSum += mean
+  }
+
+  const meanLuma = rowMeans.length > 0 ? lumaSum / rowMeans.length : 0
+  let overallVar = 0
+  for (const m of rowMeans) {
+    const d = m - meanLuma
+    overallVar += d * d
+  }
+  const lumaStd = rowMeans.length > 0 ? Math.sqrt(overallVar / rowMeans.length) : 0
+  const peakRowStd = rowStds.reduce((a, b) => (b > a ? b : a), 0)
+
+  let firstActive = -1
+  let lastActive = -1
+  for (let i = 0; i < rowStds.length; i++) {
+    if (rowStds[i] > 3.0) {
+      if (firstActive === -1) firstActive = i
+      lastActive = i
+    }
+  }
+
+  let maxFlatBandPx = 0
+  let flatBandSpan = null
+  if (firstActive !== -1 && lastActive > firstActive) {
+    let curLen = 0
+    let curStart = 0
+    for (let i = firstActive; i <= lastActive; i++) {
+      if (rowStds[i] < 2.0) {
+        if (curLen === 0) curStart = i
+        curLen++
+        if (curLen > maxFlatBandPx) {
+          maxFlatBandPx = curLen
+          flatBandSpan = [curStart * rowStep, i * rowStep]
+        }
+      } else {
+        curLen = 0
+      }
+    }
+  }
+
+  return {
+    width,
+    height,
+    meanLuma: Number(meanLuma.toFixed(1)),
+    lumaStd: Number(lumaStd.toFixed(1)),
+    peakRowStd: Number(peakRowStd.toFixed(1)),
+    maxInteriorFlatBandPx: maxFlatBandPx * rowStep,
+    flatBandSpan,
+  }
+}
+
 export function diffPngBuffers(actualBuf, goldenBuf, threshold = 8, maxDiffPct = 0.5) {
   const actual = decodePng(actualBuf)
   const golden = decodePng(goldenBuf)
@@ -484,6 +594,95 @@ export function diffPngBuffers(actualBuf, goldenBuf, threshold = 8, maxDiffPct =
   }
 }
 
+export function buildScorecard(report, { group = 'screens', prevIteration = 0 } = {}) {
+  const allIssues = [
+    ...report.layoutIssues,
+    ...report.pngIssues,
+    ...report.themeDiffIssues.map((t) => ({ ...t, category: 'visual_contrast' })),
+    ...report.golden.regressions.map((r) => ({
+      file: r.file,
+      fixture: r.file.replace(/--.*$/, ''),
+      category: 'golden_diff',
+      kind: 'golden_regression',
+      detail: `${r.reason} (${r.diffPct}%, maxDelta=${r.maxDelta})`,
+    })),
+  ]
+  const byCat = new Map()
+  for (const issue of allIssues) {
+    const cat = issue.category ?? categoryForKind(issue.kind)
+    if (!byCat.has(cat)) byCat.set(cat, [])
+    byCat.get(cat).push(issue)
+  }
+
+  const ratchets = RUBRIC_CATEGORIES.map((cat) => {
+    const list = byCat.get(cat.id) ?? []
+    const skipped = cat.id === 'golden_diff' && !report.baselineDir
+    const passed = skipped || list.length === 0
+    const sample = list.slice(0, 2).map((i) => `${i.file ?? i.fixture}: ${i.detail}`).join('; ')
+    return {
+      id: cat.id,
+      label: cat.label,
+      weight: cat.weight,
+      passed,
+      skipped,
+      issueCount: list.length,
+      detail: skipped
+        ? 'skipped (no golden baseline)'
+        : list.length === 0
+          ? `${cat.weight}/${cat.weight} — clean`
+          : `0/${cat.weight} — ${list.length} issue(s): ${sample}`,
+    }
+  })
+
+  const score = ratchets.reduce((sum, r) => sum + (r.passed ? r.weight : 0), 0)
+  const iteration = prevIteration + 1
+
+  const fixturesMap = {}
+  const issuesByFixture = new Map()
+  for (const issue of allIssues) {
+    const key = issue.fixture ?? 'unknown'
+    if (!issuesByFixture.has(key)) issuesByFixture.set(key, [])
+    issuesByFixture.get(key).push(issue)
+  }
+  for (const fixture of [...report.fixtureNames].sort()) {
+    const list = issuesByFixture.get(fixture) ?? []
+    fixturesMap[fixture] = {
+      status: list.length === 0 ? 'pass' : 'fail',
+      total_issues: list.length,
+      metrics: [
+        { id: 'issues', label: 'Issues', value: list.length, status: list.length === 0 ? 'pass' : 'fail' },
+      ],
+      diffs: [],
+    }
+  }
+
+  return {
+    status: report.pass ? 'pass' : 'fail',
+    score,
+    scoreUnit: '/100',
+    group,
+    iteration,
+    updatedAt: String(Math.floor(Date.now() / 1000)),
+    summary: `HandCash UI Quality Gate (${group}) iter ${iteration} — ${score}/100 (${report.checkedShots} shots, ${allIssues.length} issue(s))`,
+    metrics: [
+      { id: 'shots_checked', label: 'Shots Checked', value: report.checkedShots, status: 'pass' },
+      { id: 'fixtures', label: 'Fixtures', value: report.fixtureNames.length, status: 'pass' },
+      { id: 'layout_issues', label: 'Layout Issues', value: report.layoutIssueCount, target: 0, status: report.layoutIssueCount === 0 ? 'pass' : 'fail' },
+      { id: 'png_issues', label: 'PNG Issues', value: report.pngIssueCount, target: 0, status: report.pngIssueCount === 0 ? 'pass' : 'fail' },
+      { id: 'theme_diff_issues', label: 'Theme Parity Issues', value: report.themeDiffIssues.length, target: 0, status: report.themeDiffIssues.length === 0 ? 'pass' : 'fail' },
+      { id: 'max_dead_space_px', label: 'Max Dead Space Band', value: report.pngStats.maxDeadSpacePx, unit: 'px', target: DEFAULT_MAX_DEAD_SPACE_PX, status: report.pngStats.maxDeadSpacePx <= DEFAULT_MAX_DEAD_SPACE_PX ? 'pass' : 'warn' },
+      { id: 'golden_failed', label: 'Golden Failed', value: report.golden.failed, target: 0, status: report.golden.failed === 0 ? 'pass' : 'fail' },
+    ],
+    ratchets,
+    diffs: [],
+    fixtures: fixturesMap,
+  }
+}
+
+function matchesGroup(fileName, group) {
+  return !group || fileName.startsWith(`${group}--`)
+}
+
 export function runQualityCheck(opts) {
   const renderDir = path.resolve(opts.dir)
   const baselineDir = path.resolve(opts.baseline)
@@ -493,8 +692,8 @@ export function runQualityCheck(opts) {
   }
 
   const entries = fs.readdirSync(renderDir).sort()
-  const stateFiles = entries.filter((f) => f.endsWith('.state.json'))
-  const pngFiles = entries.filter((f) => f.endsWith('.png'))
+  const stateFiles = entries.filter((f) => f.endsWith('.state.json') && matchesGroup(f, opts.group))
+  const pngFiles = entries.filter((f) => f.endsWith('.png') && matchesGroup(f, opts.group))
 
   if (opts.updateGolden) {
     fs.mkdirSync(baselineDir, { recursive: true })
@@ -510,13 +709,18 @@ export function runQualityCheck(opts) {
   }
 
   const layoutIssues = []
+  const pngIssues = []
   const coverage = new Map() // fixture -> Set("theme:width")
   const lumaByFixture = new Map() // fixture -> { dark: number[], light: number[] }
+  const pngLumaByPair = new Map() // `${fixture}@${width}` -> { dark: number, light: number }
   let checkedShots = 0
+  let pngChecked = 0
+  let maxDeadSpacePx = 0
+  let maxDeadSpaceFile = null
 
   for (const file of stateFiles) {
     const state = JSON.parse(fs.readFileSync(path.join(renderDir, file), 'utf8'))
-    const declared = state?.declared ?? {}
+    const { declared, layout } = normalizeState(state, file)
     const theme = String(declared.theme ?? '')
     const width = Number(declared.width ?? 0)
     const fixture = String(declared.fixture ?? file)
@@ -524,16 +728,57 @@ export function runQualityCheck(opts) {
     if (!coverage.has(fixture)) coverage.set(fixture, new Set())
     coverage.get(fixture).add(`${theme}:${width}`)
 
-    if (typeof state?.layout?.border_luma === 'number') {
+    if (typeof layout.border_luma === 'number' && Number.isFinite(layout.border_luma)) {
       if (!lumaByFixture.has(fixture)) lumaByFixture.set(fixture, { dark: [], light: [] })
       if (theme === 'dark' || theme === 'light') {
-        lumaByFixture.get(fixture)[theme].push(state.layout.border_luma)
+        lumaByFixture.get(fixture)[theme].push(layout.border_luma)
       }
     }
 
     if (!opts.widths.includes(width) || !opts.themes.includes(theme)) continue
     checkedShots++
     layoutIssues.push(...checkStateSnapshot(state, file))
+
+    if (!opts.skipPngChecks) {
+      const pngName = file.replace(/\.state\.json$/, '.png')
+      const pngPath = path.join(renderDir, pngName)
+      if (fs.existsSync(pngPath)) {
+        const stats = analyzePngBuffer(fs.readFileSync(pngPath))
+        pngChecked++
+        if (stats.maxInteriorFlatBandPx > maxDeadSpacePx) {
+          maxDeadSpacePx = stats.maxInteriorFlatBandPx
+          maxDeadSpaceFile = pngName
+        }
+        if (stats.lumaStd < DEFAULT_MIN_LUMA_STD && stats.peakRowStd < 4.0) {
+          pngIssues.push({
+            file: pngName,
+            fixture,
+            theme,
+            width,
+            category: 'visual_contrast',
+            kind: 'blank_frame',
+            detail: `PNG appears blank/flat (lumaStd=${stats.lumaStd}, peakRowStd=${stats.peakRowStd})`,
+          })
+        }
+        if (stats.maxInteriorFlatBandPx > opts.maxDeadSpacePx) {
+          const span = stats.flatBandSpan ? ` y=${stats.flatBandSpan[0]}..${stats.flatBandSpan[1]}` : ''
+          pngIssues.push({
+            file: pngName,
+            fixture,
+            theme,
+            width,
+            category: 'spacing',
+            kind: 'excessive_dead_space',
+            detail: `interior flat band ${stats.maxInteriorFlatBandPx}px exceeds ${opts.maxDeadSpacePx}px${span}`,
+          })
+        }
+        if (theme === 'dark' || theme === 'light') {
+          const pairKey = `${fixture}@${width}`
+          if (!pngLumaByPair.has(pairKey)) pngLumaByPair.set(pairKey, {})
+          pngLumaByPair.get(pairKey)[theme] = stats.meanLuma
+        }
+      }
+    }
   }
 
   const missingCoverage = []
@@ -555,8 +800,22 @@ export function runQualityCheck(opts) {
       if (avgLight <= avgDark) {
         themeDiffIssues.push({
           fixture,
+          category: 'visual_contrast',
           kind: 'theme_luma_inversion',
           detail: `light border_luma (${avgLight.toFixed(1)}) <= dark (${avgDark.toFixed(1)})`,
+        })
+      }
+    }
+  }
+  for (const [pairKey, pair] of pngLumaByPair.entries()) {
+    if (typeof pair.dark === 'number' && typeof pair.light === 'number') {
+      const delta = pair.light - pair.dark
+      if (delta < DEFAULT_MIN_THEME_LUMA_DELTA) {
+        themeDiffIssues.push({
+          fixture: pairKey.split('@')[0],
+          category: 'visual_contrast',
+          kind: 'theme_png_inversion',
+          detail: `${pairKey} PNG light meanLuma (${pair.light}) - dark (${pair.dark}) = ${delta.toFixed(1)} < ${DEFAULT_MIN_THEME_LUMA_DELTA}`,
         })
       }
     }
@@ -590,18 +849,28 @@ export function runQualityCheck(opts) {
 
   const pass =
     layoutIssues.length === 0 &&
+    pngIssues.length === 0 &&
     themeDiffIssues.length === 0 &&
     goldenFailed === 0 &&
     (!opts.strictCoverage || missingCoverage.length === 0)
 
-  return {
+  const report = {
     mode: 'check',
     dir: renderDir,
-    baselineDir: fs.existsSync(baselineDir) ? baselineDir : null,
+    group: opts.group,
+    baselineDir: fs.existsSync(baselineDir) && !opts.skipDiff ? baselineDir : null,
     fixtures: coverage.size,
+    fixtureNames: [...coverage.keys()].sort(),
     checkedShots,
     layoutIssueCount: layoutIssues.length,
     layoutIssues,
+    pngIssueCount: pngIssues.length,
+    pngIssues,
+    pngStats: {
+      checked: pngChecked,
+      maxDeadSpacePx,
+      maxDeadSpaceFile,
+    },
     themeDiffIssues,
     missingCoverage,
     golden: {
@@ -612,6 +881,27 @@ export function runQualityCheck(opts) {
     },
     pass,
   }
+
+  if (opts.scorecard) {
+    const scorecardPath = path.resolve(opts.scorecard)
+    let prevIteration = 0
+    if (fs.existsSync(scorecardPath)) {
+      try {
+        const prev = JSON.parse(fs.readFileSync(scorecardPath, 'utf8'))
+        if (typeof prev.iteration === 'number') prevIteration = prev.iteration
+      } catch { /* ignore invalid prior scorecard */ }
+    }
+    const scorecard = buildScorecard(report, {
+      group: opts.group ?? path.basename(renderDir),
+      prevIteration,
+    })
+    fs.mkdirSync(path.dirname(scorecardPath), { recursive: true })
+    fs.writeFileSync(scorecardPath, JSON.stringify(scorecard, null, 2) + '\n')
+    report.scorecardPath = scorecardPath
+    report.score = scorecard.score
+  }
+
+  return report
 }
 
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)
@@ -624,15 +914,22 @@ if (isMain) {
   } else if (report.mode === 'update-golden') {
     console.log(`Updated golden baseline: copied ${report.copied} PNGs to ${report.baselineDir}`)
   } else {
+    const groupLabel = report.group ? ` [group=${report.group}]` : ''
     console.log(
-      `UI quality check: ${report.fixtures} fixtures, ${report.checkedShots} shots checked (${opts.widths.join('/')}px × ${opts.themes.join('/')})`,
+      `UI quality check${groupLabel}: ${report.fixtures} fixtures, ${report.checkedShots} shots checked (${opts.widths.join('/')}px × ${opts.themes.join('/')})`,
     )
     console.log(`  Layout issues: ${report.layoutIssueCount}`)
     for (const issue of report.layoutIssues.slice(0, 20)) {
-      console.log(`    [${issue.kind}] ${issue.file}: ${issue.detail}`)
+      console.log(`    [${issue.category}/${issue.kind}] ${issue.file}: ${issue.detail}`)
     }
     if (report.layoutIssues.length > 20) {
       console.log(`    ... and ${report.layoutIssues.length - 20} more`)
+    }
+    console.log(
+      `  PNG checks: ${report.pngStats.checked} checked, ${report.pngIssueCount} issue(s), max dead-space band=${report.pngStats.maxDeadSpacePx}px${report.pngStats.maxDeadSpaceFile ? ` (${report.pngStats.maxDeadSpaceFile})` : ''}`,
+    )
+    for (const issue of report.pngIssues.slice(0, 10)) {
+      console.log(`    [${issue.category}/${issue.kind}] ${issue.file}: ${issue.detail}`)
     }
     if (report.themeDiffIssues.length > 0) {
       console.log(`  Theme luma issues: ${report.themeDiffIssues.length}`)
@@ -649,10 +946,13 @@ if (isMain) {
         console.log(`    [regression] ${r.file}: ${r.reason} (${r.diffPct}%, maxDelta=${r.maxDelta})`)
       }
     } else {
-      console.log(`  Golden diff: skipped (no baseline at ${opts.baseline}; run with --update-golden to create)`)
+      console.log(`  Golden diff: skipped (no baseline or --skip-diff)`)
+    }
+    if (report.scorecardPath) {
+      console.log(`  Scorecard: ${report.scorecardPath} (${report.score}/100)`)
     }
     console.log(`Result: ${report.pass ? 'PASS' : 'FAIL'}`)
   }
 
-  process.exit(report.pass ? 0 : 1)
+  process.exitCode = report.pass ? 0 : 1
 }

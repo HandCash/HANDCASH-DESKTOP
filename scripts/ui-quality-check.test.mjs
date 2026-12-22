@@ -2,6 +2,8 @@ import assert from 'node:assert/strict'
 import zlib from 'node:zlib'
 import { test } from 'node:test'
 import {
+  analyzePngBuffer,
+  buildScorecard,
   checkStateSnapshot,
   decodePng,
   diffPngBuffers,
@@ -65,20 +67,31 @@ test('parseArgs uses expected defaults and overrides', () => {
 
   const custom = parseArgs([
     '--dir', 'custom-out',
+    '--group', 'screens',
+    '--scorecard', 'out/scorecard.json',
     '--widths', '1120',
     '--themes', 'dark',
     '--threshold', '4',
     '--max-diff-pct', '0.1',
+    '--max-dead-space', '180',
     '--strict-coverage',
+    '--skip-png-checks',
     '--json',
   ])
   assert.equal(custom.dir, 'custom-out')
+  assert.equal(custom.group, 'screens')
+  assert.equal(custom.scorecard, 'out/scorecard.json')
   assert.deepEqual(custom.widths, [1120])
   assert.deepEqual(custom.themes, ['dark'])
   assert.equal(custom.threshold, 4)
   assert.equal(custom.maxDiffPct, 0.1)
+  assert.equal(custom.maxDeadSpacePx, 180)
   assert.equal(custom.strictCoverage, true)
+  assert.equal(custom.skipPngChecks, true)
   assert.equal(custom.json, true)
+
+  const positional = parseArgs(['some-render-dir'])
+  assert.equal(positional.dir, 'some-render-dir')
 })
 
 test('checkStateSnapshot passes clean desktop dark snapshot', () => {
@@ -238,4 +251,96 @@ test('checkStateSnapshot passes centered collapsed tile icon, tight expand detai
     'screens--apps--dark--1120.state.json',
   )
   assert.equal(issues.length, 0)
+})
+
+test('checkStateSnapshot ignores non-rect metadata in layout.rects and handles identity/ux-flows/wall_of_text', () => {
+  const issues = checkStateSnapshot(
+    {
+      declared: { fixture: 'identity/claimed', width: 1120, height: 820, theme: 'dark' },
+      layout: {
+        border_luma: 48,
+        invalid_rects: 1,
+        card_issues: ['card ratio off'],
+        text_blocks: [
+          { id: 'bio', chars: 400, lines: 8, has_heading: false, has_controls: false, in_card: false },
+          { id: 'card_copy', chars: 400, lines: 8, in_card: true },
+        ],
+        rects: {
+          receive_qr_luma: 210.5,
+          receive_qr_spread: [12, 240],
+        },
+      },
+    },
+    'identity--claimed--dark--1120.state.json',
+  )
+  const kinds = new Set(issues.map((i) => i.kind))
+  assert.ok(kinds.has('invalid_rects'))
+  assert.ok(kinds.has('card_issues'))
+  assert.ok(kinds.has('wall_of_text'))
+  assert.equal(issues.filter((i) => i.kind === 'wall_of_text').length, 1)
+
+  const uxIssues = checkStateSnapshot(
+    {
+      flow: 'auth-locked',
+      step: 'locked',
+      width: 1120,
+      height: 820,
+      theme: 'dark',
+      layout_overflows: ['overflow x'],
+      focus_safety_issues: ['focus escaped'],
+    },
+    'auth-locked--locked--dark--1120.state.json',
+  )
+  const uxKinds = new Set(uxIssues.map((i) => i.kind))
+  assert.ok(uxKinds.has('layout_overflows'))
+  assert.ok(uxKinds.has('focus_safety_issues'))
+})
+
+test('analyzePngBuffer detects blank frames and interior flat dead-space bands', () => {
+  const flat = encodeRgbaPng(16, 40, () => [10, 10, 10, 255])
+  const flatStats = analyzePngBuffer(flat)
+  assert.equal(flatStats.lumaStd, 0)
+  assert.equal(flatStats.maxInteriorFlatBandPx, 0)
+
+  const gapped = encodeRgbaPng(16, 120, (x, y) => {
+    if (y < 10 || y >= 110) return x < 8 ? [255, 255, 255, 255] : [0, 0, 0, 255]
+    return [20, 20, 20, 255]
+  })
+  const gappedStats = analyzePngBuffer(gapped)
+  assert.ok(gappedStats.maxInteriorFlatBandPx >= 96)
+})
+
+test('buildScorecard emits Alignity-compatible rubric ratchets and score', () => {
+  const sc = buildScorecard(
+    {
+      pass: false,
+      baselineDir: null,
+      checkedShots: 4,
+      fixtureNames: ['screens/apps-populated', 'screens/settings'],
+      layoutIssueCount: 1,
+      layoutIssues: [
+        {
+          file: 'screens--apps-populated--dark--1120.state.json',
+          fixture: 'screens/apps-populated',
+          category: 'alignment',
+          kind: 'component_issues',
+          detail: 'icon off-center',
+        },
+      ],
+      pngIssueCount: 0,
+      pngIssues: [],
+      pngStats: { maxDeadSpacePx: 42 },
+      themeDiffIssues: [],
+      golden: { failed: 0, regressions: [] },
+    },
+    { group: 'screens', prevIteration: 2 },
+  )
+  assert.equal(sc.status, 'fail')
+  assert.equal(sc.iteration, 3)
+  assert.equal(sc.score, 85)
+  assert.equal(sc.scoreUnit, '/100')
+  assert.equal(sc.fixtures['screens/apps-populated'].status, 'fail')
+  assert.equal(sc.fixtures['screens/settings'].status, 'pass')
+  assert.equal(sc.ratchets.find((r) => r.id === 'alignment').passed, false)
+  assert.equal(sc.ratchets.find((r) => r.id === 'golden_diff').skipped, true)
 })

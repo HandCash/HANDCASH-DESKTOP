@@ -1,68 +1,66 @@
-# UI Quality Check Harness
+# Unified UI Quality Gate
 
-`scripts/ui-quality-check.mjs` is a lightweight, zero-dependency programmatic UI quality check harness built on top of `handcash-rsi` renders (`.alignity/renders-screens/`).
+`scripts/ui-quality-check.mjs` is the single, zero-dependency programmatic UI quality gate for HandCash Desktop (`handcash-aeon`). It runs over `handcash-rsi` renders (`.state.json` + `.png`) and emits an Alignity-compatible `scorecard.json`, wired into `.alignity/rsi.json`.
 
-## What it checks
+## Pipeline division of labor
 
-1. **Layout & style assertions** across desktop (`1120px`) and mobile (`420px`) widths in `dark` and `light` themes:
-   - Renderer-reported issue lists in each `.state.json`: `overlaps`, `clipping`, `occlusions`, `overflows`, `collapsed`, `misalignments`, `component_issues`, `nav_errors`, and `visual_issues`.
-   - Geometry sanity on `layout.rects`: zero-size controls (`width <= 0 || height <= 0`), horizontal/top viewport overflow, `status_pill_label` containment inside `status_pill`, and pairwise overlap checks between key landmarks (`status_pill` vs `wallet_balance`, and `wallet_nav_stage` vs `bsv_carousel` on desktop widths).
-   - **Collapsed tile icon centering** (`tile_icon_off_center`): checks `layout.collapsed_tiles` entries and paired `collapsed_tile*` / `*_icon` or `*_avatar` rects so icons/avatars stay centered inside square collapsed tiles without empty side gaps.
-   - **Expand details vertical spacing** (`excessive_vertical_spacing`): checks `layout.details_panels` consecutive row gaps (default max `28px`) and flags `expand_details_content` using less than `45%` of an `expand_details` panel's height when the panel is `>= 160px`.
-   - **Truncated top-bar/header titles** (`truncated_title`): checks `layout.truncated_titles` and ensures `header_title`, `top_bar_title`, and `app_bar_title` stay contained inside their parent bars.
-   - **Misplaced actions** (`misplaced_action`): when `layout.rects.action_bar` exists, flags inline `confirm`/`drop` action rects sitting outside the shared action bar.
-   - Theme/contrast sanity: flags extreme `border_luma` values and per-fixture dark/light luma inversions.
-   - Coverage matrix: tracks whether every fixture has all requested `width × theme` shots (`--strict-coverage` turns missing shots into failures).
-2. **Golden screenshot diff check**:
-   - Uses a pure-Node PNG decoder (`zlib` inflate + scanline unfiltering for 8-bit RGB/RGBA PNGs) with no external dependencies.
-   - Flags dimension mismatches and any PNG where more than `--max-diff-pct` of pixels exceed per-channel `--threshold`.
+| Tool | Role | In `.alignity/rsi.json`? |
+| --- | --- | --- |
+| `handcash-rsi` | Headless `aeon-native` renderer + DOM/layout/style/contrast oracle across `screens`, `identity`, `permissions`, `onboarding`, `ux-flows` | Yes (`renderCommand`) |
+| `scripts/ui-quality-check.mjs` | Unified objective gate: layout + 5 UX rubric checks + pure-Node PNG checks + golden pixel diff + Alignity scorecard | Yes (`evalCommand`) |
+| `scripts/jev-ui-review.mjs` + `scripts/ui-facts.mjs` | TS/React source-level Aeon architecture linter (needs `JEV_API_KEY` + network; not rendered UI) | No (kept separate for TS/Mobile) |
+| `scripts/check-*.mjs` | Legacy Playwright HTML/CSS snippets | No (superseded by headless `handcash-rsi`) |
+
+## Rubric checks (100-point scorecard)
+
+1. **Geometry & overflow** (`25pt`): renderer `overflows`, `clipping`, `occlusions`, `overlaps`, `collapsed`, `section_overlaps`, `card_issues`, `hero_issues`, `invalid_rects`, `layout_overflows`, `sibling_overlaps`, `collapsed_controls`, zero-size/overflowing rects (ignoring non-rect metadata like `receive_qr_luma`/`receive_qr_spread`), `status_pill_label` containment, and landmark overlaps.
+2. **Spacing & density** (`15pt`): `details_panels` consecutive row gaps (default max `28px`), `expand_details_content`/`expand_details` height ratio (`>= 45%` when panel `>= 160px`), and PNG interior flat dead-space band check (default max `220px`).
+3. **Alignment & icon centering** (`15pt`): renderer `misalignments` and `component_issues` (including icon centering in `.wallet-nav-chrome-btn`), plus `collapsed_tiles` / `*_icon` / `*_avatar` centering.
+4. **Typography & truncation** (`10pt`): `truncated_titles`, `header_title`/`top_bar_title`/`app_bar_title` containment, and `metadata_issues`.
+5. **Structured layout / wall of text** (`10pt`): `wall_of_text` entries and unstructured `text_blocks` (`> 320` chars or `> 6` lines without heading/controls/card).
+6. **Action placement & nav** (`10pt`): inline `confirm`/`drop` actions outside `action_bar`, plus `nav_errors`, `public_id_issues`, `action_errors`, `focus_safety_issues`, `tab_selection_issues`, and `state_errors`.
+7. **Visual & theme parity** (`10pt`): `visual_issues`, `unpainted_images`, `border_luma` bounds, dark/light `border_luma` inversion, pure-Node PNG blank/flat detection, and dark/light PNG mean-luma delta (`>= 25`).
+8. **Golden screenshot diff** (`5pt`): pure-Node 8-bit RGB/RGBA PNG diff against `--baseline` (skipped cleanly when no baseline exists or `--skip-diff` is passed).
 
 ## Running locally
 
 ```bash
-# 1. Run layout & style assertions against existing renders
-node scripts/ui-quality-check.mjs --dir .alignity/renders-screens
+# Unified gate + scorecard on all rendered screens
+node scripts/ui-quality-check.mjs --dir .alignity/renders-screens --group screens --skip-diff --scorecard .alignity/renders-screens/scorecard.json
 
-# 2. Emit JSON report (useful for CI or tooling)
-node scripts/ui-quality-check.mjs --dir .alignity/renders-screens --json
+# JSON report (safe on large outputs)
+node scripts/ui-quality-check.mjs --dir .alignity/renders-screens --group screens --skip-diff --json
 
-# 3. Create or refresh a golden baseline from approved renders
+# Check identity or ux-flows outputs in mixed directories
+node scripts/ui-quality-check.mjs --dir .alignity/renders --group identity --skip-diff
+
+# Create/update golden baseline and diff against it
 node scripts/ui-quality-check.mjs --dir .alignity/renders-screens --baseline .alignity/golden-screens --update-golden
-
-# 4. Run full check including golden screenshot diff
 node scripts/ui-quality-check.mjs --dir .alignity/renders-screens --baseline .alignity/golden-screens
-```
 
-### Options
-
-| Flag | Default | Description |
-| --- | --- | --- |
-| `--dir <path>` | `.alignity/renders-screens` | Directory containing `*.state.json` and `*.png` renders |
-| `--baseline <path>` | `.alignity/golden-screens` | Directory containing approved golden PNGs |
-| `--update-golden` | `false` | Copy current PNGs into `--baseline` and exit |
-| `--widths <list>` | `1120,420` | Comma-separated viewport widths to check |
-| `--themes <list>` | `dark,light` | Comma-separated themes to check |
-| `--threshold <n>` | `8` | Per-channel pixel delta tolerance (`0–255`) |
-| `--max-diff-pct <n>` | `0.5` | Max allowed percentage of differing pixels |
-| `--strict-coverage` | `false` | Fail if any fixture is missing a `width × theme` shot |
-| `--skip-diff` | `false` | Skip golden PNG diff even when `--baseline` exists |
-| `--json` | `false` | Output structured JSON instead of summary text |
-
-### Unit tests
-
-```bash
+# Unit tests
 node --test scripts/ui-quality-check.test.mjs
 ```
 
-## Optional vision-model rubric check
+## Options
 
-After the programmatic check passes (or to triage flagged screenshots), you can pair the JSON report with a vision-model rubric check:
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--dir <path>` (or positional) | `.alignity/renders-screens` | Directory containing `*.state.json` and `*.png` renders |
+| `--group <prefix>` | none | Only inspect files starting with `<prefix>--` |
+| `--baseline <path>` | `.alignity/golden-screens` | Directory containing approved golden PNGs |
+| `--scorecard <path>` | none | Write Alignity-compatible `scorecard.json` |
+| `--update-golden` | `false` | Copy matching PNGs into `--baseline` and exit |
+| `--widths <list>` | `1120,420` | Comma-separated viewport widths |
+| `--themes <list>` | `dark,light` | Comma-separated themes |
+| `--threshold <n>` | `8` | Per-channel pixel delta tolerance (`0–255`) |
+| `--max-diff-pct <n>` | `0.5` | Max allowed percentage of differing pixels |
+| `--max-dead-space <px>` | `220` | Max interior flat vertical band in PNG |
+| `--strict-coverage` | `false` | Fail on missing `width × theme` shots |
+| `--skip-diff` | `false` | Skip golden PNG diff even when `--baseline` exists |
+| `--skip-png-checks` | `false` | Skip pixel-level PNG sanity checks |
+| `--json` | `false` | Emit structured JSON report |
 
-1. **Local automated image audit** (via Alignity's `rsi_image_audit` local tool): pass a rendered PNG and its paired `.state.json` to inspect luma, contrast, edge density, and clipping signals.
-2. **Vision LLM rubric review**: attach the flagged `.png` alongside its `.state.json` excerpt and ask the model to score each criterion 1–5 with concrete defects:
-   - **Collapsed tile icon centering**: icons and avatars sit optically and geometrically centered inside square collapsed tiles with balanced side margins (no empty side gaps).
-   - **Density & vertical spacing**: expand-details panels and cards stay compact and balanced with no excessive vertical gaps or dead space between rows.
-   - **Structured layout (no wall of text)**: screens use structured cards, clear visual hierarchy, and visible primary controls rather than dense, unstructured paragraphs.
-   - **Typography & header truncation**: readable font sizes with no truncated titles, unexpected ellipses, or clipped headings in top bars/headers.
-   - **Action placement & consistency**: confirmation and destructive/drop actions live in the shared action bar (never inline in card bodies), with uniform button variants, aligned icons/labels, and visible focus/disabled states.
-   - **Contrast & theme parity**: legible text/borders in both dark and light themes with no washed-out surfaces.
+## Optional manual triage
+
+When a shot fails the deterministic gate, you can inspect the flagged PNG directly or run Alignity's `rsi_image_audit` local tool / attach it to a vision model for qualitative follow-up. These remain advisory and never replace the deterministic gate.

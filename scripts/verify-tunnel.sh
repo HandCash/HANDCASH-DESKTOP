@@ -32,7 +32,7 @@ else
 fi
 
 echo "==> [3/3] ui-quality-check"
-if node scripts/ui-quality-check.mjs .alignity/renders-screens/; then
+if node scripts/ui-quality-check.mjs --dir .alignity/renders-screens --group screens --skip-diff; then
   echo "    ui-quality-check: PASS"
 else
   echo "    ui-quality-check: FAIL"

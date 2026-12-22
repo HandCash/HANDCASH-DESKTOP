@@ -1,9 +1,9 @@
 {
-  "name": "HandCash Desktop Identity RSI",
-  "renderCommand": "cargo run --manifest-path native-desktop/Cargo.toml -p handcash-app --no-default-features --features aeon --bin handcash-rsi -- --fixture {fixture} --out {out}",
-  "evalCommand": "cargo run --manifest-path native-desktop/Cargo.toml -p handcash-app --no-default-features --features aeon --bin handcash-rsi -- --out {out}",
-  "renderDir": ".alignity/renders",
+  "name": "HandCash Desktop UI Quality Gate",
+  "renderCommand": "cargo run --manifest-path native-desktop/Cargo.toml -p handcash-app --no-default-features --features aeon --bin handcash-rsi -- --group screens --fixture {fixture} --out {out}",
+  "evalCommand": "node scripts/ui-quality-check.mjs --dir {out} --group screens --skip-diff --scorecard {out}/scorecard.json",
+  "renderDir": ".alignity/renders-screens",
   "fixtureDir": "tests/render/states",
-  "groups": ["identity"],
-  "scorecardPath": ".alignity/renders/scorecard.json"
+  "groups": ["screens"],
+  "scorecardPath": ".alignity/renders-screens/scorecard.json"
 }
