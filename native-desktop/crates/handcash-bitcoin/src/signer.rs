@@ -254,14 +254,47 @@ pub struct SigningInputSpec {
     pub privkey: SecretKeyBytes,
 }
 
-/// Estimate fee at `sat_per_kb` (default BSV fee rate: 100 sat/kB = 0.1 sat/byte, minimum 1 sat).
-pub fn estimate_p2pkh_fee(num_inputs: usize, outputs: &[TxOutput], sat_per_kb: u64) -> u64 {
-    let mut bytes = 10usize + num_inputs * 148;
-    for o in outputs {
-        bytes += 9 + o.locking_script.len();
+/// Standard economic dust floor for BSV P2PKH change outputs (matches `BillPolicy::default`).
+pub const DEFAULT_BSV_DUST_THRESHOLD_SATS: u64 = 546;
+
+/// Exact Bitcoin CompactSize varint byte length.
+pub fn varint_len(n: usize) -> usize {
+    if n < 0xfd {
+        1
+    } else if n <= 0xffff {
+        3
+    } else if n <= 0xffff_ffff {
+        5
+    } else {
+        9
     }
+}
+
+/// Estimate exact serialized transaction fee at `sat_per_kb` given per-input unlocking
+/// script byte estimates and outputs (including exact varint lengths for counts and scripts).
+pub fn estimate_tx_fee_with_input_sizes(
+    input_unlock_sizes: &[usize],
+    outputs: &[TxOutput],
+    sat_per_kb: u64,
+) -> u64 {
+    let mut bytes = 4usize + varint_len(input_unlock_sizes.len());
+    for &unlock_len in input_unlock_sizes {
+        bytes += 36 + varint_len(unlock_len) + unlock_len + 4;
+    }
+    bytes += varint_len(outputs.len());
+    for o in outputs {
+        bytes += 8 + varint_len(o.locking_script.len()) + o.locking_script.len();
+    }
+    bytes += 4; // lock_time
     let fee = ((bytes as u64).saturating_mul(sat_per_kb)).div_ceil(1000);
     fee.max(1)
+}
+
+/// Estimate fee at `sat_per_kb` (default BSV fee rate: 100 sat/kB = 0.1 sat/byte, minimum 1 sat).
+pub fn estimate_p2pkh_fee(num_inputs: usize, outputs: &[TxOutput], sat_per_kb: u64) -> u64 {
+    // Standard compressed P2PKH scriptSig: push(<=73) + DER+sighash(73) + push(33) + pubkey(33) = 107 bytes.
+    let unlock_sizes = vec![107usize; num_inputs];
+    estimate_tx_fee_with_input_sizes(&unlock_sizes, outputs, sat_per_kb)
 }
 
 /// Build and sign a complete BSV transaction with optional change output.
@@ -295,7 +328,7 @@ pub fn build_and_sign_p2pkh_tx(
         });
         let fee_with_change = estimate_p2pkh_fee(inputs.len(), &with_change, sat_per_kb);
         let remainder = total_in.saturating_sub(total_out.saturating_add(fee_with_change));
-        if remainder >= 1 {
+        if remainder >= DEFAULT_BSV_DUST_THRESHOLD_SATS {
             outputs.push(TxOutput {
                 satoshis: remainder,
                 locking_script: change_script,
@@ -478,5 +511,45 @@ mod tests {
         let sig_len = signed.inputs[0].unlocking_script[0] as usize;
         signed.inputs[0].unlocking_script[sig_len] = SIGHASH_ALL as u8;
         assert!(verify_p2pkh_input(&signed, 0, &prev_script, 5_000).is_err());
+    }
+
+    #[test]
+    fn fee_estimator_accounts_for_varints_and_custom_unlocks_and_absorbs_sub_dust_change() {
+        // Large custom unlocking script + >252-byte locking script increases byte estimate.
+        let small_out = vec![TxOutput {
+            satoshis: 1_000,
+            locking_script: vec![0x6a; 25],
+        }];
+        let large_out = vec![TxOutput {
+            satoshis: 1_000,
+            locking_script: vec![0x6a; 300],
+        }];
+        assert!(estimate_tx_fee_with_input_sizes(&[400], &small_out, 100) > estimate_p2pkh_fee(1, &small_out, 100));
+        // Exact byte size for 1 input (unlock=400, varint=3) + 1 output (script=300, varint=3):
+        // 4 + 1 + (36 + 3 + 400 + 4) + 1 + (8 + 3 + 300) + 4 = 764 -> ceil(764 * 1000 / 1000) = 764
+        assert_eq!(estimate_tx_fee_with_input_sizes(&[400], &large_out, 1000), 764);
+
+        // Sub-dust change (< 546 sats) is absorbed into fee instead of emitting a 1-sat output.
+        let root = SecretKeyBytes::from_hex(&"11".repeat(32)).unwrap();
+        let prev_script = address_to_locking_script(&root.p2pkh_address(false).unwrap()).unwrap();
+        let (built, fee, change) = build_and_sign_p2pkh_tx(
+            &[SigningInputSpec {
+                prev_txid: "cc".repeat(32),
+                prev_vout: 0,
+                satoshis: 1_200,
+                locking_script: prev_script.clone(),
+                privkey: root,
+            }],
+            vec![TxOutput {
+                satoshis: 1_000,
+                locking_script: prev_script.clone(),
+            }],
+            Some(prev_script),
+            100,
+        )
+        .unwrap();
+        assert_eq!(change, None);
+        assert_eq!(fee, 200);
+        assert_eq!(built.outputs.len(), 1);
     }
 }

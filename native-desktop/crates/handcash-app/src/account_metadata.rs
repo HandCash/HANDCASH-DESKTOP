@@ -664,24 +664,44 @@ fn merge_private_notes(a: Option<&Value>, b: Option<&Value>, deleted: &BTreeMap<
         return None;
     }
     let mut by_id: BTreeMap<String, Value> = BTreeMap::new();
+    let mut saw_bare_array = false;
+    let mut saw_wrapped_object = false;
     for src in [a, b].into_iter().flatten() {
-        let Some(arr) = src.get("notes").and_then(Value::as_array) else {
+        let arr = if let Some(arr) = src.as_array() {
+            saw_bare_array = true;
+            arr
+        } else if let Some(arr) = src.get("notes").and_then(Value::as_array) {
+            saw_wrapped_object = true;
+            arr
+        } else {
             continue;
         };
         for note in arr {
             let Some(id) = note.get("id").and_then(Value::as_str) else { continue };
-            let saved_at = note.get("savedAt").and_then(Value::as_i64).unwrap_or(0);
+            let saved_at = note
+                .get("savedAt")
+                .or_else(|| note.get("saved_at"))
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
             if deleted.get(id).copied().unwrap_or(0) >= saved_at && deleted.contains_key(id) {
                 continue;
+            }
+            fn note_tiebreak(v: &Value) -> &str {
+                v.get("sealed")
+                    .or_else(|| v.get("body"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
             }
             let replace = match by_id.get(id) {
                 None => true,
                 Some(prev) => {
-                    let prev_at = prev.get("savedAt").and_then(Value::as_i64).unwrap_or(0);
+                    let prev_at = prev
+                        .get("savedAt")
+                        .or_else(|| prev.get("saved_at"))
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0);
                     saved_at > prev_at
-                        || (saved_at == prev_at
-                            && note.get("sealed").and_then(Value::as_str).unwrap_or("")
-                                > prev.get("sealed").and_then(Value::as_str).unwrap_or(""))
+                        || (saved_at == prev_at && note_tiebreak(note) > note_tiebreak(prev))
                 }
             };
             if replace {
@@ -691,14 +711,18 @@ fn merge_private_notes(a: Option<&Value>, b: Option<&Value>, deleted: &BTreeMap<
     }
     let mut notes: Vec<Value> = by_id.into_values().collect();
     notes.sort_by(|x, y| {
-        let tx = x.get("savedAt").and_then(Value::as_i64).unwrap_or(0);
-        let ty = y.get("savedAt").and_then(Value::as_i64).unwrap_or(0);
+        let tx = x.get("savedAt").or_else(|| x.get("saved_at")).and_then(Value::as_i64).unwrap_or(0);
+        let ty = y.get("savedAt").or_else(|| y.get("saved_at")).and_then(Value::as_i64).unwrap_or(0);
         ty.cmp(&tx).then_with(|| {
             x.get("id").and_then(Value::as_str).unwrap_or("")
                 .cmp(y.get("id").and_then(Value::as_str).unwrap_or(""))
         })
     });
-    Some(json!({ "v": 1, "notes": notes }))
+    if saw_bare_array && !saw_wrapped_object {
+        Some(Value::Array(notes))
+    } else {
+        Some(json!({ "v": 1, "notes": notes }))
+    }
 }
 
 fn merge_sealed_imported_sources(

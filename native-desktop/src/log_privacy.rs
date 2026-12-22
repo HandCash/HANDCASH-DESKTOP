@@ -305,30 +305,71 @@ fn scrub_blobs(input: &str) -> String {
     out
 }
 
+fn is_bech32_char(b: u8) -> bool {
+    matches!(b.to_ascii_lowercase(), b'0' | b'2'..=b'9' | b'a' | b'c'..=b'h' | b'j'..=b'n' | b'p'..=b'z')
+}
+
+fn is_ascii_hex_lower(s: &str) -> bool {
+    s.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+}
+
 fn scrub_addresses(input: &str) -> String {
     let b = input.as_bytes();
     let mut out = String::with_capacity(input.len());
     let mut i = 0;
     while i < b.len() {
-        if matches!(b[i], b'1' | b'3' | b'm' | b'n')
-            && (i == 0 || !b[i - 1].is_ascii_alphanumeric())
-        {
-            let start = i;
-            let mut j = i + 1;
-            while j < b.len() && is_base58(b[j]) && (j - start - 1) < 33 {
-                j += 1;
-            }
-            let tail_len = j - start - 1;
-            let bounded_right = j == b.len() || !b[j].is_ascii_alphanumeric();
-            if (24..=33).contains(&tail_len) && bounded_right {
-                let m = &input[start..j];
-                if mixed(m) {
-                    out.push_str("[address]");
-                } else {
-                    out.push_str(m);
+        let left_ok = i == 0 || !b[i - 1].is_ascii_alphanumeric();
+        if left_ok {
+            let cash_prefix = ["bitcoincash:", "bchtest:"]
+                .into_iter()
+                .find(|p| input[i..].get(..p.len()).is_some_and(|s| s.eq_ignore_ascii_case(p)));
+            if let Some(prefix) = cash_prefix {
+                let mut j = i + prefix.len();
+                while j < b.len() && is_bech32_char(b[j]) {
+                    j += 1;
                 }
-                i = j;
-                continue;
+                let payload_len = j - (i + prefix.len());
+                let bounded_right = j == b.len() || !b[j].is_ascii_alphanumeric();
+                if (25..=60).contains(&payload_len) && bounded_right {
+                    out.push_str("[address]");
+                    i = j;
+                    continue;
+                }
+            }
+            let bech_prefix = ["tltc1", "ltc1", "bc1", "tb1"]
+                .into_iter()
+                .find(|p| input[i..].get(..p.len()).is_some_and(|s| s.eq_ignore_ascii_case(p)));
+            if let Some(prefix) = bech_prefix {
+                let mut j = i + prefix.len();
+                while j < b.len() && is_bech32_char(b[j]) {
+                    j += 1;
+                }
+                let payload_len = j - (i + prefix.len());
+                let bounded_right = j == b.len() || !b[j].is_ascii_alphanumeric();
+                if (25..=87).contains(&payload_len) && bounded_right {
+                    out.push_str("[address]");
+                    i = j;
+                    continue;
+                }
+            }
+            if is_base58(b[i]) {
+                let mut j = i;
+                while j < b.len() && is_base58(b[j]) {
+                    j += 1;
+                }
+                let len = j - i;
+                let bounded_right = j == b.len() || !b[j].is_ascii_alphanumeric();
+                if bounded_right {
+                    let m = &input[i..j];
+                    let legacy_prefix = matches!(b[i], b'1' | b'3' | b'm' | b'n' | b'L' | b'M' | b'D' | b'A' | b'9');
+                    let is_legacy_addr = legacy_prefix && (25..=34).contains(&len) && mixed(m);
+                    let is_wide_b58_addr = (32..=44).contains(&len) && !is_ascii_hex_lower(m);
+                    if is_legacy_addr || is_wide_b58_addr {
+                        out.push_str("[address]");
+                        i = j;
+                        continue;
+                    }
+                }
             }
         }
         let Some(ch) = input[i..].chars().next() else { break; };
@@ -872,5 +913,23 @@ mod tests {
         let joined = twice.join("\n");
         assert!(!joined.contains("alice"));
         assert!(joined.contains("[amt]"));
+    }
+
+    #[test]
+    fn scrubs_multicoin_addresses_for_all_supported_coins() {
+        let s = LogScrubber::with_key(test_key());
+        let samples = [
+            "ltc1qg6cdkdsmzqgc9fuweqyh0tnhd5r0n8t4v2jx0p",
+            "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4",
+            "bitcoincash:qpm2qsznhks23z7629mms6s4cwef74vcwvy22gdx6a",
+            "DBXu2kgc3xtvCUWFcxFE3r9hEYgmuaaCyD",
+            "1BoatSLRHtKNngkdXEeobR76b53LETtpyT",
+            "9WzDXwBbmkg8ZTbNMqUxvQRAyrZzDsGYdLVL9zYtAWWM",
+        ];
+        for addr in samples {
+            let out = s.scrub(&format!("send to {addr} failed: rpc error"));
+            assert!(!out.contains(addr), "address leaked: {addr} -> {out}");
+            assert!(out.contains("[address]"), "missing [address] marker for {addr} -> {out}");
+        }
     }
 }

@@ -959,10 +959,10 @@ pub fn import_brc38_json_authenticated(
                                 OR NOT EXISTS (
                                     SELECT 1 FROM transactions t
                                     WHERE t.txid = utxos.spent_by_txid
-                                      AND t.status IN ('abandoned', 'proven_rejected', 'draft')
+                                      AND t.status IN ('abandoned', 'draft')
                                 )
                             ) THEN 'spent'
-                            WHEN utxos.state IN ('reserved', 'quarantined') AND excluded.state != 'spent' THEN utxos.state
+                            WHEN utxos.state IN ('reserved', 'quarantined', 'double_spent', 'reorg_orphaned') AND excluded.state != 'spent' THEN utxos.state
                             ELSE excluded.state
                         END,
                         derivation_json = CASE
@@ -973,7 +973,7 @@ pub fn import_brc38_json_authenticated(
                             WHEN utxos.spent_by_txid IS NOT NULL AND EXISTS (
                                 SELECT 1 FROM transactions t
                                 WHERE t.txid = utxos.spent_by_txid
-                                  AND t.status IN ('abandoned', 'proven_rejected', 'draft')
+                                  AND t.status IN ('abandoned', 'draft')
                             ) THEN excluded.spent_by_txid
                             ELSE COALESCE(utxos.spent_by_txid, excluded.spent_by_txid)
                         END,
@@ -1590,6 +1590,55 @@ mod tests {
         assert_eq!(items.items[0].origin_outpoint, origin);
         assert_eq!(items.items[0].name, "Post-Migration Card");
         assert_eq!(store.balance_summary().unwrap().spendable_sats, 5000);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn brc38_merge_preserves_double_spent_and_reorg_orphaned_states() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("hc-brc38-monotonic-{nanos}.sqlite3"));
+        let store = AccountStore::open(&path, 2).unwrap();
+        let txid = "44".repeat(32);
+        let op_ds = format!("{txid}.0");
+        let op_ro = format!("{txid}.1");
+
+        // First import both as spendable.
+        let doc = serde_json::json!({
+            "brc": 38,
+            "schema": "brc-38",
+            "tables": {
+                "outputBaskets": [{ "basketId": 1, "name": "default" }],
+                "transactions": [{ "transactionId": 1, "txid": txid, "status": "completed", "satoshis": 20000 }],
+                "outputs": [
+                    { "outputId": 1, "transactionId": 1, "vout": 0, "satoshis": 10000, "basketId": 1, "spendable": true, "change": true },
+                    { "outputId": 2, "transactionId": 1, "vout": 1, "satoshis": 10000, "basketId": 1, "spendable": true, "change": true }
+                ]
+            }
+        });
+        let json_str = serde_json::to_string(&doc).unwrap();
+        import_brc38_json(&store, &json_str, 1_000).unwrap();
+
+        // Transition local rows to double_spent and reorg_orphaned.
+        store.with_writer(|conn| {
+            conn.execute("UPDATE utxos SET state = 'double_spent' WHERE outpoint = ?1", [&op_ds])?;
+            conn.execute("UPDATE utxos SET state = 'reorg_orphaned' WHERE outpoint = ?1", [&op_ro])?;
+            Ok(())
+        }).unwrap();
+
+        // Re-merge the older backup where both look spendable: neither may resurrect.
+        import_brc38_json(&store, &json_str, 2_000).unwrap();
+        let (st_ds, st_ro): (String, String) = store.with_writer(|conn| {
+            let a: String = conn.query_row("SELECT state FROM utxos WHERE outpoint = ?1", [&op_ds], |r| r.get(0))?;
+            let b: String = conn.query_row("SELECT state FROM utxos WHERE outpoint = ?1", [&op_ro], |r| r.get(0))?;
+            Ok((a, b))
+        }).unwrap();
+        assert_eq!(st_ds, "double_spent");
+        assert_eq!(st_ro, "reorg_orphaned");
+        assert_eq!(store.balance_summary().unwrap().spendable_sats, 0);
 
         let _ = std::fs::remove_file(&path);
     }

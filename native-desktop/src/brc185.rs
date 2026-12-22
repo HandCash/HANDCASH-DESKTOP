@@ -966,6 +966,7 @@ struct InnerState {
     identities: HashMap<String, PersistedIdentity>,
     current_account_context: Option<String>,
     live_bindings: HashMap<String, LiveBinding>,
+    live_binding_order: VecDeque<String>,
     retired_epochs: HashMap<String, Option<String>>,
     retired_epoch_order: VecDeque<String>,
 }
@@ -989,6 +990,7 @@ impl Brc185State {
                 identities,
                 current_account_context: None,
                 live_bindings: HashMap::new(),
+                live_binding_order: VecDeque::new(),
                 retired_epochs: HashMap::new(),
                 retired_epoch_order: VecDeque::new(),
             }),
@@ -1056,6 +1058,7 @@ impl Brc185State {
     pub fn reset_continuity(&self) {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.identities.clear();
+        guard.live_binding_order.clear();
         let live_epochs: Vec<String> = guard.live_bindings.drain().map(|(k, _)| k).collect();
         for ep in live_epochs {
             retire_epoch(&mut guard, ep, None);
@@ -1071,6 +1074,7 @@ impl Brc185State {
             return;
         }
         guard.current_account_context = next;
+        guard.live_binding_order.clear();
         let live_epochs: Vec<String> = guard.live_bindings.drain().map(|(k, _)| k).collect();
         for ep in live_epochs {
             retire_epoch(&mut guard, ep, Some("account-changed".to_string()));
@@ -1080,6 +1084,7 @@ impl Brc185State {
     /// Invalidate all in-memory bindings on listener stop/restart while keeping persisted continuity.
     pub fn clear_all_bindings(&self) {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.live_binding_order.clear();
         let live_epochs: Vec<String> = guard.live_bindings.drain().map(|(k, _)| k).collect();
         for ep in live_epochs {
             retire_epoch(&mut guard, ep, None);
@@ -1125,21 +1130,26 @@ impl Brc185State {
             .filter(|b| b.origin == origin)
             .count();
         if origin_count >= MAX_LIVE_BINDINGS_PER_ORIGIN {
-            if let Some(evict) = guard
-                .live_bindings
+            if let Some(pos) = guard
+                .live_binding_order
                 .iter()
-                .find(|(_, b)| b.origin == origin)
-                .map(|(k, _)| k.clone())
+                .position(|k| guard.live_bindings.get(k).is_some_and(|b| b.origin == origin))
             {
-                guard.live_bindings.remove(&evict);
+                if let Some(evict) = guard.live_binding_order.remove(pos) {
+                    guard.live_bindings.remove(&evict);
+                    retire_epoch(&mut guard, evict, None);
+                }
             }
         }
         while guard.live_bindings.len() >= MAX_LIVE_BINDINGS {
-            let Some(evict) = guard.live_bindings.keys().next().cloned() else {
+            let Some(evict) = guard.live_binding_order.pop_front() else {
                 break;
             };
-            guard.live_bindings.remove(&evict);
+            if guard.live_bindings.remove(&evict).is_some() {
+                retire_epoch(&mut guard, evict, None);
+            }
         }
+        guard.live_binding_order.push_back(epoch.to_string());
         guard.live_bindings.insert(
             epoch.to_string(),
             LiveBinding {
@@ -1211,6 +1221,7 @@ impl Brc185State {
             )));
         }
         guard.live_bindings.remove(epoch);
+        guard.live_binding_order.retain(|k| k != epoch);
         retire_epoch(&mut guard, epoch.to_string(), None);
         Ok(())
     }

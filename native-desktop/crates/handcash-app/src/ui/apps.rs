@@ -19,7 +19,6 @@ use crate::state::{
 };
 use crate::ui::chrome::{ActionIcon, ActionTone, DockActionSpec, DockSpec, DockTrigger};
 use crate::ui::collectables::CollectionViewToggle;
-use crate::ui::primitives::{AsyncActionPrompt, AsyncConfirmSpec};
 use crate::ui::EmptyState;
 use aeon_dioxus::{use_aeon_machine, use_aeon_machine_with};
 use aeon_ui::button;
@@ -1949,7 +1948,7 @@ pub fn DevKeysPanel(mut toast: Signal<Option<ToastNotice>>) -> Element {
                                                 if has_active_cert {
                                                     button::Root {
                                                         variant: button::ButtonVariant::Ghost,
-                                                        class: "btn btn-ghost",
+                                                        class: "btn btn-danger",
                                                         "data-aeon-part": "revoke",
                                                         disabled: busy,
                                                         onclick: move |_| {
@@ -2009,7 +2008,7 @@ pub fn DevKeysPanel(mut toast: Signal<Option<ToastNotice>>) -> Element {
                                                 if can_remove {
                                                     button::Root {
                                                         variant: button::ButtonVariant::Ghost,
-                                                        class: "btn btn-ghost",
+                                                        class: "btn btn-danger",
                                                         disabled: busy,
                                                         onclick: move |_| {
                                                             draft.write().pending_action = Some(DevKeysPendingAction::Remove(n));
@@ -2037,29 +2036,39 @@ pub fn DevKeysPanel(mut toast: Signal<Option<ToastNotice>>) -> Element {
                 }
             }
 
-            AsyncActionPrompt {
-                confirm: confirm_modal.map(|c| AsyncConfirmSpec {
+            crate::ui::permissions::ActionPermissionDialog {
+                pending: confirm_modal.map(|c| crate::ui_helpers::PendingPromptView {
+                    id: 0,
+                    kind: "action".to_string(),
+                    origin: "handcash".to_string(),
+                    app_name: "Developer keys".to_string(),
+                    method: "devKeyAction".to_string(),
                     title: c.title,
-                    body: c.body,
-                    confirm_label: c.confirm_label,
-                    cancel_label: c.cancel_label,
-                    danger: c.danger,
+                    summary: c.body,
+                    details: vec![],
+                    grant_duration: String::new(),
+                    amount_primary: None,
+                    amount_secondary: None,
+                    amount_label: None,
+                    amount_note: None,
+                    item_outpoint: None,
+                    token_id: None,
+                    item_name: None,
+                    item_image_url: None,
+                    preview_kind: None,
+                    monthly_cap: None,
+                    signing_required: false,
                 }),
-                state_attr: match action_chart.state() {
-                    AsyncActionState::Idle => "idle",
-                    AsyncActionState::Confirming => "confirming",
-                    AsyncActionState::Busy => "busy",
-                    AsyncActionState::Failure => "failure",
-                },
-                on_cancel: move |_| {
+                on_deny: move |_| {
                     draft.write().pending_action = None;
                     action_chart.send(AsyncActionEvent::Cancel);
+                    true
                 },
-                on_confirm: move |_| {
+                on_allow: move |_| {
                     let pending = draft.write().pending_action.take();
                     let Some(pending) = pending else {
                         action_chart.send(AsyncActionEvent::Cancel);
-                        return;
+                        return true;
                     };
                     action_chart.send(AsyncActionEvent::Confirm);
                     let svc_go = Arc::clone(&svc_confirm);
@@ -2215,6 +2224,7 @@ pub fn DevKeysPanel(mut toast: Signal<Option<ToastNotice>>) -> Element {
                                         }
                                     }
                     }
+                    true
                 },
             }
         }

@@ -11328,10 +11328,10 @@ html[data-aeon-mode='light'] .shortcut-key {
   min-width: 2.5ch;
   width: 6.5ch;
   max-width: min(14ch, 70vw);
-  height: auto;
-  min-height: 0;
+  height: 1.45em;
+  min-height: 44px;
   margin: 0;
-  padding: 2px 0;
+  padding: 4px 0;
   border: 0;
   background: transparent;
   color: var(--hc-text);

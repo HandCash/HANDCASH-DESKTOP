@@ -962,7 +962,7 @@ pub fn event_amount_label(row: &ActivityRow, meta: Option<&ActivityDisplayMeta>)
         "account-receive" => "Received".into(),
         "index-install" => "Installed".into(),
         "index-sync" => "Synced".into(),
-        "wltc-proven" => "Verified".into(),
+        "wltc-proven" | "wusdc-proven" => "Verified".into(),
         "bnt-transfer" => "Transferred".into(),
         "swap" => "Swap".into(),
         "payment request" => "Request".into(),
@@ -993,6 +993,12 @@ pub fn event_amount_label(row: &ActivityRow, meta: Option<&ActivityDisplayMeta>)
             .unwrap_or_else(|| "Deposit".into()),
         "wltc-withdraw" => extract_unit_after(note, "Withdrew ", " LTC")
             .map(|n| format!("−{n} LTC"))
+            .unwrap_or_else(|| "Withdrawal".into()),
+        "wusdc-credit" => extract_unit_after(note, "Credited ", " wUSDC")
+            .map(|n| format!("+{n} wUSDC"))
+            .unwrap_or_else(|| "Deposit".into()),
+        "wusdc-withdraw" => extract_unit_after(note, "Withdrew ", " USDC")
+            .map(|n| format!("−{n} USDC"))
             .unwrap_or_else(|| "Withdrawal".into()),
         other if other.ends_with("-receive") => "Received".into(),
         other if other.ends_with("-send") => "Sent".into(),
@@ -1069,6 +1075,7 @@ fn event_fallback_title(method: &str, origin: Option<&str>) -> String {
         "createadminidentityproof" => "Opened transaction operations".into(),
         "payment request" => "Payment request".into(),
         "wltc-proven" => "Verified wLTC".into(),
+        "wusdc-proven" => "Verified wUSDC".into(),
         "bnt-transfer" => "Transferred token".into(),
         "swap" => "Swap".into(),
         "index-install" => "Installed catalog".into(),
@@ -1223,6 +1230,9 @@ pub fn activity_row_title(row: &ActivityRow, meta: Option<&ActivityDisplayMeta>)
         if method == "wltc-credit" {
             return "Litecoin deposit".into();
         }
+        if method == "wusdc-credit" {
+            return "USDC deposit".into();
+        }
         if let Some(n) = note.filter(|s| !is_generic_event_note(s)) {
             return n.to_string();
         }
@@ -1255,6 +1265,18 @@ pub fn activity_row_title(row: &ActivityRow, meta: Option<&ActivityDisplayMeta>)
             return match qty.as_deref() {
                 Some(q) => format!("Withdrew {q} LTC"),
                 None => "Litecoin withdrawal".into(),
+            };
+        }
+        if method == "wusdc-credit" {
+            return match qty.as_deref() {
+                Some(q) => format!("Deposited {q} USDC"),
+                None => "USDC deposit".into(),
+            };
+        }
+        if method == "wusdc-withdraw" {
+            return match qty.as_deref() {
+                Some(q) => format!("Withdrew {q} USDC"),
+                None => "USDC withdrawal".into(),
             };
         }
         if is_mint {

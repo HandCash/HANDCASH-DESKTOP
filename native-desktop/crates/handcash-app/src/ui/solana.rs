@@ -365,12 +365,9 @@ pub fn SolanaSendBody(
     let parsed_units: Option<u64> = if use_fiat {
         let cleaned = cur_amount
             .trim()
-            .replace(',', ".")
-            .trim_start_matches(|c: char| !c.is_ascii_digit() && c != '.')
-            .to_string();
-        let fiat_val = cleaned
-            .parse::<f64>()
-            .ok()
+            .trim_start_matches(|c: char| !c.is_ascii_digit() && c != '.' && c != ',');
+        let fiat_val = crate::multicoin::normalize_decimal_input(cleaned)
+            .and_then(|s| s.parse::<f64>().ok())
             .filter(|v| v.is_finite() && *v > 0.0);
         match (fiat_val, unit_fiat_rate) {
             (Some(f), Some(rate)) => {

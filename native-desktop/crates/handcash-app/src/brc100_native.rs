@@ -1551,10 +1551,10 @@ fn validate_wallet_identity_proof_request(
     if lifetime_ms > 5 * 60_000 {
         return Some("Identity proof lifetime exceeds five minutes.".into());
     }
-    if issued_at > now_ms + 60_000 {
+    if issued_at > now_ms.saturating_add(60_000) {
         return Some("Identity proof was issued too far in the future.".into());
     }
-    if expires_at < now_ms - 60_000 {
+    if expires_at < now_ms.saturating_sub(60_000) {
         return Some("Identity proof challenge has expired.".into());
     }
     // Verify canonical key order serialization matches `serializeWalletIdentityChallenge`.
@@ -3393,6 +3393,7 @@ fn dispatch_brc100_request_with_caller(
                             reference,
                             PendingActionState {
                                 signed: true,
+                                signing: false,
                                 account_id: summary.account_id.clone(),
                                 generation: summary.generation,
                                 reservation_intent_id: None,
@@ -3484,6 +3485,7 @@ fn dispatch_brc100_request_with_caller(
                     reference.clone(),
                     PendingActionState {
                         signed: false,
+                        signing: false,
                         account_id: summary.account_id.clone(),
                         generation: summary.generation,
                         reservation_intent_id: Some(intent_id),
@@ -3504,21 +3506,27 @@ fn dispatch_brc100_request_with_caller(
                 return err_reply(400, "INVALID_PARAM", "reference is required");
             };
             let (account_id, generation, reservation, outputs, description, origin, no_send) = {
-                let pending = pending_actions().lock().unwrap_or_else(|e| e.into_inner());
-                let Some(entry) = pending.get(reference) else {
+                let mut pending = pending_actions().lock().unwrap_or_else(|e| e.into_inner());
+                let Some(entry) = pending.get_mut(reference) else {
                     return err_reply(404, "UNKNOWN_REFERENCE", "Unknown signableTransaction reference.");
                 };
                 if entry.signed {
                     return err_reply(409, "ALREADY_SIGNED", "Action has already been signed.");
                 }
+                if entry.signing {
+                    return err_reply(409, "SIGNING_IN_PROGRESS", "Action is already being signed.");
+                }
                 if entry.account_id != summary.account_id || entry.generation != summary.generation {
                     return err_reply(409, "SESSION_CHANGED", "Action belongs to another wallet session.");
                 }
                 if let Some(ref draft_origin) = entry.origin {
-                    if !origin_str.is_empty() && canonical_origin_grant_key(draft_origin) != canonical_origin_grant_key(&origin_str) {
+                    if origin_str.is_empty()
+                        || canonical_origin_grant_key(draft_origin) != canonical_origin_grant_key(&origin_str)
+                    {
                         return err_reply(403, "ORIGIN_MISMATCH", "Action belongs to another application origin.");
                     }
                 }
+                entry.signing = true;
                 let res = entry
                     .reservation_intent_id
                     .clone()
@@ -3537,6 +3545,8 @@ fn dispatch_brc100_request_with_caller(
                 if let Some((ref intent_id, _)) = reservation {
                     let _ = services.engine.release_action_reservation(&account_id, generation, intent_id);
                 }
+                let mut pending = pending_actions().lock().unwrap_or_else(|e| e.into_inner());
+                pending.remove(reference);
                 return err_reply(
                     400,
                     "INVALID_PARAM",
@@ -3557,6 +3567,7 @@ fn dispatch_brc100_request_with_caller(
                     let mut pending = pending_actions().lock().unwrap_or_else(|e| e.into_inner());
                     if let Some(entry) = pending.get_mut(reference) {
                         entry.signed = true;
+                        entry.signing = false;
                         entry.reservation_intent_id = None;
                         entry.reserved_utxos.clear();
                     }
@@ -3580,6 +3591,9 @@ fn dispatch_brc100_request_with_caller(
             if let Some(entry) = pending.get(reference) {
                 if entry.signed {
                     return err_reply(409, "ALREADY_SIGNED", "Cannot abort an already signed action.");
+                }
+                if entry.signing {
+                    return err_reply(409, "SIGNING_IN_PROGRESS", "Cannot abort an action while signing is in progress.");
                 }
             }
             let removed = if let Some(entry) = pending.remove(reference) {
@@ -4417,6 +4431,7 @@ fn parse_brc100_outputs(body: &Value) -> Result<Vec<ParsedBrc100Output>, BridgeR
 
 struct PendingActionState {
     signed: bool,
+    signing: bool,
     account_id: String,
     generation: u64,
     reservation_intent_id: Option<String>,
@@ -10861,6 +10876,7 @@ mod brc100_extended_tests {
                 ref_id.clone(),
                 super::PendingActionState {
                     signed: false,
+                    signing: false,
                     account_id: summary.account_id.clone(),
                     generation: summary.generation,
                     reservation_intent_id: None,

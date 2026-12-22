@@ -17,8 +17,8 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
 use handcash_bitcoin::beef::Beef;
 use handcash_bitcoin::signer::{
-    estimate_p2pkh_fee, p2pkh_locking_script_from_pubkey, sign_p2pkh_input, verify_p2pkh_input,
-    SIGHASH_ALL_FORKID,
+    estimate_p2pkh_fee, estimate_tx_fee_with_input_sizes, p2pkh_locking_script_from_pubkey,
+    sign_p2pkh_input, verify_p2pkh_input, DEFAULT_BSV_DUST_THRESHOLD_SATS, SIGHASH_ALL_FORKID,
 };
 use handcash_bitcoin::tx::{Transaction, TxInput, TxOutput};
 use handcash_net::{BroadcastVerdict, TxSourceKind};
@@ -39,6 +39,63 @@ pub const BRC29_PROTOCOL: (u8, &str) = (2, "3241645161d8");
 pub const DEFAULT_SAT_PER_KB: u64 = 100;
 /// Standard P2PKH locking script length (25 bytes).
 const P2PKH_SCRIPT_LEN: usize = 25;
+/// Conservative compressed P2PKH unlocking script byte length (push + 73 DER+sighash + push + 33 pubkey).
+const P2PKH_UNLOCK_EST_BYTES: usize = 107;
+
+/// Estimate unlocking script byte length for a `CustomInputAuth` variant so fee
+/// calculation never underestimates multisig, IPT countersigned, or release unlocks.
+fn custom_input_unlock_estimate(auth: &CustomInputAuth) -> usize {
+    match auth {
+        CustomInputAuth::PreSigned(script) => script.len().max(1),
+        CustomInputAuth::ChecksigAllForkid(_) => 74,
+        CustomInputAuth::CountersignedIpt { issuer_keys, is_multisig, .. } => {
+            let dummy = usize::from(*is_multisig);
+            dummy + issuer_keys.len() * 74 + 1 + 74
+        }
+        CustomInputAuth::IptReleaseSecret { release_secret, .. } => {
+            release_secret.len() + 3 + 1 + 74
+        }
+        CustomInputAuth::IptReleaseKeys { release_keys, .. } => {
+            1 + release_keys.len() * 74 + 1 + 74
+        }
+        CustomInputAuth::IptBeaconIssuer(_) => 75,
+        CustomInputAuth::IptBeaconMultisig(keys) => 2 + keys.len() * 74,
+        CustomInputAuth::IptBeaconReleaseSecret(secret) => secret.len() + 4,
+        CustomInputAuth::IptBeaconReleaseKeys(keys) => 2 + keys.len() * 74,
+        CustomInputAuth::PreSignedHolderIptIssuer { holder_unlock_script, issuer_keys, is_multisig } => {
+            usize::from(*is_multisig) + issuer_keys.len() * 74 + 1 + holder_unlock_script.len()
+        }
+        CustomInputAuth::PreSignedHolderIptReleaseSecret { holder_unlock_script, release_secret } => {
+            release_secret.len() + 3 + 1 + holder_unlock_script.len()
+        }
+        CustomInputAuth::PreSignedHolderIptReleaseKeys { holder_unlock_script, release_keys } => {
+            1 + release_keys.len() * 74 + 1 + holder_unlock_script.len()
+        }
+    }
+}
+
+/// Single-source-of-truth dust-safe change settlement: returns `Some((fee_sats, change_sats))`
+/// when `total_in` covers `fixed_out + fee_no_change`. Sub-dust remainders (`< dust_floor`)
+/// are absorbed into the miner fee so no builder can emit a stranded 1-sat change output.
+fn settle_change_against_dust(
+    total_in: u64,
+    fixed_out: u64,
+    fee_no_change: u64,
+    fee_with_change: u64,
+    dust_floor: u64,
+) -> Option<(u64, Option<u64>)> {
+    if total_in < fixed_out.saturating_add(fee_no_change) {
+        return None;
+    }
+    let needed_with_chg = fixed_out
+        .saturating_add(fee_with_change)
+        .saturating_add(dust_floor.max(1));
+    if total_in >= needed_with_chg {
+        Some((fee_with_change, Some(total_in - fixed_out - fee_with_change)))
+    } else {
+        Some((total_in - fixed_out, None))
+    }
+}
 
 pub(crate) fn tx_is_locally_valid_in_store(store: &AccountStore, txid: &str) -> bool {
     let needle = txid.trim().to_ascii_lowercase();
@@ -494,6 +551,17 @@ pub struct CoinSelection {
     pub total_out: u64,
     pub fee_sats: u64,
     pub change_sats: Option<u64>,
+}
+
+/// Preview the fee and total a send will actually cost by running the same coin
+/// selection that transaction building uses (#43).
+pub fn preview_fee_for_outputs(
+    candidates: &[UtxoRecord],
+    outputs: &[SendOutputSpec],
+    sat_per_kb: u64,
+) -> Result<(u64, u64), EngineError> {
+    let sel = select_coins_for_outputs(candidates, outputs, sat_per_kb)?;
+    Ok((sel.total_out.saturating_add(sel.fee_sats), sel.fee_sats))
 }
 
 /// Deterministically select funding UTXOs (largest-first input order) to cover
@@ -2247,22 +2315,24 @@ impl WalletEngine {
                 for utxo in candidates {
                     funding_in = funding_in.saturating_add(utxo.satoshis);
                     funding_inputs.push(utxo);
-                    let input_count = 4 + funding_inputs.len();
-                    let fee_no_change = estimate_p2pkh_fee(input_count, &fixed_dummy_outs, req.sat_per_kb);
-                    if funding_in < req.price_sats.saturating_add(fee_no_change) {
-                        continue;
-                    }
+                    let mut unlock_sizes = vec![P2PKH_UNLOCK_EST_BYTES; 2 + funding_inputs.len()];
+                    unlock_sizes.push(req.item_unlocking_script.len().max(1));
+                    unlock_sizes.push(req.offer_unlocking_script.len().max(1));
+                    let fee_no_change = estimate_tx_fee_with_input_sizes(&unlock_sizes, &fixed_dummy_outs, req.sat_per_kb);
                     let mut with_change = fixed_dummy_outs.clone();
-                    with_change.push(TxOutput { satoshis: 1, locking_script: vec![0u8; P2PKH_SCRIPT_LEN] });
-                    let fee_with_change = estimate_p2pkh_fee(input_count, &with_change, req.sat_per_kb);
-                    if funding_in > req.price_sats.saturating_add(fee_with_change) {
-                        fee_sats = fee_with_change;
-                        change_sats = Some(funding_in - req.price_sats - fee_with_change);
-                    } else {
-                        fee_sats = funding_in - req.price_sats;
-                        change_sats = None;
+                    with_change.push(TxOutput { satoshis: 0, locking_script: vec![0u8; P2PKH_SCRIPT_LEN] });
+                    let fee_with_change = estimate_tx_fee_with_input_sizes(&unlock_sizes, &with_change, req.sat_per_kb);
+                    if let Some((f, chg)) = settle_change_against_dust(
+                        funding_in,
+                        req.price_sats,
+                        fee_no_change,
+                        fee_with_change,
+                        DEFAULT_BSV_DUST_THRESHOLD_SATS,
+                    ) {
+                        fee_sats = f;
+                        change_sats = chg;
+                        break;
                     }
-                    break;
                 }
                 if fee_sats == 0 {
                     if let Some(key_err) = last_key_mismatch_err {
@@ -2617,26 +2687,33 @@ impl WalletEngine {
                 let mut final_fee: u64 = 0;
                 let mut final_change: Option<u64> = None;
                 candidates.sort_by(|a, b| b.satoshis.cmp(&a.satoshis).then_with(|| a.outpoint.cmp(&b.outpoint)));
+                let fixed_token_outs = vec![
+                    TxOutput { satoshis: 1, locking_script: req.buyer_token_locking_script.clone() },
+                    TxOutput { satoshis: req.seller_sats, locking_script: req.seller_locking_script.clone() },
+                    TxOutput { satoshis: req.fee_sats, locking_script: req.fee_locking_script.clone() },
+                ];
+                let mut token_outs_with_chg = fixed_token_outs.clone();
+                token_outs_with_chg.push(TxOutput { satoshis: 0, locking_script: vec![0u8; P2PKH_SCRIPT_LEN] });
+                let item_unlock_est = match req.ipt_item_auth.as_ref() {
+                    Some(auth) => custom_input_unlock_estimate(auth).max(req.item_unlocking_script.len()),
+                    None => req.item_unlocking_script.len().max(1),
+                };
                 for u in &candidates {
                     selected.push(u.clone());
                     total_in = total_in.saturating_add(u.satoshis);
-                    let n_inputs = selected.len() + 2;
-                    let est_bytes_no_chg = 10 + n_inputs * 150 + 3 * 40 + req.buyer_token_locking_script.len();
-                    let fee_no_chg = (est_bytes_no_chg as u64).saturating_mul(req.sat_per_kb).div_ceil(1000);
-                    let fee_no_chg = fee_no_chg.max(1);
-                    let est_bytes_chg = est_bytes_no_chg + 34;
-                    let fee_with_chg = (est_bytes_chg as u64).saturating_mul(req.sat_per_kb).div_ceil(1000);
-                    let fee_with_chg = fee_with_chg.max(1);
-                    let needed_with_chg = req.price_sats.saturating_add(fee_with_chg).saturating_add(1);
-                    if total_in >= needed_with_chg {
-                        final_fee = fee_with_chg;
-                        final_change = Some(total_in - req.price_sats - fee_with_chg);
-                        break;
-                    }
-                    let needed_no_chg = req.price_sats.saturating_add(fee_no_chg);
-                    if total_in >= needed_no_chg {
-                        final_fee = total_in - req.price_sats;
-                        final_change = None;
+                    let mut unlock_sizes = vec![item_unlock_est, req.offer_unlocking_script.len().max(1)];
+                    unlock_sizes.resize(2 + selected.len(), P2PKH_UNLOCK_EST_BYTES);
+                    let fee_no_chg = estimate_tx_fee_with_input_sizes(&unlock_sizes, &fixed_token_outs, req.sat_per_kb);
+                    let fee_with_chg = estimate_tx_fee_with_input_sizes(&unlock_sizes, &token_outs_with_chg, req.sat_per_kb);
+                    if let Some((f, chg)) = settle_change_against_dust(
+                        total_in,
+                        req.price_sats,
+                        fee_no_chg,
+                        fee_with_chg,
+                        DEFAULT_BSV_DUST_THRESHOLD_SATS,
+                    ) {
+                        final_fee = f;
+                        final_change = chg;
                         break;
                     }
                 }
@@ -2934,22 +3011,30 @@ impl WalletEngine {
                 let mut final_fee: u64 = 0;
                 let mut final_change: Option<u64> = None;
                 candidates.sort_by(|a, b| b.satoshis.cmp(&a.satoshis).then_with(|| a.outpoint.cmp(&b.outpoint)));
+                let cancel_fixed_outs = vec![TxOutput {
+                    satoshis: 1,
+                    locking_script: req.return_locking_script.clone(),
+                }];
+                let mut cancel_outs_with_chg = cancel_fixed_outs.clone();
+                cancel_outs_with_chg.push(TxOutput { satoshis: 0, locking_script: vec![0u8; P2PKH_SCRIPT_LEN] });
                 for u in &candidates {
                     selected.push(u.clone());
                     total_in = total_in.saturating_add(u.satoshis);
-                    let n_inputs = selected.len() + 2;
-                    let est_bytes_no_chg = 10 + n_inputs * 150 + 40 + req.return_locking_script.len();
-                    let fee_no_chg = (est_bytes_no_chg as u64).saturating_mul(req.sat_per_kb).div_ceil(1000).max(1);
-                    let est_bytes_chg = est_bytes_no_chg + 34;
-                    let fee_with_chg = (est_bytes_chg as u64).saturating_mul(req.sat_per_kb).div_ceil(1000).max(1);
-                    if total_in >= fee_with_chg.saturating_add(1) {
-                        final_fee = fee_with_chg;
-                        final_change = Some(total_in - fee_with_chg);
-                        break;
+                    let mut unlock_sizes = vec![P2PKH_UNLOCK_EST_BYTES; 2 + selected.len()];
+                    if !req.item_is_p2pkh {
+                        unlock_sizes[0] = 200;
                     }
-                    if total_in >= fee_no_chg {
-                        final_fee = total_in;
-                        final_change = None;
+                    let fee_no_chg = estimate_tx_fee_with_input_sizes(&unlock_sizes, &cancel_fixed_outs, req.sat_per_kb);
+                    let fee_with_chg = estimate_tx_fee_with_input_sizes(&unlock_sizes, &cancel_outs_with_chg, req.sat_per_kb);
+                    if let Some((f, chg)) = settle_change_against_dust(
+                        total_in,
+                        0,
+                        fee_no_chg,
+                        fee_with_chg,
+                        DEFAULT_BSV_DUST_THRESHOLD_SATS,
+                    ) {
+                        final_fee = f;
+                        final_change = chg;
                         break;
                     }
                 }
@@ -3339,11 +3424,7 @@ impl WalletEngine {
             .iter()
             .try_fold(0u64, |acc, o| acc.checked_add(o.satoshis))
             .ok_or_else(|| EngineError::InvalidParam("Output satoshis overflow".into()))?;
-        let fixed_out_bytes: usize = req
-            .outputs
-            .iter()
-            .map(|o| 9 + o.locking_script.len())
-            .sum();
+
 
         let all_candidates = store.list_spendable_funding_utxos()?;
         let mut excluded_funding_txids: HashSet<String> = HashSet::new();
@@ -3394,24 +3475,34 @@ impl WalletEngine {
                         .cmp(&a.satoshis)
                         .then_with(|| a.outpoint.cmp(&b.outpoint))
                 });
+                let custom_fixed_outs: Vec<TxOutput> = req
+                    .outputs
+                    .iter()
+                    .map(|o| TxOutput { satoshis: o.satoshis, locking_script: o.locking_script.clone() })
+                    .collect();
+                let mut custom_outs_with_chg = custom_fixed_outs.clone();
+                custom_outs_with_chg.push(TxOutput { satoshis: 0, locking_script: vec![0u8; P2PKH_SCRIPT_LEN] });
+                let custom_unlock_sizes: Vec<usize> = req
+                    .custom_inputs
+                    .iter()
+                    .map(|ci| custom_input_unlock_estimate(&ci.auth))
+                    .collect();
                 for u in &candidates {
                     selected.push(u.clone());
                     total_in = total_in.saturating_add(u.satoshis);
-                    let n_inputs = selected.len() + req.custom_inputs.len();
-                    let est_bytes_no_chg = 10 + n_inputs * 150 + fixed_out_bytes;
-                    let fee_no_chg = (est_bytes_no_chg as u64).saturating_mul(sat_per_kb).div_ceil(1000).max(1);
-                    let est_bytes_chg = est_bytes_no_chg + 34;
-                    let fee_with_chg = (est_bytes_chg as u64).saturating_mul(sat_per_kb).div_ceil(1000).max(1);
-                    let needed_with_chg = fixed_out_sats.saturating_add(fee_with_chg).saturating_add(1);
-                    if total_in >= needed_with_chg {
-                        final_fee = fee_with_chg;
-                        final_change = Some(total_in - fixed_out_sats - fee_with_chg);
-                        break;
-                    }
-                    let needed_no_chg = fixed_out_sats.saturating_add(fee_no_chg);
-                    if total_in >= needed_no_chg {
-                        final_fee = total_in - fixed_out_sats;
-                        final_change = None;
+                    let mut unlock_sizes = custom_unlock_sizes.clone();
+                    unlock_sizes.resize(custom_unlock_sizes.len() + selected.len(), P2PKH_UNLOCK_EST_BYTES);
+                    let fee_no_chg = estimate_tx_fee_with_input_sizes(&unlock_sizes, &custom_fixed_outs, sat_per_kb);
+                    let fee_with_chg = estimate_tx_fee_with_input_sizes(&unlock_sizes, &custom_outs_with_chg, sat_per_kb);
+                    if let Some((f, chg)) = settle_change_against_dust(
+                        total_in,
+                        fixed_out_sats,
+                        fee_no_chg,
+                        fee_with_chg,
+                        DEFAULT_BSV_DUST_THRESHOLD_SATS,
+                    ) {
+                        final_fee = f;
+                        final_change = chg;
                         break;
                     }
                 }

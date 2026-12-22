@@ -19,6 +19,7 @@ is the source, so copy changes from here (absolute BRC links become `../`).
 | [BRC-258](./0258.md) | Verifiable maker fill-time tracking and track records: taker-signed attestations, selective reputation bundles, anti-hiding reconciliation, direct-offer ranking tiebreaker | TS: `src/wallet/swap/{makerTrackRecord,makerTrackRecordStore}.ts`, chart `makerTrackRecordMachine`; Rust: `native-desktop/crates/handcash-machines/src/maker_track_record.rs`, `native-desktop/crates/handcash-app/src/{maker_track_record,swap_service,swap_settle}.rs` |
 | [BRC-214](./0214.md) | Asset profiles: every kind of value the wallet holds and how apps reach it (`listAssetProfiles`) | TS: `src/wallet/assetProfiles.ts`; Rust: `native-desktop/crates/handcash-app/src/coin_wallet.rs` |
 | [BRC-212](./0212.md) | Wrapped coins: BSV tokens backed by a reserve on the coin's chain, burial proof per mint | TS: `src/wallet/bnt/backing.ts`; Rust: `native-desktop/crates/handcash-app/src/{bnt_native,arc_usd}.rs` |
+| [BRC-276](./0276.md) | Arc USDC-backed wrapped tokens: receipt proof, `bntb` binding, FIFO claim ledger, burn-before-payout redeem (experimental draft PR to BSVA) | Rust: `native-desktop/crates/handcash-app/src/{arc_usd,wrap_backing}.rs`, `tests/arc_usdc_claim_ledger.rs` |
 | [BNT backed tokens](./bnt-backed-tokens.md) | BRC-212 bound to BNT (`bk`, `bntb`); was BRC-255 §15 | `src/wallet/bnt/payload.ts`, `validity.ts` |
 
 ## Arc USD (crypto) and wrap (Labs)

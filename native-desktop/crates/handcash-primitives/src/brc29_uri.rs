@@ -99,8 +99,9 @@ fn percent_decode(input: &str) -> Result<String, Brc29UriError> {
 }
 
 pub fn looks_like_brc29_settlement_uri(raw: &str) -> bool {
-    let t = raw.trim();
-    t.len() >= 6 && t[..6].eq_ignore_ascii_case("brc29:")
+    raw.trim()
+        .get(..6)
+        .is_some_and(|p| p.eq_ignore_ascii_case("brc29:"))
 }
 
 pub fn build_brc29_settlement_uri(
@@ -293,5 +294,13 @@ mod tests {
         assert_eq!(parsed.sats, Some(500));
 
         assert!(try_parse_brc29_settlement_uri(&format!("peerpay:{payee}?sats=1")).is_none());
+    }
+
+    #[test]
+    fn looks_like_brc29_handles_non_ascii_without_panic() {
+        assert!(!looks_like_brc29_settlement_uri("brc29é"));
+        assert!(!looks_like_brc29_settlement_uri("€€€"));
+        assert!(looks_like_brc29_settlement_uri("brc29://send"));
+        assert!(looks_like_brc29_settlement_uri("  BRC29://send"));
     }
 }

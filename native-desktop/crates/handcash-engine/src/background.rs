@@ -450,7 +450,7 @@ pub(crate) async fn sync_tip_header_with_reorg_check(
             // to find a stored common ancestor, then verify cumulative chainwork.
             let mut rev_branch = vec![tip.clone()];
             let mut cur = tip.clone();
-            let max_walk = BSV_MAX_REORG.min(12);
+            let max_walk = BSV_MAX_REORG;
             for _ in 0..max_walk {
                 let Some(parent_h) = cur.height.checked_sub(1) else {
                     return 0;
@@ -517,6 +517,40 @@ pub(crate) fn find_permanently_rejected_ancestor(
         }
     }
     None
+}
+
+/// Retry threshold after which non-consensus policy rejections slow to `POLICY_RETRY_CAP_MS`
+/// instead of terminating as `proven_rejected` (which would split-brain change vs. inputs).
+const MAX_POLICY_REJECTION_RETRIES: u32 = 8;
+/// Capped slow backoff (30 min) for locally valid transactions hitting node policy rejections.
+const POLICY_RETRY_CAP_MS: i64 = 30 * 60_000;
+
+fn should_mark_rejection_terminal(
+    store: &AccountStore,
+    txid: &str,
+    reason: &str,
+    conflict_txid: Option<&str>,
+    conflict_outpoints: &[String],
+    _attempts: Option<u32>,
+) -> bool {
+    let confirmed_double_spend = crate::spend_pipeline::is_confirmed_double_spend_rejection(
+        reason,
+        conflict_txid,
+        conflict_outpoints,
+    );
+    if confirmed_double_spend {
+        return true;
+    }
+    handcash_net::is_definite_permanent_consensus_rejection(reason)
+        || !crate::send::tx_is_locally_valid_in_store(store, txid)
+}
+
+fn policy_rejection_backoff_ms(attempts: u32) -> i64 {
+    if attempts >= MAX_POLICY_REJECTION_RETRIES {
+        POLICY_RETRY_CAP_MS
+    } else {
+        30_000i64 * (1i64 << attempts.min(5))
+    }
 }
 
 /// BRC-42 protocol for rotating non-identity BSV P2PKH receive addresses.
@@ -586,13 +620,10 @@ pub async fn run_lane2_sync_pass(ctx: &BackgroundContext) -> Lane2SyncSummary {
     }
 
     // 2. Drain durable broadcast outbox (never aborts a signed tx on network silence).
-    if let Ok(entries) = ctx.store.list_due_outbox(now, 8) {
+    if let Ok(entries) = ctx.store.list_due_outbox_by_kind("broadcast", now, 8) {
         for entry in entries {
             if ctx.scheduler.is_spend_active() {
                 break;
-            }
-            if entry.kind != "broadcast" {
-                continue;
             }
             let Ok(Some(bytes)) = ctx.store.get_blob(&entry.payload_blob_hash) else {
                 continue;
@@ -622,25 +653,42 @@ pub async fn run_lane2_sync_pass(ctx: &BackgroundContext) -> Lane2SyncSummary {
                 ..
             })) = rejected_anc
             {
-                let _ = ctx.store.mark_tx_rejected_with_conflicts(
+                if should_mark_rejection_terminal(
+                    &ctx.store,
                     &anc_txid,
-                    "proven_rejected",
                     &anc_reason,
                     conflict_txid.as_deref(),
                     &conflict_outpoints,
-                    ts,
-                );
-                if let Some(txid) = &entry.txid {
-                    let _ = ctx.store.mark_tx_blocked_by_rejected_ancestor(
-                        txid,
+                    Some(entry.attempts),
+                ) {
+                    let _ = ctx.store.mark_tx_rejected_with_conflicts(
                         &anc_txid,
+                        "proven_rejected",
+                        &anc_reason,
+                        conflict_txid.as_deref(),
+                        &conflict_outpoints,
+                        ts,
+                    );
+                    if let Some(txid) = &entry.txid {
+                        let _ = ctx.store.mark_tx_blocked_by_rejected_ancestor(
+                            txid,
+                            &anc_txid,
+                            &anc_reason,
+                            ts,
+                        );
+                    } else {
+                        let _ = ctx.store.mark_outbox_delivered(&entry.id, ts);
+                    }
+                    out.broadcasts_rejected += 1;
+                } else {
+                    let backoff_ms = policy_rejection_backoff_ms(entry.attempts);
+                    let _ = ctx.store.bump_outbox_retry_with_error(
+                        &entry.id,
+                        ts + backoff_ms,
                         &anc_reason,
                         ts,
                     );
-                } else {
-                    let _ = ctx.store.mark_outbox_delivered(&entry.id, ts);
                 }
-                out.broadcasts_rejected += 1;
                 continue;
             }
             match verdict {
@@ -653,12 +701,14 @@ pub async fn run_lane2_sync_pass(ctx: &BackgroundContext) -> Lane2SyncSummary {
                 }
                 BroadcastVerdict::ProvenRejected { reason, conflict_txid, conflict_outpoints, .. } => {
                     if let Some(txid) = &entry.txid {
-                        let confirmed_double_spend = crate::spend_pipeline::is_confirmed_double_spend_rejection(
+                        if should_mark_rejection_terminal(
+                            &ctx.store,
+                            txid,
                             &reason,
                             conflict_txid.as_deref(),
                             &conflict_outpoints,
-                        );
-                        if confirmed_double_spend || !crate::send::tx_is_locally_valid_in_store(&ctx.store, txid) {
+                            Some(entry.attempts),
+                        ) {
                             let _ = ctx.store.mark_tx_rejected_with_conflicts(
                                 txid,
                                 "proven_rejected",
@@ -669,7 +719,7 @@ pub async fn run_lane2_sync_pass(ctx: &BackgroundContext) -> Lane2SyncSummary {
                             );
                             out.broadcasts_rejected += 1;
                         } else {
-                            let backoff_ms = 30_000i64 * (1i64 << entry.attempts.min(5));
+                            let backoff_ms = policy_rejection_backoff_ms(entry.attempts);
                             let _ = ctx.store.bump_outbox_retry_with_error(
                                 &entry.id,
                                 ts + backoff_ms,
@@ -754,12 +804,14 @@ pub async fn run_lane2_sync_pass(ctx: &BackgroundContext) -> Lane2SyncSummary {
                         }
                     }
                     ArcadeTxQueryStatus::Rejected { reason, conflict_txid, conflict_outpoints, .. } => {
-                        let confirmed_double_spend = crate::spend_pipeline::is_confirmed_double_spend_rejection(
+                        if should_mark_rejection_terminal(
+                            &ctx.store,
+                            &txid,
                             &reason,
                             conflict_txid.as_deref(),
                             &conflict_outpoints,
-                        );
-                        if confirmed_double_spend || !crate::send::tx_is_locally_valid_in_store(&ctx.store, &txid) {
+                            None,
+                        ) {
                             let _ = ctx.store.mark_tx_rejected_with_conflicts(
                                 &txid,
                                 "proven_rejected",
@@ -770,10 +822,10 @@ pub async fn run_lane2_sync_pass(ctx: &BackgroundContext) -> Lane2SyncSummary {
                             );
                             out.broadcasts_rejected += 1;
                         } else {
-                            // Validly signed tx rejected by Arcade for a non-double-spend reason:
-                            // keep change visible and retry via outbox/fallback broadcasters.
+                            // Validly signed tx rejected by Arcade for a non-double-spend policy reason:
+                            // never split-brain change vs. sealed inputs; keep queued with capped backoff.
                             if let Ok(Some(entry)) = ctx.store.requeue_outbox_broadcast_now(&txid, ts) {
-                                let backoff_ms = 30_000i64 * (1i64 << entry.attempts.min(5));
+                                let backoff_ms = policy_rejection_backoff_ms(entry.attempts);
                                 let _ = ctx.store.bump_outbox_retry_with_error(
                                     &entry.id,
                                     ts + backoff_ms,
@@ -2983,6 +3035,51 @@ mod tests {
         // Proof request queued; tx is NOT falsely marked mined (`HC-S13-04`).
         let pending = store.list_due_proof_requests(9_001, 10).unwrap();
         assert!(pending.iter().any(|p| p.txid == txid));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn rejection_terminal_stops_permanent_and_exhausted_policy_retries() {
+        let tmp = std::env::temp_dir().join(format!(
+            "hc-bg-reject-terminal-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::create_dir_all(&tmp);
+        let store = AccountStore::open(&tmp.join("w.sqlite3"), 2).unwrap();
+        let txid = "aa".repeat(32);
+
+        // Definite consensus/script rejection is terminal immediately.
+        assert!(should_mark_rejection_terminal(
+            &store,
+            &txid,
+            "TX_INVALID (31): Script failed an OP_EQUALVERIFY operation",
+            None,
+            &[],
+            Some(0),
+        ));
+        // Policy/fee rejection never terminates into a split-brain state; it slows to capped backoff.
+        assert!(!should_mark_rejection_terminal(
+            &store,
+            &txid,
+            "mempool min fee not met",
+            None,
+            &[],
+            Some(0),
+        ));
+        assert!(!should_mark_rejection_terminal(
+            &store,
+            &txid,
+            "mempool min fee not met",
+            None,
+            &[],
+            Some(MAX_POLICY_REJECTION_RETRIES),
+        ));
+        assert!(policy_rejection_backoff_ms(0) < POLICY_RETRY_CAP_MS);
+        assert_eq!(policy_rejection_backoff_ms(MAX_POLICY_REJECTION_RETRIES), POLICY_RETRY_CAP_MS);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

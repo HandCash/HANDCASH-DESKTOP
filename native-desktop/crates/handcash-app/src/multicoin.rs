@@ -387,8 +387,15 @@ pub fn normalize_decimal_input(raw: &str) -> Option<String> {
         return None;
     }
     if cleaned.contains('.') && cleaned.contains(',') {
-        // e.g. "1,234.56" — commas are thousands separators.
-        Some(cleaned.replace(',', ""))
+        let last_dot = cleaned.rfind('.');
+        let last_comma = cleaned.rfind(',');
+        if last_comma > last_dot {
+            // e.g. "1.234,56" — dots are thousands separators, comma is decimal.
+            Some(cleaned.replace('.', "").replace(',', "."))
+        } else {
+            // e.g. "1,234.56" — commas are thousands separators, dot is decimal.
+            Some(cleaned.replace(',', ""))
+        }
     } else if cleaned.contains(',') {
         let parts: Vec<&str> = cleaned.split(',').collect();
         let looks_like_grouping = parts.len() > 1
@@ -595,7 +602,7 @@ pub fn decode_segwit_address(expected_hrp: &str, address: &str) -> Option<(u8, V
     }
     let lower = s.to_ascii_lowercase();
     let pos = lower.rfind('1')?;
-    if pos < 1 || pos + 7 > lower.len() || lower.len() > 90 {
+    if pos < 1 || pos + 8 > lower.len() || lower.len() > 90 {
         return None;
     }
     let hrp = &lower[..pos];
@@ -619,7 +626,7 @@ pub fn decode_segwit_address(expected_hrp: &str, address: &str) -> Option<(u8, V
     } else {
         BECH32M_CONST
     };
-    if check != expected_spec {
+    if check != expected_spec || data.len() <= 6 {
         return None;
     }
     let payload = &data[1..data.len() - 6];
@@ -844,6 +851,8 @@ pub fn to_eip55_checksum(raw: &str) -> Result<String, String> {
     if hex_body.len() != 40 || !hex_body.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err("Arc address must be 0x followed by 40 hex characters.".into());
     }
+    let has_lower = hex_body.bytes().any(|b| matches!(b, b'a'..=b'f'));
+    let has_upper = hex_body.bytes().any(|b| matches!(b, b'A'..=b'F'));
     let lower = hex_body.to_ascii_lowercase();
     let hash_hex = encode_hex(&keccak256(lower.as_bytes()));
     let mut out = String::with_capacity(42);
@@ -855,6 +864,9 @@ pub fn to_eip55_checksum(raw: &str) -> Result<String, String> {
         } else {
             out.push(ch);
         }
+    }
+    if has_lower && has_upper && &out[2..] != hex_body {
+        return Err("Invalid EIP-55 checksum for Arc address.".into());
     }
     Ok(out)
 }
@@ -951,5 +963,30 @@ mod tests {
         assert_eq!(parse_coin_decimal(MarketCoin::Ltc, "0"), None);
         assert_eq!(format_coin_units(MarketCoin::ArcUsd, 12_340_000), "12.34");
         assert_eq!(format_coin_units(MarketCoin::Btc, 100_000_000), "1");
+    }
+
+    #[test]
+    fn rejects_short_bech32m_and_bad_eip55_checksum() {
+        // #59: short bech32m address with no payload must return None, not panic.
+        assert_eq!(decode_segwit_address("ltc", "ltc1pdtjxt"), None);
+        // #40: valid mixed-case, all-lower, and all-upper pass; bad mixed-case fails.
+        assert_eq!(
+            to_eip55_checksum("0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed").unwrap(),
+            "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed"
+        );
+        assert!(to_eip55_checksum("0x5aaeb6053f3e94c9b9a09f33669435e7ef1beaed").is_ok());
+        assert!(to_eip55_checksum("0x5AAEB6053F3E94C9B9A09F33669435E7EF1BEAED").is_ok());
+        assert!(to_eip55_checksum("0x5AAeb6053F3E94C9b9A09f33669435E7Ef1BeAed").is_err());
+        assert!(to_eip55_checksum("0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAee").is_err());
+    }
+
+    #[test]
+    fn normalize_decimal_input_handles_us_and_eu_separators() {
+        assert_eq!(normalize_decimal_input("1,234.56").as_deref(), Some("1234.56"));
+        assert_eq!(normalize_decimal_input("1.234,56").as_deref(), Some("1234.56"));
+        assert_eq!(normalize_decimal_input("1.234.567,89").as_deref(), Some("1234567.89"));
+        assert_eq!(normalize_decimal_input("1,234,567.89").as_deref(), Some("1234567.89"));
+        assert_eq!(normalize_decimal_input("12,5").as_deref(), Some("12.5"));
+        assert_eq!(normalize_decimal_input("-5"), None);
     }
 }

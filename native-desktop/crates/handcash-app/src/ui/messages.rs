@@ -329,6 +329,17 @@ pub fn MessageBubble(
     let mine = msg.direction == "out";
     let item_cls = if mine { "chat-msg is-mine" } else { "chat-msg" };
     let is_card = matches!(msg.kind.as_str(), "pay-sent" | "tip" | "pay-request");
+    let kind_cls = match msg.kind.as_str() {
+        "pay-sent" => " is-pay",
+        "tip" => " is-tip",
+        "pay-request" => " is-request",
+        _ => "",
+    };
+    let card_cls = if mine {
+        format!("chat-bubble is-card is-mine{kind_cls}")
+    } else {
+        format!("chat-bubble is-card{kind_cls}")
+    };
     let msg_id_confirm = msg.id.clone();
     let msg_id_cancel = msg.id.clone();
     let msg_id_reply = msg.id.clone();
@@ -352,7 +363,7 @@ pub fn MessageBubble(
                 }
                 if is_card {
                     div {
-                        class: if mine { "chat-bubble is-card is-mine" } else { "chat-bubble is-card" },
+                        class: "{card_cls}",
                         "data-kind": "{msg.kind}",
                         "data-pay-status": msg.pay_status.clone(),
                         div { class: "chat-card-head",
@@ -427,6 +438,19 @@ pub fn MessageBubble(
                                 span {
                                     "{format_file_size(att.size_bytes)} · "
                                     if mine { "Sent file" } else { "Download file" }
+                                }
+                            }
+                            time { class: "chat-bubble-time", "{when}" }
+                        }
+                    } else if att.url.is_empty() {
+                        div {
+                            class: if mine { "chat-bubble chat-file-card is-mine" } else { "chat-bubble chat-file-card" },
+                            span { class: "chat-file-icon", aria_hidden: true, FileIcon { size: 22 } }
+                            span { class: "chat-file-copy",
+                                strong { "{att.name}" }
+                                span {
+                                    "{format_file_size(att.size_bytes)} · "
+                                    if mine { "Sent file" } else { "Received file" }
                                 }
                             }
                             time { class: "chat-bubble-time", "{when}" }

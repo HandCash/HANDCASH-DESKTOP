@@ -62,7 +62,7 @@ fn parse_amount_to_units(
     fiat_code: FiatCode,
     fx_rates: &FxRates,
 ) -> Option<u64> {
-    let trimmed = raw.trim().replace(',', ".");
+    let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
     }
@@ -72,7 +72,7 @@ fn parse_amount_to_units(
             fx_rates.fiat_to_coin_units(coin, fiat, fiat_code)
         }
         SendUnit::Sats if coin == MarketCoin::Bsv => trimmed.parse::<u64>().ok().filter(|&v| v > 0),
-        _ => parse_coin_decimal(coin, &trimmed),
+        _ => parse_coin_decimal(coin, trimmed),
     }
 }
 
@@ -228,7 +228,26 @@ pub fn SendPanel(
     } else {
         snap.held_coins.units(coin).unwrap_or(0)
     };
-    let over_held = parsed_units.map(|u| u > held_units).unwrap_or(false);
+    let est_fee_units = if is_bsv {
+        let payment = handcash_bitcoin::tx::TxOutput {
+            satoshis: parsed_units.unwrap_or(0),
+            locking_script: vec![0u8; 25],
+        };
+        let change = handcash_bitcoin::tx::TxOutput {
+            satoshis: 0,
+            locking_script: vec![0u8; 25],
+        };
+        handcash_bitcoin::signer::estimate_p2pkh_fee(
+            1,
+            &[payment, change],
+            handcash_engine::send::DEFAULT_SAT_PER_KB,
+        )
+    } else {
+        crate::swap_service::direct_claim_cost(coin) as u64
+    };
+    let over_held = parsed_units
+        .map(|u| u.saturating_add(est_fee_units) > held_units)
+        .unwrap_or(false);
 
     let avail_fiat = fx_rates.format_coin_fiat(coin, held_units, fiat_code);
     let avail_coin = if is_bsv {
@@ -484,10 +503,34 @@ pub fn SendPanel(
                                 }
                             }
                             Some(_) => {
-                                let mut w = ui_draft.write();
-                                w.2 = 1;
-                                w.3 = units.saturating_add(1);
-                                send_chart.send(SendEvent::Review);
+                                let payment = handcash_bitcoin::tx::TxOutput {
+                                    satoshis: units,
+                                    locking_script: vec![0u8; 25],
+                                };
+                                let change = handcash_bitcoin::tx::TxOutput {
+                                    satoshis: 0,
+                                    locking_script: vec![0u8; 25],
+                                };
+                                let fee = handcash_bitcoin::signer::estimate_p2pkh_fee(
+                                    1,
+                                    &[payment, change],
+                                    handcash_engine::send::DEFAULT_SAT_PER_KB,
+                                );
+                                let total = units.saturating_add(fee);
+                                let held = svc_review.read_snapshot().balance.spendable_sats;
+                                if total > held {
+                                    send_chart.send(SendEvent::Review);
+                                    send_chart.send(SendEvent::Fail {
+                                        error: format!(
+                                            "Not enough BSV (need {total} sats including the {fee} sat fee, have {held})."
+                                        ),
+                                    });
+                                } else {
+                                    let mut w = ui_draft.write();
+                                    w.2 = fee;
+                                    w.3 = total;
+                                    send_chart.send(SendEvent::Review);
+                                }
                             }
                             None => {
                                 send_chart.send(SendEvent::Review);

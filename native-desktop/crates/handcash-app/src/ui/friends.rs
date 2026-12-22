@@ -872,8 +872,12 @@ pub fn MessagesPanel(
     });
     let _ = *friends_rev.read();
     let friends = services.list_friends();
-    let default_peer = initial_peer_id.or_else(|| friends.first().map(|f| f.id.clone()));
-    let mut active_peer_id = use_signal(move || default_peer);
+    let mut last_initial_peer = use_signal(|| initial_peer_id.clone());
+    let mut active_peer_id = use_signal(|| initial_peer_id.clone());
+    if *last_initial_peer.read() != initial_peer_id {
+        last_initial_peer.set(initial_peer_id.clone());
+        active_peer_id.set(initial_peer_id.clone());
+    }
     let mut query = use_signal(String::new);
     let mut draft = use_signal(String::new);
     let mut msg_rev = use_signal(|| 0u64);
@@ -904,21 +908,44 @@ pub fn MessagesPanel(
         .iter()
         .filter(|m| match *thread_section.read() {
             crate::ui::messages::ChatThreadSection::Messages => true,
-            crate::ui::messages::ChatThreadSection::Files => false,
-            crate::ui::messages::ChatThreadSection::Payments => m.text.starts_with("/pay") || m.text.starts_with("/tip"),
+            crate::ui::messages::ChatThreadSection::Files => m.attachment.is_some(),
+            crate::ui::messages::ChatThreadSection::Payments => {
+                crate::p2p_chat_calls::parse_chat_command(&m.text).is_some()
+            }
         })
-        .map(|m| crate::ui::messages::ChatMessageView {
-            id: m.id.clone(),
-            direction: m.direction.clone(),
-            kind: "text".to_string(),
-            text: m.text.clone(),
-            created_at: m.at,
-            amount_label: None,
-            sats_line: None,
-            pay_status: None,
-            memo: None,
-            bound_message_id: None,
-            attachment: None,
+        .map(|m| {
+            let cmd = crate::p2p_chat_calls::parse_chat_command(&m.text);
+            let (kind, sats_line, memo) = match cmd {
+                Some(crate::p2p_chat_calls::ChatSlashCommand::Pay { amount_sats, note }) => {
+                    ("pay-sent".to_string(), Some(format!("{amount_sats} sats")), note)
+                }
+                Some(crate::p2p_chat_calls::ChatSlashCommand::Tip { amount_sats }) => {
+                    ("tip".to_string(), Some(format!("{amount_sats} sats")), None)
+                }
+                Some(crate::p2p_chat_calls::ChatSlashCommand::Request { amount_sats, note }) => {
+                    ("pay-request".to_string(), Some(format!("{amount_sats} sats")), note)
+                }
+                None if m.attachment.is_some() => ("file".to_string(), None, None),
+                None => ("text".to_string(), None, None),
+            };
+            let attachment = m.attachment.as_ref().map(|a| crate::ui::messages::ChatAttachmentView {
+                name: a.filename.clone(),
+                url: String::new(),
+                size_bytes: a.size_bytes,
+            });
+            crate::ui::messages::ChatMessageView {
+                id: m.id.clone(),
+                direction: m.direction.clone(),
+                kind,
+                text: m.text.clone(),
+                created_at: m.at,
+                amount_label: None,
+                sats_line,
+                pay_status: None,
+                memo,
+                bound_message_id: None,
+                attachment,
+            }
         })
         .collect();
     let sidebar_peers: Vec<crate::ui::messages::ChatPeerView> = filtered_friends
@@ -943,9 +970,9 @@ pub fn MessagesPanel(
 
     rsx! {
         div {
-            class: "chat-shell chat-shell--nested",
+            class: "chat-shell chat-shell--nested chat-with-scroll",
             "data-aeon-scope": "messages",
-            "data-aeon-state": if active_friend.is_some() { "thread" } else { "empty" },
+            "data-aeon-state": if active_friend.is_some() { "thread" } else { "list" },
 
             crate::ui::messages::ChatSidebar {
                 nested_in_nav: true,
@@ -956,7 +983,10 @@ pub fn MessagesPanel(
                 on_query_change: move |next| query.set(next),
                 unread_only: *unread_only.read(),
                 on_unread_only_change: move |next| unread_only.set(next),
-                on_select_peer: move |pid| active_peer_id.set(Some(pid)),
+                on_select_peer: move |pid| {
+                    thread_section.set(crate::ui::messages::ChatThreadSection::Messages);
+                    active_peer_id.set(Some(pid));
+                },
                 on_add_friend: move |_| nav_child.set(Some(NavChild::AddFriend)),
             }
 
@@ -980,6 +1010,10 @@ pub fn MessagesPanel(
                             crate::ui::messages::ChatThreadHeader {
                                 friend: friend.clone(),
                                 image_url: img_url.clone(),
+                                on_back: move |_| {
+                                    active_peer_id.set(None);
+                                    nav_child.set(Some(NavChild::Messages(None)));
+                                },
                                 on_pay: move |_| nav_child.set(Some(NavChild::Send(Some(fik_pay.clone())))),
                                 on_call: move |_| {
                                     let _ = crate::p2p_chat_calls::start_outgoing_call(&fik_call, &flabel_call);
@@ -1008,8 +1042,20 @@ pub fn MessagesPanel(
                                 on_attach: move |_| {
                                     match crate::p2p_chat_calls::pick_chat_attachment() {
                                         Ok(Some(att)) => {
+                                            use base64::Engine as _;
                                             let summary = format!("[file: {} ({} B)]", att.filename, att.size_bytes);
-                                            if let Ok(_) = svc_attach.send_chat_message(&fid_attach, &summary) {
+                                            let decoded = base64::engine::general_purpose::STANDARD
+                                                .decode(&att.data_base64)
+                                                .ok();
+                                            let res = match decoded.as_deref() {
+                                                Some(bytes) => svc_attach.send_chat_message_with_attachment(
+                                                    &fid_attach,
+                                                    &summary,
+                                                    Some((&att.filename, &att.mime_type, bytes)),
+                                                ),
+                                                None => svc_attach.send_chat_message(&fid_attach, &summary),
+                                            };
+                                            if res.is_ok() {
                                                 let next = *msg_rev.read() + 1;
                                                 msg_rev.set(next);
                                             }

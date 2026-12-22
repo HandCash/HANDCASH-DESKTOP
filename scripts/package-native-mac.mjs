@@ -11,8 +11,7 @@ import { fileURLToPath } from 'node:url'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const crate = path.join(root, 'native-desktop')
-const pkg = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'))
-const version = pkg.version
+const version = fs.readFileSync(path.join(root, 'VERSION'), 'utf8').trim()
 const arch = process.arch === 'arm64' ? 'arm64' : 'x64'
 const outDir = path.join(root, 'release', arch === 'arm64' ? 'mac-arm64' : 'mac')
 const appPath = path.join(outDir, 'HandCash.app')

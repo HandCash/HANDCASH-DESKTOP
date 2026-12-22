@@ -214,23 +214,23 @@ pub fn vault_retired_spend_refusal(services: &AppServices, identity_key: &str) -
     }
 }
 
-fn read_transfer_store(services: &AppServices) -> TransferStore {
+fn read_transfer_store(services: &AppServices) -> Result<TransferStore, String> {
     let Some(raw) = services.durable.get(PENDING_ACCOUNT_TRANSFERS_KEY) else {
-        return TransferStore {
+        return Ok(TransferStore {
             version: 1,
             transfers: Vec::new(),
-        };
+        });
     };
-    let parsed = match serde_json::from_str::<TransferStore>(&raw) {
-        Ok(v) if v.version == 1 => v,
-        _ => {
-            return TransferStore {
-                version: 1,
-                transfers: Vec::new(),
-            }
-        }
-    };
-    parsed
+    match serde_json::from_str::<TransferStore>(&raw) {
+        Ok(v) if v.version == 1 => Ok(v),
+        Ok(v) => Err(format!(
+            "Unsupported pending account transfer store version ({}). Refusing to overwrite.",
+            v.version
+        )),
+        Err(e) => Err(format!(
+            "Corrupt pending account transfer store ({e}). Refusing to overwrite."
+        )),
+    }
 }
 
 fn write_transfer_store(services: &AppServices, store: &TransferStore) -> Result<(), String> {
@@ -249,12 +249,21 @@ fn write_transfer_store(services: &AppServices, store: &TransferStore) -> Result
     Ok(())
 }
 
-pub fn list_all_account_transfers(services: &AppServices) -> Vec<PendingAccountTransfer> {
-    read_transfer_store(services).transfers
+pub fn try_list_all_account_transfers(
+    services: &AppServices,
+) -> Result<Vec<PendingAccountTransfer>, String> {
+    Ok(read_transfer_store(services)?.transfers)
 }
 
-pub fn list_pending_incoming_transfers(services: &AppServices, now: u64) -> Vec<PendingIncomingTransfer> {
-    read_transfer_store(services)
+pub fn list_all_account_transfers(services: &AppServices) -> Vec<PendingAccountTransfer> {
+    try_list_all_account_transfers(services).unwrap_or_default()
+}
+
+pub fn try_list_pending_incoming_transfers(
+    services: &AppServices,
+    now: u64,
+) -> Result<Vec<PendingIncomingTransfer>, String> {
+    Ok(read_transfer_store(services)?
         .transfers
         .into_iter()
         .filter_map(|t| match t {
@@ -266,7 +275,11 @@ pub fn list_pending_incoming_transfers(services: &AppServices, now: u64) -> Vec<
             }
             _ => None,
         })
-        .collect()
+        .collect())
+}
+
+pub fn list_pending_incoming_transfers(services: &AppServices, now: u64) -> Vec<PendingIncomingTransfer> {
+    try_list_pending_incoming_transfers(services, now).unwrap_or_default()
 }
 
 /// Record an incoming transfer offer from another identity.
@@ -275,7 +288,7 @@ pub fn record_incoming_transfer_offer(
     services: &AppServices,
     offer: PendingIncomingTransfer,
 ) -> Result<PendingIncomingTransfer, String> {
-    let mut store = read_transfer_store(services);
+    let mut store = read_transfer_store(services)?;
     if let Some(existing) = store.transfers.iter().find(|t| match t {
         PendingAccountTransfer::Inbound(i) => i.transfer_id == offer.transfer_id,
         PendingAccountTransfer::Outbound(o) => o.transfer_id == offer.transfer_id,
@@ -337,7 +350,7 @@ pub fn decide_incoming_transfer(
     if !user_confirmed {
         return Err("Explicit user confirmation is required to decide an incoming transfer.".to_string());
     }
-    let mut store = read_transfer_store(services);
+    let mut store = read_transfer_store(services)?;
     let now = now_ms();
     let idx = store
         .transfers

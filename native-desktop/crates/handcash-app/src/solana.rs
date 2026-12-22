@@ -2195,7 +2195,7 @@ pub fn format_sol_short(lamports: u64) -> String {
 }
 
 pub fn parse_units_decimal(raw: &str, decimals: u32) -> Option<u64> {
-    let trimmed = raw.trim().replace(',', ".");
+    let trimmed = crate::multicoin::normalize_decimal_input(raw)?;
     if trimmed.is_empty() || trimmed.starts_with('-') {
         return None;
     }
@@ -2902,7 +2902,7 @@ pub async fn estimate_spl_send_fee_async(
         .get_account_info(&dest_ata)
         .await
         .map(|i| i.exists)
-        .unwrap_or(true);
+        .unwrap_or(false);
     if exists {
         return Ok(SplFeeEstimate {
             fee_lamports: SOL_BASE_FEE_LAMPORTS,

@@ -281,6 +281,7 @@ impl DurableStore {
             return self.try_remove_unlocked(key);
         }
         let mut existing_vault_was_sealed = false;
+        let mut vault_password_changed = false;
         if key == VAULT_KEY {
             if let Some(existing_raw) = self.read_file_result(key)? {
                 existing_vault_was_sealed = seal::is_sealed(&existing_raw);
@@ -294,7 +295,11 @@ impl DurableStore {
                             ) {
                                 return Err("blocked vault identity overwrite".into());
                             }
-                            self.archive_vault(&previous, existing_vault_was_sealed)?;
+                            if vault_password_wrap_changed(&previous, value) {
+                                vault_password_changed = true;
+                            } else {
+                                self.archive_vault(&previous, existing_vault_was_sealed)?;
+                            }
                         }
                     }
                     Ok(None) | Err(_) => {
@@ -337,7 +342,56 @@ impl DurableStore {
                 "unsealed"
             };
             self.put_locked(VAULT_SEAL_STATUS_KEY, status, Some(status))?;
+            if vault_password_changed {
+                self.rewrap_and_purge_vault_archives(value, require_sealed)?;
+            }
         }
+        Ok(())
+    }
+
+    /// Atomically replaces the active vault after a password change and rewraps
+    /// `handcash.brc100.vault.backup.v1` while removing all
+    /// `handcash.brc100.vault.history.*` entries so no archived copy can be
+    /// unlocked with the old password. Preserves atomic recovery via the newly
+    /// encrypted shadow backup.
+    pub fn try_set_vault_after_password_change(&self, value: &str) -> Result<(), String> {
+        if value.is_empty() {
+            return Err("refusing to delete vault with empty write".into());
+        }
+        let lock = self.key_lock(VAULT_KEY);
+        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut existing_vault_was_sealed = false;
+        if let Some(existing_raw) = self.read_file_result(VAULT_KEY)? {
+            existing_vault_was_sealed = seal::is_sealed(&existing_raw);
+            match self.try_get_unlocked(VAULT_KEY) {
+                Ok(Some(previous)) => {
+                    if !vault_replace_allowed(&previous, value, false) {
+                        return Err("blocked vault identity overwrite".into());
+                    }
+                }
+                Ok(None) | Err(_) => {
+                    return Err("refused to overwrite unreadable existing vault".into());
+                }
+            }
+        }
+        let require_sealed = existing_vault_was_sealed;
+        let to_store = self
+            .seal_if_vault(VAULT_KEY, value, require_sealed)
+            .map_err(|err| {
+                eprintln!("[DurableStore] refused unsealed write for {VAULT_KEY}: {err}");
+                err
+            })?;
+        self.put_unlocked(VAULT_KEY, &to_store, Some(value))?;
+        if let Ok(mut e) = self.vault_open_error.lock() {
+            *e = None;
+        }
+        let status = if seal::is_sealed(&to_store) {
+            "sealed"
+        } else {
+            "unsealed"
+        };
+        self.put_locked(VAULT_SEAL_STATUS_KEY, status, Some(status))?;
+        self.rewrap_and_purge_vault_archives(value, require_sealed)?;
         Ok(())
     }
 
@@ -514,6 +568,27 @@ impl DurableStore {
         while history.len() > MAX_VAULT_HISTORY {
             let oldest = history.remove(0);
             let _ = self.try_remove(&oldest);
+        }
+        Ok(())
+    }
+
+    /// Rewraps `handcash.brc100.vault.backup.v1` with the newly encrypted vault
+    /// (preserving atomic recovery) and deletes all `handcash.brc100.vault.history.*`
+    /// entries so archived copies encrypted under the old password cannot remain.
+    fn rewrap_and_purge_vault_archives(
+        &self,
+        new_vault: &str,
+        require_sealed: bool,
+    ) -> Result<(), String> {
+        let sealed = self.seal_if_vault(VAULT_BACKUP_KEY, new_vault, require_sealed)?;
+        self.put_locked(VAULT_BACKUP_KEY, &sealed, Some(new_vault))?;
+        let history: Vec<String> = self
+            .keys()
+            .into_iter()
+            .filter(|k| k.starts_with(VAULT_HISTORY_PREFIX))
+            .collect();
+        for key in history {
+            self.try_remove(&key)?;
         }
         Ok(())
     }
@@ -737,6 +812,44 @@ fn identity_key(json: &str) -> Option<String> {
         Some(Value::String(s)) => Some(s.clone()),
         Some(_) | None => Some(String::new()),
     }
+}
+
+/// Returns true when two vault records share the same non-empty `identityKey`
+/// and the password wrap material (`wraps.password.salt`, `wraps.password.ciphertext`,
+/// or legacy top-level `salt`) changed — indicating a password change/rewrap where
+/// retaining old-password archives would allow old-password unlock.
+fn vault_password_wrap_changed(previous: &str, next: &str) -> bool {
+    let (Ok(before), Ok(after)) = (
+        serde_json::from_str::<Value>(previous),
+        serde_json::from_str::<Value>(next),
+    ) else {
+        return false;
+    };
+    let before_ik = before.get("identityKey").and_then(Value::as_str).unwrap_or("");
+    let after_ik = after.get("identityKey").and_then(Value::as_str).unwrap_or("");
+    if before_ik.is_empty() || before_ik != after_ik {
+        return false;
+    }
+    let before_pw = before.get("wraps").and_then(|w| w.get("password"));
+    let after_pw = after.get("wraps").and_then(|w| w.get("password"));
+    if let (Some(bp), Some(ap)) = (before_pw, after_pw) {
+        let b_salt = bp.get("salt").and_then(Value::as_str).unwrap_or("");
+        let a_salt = ap.get("salt").and_then(Value::as_str).unwrap_or("");
+        if !b_salt.is_empty() && !a_salt.is_empty() && b_salt != a_salt {
+            return true;
+        }
+        let b_ct = bp.get("ciphertext").and_then(Value::as_str).unwrap_or("");
+        let a_ct = ap.get("ciphertext").and_then(Value::as_str).unwrap_or("");
+        if !b_ct.is_empty() && !a_ct.is_empty() && b_ct != a_ct {
+            return true;
+        }
+    }
+    let b_legacy_salt = before.get("salt").and_then(Value::as_str).unwrap_or("");
+    let a_legacy_salt = after.get("salt").and_then(Value::as_str).unwrap_or("");
+    if !b_legacy_salt.is_empty() && !a_legacy_salt.is_empty() && b_legacy_salt != a_legacy_salt {
+        return true;
+    }
+    false
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -1329,5 +1442,105 @@ mod tests {
         assert!(store.keys().iter().any(|k| k == hashed_key));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn password_change_rewraps_backup_and_purges_history_archives() {
+        use handcash_primitives::vault::{
+            change_vault_password, create_new_vault, unlock_vault_with_password, VaultError,
+            VaultRecord,
+        };
+
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("hc-durable-pw-archive-{stamp}"));
+        let store = DurableStore::open(dir.clone()).expect("open");
+
+        let old_pw = "old-password-123";
+        let new_pw = "new-password-456";
+        let final_pw = "final-password-789";
+
+        let created = create_new_vault("$Alice_1", old_pw, "main").unwrap();
+        let old_json = serde_json::to_string(&created.record).unwrap();
+
+        // Seed active vault plus prior backup and history copies encrypted with old_pw.
+        assert!(store.set(VAULT_KEY, &old_json, false));
+        assert!(store.set(VAULT_BACKUP_KEY, &old_json, false));
+        let h1 = format!("{VAULT_HISTORY_PREFIX}1000.0");
+        let h2 = format!("{VAULT_HISTORY_PREFIX}2000.1");
+        assert!(store.set(&h1, &old_json, false));
+        assert!(store.set(&h2, &old_json, false));
+
+        // Sanity check: prior backup and history copies unlock with old_pw before rotation.
+        let before_backup: VaultRecord =
+            serde_json::from_str(&store.get(VAULT_BACKUP_KEY).unwrap()).unwrap();
+        assert!(unlock_vault_with_password(&before_backup, old_pw).is_ok());
+
+        // Rotate via the standard DurableStore::set path (used by state.rs::change_password).
+        let rotated = change_vault_password(&created.record, old_pw, new_pw).unwrap();
+        let rotated_json = serde_json::to_string(&rotated).unwrap();
+        assert!(store.set(VAULT_KEY, &rotated_json, false));
+
+        let active_after: VaultRecord =
+            serde_json::from_str(&store.get(VAULT_KEY).unwrap()).unwrap();
+        assert!(matches!(
+            unlock_vault_with_password(&active_after, old_pw),
+            Err(VaultError::WrongPassword)
+        ));
+        assert!(unlock_vault_with_password(&active_after, new_pw).is_ok());
+
+        // Backup must remain for atomic recovery, rewrapped under new_pw and rejecting old_pw.
+        let backup_after: VaultRecord =
+            serde_json::from_str(&store.get(VAULT_BACKUP_KEY).unwrap()).unwrap();
+        assert!(matches!(
+            unlock_vault_with_password(&backup_after, old_pw),
+            Err(VaultError::WrongPassword)
+        ));
+        assert!(unlock_vault_with_password(&backup_after, new_pw).is_ok());
+
+        // All history entries must be deleted.
+        let remaining_history: Vec<_> = store
+            .keys()
+            .into_iter()
+            .filter(|k| k.starts_with(VAULT_HISTORY_PREFIX))
+            .collect();
+        assert!(
+            remaining_history.is_empty(),
+            "old history entries must be purged after password change: {remaining_history:?}"
+        );
+
+        // Explicit API with OS sealing active must keep vault + backup sealed and reject old passwords.
+        let _ = fs::remove_dir_all(&dir);
+        let sealed_dir = std::env::temp_dir().join(format!("hc-durable-pw-archive-sealed-{stamp}"));
+        let sealed_store = DurableStore::open(sealed_dir.clone()).expect("open sealed");
+        seal::with_test_override(seal::TestSealOverride::Key([0x33; 32]), || {
+            assert!(sealed_store.set(VAULT_KEY, &rotated_json, false));
+            assert!(sealed_store.set(&h1, &rotated_json, false));
+            let rotated_final = change_vault_password(&rotated, new_pw, final_pw).unwrap();
+            let final_json = serde_json::to_string(&rotated_final).unwrap();
+            sealed_store
+                .try_set_vault_after_password_change(&final_json)
+                .expect("explicit password change persist");
+
+            let raw_vault = fs::read_to_string(sealed_dir.join(VAULT_KEY)).unwrap();
+            let raw_backup = fs::read_to_string(sealed_dir.join(VAULT_BACKUP_KEY)).unwrap();
+            assert!(seal::is_sealed(&raw_vault), "active vault must stay sealed");
+            assert!(seal::is_sealed(&raw_backup), "backup vault must stay sealed");
+
+            let backup_rec: VaultRecord =
+                serde_json::from_str(&sealed_store.get(VAULT_BACKUP_KEY).unwrap()).unwrap();
+            assert!(matches!(
+                unlock_vault_with_password(&backup_rec, new_pw),
+                Err(VaultError::WrongPassword)
+            ));
+            assert!(unlock_vault_with_password(&backup_rec, final_pw).is_ok());
+            assert!(sealed_store
+                .keys()
+                .into_iter()
+                .all(|k| !k.starts_with(VAULT_HISTORY_PREFIX)));
+        });
+        let _ = fs::remove_dir_all(&sealed_dir);
     }
 }

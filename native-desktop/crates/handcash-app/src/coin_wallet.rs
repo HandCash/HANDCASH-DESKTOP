@@ -991,11 +991,13 @@ pub async fn send_coin_payment_async(
         origin,
         &format!("{}-send", coin.as_str()),
         &format!(
-            "To {normalized_addr} · {} {} network fee",
+            "{} {} to {normalized_addr} · {} {} network fee",
+            format_coin_units(coin, amount_units as u128),
+            coin.code(),
             format_coin_units(coin, fee as u128),
             coin.code()
         ),
-        None,
+        Some(&final_txid),
     );
     services.bump_patch();
     Ok(SendCoinOutcome {

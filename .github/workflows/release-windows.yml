@@ -1,7 +1,7 @@
 # Build the pure-Rust Windows zip on GitHub and publish to the matching GitHub Release.
 #
 # Triggers:
-#   - push of tag v* (after `npm run version:*` + `git push origin vX.Y.Z`)
+#   - push of tag v* (after updating VERSION + `git push origin vX.Y.Z`)
 #   - manual Run workflow (optional tag, e.g. v1.0.0 to backfill an existing release)
 
 name: Release Windows

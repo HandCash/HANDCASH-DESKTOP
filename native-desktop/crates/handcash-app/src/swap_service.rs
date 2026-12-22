@@ -968,12 +968,21 @@ pub fn swap_record_status_label(status: &str, stage: &str) -> &'static str {
     }
 }
 
+pub fn custodial_provider_label(via: &str) -> &'static str {
+    if via == "changenow" {
+        "ChangeNOW"
+    } else {
+        "Exolix"
+    }
+}
+
 pub fn exolix_status_text(record: &SwapRecord) -> String {
+    let provider = custodial_provider_label(&record.via);
     if record.stage == "created" {
         return "Opened, deposit not paid".into();
     }
     if record.stage == "paying" {
-        return "Sending deposit to Exolix".into();
+        return format!("Sending deposit to {provider}");
     }
     if record.stage == "pay-failed" {
         return match record.error {
@@ -982,15 +991,15 @@ pub fn exolix_status_text(record: &SwapRecord) -> String {
         };
     }
     match record.status.as_str() {
-        "wait" => "Deposit sent, Exolix waiting for it".into(),
-        "confirmation" | "confirmed" => "Exolix confirming your deposit".into(),
-        "exchanging" => "Exolix swapping".into(),
-        "sending" => "Exolix paying out to this wallet".into(),
+        "wait" => format!("Deposit sent, {provider} waiting for it"),
+        "confirmation" | "confirmed" => format!("{provider} confirming your deposit"),
+        "exchanging" => format!("{provider} swapping"),
+        "sending" => format!("{provider} paying out to this wallet"),
         "success" => "Paid out to this wallet".into(),
-        "overdue" => "Expired at Exolix".into(),
+        "overdue" => format!("Expired at {provider}"),
         "refunded" => "Refunded to this wallet".into(),
-        "hold" => "Held by Exolix for review".into(),
-        "failed" => "Exchange failed at Exolix".into(),
+        "hold" => format!("Held by {provider} for review"),
+        "failed" => format!("Exchange failed at {provider}"),
         _ => "In progress".into(),
     }
 }
@@ -1675,12 +1684,16 @@ pub async fn execute_custodial_swap_with(
         };
         let utxos = client.address_utxos(from, &own_addr).await?;
         let spendable: u128 = utxos.iter().map(|u| u.value as u128).sum();
-        if spendable < pay_units {
+        let est_fee = crate::swap_service::direct_claim_cost(from) as u128;
+        let needed = pay_units.saturating_add(est_fee);
+        if spendable < needed {
             return Err(format!(
-                "This wallet can spend {} {}, less than {}.",
+                "This wallet can spend {} {}, less than {} (including ~{} {} network fee).",
                 units_to_decimal(from, spendable),
                 from.code(),
-                units_to_decimal(from, pay_units)
+                units_to_decimal(from, needed),
+                units_to_decimal(from, est_fee),
+                from.code()
             ));
         }
     } else {
@@ -2444,5 +2457,48 @@ mod tests {
             &records,
         );
         assert_eq!(ranked_exo[0].kind(), "exolix");
+    }
+
+    #[test]
+    fn custodial_provider_label_and_changenow_status_text() {
+        assert_eq!(custodial_provider_label("changenow"), "ChangeNOW");
+        assert_eq!(custodial_provider_label("exolix"), "Exolix");
+        assert_eq!(custodial_provider_label(""), "Exolix");
+
+        let mut rec = SwapRecord {
+            id: "3a7ea1b4703eea".into(),
+            via: "changenow".into(),
+            from: "bsv".into(),
+            to: "ltc".into(),
+            pay: "1000000".into(),
+            receive: "500000".into(),
+            deposit_address: "1dep".into(),
+            payout: "Lpay".into(),
+            stage: "paying".into(),
+            status: "wait".into(),
+            txid: None,
+            payout_txid: None,
+            error: None,
+            created_at: 1000,
+            updated_at: 1000,
+        };
+        assert_eq!(exolix_status_text(&rec), "Sending deposit to ChangeNOW");
+        rec.stage = "paid".into();
+        for (status, expected) in [
+            ("wait", "Deposit sent, ChangeNOW waiting for it"),
+            ("confirmation", "ChangeNOW confirming your deposit"),
+            ("confirmed", "ChangeNOW confirming your deposit"),
+            ("exchanging", "ChangeNOW swapping"),
+            ("sending", "ChangeNOW paying out to this wallet"),
+            ("overdue", "Expired at ChangeNOW"),
+            ("hold", "Held by ChangeNOW for review"),
+            ("failed", "Exchange failed at ChangeNOW"),
+        ] {
+            rec.status = status.into();
+            assert_eq!(exolix_status_text(&rec), expected);
+        }
+        rec.via = "exolix".into();
+        rec.status = "wait".into();
+        assert_eq!(exolix_status_text(&rec), "Deposit sent, Exolix waiting for it");
     }
 }

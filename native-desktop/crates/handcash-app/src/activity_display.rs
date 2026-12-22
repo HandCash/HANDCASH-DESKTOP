@@ -590,6 +590,7 @@ fn event_fallback_title(method: &str, origin: Option<&str>) -> String {
         "issuehandle" => "Issued handle certificate".into(),
         "createadminidentityproof" => "Opened transaction operations".into(),
         "payment request" => "Payment request".into(),
+        "wltc-proven" => "Verified wLTC".into(),
         "wusdc-proven" => "Verified wUSDC".into(),
         "bnt-transfer" => "Transferred token".into(),
         "swap" => "Swap".into(),
@@ -627,7 +628,7 @@ pub fn event_amount_label(row: &ActivityRow, meta: Option<&ActivityDisplayMeta>)
         "account-receive" => "Received".into(),
         "index-install" => "Installed".into(),
         "index-sync" => "Synced".into(),
-        "wusdc-proven" => "Verified".into(),
+        "wltc-proven" | "wusdc-proven" => "Verified".into(),
         "bnt-transfer" => "Transferred".into(),
         "swap" => "Swap".into(),
         "payment request" => "Request".into(),
@@ -653,6 +654,12 @@ pub fn event_amount_label(row: &ActivityRow, meta: Option<&ActivityDisplayMeta>)
         "withdrawltc" => "Withdrawal".into(),
         "executearcusdcfractionalize" => "Wrapped".into(),
         "executearcusdcredeem" => "Redeemed".into(),
+        "wltc-credit" => extract_unit_after(note, "Credited ", " wLTC")
+            .map(|n| format!("+{n} wLTC"))
+            .unwrap_or_else(|| "Deposit".into()),
+        "wltc-withdraw" => extract_unit_after(note, "Withdrew ", " LTC")
+            .map(|n| format!("−{n} LTC"))
+            .unwrap_or_else(|| "Withdrawal".into()),
         "wusdc-credit" => extract_unit_after(note, "Credited ", " wUSDC")
             .map(|n| format!("+{n} wUSDC"))
             .unwrap_or_else(|| "Deposit".into()),
@@ -807,6 +814,9 @@ pub fn activity_row_title(row: &ActivityRow, meta: Option<&ActivityDisplayMeta>)
                 return format!("Listed {name}");
             }
         }
+        if method == "wltc-credit" {
+            return "Litecoin deposit".into();
+        }
         if method == "wusdc-credit" {
             return "USDC deposit".into();
         }
@@ -832,6 +842,18 @@ pub fn activity_row_title(row: &ActivityRow, meta: Option<&ActivityDisplayMeta>)
             Some(q) => format!("{q} {name}"),
             None => name.to_string(),
         };
+        if method == "wltc-credit" {
+            return match qty.as_deref() {
+                Some(q) => format!("Deposited {q} LTC"),
+                None => "Litecoin deposit".into(),
+            };
+        }
+        if method == "wltc-withdraw" {
+            return match qty.as_deref() {
+                Some(q) => format!("Withdrew {q} LTC"),
+                None => "Litecoin withdrawal".into(),
+            };
+        }
         if method == "wusdc-credit" {
             return match qty.as_deref() {
                 Some(q) => format!("Deposited {q} USDC"),
@@ -1091,7 +1113,7 @@ pub fn group_bnt_mint_rows<'a>(
             if j == i || folded[j] {
                 continue;
             }
-            if (cand.sort_ts_ms - mint_row.sort_ts_ms).abs() > BNT_MINT_GROUP_WINDOW_MS {
+            if cand.sort_ts_ms.abs_diff(mint_row.sort_ts_ms) > BNT_MINT_GROUP_WINDOW_MS as u64 {
                 continue;
             }
             let Some(issue_label) = bnt_issue_label(cand) else {
@@ -1104,8 +1126,8 @@ pub fn group_bnt_mint_rows<'a>(
             }
         }
         if let Some(issue_ts) = matched_issue_ts {
-            let lo = mint_row.sort_ts_ms.min(issue_ts) - BNT_MINT_GROUP_WINDOW_MS;
-            let hi = mint_row.sort_ts_ms.max(issue_ts) + BNT_MINT_GROUP_WINDOW_MS;
+            let lo = mint_row.sort_ts_ms.min(issue_ts).saturating_sub(BNT_MINT_GROUP_WINDOW_MS);
+            let hi = mint_row.sort_ts_ms.max(issue_ts).saturating_add(BNT_MINT_GROUP_WINDOW_MS);
             for (k, cand) in rows.iter().enumerate() {
                 if k == i || folded[k] {
                     continue;
@@ -1140,6 +1162,12 @@ pub fn activity_swap_pair(
         .unwrap_or(row.kind.as_str())
         .trim()
         .to_ascii_lowercase();
+    if method == "wltc-credit" {
+        return Some(("LTC".into(), "WLTC".into()));
+    }
+    if method == "wltc-withdraw" {
+        return Some(("WLTC".into(), "LTC".into()));
+    }
     if method == "wusdc-credit" {
         return Some(("USDC".into(), "WUSDC".into()));
     }

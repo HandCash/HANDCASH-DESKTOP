@@ -1606,6 +1606,13 @@ pub fn parse_import_secret(
             }
             for (idx, tok) in tokens.iter().enumerate() {
                 let (sk, wif_testnet) = parse_wif(tok)?;
+                if wif_testnet != testnet {
+                    return Err(if wif_testnet {
+                        "This WIF is for testnet, but the unlocked wallet is on mainnet.".into()
+                    } else {
+                        "This WIF is for mainnet, but the unlocked wallet is on testnet.".into()
+                    });
+                }
                 push_key(sk, format!("wif[{idx}]"), wif_testnet)?;
             }
             js_secret = Some(serde_json::json!({ "kind": "wif", "wifs": tokens }));
@@ -1642,6 +1649,13 @@ pub fn parse_import_secret(
                 if let Some(wif) = val.get(field_name).and_then(|v| v.as_str()) {
                     if !wif.trim().is_empty() {
                         let (sk, wif_testnet) = parse_wif(wif)?;
+                        if wif_testnet != testnet {
+                            return Err(if wif_testnet {
+                                format!("Yours {field_name} WIF is for testnet, but the unlocked wallet is on mainnet.")
+                            } else {
+                                format!("Yours {field_name} WIF is for mainnet, but the unlocked wallet is on testnet.")
+                            });
+                        }
                         push_key(sk, format!("yours:{field_name}"), wif_testnet)?;
                         yours_keys.push(serde_json::json!({ "role": role, "wif": wif.trim(), "path": null }));
                     }

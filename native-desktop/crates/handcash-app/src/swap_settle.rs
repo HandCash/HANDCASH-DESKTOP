@@ -4343,23 +4343,30 @@ pub async fn serve_swap_settle_with(
                 Err(_) => "swap".to_string(),
             };
             advance_one_swap(services, &summary, &root, rec, endpoints).await;
-            if let Some(after) = read_settle_state(services).swaps.get(&swap_id) {
-                if after.phase != prev_phase || after.outcome != prev_outcome {
-                    let status_label = if let Some(outcome) = after.outcome {
-                        format!("Swap {pair_summary} · {}", outcome.as_str())
-                    } else {
-                        let phase_str = after.phase.as_deref().unwrap_or("in progress");
-                        format!("Swap {pair_summary} · {phase_str}")
-                    };
-                    let kind = format!(
-                        "swap-{}",
-                        after
-                            .outcome
-                            .map(|o| o.as_str())
-                            .or(after.phase.as_deref())
-                            .unwrap_or("update")
-                    );
-                    services.record_wallet_event(&summary, None, &kind, &status_label, None);
+            let same_session = services.current_session_summary().is_some_and(|cur| {
+                cur.account_id == summary.account_id
+                    && cur.generation == summary.generation
+                    && cur.identity_key.eq_ignore_ascii_case(&summary.identity_key)
+            });
+            if same_session {
+                if let Some(after) = read_settle_state(services).swaps.get(&swap_id) {
+                    if after.phase != prev_phase || after.outcome != prev_outcome {
+                        let status_label = if let Some(outcome) = after.outcome {
+                            format!("Swap {pair_summary} · {}", outcome.as_str())
+                        } else {
+                            let phase_str = after.phase.as_deref().unwrap_or("in progress");
+                            format!("Swap {pair_summary} · {phase_str}")
+                        };
+                        let kind = format!(
+                            "swap-{}",
+                            after
+                                .outcome
+                                .map(|o| o.as_str())
+                                .or(after.phase.as_deref())
+                                .unwrap_or("update")
+                        );
+                        services.record_wallet_event(&summary, None, &kind, &status_label, None);
+                    }
                 }
             }
             advanced += 1;

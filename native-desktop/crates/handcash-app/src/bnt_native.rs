@@ -9127,8 +9127,15 @@ fn pick_default_p2pkh_funding_utxo(
         })
         .collect();
     eligible.sort_by_key(|(u, _)| u.satoshis);
+    let bill_root = services
+        .engine
+        .active_bill_root(&summary.account_id, summary.generation);
     for (u, script_opt) in eligible {
-        let Ok(privkey) = handcash_engine::send::derive_utxo_signing_key(deriver, &u) else {
+        let Ok(privkey) = handcash_engine::send::derive_utxo_signing_key_with_bill_root(
+            deriver,
+            bill_root.as_ref(),
+            &u,
+        ) else {
             continue;
         };
         let Ok(pubkey) = privkey.public_key_compressed() else {

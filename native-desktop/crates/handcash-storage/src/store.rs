@@ -2349,26 +2349,67 @@ impl AccountStore {
 
     /// List queued outbox entries ready for delivery.
     pub fn list_due_outbox(&self, now_ms: i64, limit: usize) -> Result<Vec<OutboxEntry>, StorageError> {
+        self.list_due_outbox_inner(None, now_ms, limit)
+    }
+
+    /// List queued outbox entries of a specific `kind` ready for delivery (prevents
+    /// non-broadcast rows from starving broadcast draining).
+    pub fn list_due_outbox_by_kind(
+        &self,
+        kind: &str,
+        now_ms: i64,
+        limit: usize,
+    ) -> Result<Vec<OutboxEntry>, StorageError> {
+        self.list_due_outbox_inner(Some(kind), now_ms, limit)
+    }
+
+    fn list_due_outbox_inner(
+        &self,
+        kind: Option<&str>,
+        now_ms: i64,
+        limit: usize,
+    ) -> Result<Vec<OutboxEntry>, StorageError> {
         let cap = limit.clamp(1, 100) as i64;
         self.with_reader(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT id, kind, txid, payload_blob_hash, attempts, status
-                 FROM outbox
-                 WHERE status = 'queued' AND next_retry_at_ms <= ?1
-                 ORDER BY next_retry_at_ms ASC LIMIT ?2",
-            )?;
             let mut out = Vec::new();
-            for row in stmt.query_map(params![now_ms, cap], |r| {
-                Ok(OutboxEntry {
-                    id: r.get(0)?,
-                    kind: r.get(1)?,
-                    txid: r.get(2)?,
-                    payload_blob_hash: r.get(3)?,
-                    attempts: r.get::<_, i64>(4)?.max(0) as u32,
-                    status: r.get(5)?,
-                })
-            })? {
-                out.push(row?);
+            if let Some(k) = kind {
+                let mut stmt = conn.prepare(
+                    "SELECT id, kind, txid, payload_blob_hash, attempts, status
+                     FROM outbox
+                     WHERE status = 'queued' AND kind = ?1 AND next_retry_at_ms <= ?2
+                     ORDER BY next_retry_at_ms ASC LIMIT ?3",
+                )?;
+                for row in stmt.query_map(params![k, now_ms, cap], |r| {
+                    Ok(OutboxEntry {
+                        id: r.get(0)?,
+                        kind: r.get(1)?,
+                        txid: r.get(2)?,
+                        payload_blob_hash: r.get(3)?,
+                        attempts: r.get::<_, i64>(4)?.max(0) as u32,
+                        status: r.get(5)?,
+                    })
+                })? {
+                    out.push(row?);
+                }
+            } else {
+                let mut stmt = conn.prepare(
+                    "SELECT id, kind, txid, payload_blob_hash, attempts, status
+                     FROM outbox
+                     WHERE status = 'queued' AND next_retry_at_ms <= ?1
+                     ORDER BY next_retry_at_ms ASC LIMIT ?2",
+                )?;
+                for row in stmt.query_map(params![now_ms, cap], |r| {
+                    Ok(OutboxEntry {
+                        id: r.get(0)?,
+                        kind: r.get(1)?,
+                        txid: r.get(2)?,
+                        payload_blob_hash: r.get(3)?,
+                        attempts: r.get::<_, i64>(4)?.max(0) as u32,
+                        status: r.get(5)?,
+                    })
+                })? {
+                    out.push(row?);
+                }
             }
             Ok(out)
         })

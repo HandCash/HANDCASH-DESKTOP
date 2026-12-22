@@ -1007,6 +1007,12 @@ pub fn coin_spendable_units(raw: &str) -> u64 {
     let spent: HashSet<&str> = payments
         .into_iter()
         .flat_map(|p| p.values())
+        .filter(|p| {
+            !matches!(
+                p.get("status").and_then(Value::as_str),
+                Some("failed" | "rejected" | "void")
+            )
+        })
         .filter_map(|p| p.get("inputs").and_then(Value::as_array))
         .flatten()
         .filter_map(Value::as_str)
@@ -7660,7 +7666,21 @@ impl AppServices {
             .current_session_summary()
             .ok_or_else(|| "Unlock the wallet before sending.".to_string())?;
         let held = self.read_held_coins(&summary).units(coin).unwrap_or(0);
-        let fee = crate::swap_service::direct_claim_cost(coin) as u64;
+        let fee = if matches!(
+            coin,
+            MarketCoin::Ltc | MarketCoin::Btc | MarketCoin::Bch | MarketCoin::Doge
+        ) {
+            let live_fee = crate::coin_tx::CoinChainClient::new().ok().map(|client| {
+                let rate = self.engine.runtime_handle().block_on(client.fee_rate(coin));
+                // Estimate a 1-input, 2-output transaction (with change output).
+                ((148 + 2 * 34 + 10) as f64 * rate).ceil() as u64
+            });
+            live_fee
+                .filter(|&f| f > 0)
+                .unwrap_or_else(|| crate::swap_service::direct_claim_cost(coin) as u64)
+        } else {
+            crate::swap_service::direct_claim_cost(coin) as u64
+        };
         let total = units.saturating_add(fee);
         if total > held {
             return Err(format!("Not enough {} (need {} including fee).", coin.code(), crate::multicoin::format_coin_units(coin, total as u128)));
@@ -7704,7 +7724,8 @@ impl AppServices {
         ))
     }
 
-    /// Validate a P2PKH send target and estimate its BSV network fee.
+    /// Validate a P2PKH send target and estimate its BSV network fee using the
+    /// same coin selection the build runs (#43).
     pub fn preview_send(&self, address: &str, satoshis: u64) -> Result<(u64, u64), String> {
         if satoshis == 0 {
             return Err("Amount must be greater than 0 satoshis.".into());
@@ -7713,8 +7734,32 @@ impl AppServices {
             .map_err(|_| "Invalid BSV P2PKH address.".to_string())?;
         let out = TxOutput {
             satoshis,
-            locking_script: script,
+            locking_script: script.clone(),
         };
+        if let Some(summary) = self.current_session_summary() {
+            if let Ok(rows) = self.engine.runtime_handle().block_on(
+                self.engine.list_utxos_by_basket(
+                    &summary.account_id,
+                    summary.generation,
+                    "default".to_string(),
+                ),
+            ) {
+                let candidates: Vec<_> = rows.into_iter().map(|(u, _)| u).collect();
+                if !candidates.is_empty() {
+                    let spec = handcash_engine::send::SendOutputSpec {
+                        satoshis,
+                        locking_script: script,
+                    };
+                    if let Ok((total, fee)) = handcash_engine::send::preview_fee_for_outputs(
+                        &candidates,
+                        &[spec],
+                        handcash_engine::send::DEFAULT_SAT_PER_KB,
+                    ) {
+                        return Ok((total, fee));
+                    }
+                }
+            }
+        }
         let fee = estimate_p2pkh_fee(1, &[out], handcash_engine::send::DEFAULT_SAT_PER_KB);
         Ok((satoshis + fee, fee))
     }

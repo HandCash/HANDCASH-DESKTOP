@@ -2456,12 +2456,21 @@ pub fn KeySliceList(
                                                 variant: button::ButtonVariant::Solid,
                                                 class: "btn btn-primary",
                                                 onclick: move |_| {
-                                                    if crate::state::copy_secret_to_clipboard(&share_copy).is_ok() {
-                                                        toast.set(Some(ToastNotice {
-                                                            title: "Slice copied".into(),
-                                                            body: Some(format!("{destination} — clipboard auto-clears in 60s.")),
-                                                            tone: "success",
-                                                        }));
+                                                    match crate::state::copy_secret_to_clipboard(&share_copy) {
+                                                        Ok(()) => {
+                                                            toast.set(Some(ToastNotice {
+                                                                title: "Slice copied".into(),
+                                                                body: Some(format!("{destination} — clipboard auto-clears in 60s.")),
+                                                                tone: "success",
+                                                            }));
+                                                        }
+                                                        Err(e) => {
+                                                            toast.set(Some(ToastNotice {
+                                                                title: "Copy failed".into(),
+                                                                body: Some(e),
+                                                                tone: "error",
+                                                            }));
+                                                        }
                                                     }
                                                 },
                                                 button::Label { "Copy slice" }

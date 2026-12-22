@@ -2099,12 +2099,19 @@ pub fn project_setting_subpage(
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_millis() as u64)
                 .unwrap_or(0);
-            let pending = crate::vault_rotation::list_pending_incoming_transfers(vm.services, now_ms);
-            if pending.is_empty() {
-                builder
-                    .p(panel)
-                    .text("No pending incoming account transfers.");
-            } else {
+            match crate::vault_rotation::try_list_pending_incoming_transfers(vm.services, now_ms) {
+                Err(err) => {
+                    builder
+                        .p(panel)
+                        .inline_style("color:var(--danger,#c0392b);font-size:12px;")
+                        .text(err);
+                }
+                Ok(pending) if pending.is_empty() => {
+                    builder
+                        .p(panel)
+                        .text("No pending incoming account transfers.");
+                }
+                Ok(pending) => {
                 for offer in pending {
                     let from_short: String = offer.from_identity_key.chars().take(16).collect();
                     let summary = offer
@@ -2150,6 +2157,7 @@ pub fn project_setting_subpage(
                                     );
                                 });
                         });
+                }
                 }
             }
         }

@@ -9,7 +9,12 @@ cd "$ROOT"
 VERSION="$(tr -d '[:space:]' < "$ROOT/VERSION")"
 DEST="${HANDCASH_INSTALL_DIR:-$HOME/Applications/handcash/HandCash}"
 PROFILE="${HANDCASH_CARGO_PROFILE:-local-install}"
-TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/native-desktop/target}"
+TARGET_DIR="${CARGO_TARGET_DIR:-}"
+if [[ -z "$TARGET_DIR" ]]; then
+  # Follow cargo's configured target-dir (e.g. ~/.cargo/config.toml), or the
+  # binaries copied below can be stale builds from a different directory.
+  TARGET_DIR="$(cargo metadata --manifest-path "$ROOT/native-desktop/Cargo.toml" --no-deps --format-version 1 | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')"
+fi
 
 echo "==> Building handcash-aeon + handcash-webview (version: $VERSION, profile: $PROFILE)…"
 cargo build --manifest-path "$ROOT/native-desktop/Cargo.toml" --profile "$PROFILE" -p handcash-app --no-default-features --features aeon,servo --bin handcash-aeon

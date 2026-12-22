@@ -12,8 +12,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
-const pkg = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'))
-const version = pkg.version
+const version = fs.readFileSync(path.join(root, 'VERSION'), 'utf8').trim()
 
 const target = (process.argv[2] || '').trim() || (process.platform === 'win32' ? 'win' : 'linux')
 if (target !== 'win' && target !== 'linux') {
