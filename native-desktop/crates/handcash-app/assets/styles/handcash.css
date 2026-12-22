@@ -2632,8 +2632,8 @@ html[data-aeon-mode='light'] .bsv-toast-cover::after {
 }
 
 .what-is-bsv[data-aeon-state='choosing'] {
-  padding: 6px;
   gap: 0;
+  overflow: hidden;
 }
 
 [data-aeon-scope='ticker-coins'] {
