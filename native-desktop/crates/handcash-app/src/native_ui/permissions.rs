@@ -384,6 +384,71 @@ pub fn project_permission_modal(
         });
 }
 
+/// Unified `aeon-native` confirmation dialog reusing the exact `ActionPermissionModal` shell.
+#[allow(clippy::too_many_arguments)]
+pub fn project_confirm_permission_modal(
+    builder: &mut TreeBuilder<'_>,
+    parent: NodeId,
+    app_label: &str,
+    title: String,
+    body: String,
+    cancel_label: String,
+    confirm_label: String,
+    danger: bool,
+    state_attr: &'static str,
+    on_cancel: TreeAction,
+    on_confirm: TreeAction,
+    actions: &mut ActionRegistry,
+) {
+    builder
+        .div(parent)
+        .class("permission-backdrop")
+        .scope("action-permission")
+        .state(state_attr)
+        .inline_style("position:fixed;inset:0;background:rgba(0,0,0,0.62);display:flex;align-items:center;justify-content:center;padding:20px;z-index:100;")
+        .children(|b, backdrop| {
+            b.div(backdrop)
+                .class("panel modal permission-modal")
+                .role("dialog")
+                .attr("aria-modal", "true")
+                .attr("data-aeon-part", "async-action-confirm")
+                .state(state_attr)
+                .inline_style("width:420px;max-width:100%;padding:20px;display:flex;flex-direction:column;gap:12px;border-radius:16px;")
+                .children(|b, dialog| {
+                    b.h2(dialog)
+                        .class("permission-request-title")
+                        .attr("data-aeon-part", "title")
+                        .inline_style("margin:0;font-size:18px;")
+                        .text(title);
+                    b.p(dialog)
+                        .inline_style("margin:0;font-size:13px;opacity:0.8;")
+                        .text(app_label.to_string());
+                    b.p(dialog)
+                        .inline_style("margin:0;font-size:13px;")
+                        .text(body);
+                    b.div(dialog)
+                        .class("actions")
+                        .inline_style("display:flex;justify-content:flex-end;gap:8px;margin-top:4px;")
+                        .children(|b, row| {
+                            let cancel_id = b
+                                .button(row)
+                                .class("btn btn-ghost")
+                                .clickable()
+                                .text(cancel_label)
+                                .finish();
+                            actions.on_click(cancel_id, on_cancel);
+                            let ok_id = b
+                                .button(row)
+                                .class(if danger { "btn btn-danger" } else { "btn btn-primary" })
+                                .clickable()
+                                .text(confirm_label)
+                                .finish();
+                            actions.on_click(ok_id, on_confirm);
+                        });
+                });
+        });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

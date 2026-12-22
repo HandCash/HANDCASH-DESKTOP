@@ -1390,6 +1390,9 @@ textarea,
   width: 100%;
   min-width: 0;
 }}
+[data-aeon-scope="app-launcher"] [data-aeon-part="tile"] > * {{
+  margin: auto;
+}}
 /* Docked WalletActionBar slots inside the unified pill */
 .wallet-action-bar.wallet-action-bar--nav {{
   display: flex;
@@ -2134,6 +2137,10 @@ textarea,
   border-bottom-color: var(--hc-select-3d-bottom);
   color: var(--hc-nav-selected-ink, #141814);
 }}
+.what-is-bsv[data-aeon-state="choosing"] {{
+  padding: 6px;
+  gap: 0;
+}}
 [data-aeon-scope="ticker-coins"] {{
   width: 100%;
   height: 100%;
@@ -2144,9 +2151,10 @@ textarea,
   align-items: stretch;
   text-align: left;
   background-color: {dropdown_bg};
-  padding: 6px;
+  padding: 0 10px 0 0;
   box-sizing: border-box;
   overflow-y: auto;
+  scrollbar-width: thin;
   overscroll-behavior: contain;
 }}
 [data-aeon-mode="light"] [data-aeon-scope="ticker-coins"] {{
@@ -2157,7 +2165,7 @@ textarea,
   min-height: 0;
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 2px;
   margin: 0;
   padding: 0;
   list-style: none;
@@ -2173,19 +2181,27 @@ textarea,
   align-items: center;
   justify-content: flex-start;
   text-align: left;
-  gap: 10px;
-  min-height: 44px;
-  padding: 8px 12px;
+  gap: 8px;
+  min-height: 36px;
+  padding: 5px 10px;
   box-sizing: border-box;
   border: 1px solid transparent;
-  border-radius: var(--hc-ticker-select-radius, 10px);
+  border-radius: var(--hc-ticker-select-radius, 8px);
 }}
 [data-aeon-scope="ticker-coins"] [data-aeon-part="copy"] {{
   display: grid;
   justify-items: start;
   text-align: left;
+  gap: 0;
   flex: 1 1 auto;
   min-width: 0;
+  line-height: 1.2;
+}}
+[data-aeon-scope="ticker-coins"] [data-aeon-part="label"] {{
+  line-height: 1.2;
+}}
+[data-aeon-scope="ticker-coins"] [data-aeon-part="description"] {{
+  line-height: 1.2;
 }}
 [data-aeon-scope="ticker-coins"] .wallet-account-option-check {{
   margin-left: auto;
@@ -3567,10 +3583,33 @@ a.history-row-link:focus-visible,
 .grant-duration {{
   display: flex !important;
   flex-direction: column !important;
-  gap: 6px;
+  gap: 4px;
   width: 100%;
   min-width: 0;
   flex-shrink: 0;
+}}
+.grant-duration [role='radiogroup'] {{
+  display: flex !important;
+  flex-direction: row !important;
+  flex-wrap: nowrap !important;
+  gap: 2px;
+  padding: 3px;
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+}}
+.grant-duration [data-aeon-part='item'] {{
+  flex: 1 1 auto !important;
+  min-width: 0 !important;
+  min-height: 28px !important;
+  height: 28px !important;
+  padding: 0 6px !important;
+  display: inline-flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+  white-space: nowrap !important;
+  font-size: var(--hc-text-xs) !important;
+  line-height: 1 !important;
 }}
 .scope-list {{
   display: flex !important;
@@ -3644,7 +3683,9 @@ a.history-row-link:focus-visible,
 .auto-pay {{
   display: flex !important;
   flex-direction: column !important;
-  gap: 10px;
+  gap: 8px;
+  margin: 4px 0 !important;
+  padding: 8px 10px !important;
   width: 100%;
   min-width: 0;
   box-sizing: border-box;
@@ -3782,19 +3823,24 @@ a.history-row-link:focus-visible,
 }}
 .auto-pay-toggle {{
   display: flex;
-  align-items: flex-start;
-  gap: 10px;
+  align-items: center;
+  gap: 8px;
   min-width: 0;
   width: 100%;
+  font-size: var(--hc-text-sm);
+  line-height: 1.3;
 }}
 .auto-pay-toggle input {{
-  width: 18px !important;
-  min-width: 18px !important;
-  max-width: 18px !important;
-  height: 18px !important;
-  flex: 0 0 18px !important;
+  width: 16px !important;
+  min-width: 16px !important;
+  max-width: 16px !important;
+  height: 16px !important;
+  min-height: 16px !important;
+  max-height: 16px !important;
+  flex: 0 0 16px !important;
+  align-self: center !important;
   padding: 0 !important;
-  margin: 2px 0 0 !important;
+  margin: 0 !important;
 }}
 .auto-pay-toggle span {{
   min-width: 0;
@@ -3804,22 +3850,54 @@ a.history-row-link:focus-visible,
 }}
 .auto-pay-params {{
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   align-items: center;
   gap: 6px;
-  padding: 2px 0 2px 26px;
+  padding: 0;
+  width: 100%;
+  min-width: 0;
+}}
+.auto-pay-field {{
+  display: inline-flex !important;
+  align-items: center !important;
+  gap: 3px !important;
+  height: 28px !important;
+  min-height: 28px !important;
+  max-height: 28px !important;
+  padding: 0 7px !important;
+  box-sizing: border-box !important;
 }}
 .auto-pay-field input {{
-  width: 56px !important;
-  min-width: 44px !important;
-  max-width: 72px !important;
+  width: 40px !important;
+  min-width: 32px !important;
+  max-width: 56px !important;
+  height: 22px !important;
+  min-height: 0 !important;
+  max-height: 22px !important;
+  line-height: 22px !important;
+  font-size: 13px !important;
   flex: 0 0 auto !important;
   padding: 0 !important;
+  margin: 0 !important;
 }}
 .auto-pay-field-hours input {{
-  width: 44px !important;
-  min-width: 36px !important;
-  max-width: 56px !important;
+  width: 30px !important;
+  min-width: 24px !important;
+  max-width: 40px !important;
+  text-align: center !important;
+}}
+.auto-pay-prefix,
+.auto-pay-suffix,
+.auto-pay-sep {{
+  font-size: var(--hc-text-xs) !important;
+  line-height: 1 !important;
+}}
+.auto-pay-unit {{
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex-shrink: 0;
 }}
 /* Rust ArtworkImage renders a direct <img> without TS's .deferred-image wrapper;
    size Activity row thumbnails, stack faces, and app-badge avatars within their 36px/16px frames. */
@@ -4216,7 +4294,58 @@ button.collection-grid-main *,
   overflow-y: auto;
   overflow-x: hidden;
 }}
+.chat-sidebar-toolbar {{
+  display: flex !important;
+  align-items: center !important;
+  justify-content: space-between !important;
+  gap: 8px !important;
+  padding: 8px 10px !important;
+  min-height: 44px;
+  box-sizing: border-box;
+  min-width: 0;
+}}
+.chat-unread-toggle {{
+  display: inline-flex !important;
+  align-items: center !important;
+  gap: 6px !important;
+  flex: 0 0 auto !important;
+  width: auto !important;
+  min-height: 28px !important;
+  padding: 0 8px !important;
+  white-space: nowrap !important;
+}}
+.chat-unread-toggle input {{
+  width: 14px !important;
+  min-width: 14px !important;
+  max-width: 14px !important;
+  height: 14px !important;
+  min-height: 14px !important;
+  max-height: 14px !important;
+  flex: 0 0 14px !important;
+  padding: 0 !important;
+  margin: 0 !important;
+  border-radius: 3px !important;
+}}
+.chat-sidebar-toolbar .btn-icon {{
+  width: 28px !important;
+  height: 28px !important;
+  min-width: 28px !important;
+  min-height: 28px !important;
+  flex: 0 0 28px !important;
+  padding: 0 !important;
+}}
+.chat-search .search-field input {{
+  padding: 0 12px 0 34px !important;
+}}
+.chat-search .search-field [data-aeon-part="mark"] {{
+  left: 10px !important;
+  top: 50% !important;
+  transform: translateY(-50%) !important;
+}}
 .chat-thread-identity {{
+  display: flex !important;
+  align-items: center !important;
+  gap: 10px !important;
   flex: 1 1 0;
   min-width: 0;
   margin-right: auto;
@@ -4226,7 +4355,20 @@ button.collection-grid-main *,
   flex-direction: column;
   gap: 2px;
   min-width: 0;
-  flex: 1 1 0;
+  flex: 1 1 auto;
+  height: auto;
+}}
+.chat-thread-titles strong,
+.chat-thread-sub {{
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}}
+.chat-composer-toolbar {{
+  display: flex !important;
+  align-items: center !important;
+  gap: 6px !important;
+  padding-bottom: 4px;
 }}
 .chat-thread-head .chat-call-btn {{
   margin-inline-end: 0;

@@ -641,13 +641,26 @@ pub fn ChatComposer(
                 placeholder: "Message {peer_label}",
                 value: "{draft}",
                 oninput: move |e| on_draft_change.call(e.value()),
+                onkeydown: move |e: KeyboardEvent| {
+                    if e.key() == Key::Enter && !trimmed_empty {
+                        e.prevent_default();
+                        show_commands.set(false);
+                        on_submit.call(());
+                    }
+                },
             }
             div { "data-aeon-part": "actions",
                 button {
-                    r#type: "submit",
+                    r#type: "button",
                     class: "chat-send-btn",
                     aria_label: "Send",
                     disabled: trimmed_empty,
+                    onclick: move |_| {
+                        if !trimmed_empty {
+                            show_commands.set(false);
+                            on_submit.call(());
+                        }
+                    },
                     SendIcon { size: 18 }
                 }
             }

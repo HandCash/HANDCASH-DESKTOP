@@ -496,6 +496,8 @@ pub(crate) struct BntLedger {
     pub rows: Vec<StoredBntRow>,
     #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
     pub row_senders: std::collections::HashMap<String, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dropped_assets: Vec<String>,
 }
 
 fn is_compressed_pubkey_hex(s: &str) -> bool {
@@ -1538,15 +1540,9 @@ fn push_clause(script: &mut Vec<u8>, fields: &BntDeployFields, holder_pub: &[u8;
         return Ok(());
     }
     let issuer_keys = derived_issuer_clause_keys(fields)?;
-    if let Some(ref relk) = fields.relk {
-        let iss_hex: HashSet<String> = issuer_keys.iter().map(|k| encode_hex(k)).collect();
-        if relk.iter().any(|rk| {
-            let low = rk.trim().to_ascii_lowercase();
-            iss_hex.contains(&low) || fields.iss.iter().any(|ik| ik.eq_ignore_ascii_case(&low))
-        }) {
-            return Err(BntRefusal::new("bad-asset-args", "A release key may not also be an issuer key."));
-        }
-    }
+    // Release-key disjointness (`HC-S18-07`) is enforced on new issuance in
+    // `validate_issue_bnt_args`; `push_clause` must still encode already-issued
+    // on-chain scripts so existing tokens can be transferred or burned.
     script.push(OP_CHECKSIGVERIFY);
     script.push(OP_IF);
     if issuer_keys.len() == 1 && fields.m == 1 {
@@ -1598,15 +1594,9 @@ pub fn bnt_beacon_lock(fields: &BntDeployFields) -> Result<Vec<u8>, BntRefusal> 
         return Err(BntRefusal::new("bad-asset-args", "Only countersigned IPT assets have a beacon."));
     }
     let issuer_keys = derived_issuer_clause_keys(fields)?;
-    if let Some(ref relk) = fields.relk {
-        let iss_hex: HashSet<String> = issuer_keys.iter().map(|k| encode_hex(k)).collect();
-        if relk.iter().any(|rk| {
-            let low = rk.trim().to_ascii_lowercase();
-            iss_hex.contains(&low) || fields.iss.iter().any(|ik| ik.eq_ignore_ascii_case(&low))
-        }) {
-            return Err(BntRefusal::new("bad-asset-args", "A release key may not also be an issuer key."));
-        }
-    }
+    // Release-key disjointness (`HC-S18-07`) is enforced on new issuance in
+    // `validate_issue_bnt_args`; `bnt_beacon_lock` must still reconstruct
+    // already-issued beacons during transfer/burn/spend.
     let mut s = Vec::with_capacity(96);
     s.push(OP_IF);
     if issuer_keys.len() == 1 && fields.m == 1 {
@@ -4899,6 +4889,200 @@ fn normalize_outpoint_key(op: &str) -> String {
     op.trim().to_ascii_lowercase().replace('_', ".")
 }
 
+fn normalize_bnt_asset_key(id: &str) -> String {
+    id.trim().to_ascii_lowercase().replace('.', "_")
+}
+
+/// Extract the canonical BNT/IPT asset id from a discovered wallet UTXO or legacy Toolbox row.
+fn extract_bnt_asset_id_from_row(
+    txid: &str,
+    vout: u32,
+    derivation_json: Option<&str>,
+    custom_instructions_direct: Option<&str>,
+    direct_tags: &[String],
+    script_bytes: Option<&[u8]>,
+) -> Option<String> {
+    let parsed_script = script_bytes.and_then(parse_bnt_script_output);
+    match &parsed_script {
+        Some(ParsedBntScript::Deploy { .. }) => {
+            if txid.len() == 64 && vout <= u8::MAX as u32 {
+                if let Ok(aid) = bnt_asset_id(txid, vout as u8) {
+                    return Some(aid);
+                }
+            }
+        }
+        Some(ParsedBntScript::Held { asset_id, .. })
+        | Some(ParsedBntScript::Authority { asset_id, .. }) => return Some(asset_id.clone()),
+        None => {}
+    }
+    let deriv_val: Option<Value> = derivation_json
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| serde_json::from_str::<Value>(s).ok());
+    let ci_val: Option<Value> = custom_instructions_direct
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+        .or_else(|| {
+            deriv_val
+                .as_ref()?
+                .get("customInstructions")
+                .and_then(Value::as_str)
+                .and_then(|s| serde_json::from_str::<Value>(s).ok())
+        });
+    for src in [ci_val.as_ref(), deriv_val.as_ref()].into_iter().flatten() {
+        for k in ["asset", "assetId", "id", "tokenId"] {
+            if let Some(s) = src
+                .get(k)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let low = s.to_ascii_lowercase();
+                if is_bnt_asset_id(&low) {
+                    return Some(low);
+                }
+            }
+        }
+    }
+    let mut tags: Vec<String> = direct_tags.to_vec();
+    if let Some(arr) = deriv_val
+        .as_ref()
+        .and_then(|v| v.get("tags"))
+        .and_then(Value::as_array)
+    {
+        for t in arr {
+            if let Some(s) = t.as_str() {
+                tags.push(s.to_string());
+            }
+        }
+    }
+    for tag in &tags {
+        for prefix in ["bntft:", "bntnft:", "iptft:", "iptnft:", "bnt:"] {
+            if let Some(rest) = tag.strip_prefix(prefix) {
+                let cand = rest.trim().to_ascii_lowercase();
+                if is_bnt_asset_id(&cand) {
+                    return Some(cand);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Drop an invalid/old-format BNT or IPT asset record from this wallet locally.
+///
+/// Marks matching durable ledger rows spent, records the asset id (and any deploy
+/// aliases) in `dropped_assets` so legacy ToolboxDb / cache rows do not reappear,
+/// and quarantines matching active UTXOs in `AccountStore`. Nothing is signed or
+/// broadcast on chain.
+pub fn drop_bnt_asset(
+    services: &AppServices,
+    summary: &SessionSummary,
+    asset_id: &str,
+) -> Result<usize, BntRefusal> {
+    let target = normalize_bnt_asset_key(asset_id);
+    if target.is_empty() {
+        return Err(BntRefusal::new("bad-asset-args", "Missing assetId."));
+    }
+    let mut target_ids: HashSet<String> = HashSet::new();
+    target_ids.insert(target.clone());
+    let mut dropped_outpoints: HashSet<String> = HashSet::new();
+    let mut dropped_rows = 0usize;
+
+    update_ledger(services, summary, |ledger| {
+        for deploy in &ledger.deploys {
+            let aid = normalize_bnt_asset_key(&deploy.asset_id);
+            let ipt_id = format!("{}_{}", deploy.txid.to_ascii_lowercase(), deploy.vout);
+            let bnt_id = if deploy.txid.len() == 64 && deploy.vout <= u8::MAX as u32 {
+                bnt_asset_id(&deploy.txid, deploy.vout as u8)
+                    .ok()
+                    .map(|s| s.to_ascii_lowercase())
+            } else {
+                None
+            };
+            let matched = aid == target
+                || ipt_id == target
+                || bnt_id.as_deref() == Some(target.as_str());
+            if matched {
+                target_ids.insert(aid);
+                target_ids.insert(ipt_id);
+                if let Some(b) = bnt_id {
+                    target_ids.insert(b);
+                }
+            }
+        }
+        for id in &target_ids {
+            if !ledger
+                .dropped_assets
+                .iter()
+                .any(|existing| normalize_bnt_asset_key(existing) == *id)
+            {
+                ledger.dropped_assets.push(id.clone());
+            }
+        }
+        for row in &mut ledger.rows {
+            let row_id = normalize_bnt_asset_key(&row.asset_id);
+            if !row.spent && target_ids.contains(&row_id) {
+                row.spent = true;
+                dropped_outpoints.insert(normalize_outpoint_key(&row.outpoint));
+                dropped_rows += 1;
+            }
+        }
+        Ok(())
+    })
+    .map_err(|e| BntRefusal::new("storage-error", e))?;
+
+    let mut quarantined = 0usize;
+    let engine_has_state = services
+        .engine
+        .has_wallet_state(&summary.account_id, summary.generation)
+        .unwrap_or(false);
+    if engine_has_state {
+        let engine_bnt_rows = services
+            .engine
+            .block_on(services.engine.list_all_bnt_basket_utxos(
+                &summary.account_id,
+                summary.generation,
+            ))
+            .unwrap_or_default();
+        for (utxo, script_bytes) in engine_bnt_rows {
+            if !matches!(
+                utxo.state,
+                handcash_storage::UtxoState::Spendable
+                    | handcash_storage::UtxoState::Reserved
+                    | handcash_storage::UtxoState::UnconfirmedChange
+            ) {
+                continue;
+            }
+            let norm_op = normalize_outpoint_key(&utxo.outpoint);
+            let matched = dropped_outpoints.contains(&norm_op)
+                || extract_bnt_asset_id_from_row(
+                    &utxo.txid,
+                    utxo.vout,
+                    utxo.derivation_json.as_deref(),
+                    None,
+                    &[],
+                    script_bytes.as_deref(),
+                )
+                .map(|id| normalize_bnt_asset_key(&id))
+                .is_some_and(|id| target_ids.contains(&id));
+            if matched
+                && services
+                    .engine
+                    .quarantine_utxo(&summary.account_id, summary.generation, &utxo.outpoint)
+                    .is_ok()
+            {
+                quarantined += 1;
+            }
+        }
+    }
+    // Always refresh the snapshot so already-quarantined or legacy/ToolboxDb rows
+    // disappear immediately after being recorded in `dropped_assets`.
+    services.notify_snapshot_changed();
+    Ok(dropped_rows + quarantined)
+}
+
 fn merge_discovered_bnt_row(
     agg: &mut std::collections::BTreeMap<String, AggBntAsset>,
     ledger_deploys: &std::collections::HashMap<String, &StoredBntDeploy>,
@@ -5234,6 +5418,11 @@ pub fn read_bnt_assets_for_snapshot(
     summary: &SessionSummary,
 ) -> Vec<SnapshotBntAsset> {
     let ledger = load_ledger(services, summary);
+    let dropped_set: HashSet<String> = ledger
+        .dropped_assets
+        .iter()
+        .map(|id| normalize_bnt_asset_key(id))
+        .collect();
     let mut agg: std::collections::BTreeMap<String, AggBntAsset> = std::collections::BTreeMap::new();
     let mut seen_outpoints: HashSet<String> = HashSet::new();
 
@@ -5251,6 +5440,9 @@ pub fn read_bnt_assets_for_snapshot(
 
     // 1. Native durable BNT/IPT ledger rows.
     for deploy in &ledger.deploys {
+        if dropped_set.contains(&normalize_bnt_asset_key(&deploy.asset_id)) {
+            continue;
+        }
         let active_rows: Vec<&StoredBntRow> = ledger
             .rows
             .iter()
@@ -5423,7 +5615,11 @@ pub fn read_bnt_assets_for_snapshot(
 
     let mut out: Vec<SnapshotBntAsset> = agg
         .into_values()
-        .filter(|a| a.outputs > 0 && (a.balance > 0 || a.authority))
+        .filter(|a| {
+            a.outputs > 0
+                && (a.balance > 0 || a.authority)
+                && !dropped_set.contains(&normalize_bnt_asset_key(&a.asset_id))
+        })
         .map(AggBntAsset::into_snapshot)
         .collect();
     out.sort_by(|a, b| {
@@ -13804,6 +14000,42 @@ pub(crate) mod tests {
         assert_eq!(body["recipient"].as_str(), Some(BNT_BURN_HOLDER));
         assert_eq!(body["acceptedBy"].as_str(), Some("pending-issuer"));
         assert_eq!(body["amount"].as_str(), Some("40"));
+
+        services.lock();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn drop_bnt_asset_hides_rows_and_aliases_from_snapshot() {
+        let (dir, services, summary, _deriver) = seed_test_funding_wallet("drop-bnt-local");
+        let orphan_id = "ee".repeat(20);
+        update_ledger(&services, &summary, |led| {
+            led.rows.push(StoredBntRow {
+                outpoint: format!("{}.0", "ff".repeat(32)),
+                txid: "ff".repeat(32),
+                vout: 0,
+                satoshis: 1,
+                asset_id: orphan_id.clone(),
+                basket: "bntft".to_string(),
+                form: "held".to_string(),
+                amount: 25,
+                authority: false,
+                issued: None,
+                locking_script_hex: String::new(),
+                derivation_prefix: String::new(),
+                derivation_suffix: String::new(),
+                spent: false,
+            });
+            Ok(())
+        })
+        .unwrap();
+
+        let dropped = drop_bnt_asset(&services, &summary, &orphan_id).unwrap();
+        assert_eq!(dropped, 1);
+        let ledger = load_ledger(&services, &summary);
+        assert!(ledger.rows.iter().all(|r| r.spent));
+        assert!(ledger.dropped_assets.iter().any(|id| id == &orphan_id));
+        assert!(read_bnt_assets_for_snapshot(&services, &summary).is_empty());
 
         services.lock();
         let _ = std::fs::remove_dir_all(&dir);

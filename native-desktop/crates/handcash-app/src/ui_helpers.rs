@@ -155,6 +155,83 @@ pub(crate) fn is_compressed_pubkey_hex_str(raw: &str) -> bool {
         && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+/// Filters saved contacts for Send recipient autocomplete/picker lists.
+///
+/// Shows up to `limit` contacts when `raw_to` is empty and `show_when_empty` is
+/// true, when the user types `$`/`@`, or when `raw_to` matches a contact's
+/// handle, label, or identity key (case-insensitive). Excludes a contact whose
+/// `$handle` or `identity_key` already exactly matches `raw_to`.
+pub(crate) fn match_send_friends(
+    friends: &[crate::state::FriendRecord],
+    raw_to: &str,
+    show_when_empty: bool,
+    limit: usize,
+) -> Vec<crate::state::FriendRecord> {
+    let trimmed = raw_to.trim();
+    if trimmed.is_empty() {
+        return if show_when_empty {
+            friends.iter().take(limit).cloned().collect()
+        } else {
+            Vec::new()
+        };
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let q = lower.trim_start_matches("@$").trim_start_matches('$').trim_start_matches('@');
+    if q.is_empty() {
+        return friends.iter().take(limit).cloned().collect();
+    }
+    friends
+        .iter()
+        .filter(|f| {
+            let norm_handle = f
+                .handle
+                .as_deref()
+                .map(|h| {
+                    h.trim()
+                        .trim_start_matches("@$")
+                        .trim_start_matches('$')
+                        .trim_start_matches('@')
+                        .to_ascii_lowercase()
+                })
+                .filter(|h| !h.is_empty());
+            let norm_ik = f.identity_key.trim().to_ascii_lowercase();
+            let exact_handle = norm_handle
+                .as_deref()
+                .is_some_and(|h| format!("${h}") == lower);
+            let exact_ik = !norm_ik.is_empty() && norm_ik == lower;
+            if exact_handle || exact_ik {
+                return false;
+            }
+            let handle_match = norm_handle.as_deref().is_some_and(|h| h.contains(q));
+            let label_match = f.label.to_ascii_lowercase().contains(q);
+            let ik_match = !norm_ik.is_empty() && norm_ik.contains(q);
+            handle_match || label_match || ik_match
+        })
+        .take(limit)
+        .cloned()
+        .collect()
+}
+
+pub(crate) fn send_friend_target(friend: &crate::state::FriendRecord) -> String {
+    friend
+        .handle
+        .as_deref()
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+        .map(|h| format!("${}", h.trim_start_matches('$').trim_start_matches('@')))
+        .unwrap_or_else(|| friend.identity_key.clone())
+}
+
+pub(crate) fn send_friend_subtitle(friend: &crate::state::FriendRecord) -> String {
+    friend
+        .handle
+        .as_deref()
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+        .map(|h| format!("${}", h.trim_start_matches('$').trim_start_matches('@')))
+        .unwrap_or_else(|| crate::state::truncate_mid(&friend.identity_key, 12))
+}
+
 pub(crate) fn resolve_bnt_recipient_key(
     services: &crate::state::AppServices,
     summary: &crate::state::SessionSummary,
@@ -454,4 +531,40 @@ pub struct ImportedSourceView {
     pub has_scan: bool,
     pub scan_complete: bool,
     pub last_sweep_summary: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn friend(id: &str, label: &str, handle: Option<&str>, ik: &str) -> crate::state::FriendRecord {
+        crate::state::FriendRecord {
+            id: id.into(),
+            label: label.into(),
+            identity_key: ik.into(),
+            created_at: 0,
+            handle: handle.map(str::to_string),
+            messagebox: None,
+        }
+    }
+
+    #[test]
+    fn match_send_friends_browses_filters_and_excludes_exact() {
+        let alice_ik = format!("02{}", "a".repeat(64));
+        let bob_ik = format!("03{}", "b".repeat(64));
+        let friends = vec![
+            friend("1", "Alice Smith", Some("$alice"), &alice_ik),
+            friend("2", "Bob", None, &bob_ik),
+        ];
+        assert!(match_send_friends(&friends, "", false, 5).is_empty());
+        assert_eq!(match_send_friends(&friends, "", true, 5).len(), 2);
+        assert_eq!(match_send_friends(&friends, "$", false, 5).len(), 2);
+        assert_eq!(match_send_friends(&friends, "ali", false, 5).len(), 1);
+        assert_eq!(match_send_friends(&friends, "03bbb", false, 5).len(), 1);
+        assert!(match_send_friends(&friends, "$alice", false, 5).is_empty());
+        assert!(match_send_friends(&friends, &bob_ik, false, 5).is_empty());
+        assert_eq!(send_friend_target(&friends[0]), "$alice");
+        assert_eq!(send_friend_subtitle(&friends[0]), "$alice");
+        assert_eq!(send_friend_target(&friends[1]), bob_ik);
+    }
 }

@@ -2670,6 +2670,7 @@ pub fn SendCollectablePanel(
     let send_chart = use_aeon_machine::<AssetSendMachine>();
     let exec_chart = use_aeon_machine::<AsyncActionMachine>();
     let mut last_seq = use_signal(|| dock_trigger.read().seq);
+    let mut show_contacts = use_signal(|| false);
 
     let items = pick_items(&snap, &outpoints);
     let batch = items.len() > 1;
@@ -2688,27 +2689,11 @@ pub fn SendCollectablePanel(
     };
 
     let friends = services.list_friends();
-    let q = raw_to.trim().trim_start_matches('$').to_ascii_lowercase();
-    let matching_friends: Vec<_> = if !is_confirming && !is_failure && !q.is_empty() && parsed.is_none() || (!is_confirming && !is_failure && raw_to.trim().starts_with('$')) {
-        friends
-            .iter()
-            .filter(|f| {
-                let handle_match = f
-                    .handle
-                    .as_deref()
-                    .map(|h| h.trim().trim_start_matches('$').to_ascii_lowercase())
-                    .is_some_and(|h| !h.is_empty() && h.contains(&q));
-                let label_match = f.label.to_ascii_lowercase().contains(&q);
-                let exact_handle = f
-                    .handle
-                    .as_deref()
-                    .map(|h| format!("${}", h.trim().trim_start_matches('$').to_ascii_lowercase()))
-                    .is_some_and(|h| h == raw_to.trim().to_ascii_lowercase());
-                !exact_handle && (handle_match || label_match)
-            })
-            .take(5)
-            .cloned()
-            .collect()
+    let matching_friends = if !is_confirming
+        && !is_failure
+        && (raw_to.trim().starts_with('$') || raw_to.trim().starts_with('@') || parsed.is_none())
+    {
+        crate::ui_helpers::match_send_friends(&friends, &raw_to, *show_contacts.read(), 5)
     } else {
         Vec::new()
     };
@@ -2962,12 +2947,14 @@ pub fn SendCollectablePanel(
                                         autocomplete: "off",
                                         spellcheck: false,
                                         value: "{raw_to}",
+                                        onfocus: move |_| show_contacts.set(true),
+                                        onclick: move |_| show_contacts.set(true),
                                         oninput: move |e| {
                                             send_chart.send(AssetSendEvent::Edit {
                                                 to: Some(e.value()),
                                                 quantity: None,
-                                                friend_label: None,
-                                                payee_identity_key: None,
+                                                friend_label: Some(None),
+                                                payee_identity_key: Some(None),
                                             });
                                         },
                                     }
@@ -2986,22 +2973,17 @@ pub fn SendCollectablePanel(
                                     ul { class: "friend-suggest-list send-friend-suggest", role: "listbox",
                                         for friend in matching_friends {
                                             {
-                                                let target = friend
-                                                    .handle
-                                                    .as_deref()
-                                                    .map(str::trim)
-                                                    .filter(|h| !h.is_empty())
-                                                    .map(|h| format!("${}", h.trim_start_matches('$')))
-                                                    .unwrap_or_else(|| friend.identity_key.clone());
+                                                let target = crate::ui_helpers::send_friend_target(&friend);
+                                                let subtitle = crate::ui_helpers::send_friend_subtitle(&friend);
                                                 let flabel = friend.label.clone();
                                                 let fik = friend.identity_key.clone();
-                                                let short_ik = truncate_mid(&fik, 12);
                                                 rsx! {
                                                     li { key: "{friend.id}",
                                                         button {
                                                             r#type: "button",
                                                             class: "friend-suggest-item",
                                                             onclick: move |_| {
+                                                                show_contacts.set(false);
                                                                 send_chart.send(AssetSendEvent::Edit {
                                                                     to: Some(target.clone()),
                                                                     quantity: None,
@@ -3011,7 +2993,7 @@ pub fn SendCollectablePanel(
                                                             },
                                                             span { class: "friend-suggest-copy",
                                                                 strong { "{friend.label}" }
-                                                                span { class: "mono", "{short_ik}" }
+                                                                span { class: "mono", "{subtitle}" }
                                                             }
                                                         }
                                                     }

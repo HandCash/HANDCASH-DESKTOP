@@ -629,7 +629,9 @@ pub fn dispatch_peer_chat_envelope(
         return;
     }
     let runner = move || async move {
-        let _ = send_peer_chat_envelope(&services, &peer_identity_key, &text, attachment.as_ref()).await;
+        if let Err(err) = send_peer_chat_envelope(&services, &peer_identity_key, &text, attachment.as_ref()).await {
+            eprintln!("[handcash-chat] delivery failed to {}: {err}", &peer_identity_key[..peer_identity_key.len().min(12)]);
+        }
     };
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
         handle.spawn(runner());

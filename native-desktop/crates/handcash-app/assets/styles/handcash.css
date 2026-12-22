@@ -2631,10 +2631,15 @@ html[data-aeon-mode='light'] .bsv-toast-cover::after {
   opacity: 1;
 }
 
+.what-is-bsv[data-aeon-state='choosing'] {
+  padding: 6px;
+  gap: 0;
+}
+
 [data-aeon-scope='ticker-coins'] {
   width: 100%;
   display: grid;
-  gap: 8px;
+  gap: 4px;
   align-content: start;
   justify-items: stretch;
   text-align: left;
@@ -2643,7 +2648,7 @@ html[data-aeon-mode='light'] .bsv-toast-cover::after {
 [data-aeon-scope='ticker-coins'] [data-aeon-part='list'] {
   width: 100%;
   display: grid;
-  gap: 4px;
+  gap: 2px;
   margin: 0;
   padding: 0;
   list-style: none;
@@ -2659,10 +2664,11 @@ html[data-aeon-mode='light'] .bsv-toast-cover::after {
   display: flex;
   align-items: center;
   justify-content: flex-start;
-  gap: 10px;
-  padding: 8px 10px;
+  gap: 8px;
+  min-height: 36px;
+  padding: 5px 10px;
   border: 0;
-  border-radius: var(--hc-ticker-select-radius, 10px);
+  border-radius: var(--hc-ticker-select-radius, 8px);
   background: transparent;
   color: inherit;
   font: inherit;
@@ -2706,14 +2712,16 @@ html:not([data-aeon-mode='light']) [data-aeon-scope='ticker-coins'] {
   display: grid;
   justify-items: start;
   text-align: left;
-  gap: 1px;
+  gap: 0;
   min-width: 0;
+  line-height: 1.2;
 }
 
 [data-aeon-scope='ticker-coins'] [data-aeon-part='description'] {
   color: var(--hc-muted);
   font-size: var(--hc-text-xs);
   font-variant-numeric: tabular-nums;
+  line-height: 1.2;
 }
 
 /* Fixed slot: chart ↔ about swap without changing panel height */
@@ -3299,30 +3307,30 @@ html[data-aeon-mode='light'] .permission-backdrop {
 }
 
 .auto-pay {
-  margin: 10px 0 8px;
-  padding: 10px 12px 12px;
+  margin: 4px 0;
+  padding: 8px 10px;
   border-radius: var(--hc-radius);
   background: var(--hc-hover);
   border: var(--hc-border-w) solid var(--hc-border);
   display: grid;
-  gap: 14px;
+  gap: 8px;
 }
 
 .auto-pay-toggle {
   display: flex;
-  align-items: flex-start;
-  gap: 10px;
+  align-items: center;
+  gap: 8px;
   cursor: pointer;
-  font-size: var(--hc-text-lg);
-  line-height: 1.35;
+  font-size: var(--hc-text-sm);
+  line-height: 1.3;
   color: var(--hc-text);
   user-select: none;
 }
 
 .auto-pay-toggle input {
-  width: 18px;
-  height: 18px;
-  margin-top: 1px;
+  width: 16px;
+  height: 16px;
+  margin: 0;
   accent-color: var(--hc-accent);
   cursor: pointer;
   flex-shrink: 0;
@@ -3338,22 +3346,23 @@ html[data-aeon-mode='light'] .permission-backdrop {
   min-width: 0;
 }
 
-/* Wraps because this panel also renders in the narrow dashboard side column,
-   where a single nowrap row clipped the trailing "hours". */
+/* Single compact row even in the narrow dashboard side column. */
 .auto-pay-params {
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   align-items: center;
-  gap: 8px;
-  padding: 2px 0 2px 28px;
+  gap: 6px;
+  padding: 0;
 }
 
 .auto-pay-field {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: 3px;
   min-width: 0;
-  padding: 8px 10px;
+  height: 28px;
+  padding: 0 7px;
+  box-sizing: border-box;
   border-radius: var(--hc-radius);
   background: var(--hc-sunken);
   border: var(--hc-border-w) solid var(--hc-border);
@@ -3366,17 +3375,19 @@ html[data-aeon-mode='light'] .permission-backdrop {
 }
 
 .auto-pay-field input {
-  width: 3.25rem;
+  width: 2.75rem;
   min-width: 0;
+  height: 22px;
   border: none;
   background: transparent;
   color: var(--hc-text);
   font: inherit;
+  font-size: var(--hc-text-sm);
   font-variant-numeric: tabular-nums;
   outline: none;
   padding: 0;
   margin: 0;
-  line-height: 1.2;
+  line-height: 22px;
 }
 
 /* Native steppers cost ~16px each and pushed the row over the column width;
@@ -3394,7 +3405,7 @@ html[data-aeon-mode='light'] .permission-backdrop {
 }
 
 .auto-pay-field-hours input {
-  width: 2.5rem;
+  width: 2rem;
   text-align: center;
 }
 
@@ -3402,7 +3413,7 @@ html[data-aeon-mode='light'] .permission-backdrop {
 .auto-pay-suffix,
 .auto-pay-sep {
   color: var(--hc-muted);
-  font-size: var(--hc-text-md);
+  font-size: var(--hc-text-xs);
   line-height: 1;
   white-space: nowrap;
 }
@@ -3417,7 +3428,7 @@ html[data-aeon-mode='light'] .permission-backdrop {
 .auto-pay-unit {
   display: inline-flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   min-width: 0;
 }
 
@@ -17371,6 +17382,13 @@ html[data-aeon-mode='light'] .receive-mode-opt[data-active] {
   border-radius: var(--hc-radius);
 }
 
+.burn-hero-media > .fungible-avatar {
+  width: 100% !important;
+  height: 100% !important;
+  max-width: 100%;
+  max-height: 100%;
+}
+
 .burn-hero-media.burn-hero-media--batch,
 .burn-hero-media:has(.burn-batch-preview) {
   display: flex;
@@ -21169,9 +21187,9 @@ html:is(.platform-mobile, .layout-compact) .titlebar-end > .status-pill .status-
 
 [data-aeon-scope='grant-duration'] {
   display: grid;
-  gap: 8px;
+  gap: 4px;
   min-width: 0;
-  margin: 4px 0;
+  margin: 2px 0;
 }
 
 [data-aeon-scope='grant-duration'] .grant-duration-label {
@@ -21181,9 +21199,9 @@ html:is(.platform-mobile, .layout-compact) .titlebar-end > .status-pill .status-
 
 [data-aeon-scope='grant-duration'] [role='radiogroup'] {
   display: flex;
-  flex-wrap: wrap;
-  gap: 4px;
-  padding: 4px;
+  flex-wrap: nowrap;
+  gap: 2px;
+  padding: 3px;
   border: var(--hc-border-w) solid var(--hc-border);
   border-radius: var(--hc-radius-sm);
   background: var(--hc-bg);
@@ -21191,15 +21209,18 @@ html:is(.platform-mobile, .layout-compact) .titlebar-end > .status-pill .status-
 
 [data-aeon-scope='grant-duration'] [data-aeon-part='item'] {
   flex: 1 1 auto;
-  min-height: 36px;
-  padding: 6px 10px;
+  min-width: 0;
+  min-height: 28px;
+  padding: 4px 6px;
   border: var(--hc-border-w) solid transparent;
   border-radius: var(--hc-radius-sm);
   background: transparent;
   color: var(--hc-muted);
   font: inherit;
   font-size: var(--hc-text-xs);
-  line-height: 1.3;
+  line-height: 1.2;
+  white-space: nowrap;
+  text-align: center;
   cursor: pointer;
 }
 
@@ -21510,6 +21531,11 @@ html[data-aeon-mode='light'] .wallet-actions .btn.btn-icon:focus-visible {
   font: inherit;
   cursor: pointer;
   transition: border-color 120ms ease, background 120ms ease;
+}
+
+/* Keep collapsed tile icons/labels centered even next to a spanned focused cell. */
+[data-aeon-scope='app-launcher'] [data-aeon-part='tile'] > * {
+  margin: auto;
 }
 
 [data-aeon-scope='app-launcher'] [data-aeon-part='tile']:hover {

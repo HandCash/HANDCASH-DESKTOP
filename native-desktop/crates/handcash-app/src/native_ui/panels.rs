@@ -12,7 +12,7 @@ use crate::brc100_native::pending_permission_diagnostics;
 use crate::dev_keys::{
     dev_key_recoverable, dev_key_removable, dev_key_short_pubkey, dev_key_sign_label,
     dev_key_sign_note, dev_key_wallet_note, dev_wallet_holdings, list_dev_keys, DevKeyView,
-    DevWalletStatus, DEV_KEY_FUND_PRESETS,
+    DevWalletStatus,
 };
 use crate::legacy_import::list_sources_for_active;
 use crate::machines::{DisplayCurrency, MarketCoin, NavChild, SettingSubpage};
@@ -2526,11 +2526,17 @@ pub fn project_setting_subpage(
 // ---------------------------------------------------------------------------
 
 const DEV_KEY_MASKED_SECRET: &str = "••••••••••••••••••••••••••••••••••••••••••••••••••••••••••••••••";
+const DEV_KEY_FUND_USD_PRESETS_CENTS: [u64; 3] = [10, 100, 500];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DevKeysPendingAction {
     CopyConfig(u32),
     CopyPrivateKey(u32),
+    Fund {
+        n: u32,
+        satoshis: u64,
+        usd_label: String,
+    },
     RevokeCert(u32),
     Recover(u32),
     Remove(u32),
@@ -2614,7 +2620,21 @@ pub fn project_dev_keys_panel(
     vm: &DashboardViewModel<'_>,
     actions: &mut ActionRegistry,
 ) {
-    let keys = list_dev_keys(vm.services);
+    let keys: Vec<DevKeyView> = list_dev_keys(vm.services)
+        .into_iter()
+        .filter(|k| {
+            let is_revoked = k.certificate.as_ref().is_some_and(|c| !c.active);
+            if !is_revoked {
+                return true;
+            }
+            // Keep a revoked key visible only if it still holds recoverable funds or assets.
+            k.wallet.as_ref().is_some_and(|w| {
+                matches!(w.status, DevWalletStatus::Settling { funding, recovering, .. } if funding > 0 || recovering > 0)
+                    || dev_wallet_holdings(&w.status)
+                        .is_some_and(|s| s.money > 0 || s.items > 0 || s.tokens > 0)
+            })
+        })
+        .collect();
     let panel_state = vm.dev_keys.panel_machine.state().as_str();
     let action_state = vm.dev_keys.action_state_attr();
     let fund_key = vm.dev_keys.fund_key();
@@ -2762,42 +2782,20 @@ pub fn project_dev_keys_panel(
             }
 
             if let Some(ref confirm) = vm.dev_keys.action_machine.context().confirm {
-                b.div(root)
-                    .class("permission-backdrop")
-                    .children(|b, backdrop| {
-                        b.div(backdrop)
-                            .class("permission-positioner")
-                            .children(|b, pos| {
-                                b.div(pos)
-                                    .class("panel modal permission-modal")
-                                    .attr("data-aeon-part", "async-action-confirm")
-                                    .state(action_state)
-                                    .children(|b, card| {
-                                        b.h2(card)
-                                            .attr("data-aeon-part", "title")
-                                            .text(confirm.title.clone());
-                                        b.p(card).text(confirm.body.clone());
-                                        b.div(card)
-                                            .class("actions")
-                                            .children(|b, row| {
-                                                let cancel_btn = b
-                                                    .button(row)
-                                                    .class("btn btn-ghost")
-                                                    .clickable()
-                                                    .text(confirm.cancel_label.clone().unwrap_or_else(|| "Cancel".into()))
-                                                    .finish();
-                                                actions.on_click(cancel_btn, TreeAction::DevKeyCancelConfirm);
-                                                let ok_btn = b
-                                                    .button(row)
-                                                    .class(if confirm.danger { "btn btn-danger" } else { "btn btn-primary" })
-                                                    .clickable()
-                                                    .text(confirm.confirm_label.clone())
-                                                    .finish();
-                                                actions.on_click(ok_btn, TreeAction::DevKeyConfirmAction);
-                                            });
-                                    });
-                            });
-                    });
+                crate::native_ui::permissions::project_confirm_permission_modal(
+                    b,
+                    root,
+                    "Developer keys",
+                    confirm.title.clone(),
+                    confirm.body.clone(),
+                    confirm.cancel_label.clone().unwrap_or_else(|| "Cancel".into()),
+                    confirm.confirm_label.clone(),
+                    confirm.danger,
+                    action_state,
+                    TreeAction::DevKeyCancelConfirm,
+                    TreeAction::DevKeyConfirmAction,
+                    actions,
+                );
             }
         });
 }
@@ -2898,7 +2896,13 @@ fn project_dev_key_card(
                 let held = dev_wallet_holdings(&wallet.status);
                 let bal_text = match held {
                     Some(s) => format_dev_primary(s.money, vm),
-                    None => if matches!(wallet.status, DevWalletStatus::Unreachable { .. }) { "—".into() } else { "…".into() },
+                    None => match wallet.status {
+                        DevWalletStatus::Settling { funding, .. } if funding > 0 => {
+                            format_dev_primary(funding, vm)
+                        }
+                        DevWalletStatus::Unreachable { .. } => "—".into(),
+                        _ => "…".into(),
+                    },
                 };
                 let items_text = held.map(|s| s.items.to_string()).unwrap_or_else(|| "—".into());
                 let tokens_text = held.map(|s| s.tokens.to_string()).unwrap_or_else(|| "—".into());
@@ -3072,7 +3076,16 @@ fn project_dev_key_card(
             }
 
             if fund_key == Some(key.n) && key.legacy_stub.is_none() {
-                let fund_sats: u64 = vm.dev_keys.fund_amount.trim().parse().unwrap_or(0);
+                let fund_usd: Option<f64> = vm
+                    .dev_keys
+                    .fund_amount
+                    .trim()
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|v| v.is_finite() && *v > 0.0);
+                let fund_sats: u64 = fund_usd
+                    .and_then(|u| vm.fx.fiat_to_coin_units(crate::machines::MarketCoin::Bsv, u, crate::machines::FiatCode::Usd))
+                    .unwrap_or(0);
                 b.div(li)
                     .class("settings-form")
                     .attr("data-aeon-part", "fund")
@@ -3081,8 +3094,8 @@ fn project_dev_key_card(
                             .input(form)
                             .class("field-input")
                             .attr("type", "text")
-                            .attr("placeholder", "Amount (sats), e.g. 10000")
-                            .attr("aria-label", "Fund amount in satoshis")
+                            .attr("placeholder", "Amount (USD), e.g. 1.00")
+                            .attr("aria-label", "Fund amount in USD")
                             .input_value(vm.dev_keys.fund_amount.clone())
                             .listener("input")
                             .finish();
@@ -3091,20 +3104,24 @@ fn project_dev_key_card(
                         b.div(form)
                             .attr("data-aeon-part", "fund-presets")
                             .children(|b, presets| {
-                                for sats in DEV_KEY_FUND_PRESETS {
+                                for cents in DEV_KEY_FUND_USD_PRESETS_CENTS {
+                                    let preset_usd = cents as f64 / 100.0;
+                                    let selected = fund_usd.is_some_and(|u| (u - preset_usd).abs() < 0.0001);
                                     let chip = b
                                         .button(presets)
                                         .class("permission-chip")
-                                        .state(if fund_sats == sats { "selected" } else { "idle" })
+                                        .state(if selected { "selected" } else { "idle" })
                                         .clickable()
-                                        .text(format!("{sats} sats"))
+                                        .text(format!("${preset_usd:.2}"))
                                         .finish();
-                                    actions.on_click(chip, TreeAction::DevKeySetFundPreset(sats));
+                                    actions.on_click(chip, TreeAction::DevKeySetFundUsdPreset(cents));
                                 }
                             });
 
                         let preview = if fund_sats > 0 {
-                            format!("≈ {} from this wallet.", format_dev_primary(fund_sats, vm))
+                            format!("≈ {} from this wallet.", format_bsv(fund_sats))
+                        } else if fund_usd.is_some() {
+                            "Exchange rate unavailable — try again in a moment.".to_string()
                         } else {
                             "Paid from this wallet.".to_string()
                         };
@@ -3126,8 +3143,8 @@ fn project_dev_key_card(
                                 }
                                 let fund_label = if vm.dev_keys.running_action("fund") {
                                     "Sending…".to_string()
-                                } else if fund_sats > 0 {
-                                    format!("Fund {fund_sats} sats")
+                                } else if let Some(u) = fund_usd {
+                                    format!("Fund ${u:.2}")
                                 } else {
                                     "Fund".to_string()
                                 };
@@ -3156,7 +3173,7 @@ fn project_dev_key_card(
                             actions.on_click(copy_btn, TreeAction::DevKeyCopyPubkey(stub.public_key.clone()));
                             let rm_btn = b
                                 .button(row)
-                                .class("btn btn-ghost")
+                                .class("btn btn-danger")
                                 .clickable()
                                 .text("Remove")
                                 .finish();
@@ -3168,7 +3185,7 @@ fn project_dev_key_card(
 
                         let copy_btn = b
                             .button(row)
-                            .class(if key.wallet.is_some() { "btn" } else { "btn btn-primary" })
+                            .class(if key.wallet.is_some() { "btn btn-ghost" } else { "btn btn-primary" })
                             .state(if env_copied { "copied" } else { "idle" })
                             .clickable()
                             .text(if env_copied {
@@ -3196,7 +3213,7 @@ fn project_dev_key_card(
                         if key.certificate.as_ref().is_some_and(|c| c.active) {
                             let rev_btn = b
                                 .button(row)
-                                .class("btn btn-ghost")
+                                .class("btn btn-danger")
                                 .attr("data-aeon-part", "revoke")
                                 .clickable()
                                 .text(if vm.dev_keys.running_action("revoke") { "Revoking…" } else { "Revoke" })
@@ -3230,7 +3247,7 @@ fn project_dev_key_card(
                         if dev_key_removable(key) {
                             let rm_btn = b
                                 .button(row)
-                                .class("btn btn-ghost")
+                                .class("btn btn-danger")
                                 .attr("data-aeon-part", "remove")
                                 .clickable()
                                 .text(if vm.dev_keys.running_action("remove") { "Removing…" } else { "Remove" })

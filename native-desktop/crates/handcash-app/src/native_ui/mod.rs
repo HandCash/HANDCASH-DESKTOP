@@ -268,7 +268,7 @@ pub enum TreeAction {
     DevKeyCopyEnv(u32),
     DevKeyToggleCert(u32),
     DevKeyStartFund(u32),
-    DevKeySetFundPreset(u64),
+    DevKeySetFundUsdPreset(u64),
     DevKeyCancelFund,
     DevKeySubmitFund(u32),
     DevKeyRequestCopyConfig(u32),
@@ -3184,8 +3184,16 @@ impl HandCashTreeApp {
                 }
                 match svc.send_chat_message(&peer_id, &text) {
                     Ok(_) => {
+                        if let Some(friend) = svc.list_friends().into_iter().find(|f| f.id == peer_id) {
+                            crate::p2p_chat_calls::dispatch_peer_chat_envelope(
+                                std::sync::Arc::clone(svc),
+                                friend.identity_key,
+                                text,
+                                None,
+                            );
+                        }
                         self.messages.draft.clear();
-                        self.messages.status = Some("Message saved.".to_string());
+                        self.messages.status = Some("Message sent.".to_string());
                     }
                     Err(err) => {
                         self.messages.status = Some(err);
@@ -3812,8 +3820,8 @@ impl HandCashTreeApp {
                 self.dev_keys.panel_machine.send(DevKeysPanelEvent::Fund { n });
                 true
             }
-            TreeAction::DevKeySetFundPreset(sats) => {
-                self.dev_keys.fund_amount = sats.to_string();
+            TreeAction::DevKeySetFundUsdPreset(cents) => {
+                self.dev_keys.fund_amount = format!("{:.2}", cents as f64 / 100.0);
                 true
             }
             TreeAction::DevKeyCancelFund => {
@@ -3822,28 +3830,49 @@ impl HandCashTreeApp {
                 true
             }
             TreeAction::DevKeySubmitFund(n) => {
-                let Some(svc) = self.services.clone() else {
-                    return false;
-                };
-                let sats: u64 = self.dev_keys.fund_amount.trim().parse().unwrap_or(0);
-                if sats == 0 || self.dev_keys.is_busy() {
+                if self.dev_keys.is_busy() {
                     return false;
                 }
-                self.dev_keys.action_machine.send(AsyncActionEvent::Start {
-                    action: "fund".into(),
+                let Some(usd) = self
+                    .dev_keys
+                    .fund_amount
+                    .trim()
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                else {
+                    return false;
+                };
+                let Some(satoshis) = self
+                    .fx
+                    .fiat_to_coin_units(MarketCoin::Bsv, usd, FiatCode::Usd)
+                    .filter(|&s| s > 0)
+                else {
+                    self.toast = Some(ToastNotice {
+                        title: "Developer key".into(),
+                        body: Some("Exchange rate unavailable — try again in a moment.".into()),
+                        tone: "error",
+                    });
+                    return true;
+                };
+                let usd_label = format!("${usd:.2}");
+                self.dev_keys.pending_action = Some(DevKeysPendingAction::Fund {
+                    n,
+                    satoshis,
+                    usd_label: usd_label.clone(),
                 });
-                let tx = self.swap_async_tx.clone();
-                let wake = self.wake_handle.clone();
-                let svc_run = Arc::clone(&svc);
-                svc.engine.runtime_handle().spawn(async move {
-                    let ev = match crate::dev_keys::fund_dev_wallet_async(&svc_run, n, sats).await {
-                        Ok(_) => SwapAsyncEvent::DevKeyFunded { n, satoshis: sats },
-                        Err(err) => SwapAsyncEvent::DevKeyActionFailed(err),
-                    };
-                    let _ = tx.send(ev);
-                    if let Some(w) = wake {
-                        w.wake();
-                    }
+                self.dev_keys.action_machine.send(AsyncActionEvent::Request {
+                    action: "fund".into(),
+                    confirm: AsyncActionConfirm {
+                        title: format!("Fund Key {n}?"),
+                        body: format!(
+                            "Send {usd_label} (≈ {}) from this wallet to Key {n}’s isolated server wallet.",
+                            crate::state::format_bsv(satoshis)
+                        ),
+                        confirm_label: format!("Send {usd_label}"),
+                        cancel_label: None,
+                        danger: false,
+                    },
                 });
                 true
             }
@@ -4011,6 +4040,21 @@ impl HandCashTreeApp {
                                 });
                             }
                         }
+                    }
+                    DevKeysPendingAction::Fund { n, satoshis, .. } => {
+                        let tx = self.swap_async_tx.clone();
+                        let wake = self.wake_handle.clone();
+                        let svc_run = Arc::clone(&svc);
+                        svc.engine.runtime_handle().spawn(async move {
+                            let ev = match crate::dev_keys::fund_dev_wallet_async(&svc_run, n, satoshis).await {
+                                Ok(_) => SwapAsyncEvent::DevKeyFunded { n, satoshis },
+                                Err(err) => SwapAsyncEvent::DevKeyActionFailed(err),
+                            };
+                            let _ = tx.send(ev);
+                            if let Some(w) = wake {
+                                w.wake();
+                            }
+                        });
                     }
                     DevKeysPendingAction::RevokeCert(n) => {
                         match crate::dev_keys::revoke_dev_key_certificate(&svc, n) {
@@ -4384,8 +4428,20 @@ impl AeonTreeApp for HandCashTreeApp {
                         InputField::RecoverTxId => self.settings_sub.recover_tx_input = value,
                         InputField::WipeConfirm => self.settings_sub.wipe_confirm_input = value,
                         InputField::DevKeyFundAmount => {
-                            self.dev_keys.fund_amount =
-                                value.chars().filter(|c| c.is_ascii_digit()).collect();
+                            let mut seen_dot = false;
+                            self.dev_keys.fund_amount = value
+                                .chars()
+                                .filter(|c| {
+                                    if c.is_ascii_digit() {
+                                        true
+                                    } else if *c == '.' && !seen_dot {
+                                        seen_dot = true;
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                })
+                                .collect();
                         }
                         InputField::BuyHandle => {
                             self.identity_handle.input = value.clone();
@@ -5719,8 +5775,16 @@ mod tests {
         assert!(app.apply_action(TreeAction::DevKeyStartFund(1)));
         assert_eq!(*app.dev_keys.panel_machine.state(), handcash_machines::dev_keys_panel::DevKeysPanelState::Funding);
         assert_eq!(app.dev_keys.fund_key(), Some(1));
-        assert!(app.apply_action(TreeAction::DevKeySetFundPreset(10_000)));
-        assert_eq!(app.dev_keys.fund_amount, "10000");
+        assert!(app.apply_action(TreeAction::DevKeySetFundUsdPreset(100)));
+        assert_eq!(app.dev_keys.fund_amount, "1.00");
+        // Funding requires permission confirmation gate before sending
+        app.fx.usd_per_bsv = 50.0;
+        app.fx.per_bsv.insert("usd".into(), 50.0);
+        assert!(app.apply_action(TreeAction::DevKeySubmitFund(1)));
+        assert_eq!(*app.dev_keys.action_machine.state(), handcash_machines::async_action::AsyncActionState::Confirming);
+        assert!(matches!(app.dev_keys.pending_action, Some(DevKeysPendingAction::Fund { n: 1, satoshis: 2_000_000, .. })));
+        assert!(app.apply_action(TreeAction::DevKeyCancelConfirm));
+        assert_eq!(*app.dev_keys.action_machine.state(), handcash_machines::async_action::AsyncActionState::Idle);
         assert!(app.apply_action(TreeAction::DevKeyCancelFund));
         assert_eq!(*app.dev_keys.panel_machine.state(), handcash_machines::dev_keys_panel::DevKeysPanelState::List);
 

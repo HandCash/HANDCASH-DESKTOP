@@ -93,6 +93,10 @@ pub fn GrantDurationPicker(
     #[props(default)] on_change: Option<EventHandler<String>>,
 ) -> Element {
     let label_id = format!("grant-duration-{pending_id}");
+    let durations: Vec<(&str, &str)> = GRANT_DURATIONS
+        .iter()
+        .map(|&(id, label)| (id, if id == "forever" { "Always" } else { label }))
+        .collect();
     rsx! {
         div {
             class: "grant-duration",
@@ -102,7 +106,7 @@ pub fn GrantDurationPicker(
             segment_group::Root {
                 value: Some(grant_duration.clone()),
                 on_value_change: on_change,
-                for (id, label) in GRANT_DURATIONS.iter() {
+                for (id, label) in durations {
                     segment_group::Item { key: "{id}", value: id.to_string(), "{label}" }
                 }
             }

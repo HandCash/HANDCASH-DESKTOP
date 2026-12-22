@@ -138,6 +138,7 @@ pub fn SendPanel(
         };
         (start_coin, SendUnit::Fiat, 0u64, 0u64, dock_trigger.peek().seq, None::<u64>)
     });
+    let mut show_contacts = use_signal(|| false);
     let initial_rec = initial_recipient.unwrap_or_default();
     let initial_chain = services
         .current_session_summary()
@@ -200,6 +201,22 @@ pub fn SendPanel(
     };
     let recipient_non_empty = !raw_recipient.trim().is_empty();
     let recipient_invalid = recipient_non_empty && !recipient_valid;
+    let matching_friends = if is_bsv
+        && matches!(current_state, SendState::Editing(SendEditingState::Destination))
+        && (raw_recipient.trim().starts_with('$')
+            || raw_recipient.trim().starts_with('@')
+            || parsed_bsv_recipient.is_none())
+    {
+        let friends = services.list_friends();
+        crate::ui_helpers::match_send_friends(
+            &friends,
+            &raw_recipient,
+            *show_contacts.read(),
+            5,
+        )
+    } else {
+        Vec::new()
+    };
     let recipient_error_msg = if is_bsv {
         bsv_network_error.unwrap_or_else(|| {
             "Not a valid BSV address, peerpay: URI, $handle, or wallet key.".to_string()
@@ -707,9 +724,23 @@ pub fn SendPanel(
                                         input {
                                             id: "send-to",
                                             placeholder: coin_address_hint(coin),
+                                            autocomplete: "off",
+                                            spellcheck: false,
                                             value: "{raw_recipient}",
+                                            onfocus: move |_| {
+                                                if is_bsv {
+                                                    show_contacts.set(true);
+                                                }
+                                            },
+                                            onclick: move |_| {
+                                                if is_bsv {
+                                                    show_contacts.set(true);
+                                                }
+                                            },
                                             oninput: move |e| send_chart.send(SendEvent::Edit(SendEdit {
                                                 to: Some(e.value()),
+                                                friend_label: Some(None),
+                                                payee_identity_key: Some(None),
                                                 ..Default::default()
                                             })),
                                             onkeydown: move |e: KeyboardEvent| {
@@ -719,7 +750,7 @@ pub fn SendPanel(
                                             },
                                         }
                                     }
-                                    if recipient_invalid {
+                                    if recipient_invalid && matching_friends.is_empty() {
                                         p { class: "wallet-sync-note is-error", role: "alert",
                                             "{recipient_error_msg}"
                                         }
@@ -728,6 +759,39 @@ pub fn SendPanel(
                                         p { class: "send-resolved", aria_live: "polite",
                                             "Sending to "
                                             strong { "{recipient_label}" }
+                                        }
+                                    }
+                                    if !matching_friends.is_empty() {
+                                        ul { class: "friend-suggest-list send-friend-suggest", role: "listbox",
+                                            for friend in matching_friends {
+                                                {
+                                                    let target = crate::ui_helpers::send_friend_target(&friend);
+                                                    let subtitle = crate::ui_helpers::send_friend_subtitle(&friend);
+                                                    let flabel = friend.label.clone();
+                                                    let fik = friend.identity_key.clone();
+                                                    rsx! {
+                                                        li { key: "{friend.id}",
+                                                            button {
+                                                                r#type: "button",
+                                                                class: "friend-suggest-item",
+                                                                onclick: move |_| {
+                                                                    show_contacts.set(false);
+                                                                    send_chart.send(SendEvent::Edit(SendEdit {
+                                                                        to: Some(target.clone()),
+                                                                        friend_label: Some(Some(flabel.clone())),
+                                                                        payee_identity_key: Some(Some(fik.clone())),
+                                                                        ..Default::default()
+                                                                    }));
+                                                                },
+                                                                span { class: "friend-suggest-copy",
+                                                                    strong { "{friend.label}" }
+                                                                    span { class: "mono", "{subtitle}" }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
                                         }
                                     }
                                 }

@@ -882,6 +882,22 @@ pub fn MessagesPanel(
     let mut draft = use_signal(String::new);
     let mut msg_rev = use_signal(|| 0u64);
     let _ = *msg_rev.read();
+    let svc_poll = Arc::clone(&services);
+    use_future(move || {
+        let svc = Arc::clone(&svc_poll);
+        async move {
+            loop {
+                let added = crate::p2p_chat_calls::poll_chat_inbox_once(&svc)
+                    .await
+                    .unwrap_or(0);
+                if added > 0 {
+                    let next = *msg_rev.read() + 1;
+                    msg_rev.set(next);
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(8)).await;
+            }
+        }
+    });
 
     let q = query.read().trim().to_ascii_lowercase();
     let filtered_friends: Vec<FriendRecord> = friends

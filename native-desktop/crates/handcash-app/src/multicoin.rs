@@ -79,7 +79,7 @@ pub fn coin_picker_detail(coin: MarketCoin) -> String {
 /// Placeholder hint for send destination input (`COIN_INFO[chain].addressHint`).
 pub const fn coin_address_hint(coin: MarketCoin) -> &'static str {
     match coin {
-        MarketCoin::Bsv => "$handle, PeerPay, identity key, or 1… address",
+        MarketCoin::Bsv => "Friend, $handle, PeerPay, identity key, or 1… address",
         MarketCoin::Ltc => "ltc1… or L…",
         MarketCoin::Bch => "bitcoincash:q…",
         MarketCoin::Btc => "bc1… or 3…",

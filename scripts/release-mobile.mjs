@@ -30,7 +30,7 @@ export function nextMobileVersion(v) {
 export function syncProblems({ desktopVersion, walletUiVersion, desktopSha, pin }) {
   const problems = []
   if (!SEMVER.test(desktopVersion)) problems.push(`Desktop version "${desktopVersion}" is not semver`)
-  if (walletUiVersion !== desktopVersion) {
+  if (walletUiVersion !== undefined && walletUiVersion !== desktopVersion) {
     problems.push(`@handcash/wallet-ui ${walletUiVersion} != Desktop ${desktopVersion}`)
   }
   if (!pin || pin.version !== desktopVersion) {
@@ -49,10 +49,8 @@ const readJson = (p) => JSON.parse(fs.readFileSync(p, 'utf8'))
 const writeJson = (p, v) => fs.writeFileSync(p, `${JSON.stringify(v, null, 2)}\n`)
 
 function readDesktop() {
-  return {
-    desktopVersion: readJson(path.join(desktopRoot, 'package.json')).version,
-    walletUiVersion: readJson(path.join(desktopRoot, 'packages/wallet-ui/package.json')).version,
-  }
+  const desktopVersion = fs.readFileSync(path.join(desktopRoot, 'VERSION'), 'utf8').trim()
+  return { desktopVersion }
 }
 
 export function checkMobile(mobileDir, desktopSha = git(desktopRoot, 'rev-parse', 'HEAD')) {
@@ -98,7 +96,7 @@ function main() {
   const { desktopVersion } = readDesktop()
   const tag = process.env.GITHUB_REF_NAME
   if (tag?.startsWith('v') && tag !== `v${desktopVersion}`) {
-    die(`tag ${tag} does not match package.json ${desktopVersion}`)
+    die(`tag ${tag} does not match VERSION ${desktopVersion}`)
   }
   const sha = opt('--sha') ?? git(desktopRoot, 'rev-parse', 'HEAD')
   if (!/^[0-9a-f]{40}$/.test(sha)) die(`bad Desktop sha: ${sha}`)

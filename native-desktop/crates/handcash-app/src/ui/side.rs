@@ -266,9 +266,9 @@ pub fn TickerCoinSelectorPanel(
                                     onclick: move |_| on_pick.call(coin),
                                     span { class: "ticker-coin-option-mark", aria_hidden: true,
                                         if coin == MarketCoin::Bsv {
-                                            BsvLogoMark { size: 28 }
+                                            BsvLogoMark { size: 22 }
                                         } else {
-                                            TickerCoinMark { coin: coin.as_str(), size: 28 }
+                                            TickerCoinMark { coin: coin.as_str(), size: 22 }
                                         }
                                     }
                                     span { "data-aeon-part": "copy",
@@ -276,7 +276,7 @@ pub fn TickerCoinSelectorPanel(
                                         span { "data-aeon-part": "description", "{held_desc}" }
                                     }
                                     if selected {
-                                        CheckIcon { size: 16, class: "wallet-account-option-check" }
+                                        CheckIcon { size: 15, class: "wallet-account-option-check" }
                                     }
                                 }
                             }

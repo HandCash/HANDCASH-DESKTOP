@@ -5422,7 +5422,7 @@ pub fn revoke_pending_handcash_imports(host: Option<&str>) {
 }
 
 /// Origins allowed to call BRC-100 migration methods (1:1 with `isMigrationOrigin` in `src/wallet/migration.ts`).
-/// Localhost and preprod hosts are strictly gated to debug builds or the non-default `dev-origins` feature.
+/// Localhost is strictly gated to debug builds or the non-default `dev-origins` feature.
 const ALLOW_DEV_MIGRATION_HOSTS: bool = cfg!(any(debug_assertions, feature = "dev-origins"));
 
 fn is_migration_origin_with_dev(services: &AppServices, origin: &str, allow_dev_hosts: bool) -> bool {
@@ -5431,9 +5431,6 @@ fn is_migration_origin_with_dev(services: &AppServices, origin: &str, allow_dev_
     if bare == "localhost" || bare == "127.0.0.1" {
         return allow_dev_hosts && services.lab_enabled(LabFeature::LocalHandCashHosts);
     }
-    if bare == "preprod-market.handcash.io" {
-        return allow_dev_hosts;
-    }
     matches!(
         bare.as_str(),
         "handcash.io"
@@ -5441,6 +5438,7 @@ fn is_migration_origin_with_dev(services: &AppServices, origin: &str, allow_dev_
             | "app.handcash.io"
             | "iae-app.handcash.io"
             | "market.handcash.io"
+            | "preprod-market.handcash.io"
     )
 }
 
@@ -9454,9 +9452,9 @@ mod brc100_extended_tests {
         assert!(is_migration_origin(&svc, "https://iae-app.handcash.io"));
         assert!(is_migration_origin(&svc, "https://market.handcash.io"));
 
-        // Release mode (allow_dev_hosts = false) strictly rejects preprod and localhost on the URL fallback;
-        // preprod and preview hosts authenticate via cryptographic app identity instead.
-        assert!(!is_migration_origin_with_dev(&svc, "https://preprod-market.handcash.io", false));
+        // preprod-market.handcash.io is allowlisted alongside production HandCash hosts.
+        assert!(is_migration_origin(&svc, "https://preprod-market.handcash.io"));
+        assert!(is_migration_origin_with_dev(&svc, "https://preprod-market.handcash.io", false));
         assert!(is_migration_origin_with_dev(&svc, "https://preprod-market.handcash.io", true));
 
         // Enabling Labs -> LocalHandCashHosts allows localhost only in debug / dev-origins builds.
@@ -9464,7 +9462,6 @@ mod brc100_extended_tests {
         assert!(!is_migration_origin_with_dev(&svc, "http://localhost:5173", false));
         assert!(is_migration_origin_with_dev(&svc, "http://localhost:5173", true));
         assert_eq!(is_migration_origin(&svc, "http://localhost:5173"), ALLOW_DEV_MIGRATION_HOSTS);
-        assert_eq!(is_migration_origin(&svc, "https://preprod-market.handcash.io"), ALLOW_DEV_MIGRATION_HOSTS);
 
         // Identity-based auth: live handshake signed directly by a trusted HandCash key
         // authorizes migration & handle-claim from any origin (e.g. preprod or preview URLs)

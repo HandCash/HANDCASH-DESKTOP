@@ -1861,7 +1861,8 @@ impl ToolboxStorageClient {
             .build()
             .map_err(|e| format!("HTTP client init failed: {e}"))?;
 
-        let mut session_nonce_bytes = [0u8; 32];
+        // BRC-103/104 servers expect a 48-byte initialNonce (matching @bsv/sdk createNonce).
+        let mut session_nonce_bytes = [0u8; 48];
         rand::rngs::OsRng.fill_bytes(&mut session_nonce_bytes);
         let session_nonce = base64::engine::general_purpose::STANDARD.encode(session_nonce_bytes);
         let auth_url = format!("{origin}/.well-known/auth");

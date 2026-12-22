@@ -1237,6 +1237,9 @@ pub fn BntAssetDetailsPanel(
         use_wallet_action_dock, ActionIcon, ActionTone, DockActionSpec, DockSpec, WalletActionDock,
     };
     let services = use_context::<Arc<crate::state::AppServices>>();
+    let mut confirm_drop = use_signal(|| false);
+    let mut dropping_local = use_signal(|| false);
+    let mut drop_err = use_signal(|| None::<String>);
 
     let asset_opt = snap
         .bnt_assets
@@ -1484,6 +1487,83 @@ pub fn BntAssetDetailsPanel(
                             CopyIcon { size: 14 }
                             span { "Copy ID" }
                         }
+                        if confirm_drop() {
+                            button {
+                                r#type: "button",
+                                class: "btn btn-danger",
+                                disabled: dropping_local(),
+                                onclick: {
+                                    let svc_drop = Arc::clone(&services);
+                                    let aid_drop = asset.asset_id.clone();
+                                    let lbl_drop = label.clone();
+                                    move |_| {
+                                        if dropping_local() {
+                                            return;
+                                        }
+                                        dropping_local.set(true);
+                                        drop_err.set(None);
+                                        let svc = Arc::clone(&svc_drop);
+                                        let aid = aid_drop.clone();
+                                        let lbl = lbl_drop.clone();
+                                        spawn(async move {
+                                            let svc_inner = Arc::clone(&svc);
+                                            let res = svc
+                                                .engine
+                                                .runtime_handle()
+                                                .spawn_blocking(move || {
+                                                    let summary = {
+                                                        let guard = svc_inner.session.lock().map_err(|_| "Session locked.".to_string())?;
+                                                        guard.as_ref().ok_or_else(|| "Unlock the wallet first.".to_string())?.summary.clone()
+                                                    };
+                                                    crate::bnt_native::drop_bnt_asset(&svc_inner, &summary, &aid)
+                                                        .map_err(|r| r.message)
+                                                })
+                                                .await
+                                                .unwrap_or_else(|e| Err(format!("Drop task failed: {e}")));
+                                            match res {
+                                                Ok(_) => {
+                                                    toast.set(Some(ToastNotice {
+                                                        title: format!("Dropped {lbl} locally"),
+                                                        body: Some("Removed from this wallet only; nothing was sent on chain.".into()),
+                                                        tone: "success",
+                                                    }));
+                                                    dock_spec.set(None);
+                                                    nav_child.set(None);
+                                                }
+                                                Err(e) => {
+                                                    dropping_local.set(false);
+                                                    drop_err.set(Some(e));
+                                                }
+                                            }
+                                        });
+                                    }
+                                },
+                                if dropping_local() { "Dropping…" } else { "Confirm drop" }
+                            }
+                            button {
+                                r#type: "button",
+                                class: "btn btn-ghost",
+                                disabled: dropping_local(),
+                                onclick: move |_| {
+                                    confirm_drop.set(false);
+                                    drop_err.set(None);
+                                },
+                                "Cancel"
+                            }
+                        } else {
+                            button {
+                                r#type: "button",
+                                class: "btn btn-ghost",
+                                onclick: move |_| {
+                                    confirm_drop.set(true);
+                                    drop_err.set(None);
+                                },
+                                "Drop locally"
+                            }
+                        }
+                    }
+                    if let Some(err) = drop_err() {
+                        p { class: "error", role: "alert", "{err}" }
                     }
                 }
             }
@@ -1663,6 +1743,7 @@ pub fn SendBntPanel(
         needs_quantity: !is_item,
     });
     let exec_chart = use_aeon_machine::<AsyncActionMachine>();
+    let mut show_contacts = use_signal(|| false);
 
     let send_state = send_chart.state();
     let send_ctx = send_chart.context();
@@ -1893,27 +1974,8 @@ pub fn SendBntPanel(
     let label = view.display_label();
     let _ = chain;
     let friends = services.list_friends();
-    let q = raw_to.trim().trim_start_matches('$').to_ascii_lowercase();
-    let matching_friends: Vec<_> = if !is_confirming && !is_failure && !q.is_empty() {
-        friends
-            .iter()
-            .filter(|f| {
-                let handle_match = f
-                    .handle
-                    .as_deref()
-                    .map(|h| h.trim().trim_start_matches('$').to_ascii_lowercase())
-                    .is_some_and(|h| !h.is_empty() && h.contains(&q));
-                let label_match = f.label.to_ascii_lowercase().contains(&q);
-                let exact_handle = f
-                    .handle
-                    .as_deref()
-                    .map(|h| format!("${}", h.trim().trim_start_matches('$').to_ascii_lowercase()))
-                    .is_some_and(|h| h == raw_to.trim().to_ascii_lowercase());
-                !exact_handle && (handle_match || label_match)
-            })
-            .take(5)
-            .cloned()
-            .collect()
+    let matching_friends = if !is_confirming && !is_failure {
+        crate::ui_helpers::match_send_friends(&friends, &raw_to, *show_contacts.read(), 5)
     } else {
         Vec::new()
     };
@@ -1971,12 +2033,14 @@ pub fn SendBntPanel(
                                         autocomplete: "off",
                                         spellcheck: false,
                                         value: "{raw_to}",
+                                        onfocus: move |_| show_contacts.set(true),
+                                        onclick: move |_| show_contacts.set(true),
                                         oninput: move |e| {
                                             send_chart.send(AssetSendEvent::Edit {
                                                 to: Some(e.value()),
                                                 quantity: None,
-                                                friend_label: None,
-                                                payee_identity_key: None,
+                                                friend_label: Some(None),
+                                                payee_identity_key: Some(None),
                                             });
                                         },
                                     }
@@ -1985,22 +2049,17 @@ pub fn SendBntPanel(
                                     ul { class: "friend-suggest-list send-friend-suggest", role: "listbox",
                                         for friend in matching_friends {
                                             {
-                                                let target = friend
-                                                    .handle
-                                                    .as_deref()
-                                                    .map(str::trim)
-                                                    .filter(|h| !h.is_empty())
-                                                    .map(|h| format!("${}", h.trim_start_matches('$')))
-                                                    .unwrap_or_else(|| friend.identity_key.clone());
+                                                let target = crate::ui_helpers::send_friend_target(&friend);
+                                                let subtitle = crate::ui_helpers::send_friend_subtitle(&friend);
                                                 let flabel = friend.label.clone();
                                                 let fik = friend.identity_key.clone();
-                                                let short_ik = truncate_mid(&fik, 12);
                                                 rsx! {
                                                     li { key: "{friend.id}",
                                                         button {
                                                             r#type: "button",
                                                             class: "friend-suggest-item",
                                                             onclick: move |_| {
+                                                                show_contacts.set(false);
                                                                 send_chart.send(AssetSendEvent::Edit {
                                                                     to: Some(target.clone()),
                                                                     quantity: None,
@@ -2010,7 +2069,7 @@ pub fn SendBntPanel(
                                                             },
                                                             span { class: "friend-suggest-copy",
                                                                 strong { "{friend.label}" }
-                                                                span { class: "mono", "{short_ik}" }
+                                                                span { class: "mono", "{subtitle}" }
                                                             }
                                                         }
                                                     }
@@ -2118,6 +2177,9 @@ pub fn BurnBntPanel(
     };
 
     let services = use_context::<Arc<crate::state::AppServices>>();
+    let mut confirm_drop = use_signal(|| false);
+    let mut dropping_local = use_signal(|| false);
+    let mut drop_err = use_signal(|| None::<String>);
     let asset_opt = snap
         .bnt_assets
         .iter()
@@ -2383,6 +2445,88 @@ pub fn BurnBntPanel(
                         p { class: "error send-failure-error", role: "alert",
                             "{burn_err.as_deref().unwrap_or(\"The burn was refused.\")}"
                         }
+                        p { class: "burn-note",
+                            "Old or invalid format? Drop it from this wallet locally — nothing is sent on chain."
+                        }
+                        if confirm_drop() {
+                            div { class: "actions",
+                                button {
+                                    r#type: "button",
+                                    class: "btn btn-danger",
+                                    disabled: dropping_local(),
+                                    onclick: {
+                                        let svc_drop = Arc::clone(&services);
+                                        let aid_drop = asset.asset_id.clone();
+                                        let lbl_drop = label.clone();
+                                        move |_| {
+                                            if dropping_local() {
+                                                return;
+                                            }
+                                            dropping_local.set(true);
+                                            drop_err.set(None);
+                                            let svc = Arc::clone(&svc_drop);
+                                            let aid = aid_drop.clone();
+                                            let lbl = lbl_drop.clone();
+                                            spawn(async move {
+                                                let svc_inner = Arc::clone(&svc);
+                                                let res = svc
+                                                    .engine
+                                                    .runtime_handle()
+                                                    .spawn_blocking(move || {
+                                                        let summary = {
+                                                            let guard = svc_inner.session.lock().map_err(|_| "Session locked.".to_string())?;
+                                                            guard.as_ref().ok_or_else(|| "Unlock the wallet first.".to_string())?.summary.clone()
+                                                        };
+                                                        crate::bnt_native::drop_bnt_asset(&svc_inner, &summary, &aid)
+                                                            .map_err(|r| r.message)
+                                                    })
+                                                    .await
+                                                    .unwrap_or_else(|e| Err(format!("Drop task failed: {e}")));
+                                                match res {
+                                                    Ok(_) => {
+                                                        toast.set(Some(ToastNotice {
+                                                            title: format!("Dropped {lbl} locally"),
+                                                            body: Some("Removed from this wallet only; nothing was sent on chain.".into()),
+                                                            tone: "success",
+                                                        }));
+                                                        dock_spec.set(None);
+                                                        nav_child.set(None);
+                                                    }
+                                                    Err(e) => {
+                                                        dropping_local.set(false);
+                                                        drop_err.set(Some(e));
+                                                    }
+                                                }
+                                            });
+                                        }
+                                    },
+                                    if dropping_local() { "Dropping…" } else { "Confirm drop" }
+                                }
+                                button {
+                                    r#type: "button",
+                                    class: "btn btn-ghost",
+                                    disabled: dropping_local(),
+                                    onclick: move |_| {
+                                        confirm_drop.set(false);
+                                        drop_err.set(None);
+                                    },
+                                    "Cancel"
+                                }
+                            }
+                        } else {
+                            button {
+                                r#type: "button",
+                                class: "btn btn-danger",
+                                onclick: move |_| {
+                                    confirm_drop.set(true);
+                                    drop_err.set(None);
+                                },
+                                "Drop locally"
+                            }
+                        }
+                        if let Some(err) = drop_err() {
+                            p { class: "error", role: "alert", "{err}" }
+                        }
                     }
                 }
             } else if is_confirming {
@@ -2395,7 +2539,7 @@ pub fn BurnBntPanel(
                                         token_id: asset.asset_id.clone(),
                                         sym: label.clone(),
                                         icon_url: asset.image_url.clone(),
-                                        size: 72,
+                                        size: 48,
                                     }
                                 }
                                 div {
@@ -2428,7 +2572,7 @@ pub fn BurnBntPanel(
                                         token_id: asset.asset_id.clone(),
                                         sym: label.clone(),
                                         icon_url: asset.image_url.clone(),
-                                        size: 72,
+                                        size: 48,
                                     }
                                 }
                                 div {
