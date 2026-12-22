@@ -21519,7 +21519,9 @@ html[data-aeon-mode='light'] .wallet-actions .btn.btn-icon:focus-visible {
 [data-aeon-scope='app-launcher'] [data-aeon-part='tile'] {
   width: 100%;
   height: 100%;
+  box-sizing: border-box;
   display: flex;
+  flex-direction: row;
   align-items: center;
   justify-content: center;
   gap: 0;
@@ -21536,6 +21538,15 @@ html[data-aeon-mode='light'] .wallet-actions .btn.btn-icon:focus-visible {
 /* Keep collapsed tile icons/labels centered even next to a spanned focused cell. */
 [data-aeon-scope='app-launcher'] [data-aeon-part='tile'] > * {
   margin: auto;
+  align-self: center;
+  justify-self: center;
+}
+
+[data-aeon-scope='app-launcher'] [data-aeon-part='tile'] > .app-avatar {
+  margin: auto;
+  align-self: center;
+  justify-self: center;
+  flex: 0 0 auto;
 }
 
 [data-aeon-scope='app-launcher'] [data-aeon-part='tile']:hover {

@@ -1392,6 +1392,14 @@ textarea,
 }}
 [data-aeon-scope="app-launcher"] [data-aeon-part="tile"] > * {{
   margin: auto;
+  align-self: center;
+  justify-self: center;
+}}
+[data-aeon-scope="app-launcher"] [data-aeon-part="tile"] > .app-avatar {{
+  margin: auto;
+  align-self: center;
+  justify-self: center;
+  flex: 0 0 auto;
 }}
 /* Docked WalletActionBar slots inside the unified pill */
 .wallet-action-bar.wallet-action-bar--nav {{

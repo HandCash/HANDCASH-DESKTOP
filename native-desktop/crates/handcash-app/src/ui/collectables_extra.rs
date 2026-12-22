@@ -1246,24 +1246,49 @@ pub fn BntAssetDetailsPanel(
             ActionIcon::Send,
         )
         .short_label("Send");
-        if a.image_url.as_deref().is_some_and(|u| u.starts_with("data:")) {
-            DockSpec::three(
-                if is_nft { "Collectable actions" } else { "Token actions" },
-                burn,
-                DockActionSpec::new(
-                    "save-image",
-                    "Save image",
-                    ActionTone::Secondary,
-                    ActionIcon::Download,
-                )
-                .short_label("Save"),
-                send,
-            )
-        } else {
+        if confirm_drop() {
             DockSpec {
-                aria_label: if is_nft { "Collectable actions" } else { "Token actions" },
-                secondary: Some(burn),
-                primary: send,
+                aria_label: "Confirm local drop",
+                secondary: Some(
+                    DockActionSpec::new("cancel-drop", "Cancel", ActionTone::Secondary, ActionIcon::Close)
+                        .disabled(dropping_local()),
+                ),
+                primary: DockActionSpec::new(
+                    "confirm-drop",
+                    if dropping_local() { "Dropping…" } else { "Confirm drop" },
+                    ActionTone::Danger,
+                    ActionIcon::Close,
+                )
+                .disabled(dropping_local()),
+            }
+        } else {
+            let drop_local = DockActionSpec::new(
+                "drop-local",
+                "Drop locally",
+                ActionTone::Secondary,
+                ActionIcon::Close,
+            )
+            .short_label("Drop");
+            if a.image_url.as_deref().is_some_and(|u| u.starts_with("data:")) {
+                DockSpec::three(
+                    if is_nft { "Collectable actions" } else { "Token actions" },
+                    burn.with_tertiary(drop_local),
+                    DockActionSpec::new(
+                        "save-image",
+                        "Save image",
+                        ActionTone::Secondary,
+                        ActionIcon::Download,
+                    )
+                    .short_label("Save"),
+                    send,
+                )
+            } else {
+                DockSpec::three(
+                    if is_nft { "Collectable actions" } else { "Token actions" },
+                    drop_local,
+                    burn,
+                    send,
+                )
             }
         }
     });
@@ -1272,12 +1297,64 @@ pub fn BntAssetDetailsPanel(
         trigger: dock_trigger,
     });
     let asset_for_dock = asset_opt.clone();
+    let svc_for_drop = Arc::clone(&services);
     use_wallet_action_dock(dock, desired_dock, move |action_id| {
         let Some(ref a) = asset_for_dock else {
             return;
         };
         let lbl = bnt_asset_view_from_snapshot(a).display_label();
         match action_id {
+            "drop-local" => {
+                confirm_drop.set(true);
+                drop_err.set(None);
+            }
+            "cancel-drop" => {
+                if dropping_local() {
+                    return;
+                }
+                confirm_drop.set(false);
+                drop_err.set(None);
+            }
+            "confirm-drop" => {
+                if dropping_local() {
+                    return;
+                }
+                dropping_local.set(true);
+                drop_err.set(None);
+                let svc = Arc::clone(&svc_for_drop);
+                let aid = a.asset_id.clone();
+                spawn(async move {
+                    let svc_inner = Arc::clone(&svc);
+                    let res = svc
+                        .engine
+                        .runtime_handle()
+                        .spawn_blocking(move || {
+                            let summary = {
+                                let guard = svc_inner.session.lock().map_err(|_| "Session locked.".to_string())?;
+                                guard.as_ref().ok_or_else(|| "Unlock the wallet first.".to_string())?.summary.clone()
+                            };
+                            crate::bnt_native::drop_bnt_asset(&svc_inner, &summary, &aid)
+                                .map_err(|r| r.message)
+                        })
+                        .await
+                        .unwrap_or_else(|e| Err(format!("Drop task failed: {e}")));
+                    match res {
+                        Ok(_) => {
+                            toast.set(Some(ToastNotice {
+                                title: format!("Dropped {lbl} locally"),
+                                body: Some("Removed from this wallet only; nothing was sent on chain.".into()),
+                                tone: "success",
+                            }));
+                            dock_spec.set(None);
+                            nav_child.set(None);
+                        }
+                        Err(e) => {
+                            dropping_local.set(false);
+                            drop_err.set(Some(e));
+                        }
+                    }
+                });
+            }
             "save-image" => {
                 if let Some(ref img) = a.image_url {
                     crate::ui::collectables::save_image(img.clone(), lbl, toast);
@@ -1469,80 +1546,6 @@ pub fn BntAssetDetailsPanel(
                             },
                             CopyIcon { size: 14 }
                             span { "Copy ID" }
-                        }
-                        if confirm_drop() {
-                            button {
-                                r#type: "button",
-                                class: "btn btn-danger",
-                                disabled: dropping_local(),
-                                onclick: {
-                                    let svc_drop = Arc::clone(&services);
-                                    let aid_drop = asset.asset_id.clone();
-                                    let lbl_drop = label.clone();
-                                    move |_| {
-                                        if dropping_local() {
-                                            return;
-                                        }
-                                        dropping_local.set(true);
-                                        drop_err.set(None);
-                                        let svc = Arc::clone(&svc_drop);
-                                        let aid = aid_drop.clone();
-                                        let lbl = lbl_drop.clone();
-                                        spawn(async move {
-                                            let svc_inner = Arc::clone(&svc);
-                                            let res = svc
-                                                .engine
-                                                .runtime_handle()
-                                                .spawn_blocking(move || {
-                                                    let summary = {
-                                                        let guard = svc_inner.session.lock().map_err(|_| "Session locked.".to_string())?;
-                                                        guard.as_ref().ok_or_else(|| "Unlock the wallet first.".to_string())?.summary.clone()
-                                                    };
-                                                    crate::bnt_native::drop_bnt_asset(&svc_inner, &summary, &aid)
-                                                        .map_err(|r| r.message)
-                                                })
-                                                .await
-                                                .unwrap_or_else(|e| Err(format!("Drop task failed: {e}")));
-                                            match res {
-                                                Ok(_) => {
-                                                    toast.set(Some(ToastNotice {
-                                                        title: format!("Dropped {lbl} locally"),
-                                                        body: Some("Removed from this wallet only; nothing was sent on chain.".into()),
-                                                        tone: "success",
-                                                    }));
-                                                    dock_spec.set(None);
-                                                    nav_child.set(None);
-                                                }
-                                                Err(e) => {
-                                                    dropping_local.set(false);
-                                                    drop_err.set(Some(e));
-                                                }
-                                            }
-                                        });
-                                    }
-                                },
-                                if dropping_local() { "Dropping…" } else { "Confirm drop" }
-                            }
-                            button {
-                                r#type: "button",
-                                class: "btn btn-ghost",
-                                disabled: dropping_local(),
-                                onclick: move |_| {
-                                    confirm_drop.set(false);
-                                    drop_err.set(None);
-                                },
-                                "Cancel"
-                            }
-                        } else {
-                            button {
-                                r#type: "button",
-                                class: "btn btn-ghost",
-                                onclick: move |_| {
-                                    confirm_drop.set(true);
-                                    drop_err.set(None);
-                                },
-                                "Drop locally"
-                            }
                         }
                     }
                     if let Some(err) = drop_err() {
@@ -2206,22 +2209,44 @@ pub fn BurnBntPanel(
     let can_review = asset_opt.is_some() && parsed_units.is_some() && !over_balance;
 
     let desired_dock = asset_opt.as_ref().map(|_| {
-        if is_failure {
+        if confirm_drop() {
             DockSpec {
-                aria_label: "Burn failure actions",
-                secondary: Some(DockActionSpec::new(
-                    "cancel",
-                    "Close",
+                aria_label: "Confirm local drop",
+                secondary: Some(
+                    DockActionSpec::new("cancel-drop", "Cancel", ActionTone::Secondary, ActionIcon::Close)
+                        .disabled(dropping_local()),
+                ),
+                primary: DockActionSpec::new(
+                    "confirm-drop",
+                    if dropping_local() { "Dropping…" } else { "Confirm drop" },
                     ActionTone::Danger,
                     ActionIcon::Close,
-                )),
-                primary: DockActionSpec::new(
+                )
+                .disabled(dropping_local()),
+            }
+        } else if is_failure {
+            DockSpec::three(
+                "Burn failure actions",
+                DockActionSpec::new(
+                    "cancel",
+                    "Close",
+                    ActionTone::Secondary,
+                    ActionIcon::Close,
+                ),
+                DockActionSpec::new(
+                    "drop-local",
+                    "Drop locally",
+                    ActionTone::Danger,
+                    ActionIcon::Close,
+                )
+                .short_label("Drop"),
+                DockActionSpec::new(
                     "back",
                     "Edit",
                     ActionTone::Primary,
                     ActionIcon::Check,
                 ),
-            }
+            )
         } else if is_confirming {
             DockSpec {
                 aria_label: "Confirm permanent burn",
@@ -2262,9 +2287,63 @@ pub fn BurnBntPanel(
         trigger: dock_trigger,
     });
     let svc_dock = Arc::clone(&services);
+    let svc_drop_dock = Arc::clone(&services);
     let asset_dock = asset_opt.clone();
     let units_dock = parsed_units.clone();
     use_wallet_action_dock(dock, desired_dock, move |action_id| match action_id {
+        "drop-local" => {
+            confirm_drop.set(true);
+            drop_err.set(None);
+        }
+        "cancel-drop" => {
+            if dropping_local() {
+                return;
+            }
+            confirm_drop.set(false);
+            drop_err.set(None);
+        }
+        "confirm-drop" => {
+            if dropping_local() {
+                return;
+            }
+            let Some(ref a) = asset_dock else { return; };
+            dropping_local.set(true);
+            drop_err.set(None);
+            let svc = Arc::clone(&svc_drop_dock);
+            let aid = a.asset_id.clone();
+            let lbl = bnt_asset_view_from_snapshot(a).display_label();
+            spawn(async move {
+                let svc_inner = Arc::clone(&svc);
+                let res = svc
+                    .engine
+                    .runtime_handle()
+                    .spawn_blocking(move || {
+                        let summary = {
+                            let guard = svc_inner.session.lock().map_err(|_| "Session locked.".to_string())?;
+                            guard.as_ref().ok_or_else(|| "Unlock the wallet first.".to_string())?.summary.clone()
+                        };
+                        crate::bnt_native::drop_bnt_asset(&svc_inner, &summary, &aid)
+                            .map_err(|r| r.message)
+                    })
+                    .await
+                    .unwrap_or_else(|e| Err(format!("Drop task failed: {e}")));
+                match res {
+                    Ok(_) => {
+                        toast.set(Some(ToastNotice {
+                            title: format!("Dropped {lbl} locally"),
+                            body: Some("Removed from this wallet only; nothing was sent on chain.".into()),
+                            tone: "success",
+                        }));
+                        dock_spec.set(None);
+                        nav_child.set(None);
+                    }
+                    Err(e) => {
+                        dropping_local.set(false);
+                        drop_err.set(Some(e));
+                    }
+                }
+            });
+        }
         "cancel" => {
             if matches!(burn_chart.peek_snapshot().value, AssetBurnUiState::Burning | AssetBurnUiState::Done) {
                 return;
@@ -2430,82 +2509,6 @@ pub fn BurnBntPanel(
                         }
                         p { class: "burn-note",
                             "Old or invalid format? Drop it from this wallet locally — nothing is sent on chain."
-                        }
-                        if confirm_drop() {
-                            div { class: "actions",
-                                button {
-                                    r#type: "button",
-                                    class: "btn btn-danger",
-                                    disabled: dropping_local(),
-                                    onclick: {
-                                        let svc_drop = Arc::clone(&services);
-                                        let aid_drop = asset.asset_id.clone();
-                                        let lbl_drop = label.clone();
-                                        move |_| {
-                                            if dropping_local() {
-                                                return;
-                                            }
-                                            dropping_local.set(true);
-                                            drop_err.set(None);
-                                            let svc = Arc::clone(&svc_drop);
-                                            let aid = aid_drop.clone();
-                                            let lbl = lbl_drop.clone();
-                                            spawn(async move {
-                                                let svc_inner = Arc::clone(&svc);
-                                                let res = svc
-                                                    .engine
-                                                    .runtime_handle()
-                                                    .spawn_blocking(move || {
-                                                        let summary = {
-                                                            let guard = svc_inner.session.lock().map_err(|_| "Session locked.".to_string())?;
-                                                            guard.as_ref().ok_or_else(|| "Unlock the wallet first.".to_string())?.summary.clone()
-                                                        };
-                                                        crate::bnt_native::drop_bnt_asset(&svc_inner, &summary, &aid)
-                                                            .map_err(|r| r.message)
-                                                    })
-                                                    .await
-                                                    .unwrap_or_else(|e| Err(format!("Drop task failed: {e}")));
-                                                match res {
-                                                    Ok(_) => {
-                                                        toast.set(Some(ToastNotice {
-                                                            title: format!("Dropped {lbl} locally"),
-                                                            body: Some("Removed from this wallet only; nothing was sent on chain.".into()),
-                                                            tone: "success",
-                                                        }));
-                                                        dock_spec.set(None);
-                                                        nav_child.set(None);
-                                                    }
-                                                    Err(e) => {
-                                                        dropping_local.set(false);
-                                                        drop_err.set(Some(e));
-                                                    }
-                                                }
-                                            });
-                                        }
-                                    },
-                                    if dropping_local() { "Dropping…" } else { "Confirm drop" }
-                                }
-                                button {
-                                    r#type: "button",
-                                    class: "btn btn-ghost",
-                                    disabled: dropping_local(),
-                                    onclick: move |_| {
-                                        confirm_drop.set(false);
-                                        drop_err.set(None);
-                                    },
-                                    "Cancel"
-                                }
-                            }
-                        } else {
-                            button {
-                                r#type: "button",
-                                class: "btn btn-danger",
-                                onclick: move |_| {
-                                    confirm_drop.set(true);
-                                    drop_err.set(None);
-                                },
-                                "Drop locally"
-                            }
                         }
                         if let Some(err) = drop_err() {
                             p { class: "error", role: "alert", "{err}" }
