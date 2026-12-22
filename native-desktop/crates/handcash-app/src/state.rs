@@ -2236,7 +2236,12 @@ impl AppServices {
         let engine = WalletEngine::open(&user_data_dir, testnet).map_err(|e| e.to_string())?;
         let toolbox = ToolboxDbManager::new(&user_data_dir);
         let brc100 = Brc100Bridge::new(user_data_dir.clone(), Arc::clone(&host_log));
-        let brc39_archive = Brc39Archive::open(user_data_dir.join("brc39-archive"));
+        let brc39_archive_path = if user_data_dir == paths::user_data_dir() {
+            paths::brc39_archive_dir()
+        } else {
+            user_data_dir.join("brc39-archive")
+        };
+        let brc39_archive = Brc39Archive::open(brc39_archive_path);
         let _ = brc39_archive.sweep_temps();
         let platform = crate::platform::PLATFORM;
         let updater = ReleaseUpdater::new(Arc::clone(&durable), APP_VERSION, platform);

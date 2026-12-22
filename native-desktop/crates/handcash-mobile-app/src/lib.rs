@@ -95,7 +95,8 @@ pub fn resolve_android_app_paths(
 }
 
 /// Inject `AndroidAppPaths` into `handcash_shell::paths` (`MobilePathOverrides`) and construct
-/// the fail-closed [`PlatformHost`] bound to those paths.
+/// the fail-closed [`PlatformHost`] bound to those paths, preserving any previously registered
+/// `sealer` and `device_auth` adapters when the paths already match.
 pub fn install_android_app_paths(paths: AndroidAppPaths) -> PlatformHost {
     let overrides = MobilePathOverrides {
         user_data_dir: paths.user_data_dir(),
@@ -103,11 +104,16 @@ pub fn install_android_app_paths(paths: AndroidAppPaths) -> PlatformHost {
         brc39_archive_dir: paths.brc39_archive_dir(),
     };
     set_mobile_paths(overrides);
-    let host = PlatformHost::with_paths(Arc::new(paths));
     if let Ok(mut guard) = platform_host_slot().write() {
+        if let Some(existing) = guard.as_mut() {
+            existing.paths = Arc::new(paths);
+            return existing.clone();
+        }
+        let host = PlatformHost::with_paths(Arc::new(paths));
         *guard = Some(host.clone());
+        return host;
     }
-    host
+    PlatformHost::with_paths(Arc::new(paths))
 }
 
 /// Inject `AndroidAppPaths` plus concrete Android `KeychainSealer` and `DeviceAuth` adapters
@@ -139,23 +145,78 @@ mod android_entry {
     use jni::objects::{JClass, JString};
     use jni::sys::jfloat;
     use jni::JNIEnv;
+    use std::ffi::CString;
     use std::io::Write;
+    use std::os::raw::{c_char, c_int};
     use std::time::Instant;
 
-    fn install_mobile_crash_log(user_data_dir: PathBuf) {
-        let default_hook = std::panic::take_hook();
-        std::panic::set_hook(Box::new(move |info| {
-            let dir = user_data_dir.join("logs");
-            let _ = std::fs::create_dir_all(&dir);
-            if let Ok(mut file) = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(dir.join("handcash-mobile-crash.log"))
-            {
-                let _ = writeln!(file, "{info}\n{}", std::backtrace::Backtrace::force_capture());
+    const ANDROID_LOG_INFO: c_int = 4;
+    const ANDROID_LOG_ERROR: c_int = 6;
+    const LOG_TAG: &str = "HandCashMobile";
+    const MAX_LOGCAT_CHUNK: usize = 3500;
+
+    #[link(name = "log")]
+    extern "C" {
+        fn __android_log_write(prio: c_int, tag: *const c_char, text: *const c_char) -> c_int;
+    }
+
+    fn logcat_write(prio: c_int, msg: &str) {
+        let Ok(tag) = CString::new(LOG_TAG) else {
+            return;
+        };
+        let bytes = msg.as_bytes();
+        if bytes.is_empty() {
+            return;
+        }
+        for chunk in bytes.chunks(MAX_LOGCAT_CHUNK) {
+            let safe = String::from_utf8_lossy(chunk).replace('\0', " ");
+            if let Ok(text) = CString::new(safe) {
+                unsafe {
+                    __android_log_write(prio, tag.as_ptr(), text.as_ptr());
+                }
             }
-            default_hook(info);
-        }));
+        }
+    }
+
+    fn log_info(msg: &str) {
+        eprintln!("{msg}");
+        logcat_write(ANDROID_LOG_INFO, msg);
+    }
+
+    fn log_error(msg: &str) {
+        eprintln!("{msg}");
+        logcat_write(ANDROID_LOG_ERROR, msg);
+    }
+
+    fn install_mobile_crash_log(user_data_dir: Option<PathBuf>) {
+        static HOOK_INSTALLED: std::sync::Once = std::sync::Once::new();
+        static LOG_DIR: OnceLock<RwLock<Option<PathBuf>>> = OnceLock::new();
+        let slot = LOG_DIR.get_or_init(|| RwLock::new(None));
+        if let Some(dir) = user_data_dir {
+            if let Ok(mut guard) = slot.write() {
+                *guard = Some(dir);
+            }
+        }
+        HOOK_INSTALLED.call_once(|| {
+            let default_hook = std::panic::take_hook();
+            std::panic::set_hook(Box::new(move |info| {
+                let bt = std::backtrace::Backtrace::force_capture();
+                let payload = format!("PANIC: {info}\n{bt}");
+                logcat_write(ANDROID_LOG_ERROR, &payload);
+                if let Some(user_data_dir) = slot.read().ok().and_then(|g| g.clone()) {
+                    let dir = user_data_dir.join("logs");
+                    let _ = std::fs::create_dir_all(&dir);
+                    if let Ok(mut file) = std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(dir.join("handcash-mobile-crash.log"))
+                    {
+                        let _ = writeln!(file, "{payload}");
+                    }
+                }
+                default_hook(info);
+            }));
+        });
     }
 
     /// Called by `io.handcash.mobile.HandCashActivity.onCreate()` before `super.onCreate()`
@@ -381,6 +442,42 @@ mod tests {
         assert_eq!(store.dir(), durable_dir.as_path());
         assert!(store.has_vault_file());
         assert_eq!(store.get("handcash.brc100.vault.v1").as_deref(), Some(vault_sentinel));
+
+        // Re-installing paths (as android_main does after nativeRegisterAdapters) keeps
+        // previously installed sealer/device_auth adapters instead of resetting to defaults.
+        struct DummySealProvider;
+        impl handcash_shell::seal::SealKeyProvider for DummySealProvider {
+            fn load_existing_key(&self) -> Result<Option<zeroize::Zeroizing<[u8; 32]>>, String> {
+                Ok(Some(zeroize::Zeroizing::new([7u8; 32])))
+            }
+            fn load_or_create_key(&self) -> Result<zeroize::Zeroizing<[u8; 32]>, String> {
+                Ok(zeroize::Zeroizing::new([7u8; 32]))
+            }
+        }
+        struct DummyAuthBackend;
+        impl android_adapters::DeviceAuthBackend for DummyAuthBackend {
+            fn raw_status(&self) -> Result<android_adapters::RawAndroidDeviceAuthStatus, String> {
+                Ok(android_adapters::RawAndroidDeviceAuthStatus {
+                    available: true,
+                    enrolled: true,
+                    strong_box: true,
+                    hardware_backed: true,
+                    label: None,
+                })
+            }
+            fn enroll(&self, _secret: &[u8], _prompt: &str) -> Result<(), String> { Ok(()) }
+            fn unlock(&self, _prompt: &str) -> Result<Vec<u8>, String> { Ok(vec![1]) }
+            fn clear(&self) -> Result<(), String> { Ok(()) }
+        }
+        let paths2 = AndroidAppPaths::new(files_dir.clone(), Some(no_backup_dir.clone())).unwrap();
+        let sealer = Arc::new(AndroidKeychainSealer::new(Arc::new(DummySealProvider)));
+        let device_auth = Arc::new(AndroidDeviceAuth::new(Arc::new(DummyAuthBackend)));
+        let _ = install_android_host(paths2.clone(), sealer, device_auth);
+        let after = install_android_app_paths(paths2);
+        assert!(after.sealer.is_available());
+        assert!(after.device_auth.status().available);
+        assert!(after.device_auth.status().enrolled);
+        handcash_shell::seal::clear_seal_key_provider();
 
         clear_mobile_paths();
         let _ = std::fs::remove_dir_all(&root);
