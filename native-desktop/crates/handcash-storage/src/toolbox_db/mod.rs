@@ -1213,6 +1213,7 @@ mod tests {
         assert_eq!(summary["outputCount"], 1);
         assert!(summary["next"].is_null());
 
+        drop(db);
         mgr.drop_all_data("wallet-test-1").unwrap();
     }
 
@@ -1373,6 +1374,7 @@ mod tests {
             .unwrap();
         assert_eq!(after_rb, 1);
 
+        drop(db);
         mgr.drop_all_data("wallet-perf").unwrap();
     }
 
@@ -1566,6 +1568,7 @@ mod tests {
             0
         );
 
+        drop(db);
         mgr.drop_all_data("wallet-atomic").unwrap();
     }
 }

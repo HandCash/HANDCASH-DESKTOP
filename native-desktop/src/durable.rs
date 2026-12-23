@@ -105,15 +105,24 @@ impl InstanceLock {
                 // instance never clobbers the live holder's metadata.
                 let _ = file.set_len(0);
                 let _ = file.seek(io::SeekFrom::Start(0));
-                let _ = writeln!(file, "pid={}", std::process::id());
+                let pid_line = format!("pid={}\n", std::process::id());
+                let _ = file.write_all(pid_line.as_bytes());
                 let _ = file.flush();
+                // Mirror holder PID to an unlocked sidecar so Windows (where try_lock
+                // prevents other handles from reading the locked file) can still report it.
+                let pid_path = dir.join(format!("{INSTANCE_LOCK_FILE}.pid"));
+                let _ = fs::write(&pid_path, pid_line.as_bytes());
                 Ok(Self {
                     file,
                     path: lock_path,
                 })
             }
             Err(TryLockError::WouldBlock) => {
-                let holder = fs::read_to_string(&lock_path).ok().and_then(|s| {
+                let pid_path = dir.join(format!("{INSTANCE_LOCK_FILE}.pid"));
+                let holder = fs::read_to_string(&lock_path)
+                    .ok()
+                    .or_else(|| fs::read_to_string(&pid_path).ok())
+                    .and_then(|s| {
                     s.lines()
                         .find_map(|l| l.trim().strip_prefix("pid="))
                         .map(str::trim)
@@ -807,9 +816,16 @@ fn is_plain_name(key: &str) -> bool {
         && !key.contains('/')
         && !key.contains('\\')
         && !key.contains("..")
-        && key
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | ':'))
+        && key.chars().all(|c| {
+            #[cfg(windows)]
+            {
+                c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')
+            }
+            #[cfg(not(windows))]
+            {
+                c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | ':')
+            }
+        })
 }
 
 /// Same identity may update (fingerprint, password rewrap); only a new or missing identity needs allow.
@@ -1192,7 +1208,7 @@ mod tests {
             // Explicit recovery replace archives the raw previous bytes before replacing.
             assert!(store.set(VAULT_KEY, replacement, true));
             assert_eq!(store.get(VAULT_KEY).as_deref(), Some(replacement));
-            assert_eq!(fs::read_to_string(dir.join(VAULT_BACKUP_KEY)).unwrap(), raw);
+            assert_eq!(store.get(VAULT_BACKUP_KEY).as_deref(), Some(raw));
             let _ = fs::remove_dir_all(dir);
         }
     }
