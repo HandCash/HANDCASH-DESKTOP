@@ -5807,7 +5807,8 @@ mod tests {
         assert!(light_css.contains("--hc-accent-deep: #0a3d22;"));
         assert!(light_css.contains("--hc-glow: #faf4ed;"));
         assert!(light_css.contains("[data-aeon-mode=\"light\"] .brand-logo-mark"));
-        assert!(HANDCASH_CSS.contains("html[data-aeon-mode='light'] .brand-logo-mark {\n  background: #000;"));
+        let normalized_css = HANDCASH_CSS.replace("\r\n", "\n");
+        assert!(normalized_css.contains("html[data-aeon-mode='light'] .brand-logo-mark {\n  background: #000;"));
 
         // Cache returns identical Arc without recomputing.
         let c1 = cached_theme_override_css(&omarchy_light);

@@ -124,3 +124,38 @@ test('generates pure-Rust SBOM and notices without package-lock.json or packages
     fs.rmSync(root, { recursive: true, force: true })
   }
 })
+
+test('generates pure-Rust SBOM and notices without package.json, package-lock.json, or packages/wallet-engine', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'handcash-sbom-no-pkg-'))
+  try {
+    fs.writeFileSync(path.join(root, 'VERSION'), '2.0.0' + NL)
+    fs.mkdirSync(path.join(root, 'native-desktop'), { recursive: true })
+    const DQ = String.fromCharCode(34)
+    fs.writeFileSync(path.join(root, 'native-desktop/Cargo.toml'), [
+      '[workspace.package]',
+      'version = ' + DQ + '0.1.0' + DQ,
+      'license = ' + DQ + 'Apache-2.0' + DQ,
+      '',
+    ].join(NL))
+    fs.writeFileSync(path.join(root, 'native-desktop/Cargo.lock'), [
+      '[[package]]',
+      'name = ' + DQ + 'aeon-native' + DQ,
+      'version = ' + DQ + '0.3.10' + DQ,
+      'source = ' + DQ + 'registry+https://github.com/rust-lang/crates.io-index' + DQ,
+      'checksum = ' + DQ + 'abc123' + DQ,
+      '',
+    ].join(NL))
+    const outDir = path.join(root, 'out')
+    const summary = generateSbomAndNotices({ root, outDir })
+    assert.equal(summary.ok, true)
+    assert.equal(summary.version, '2.0.0')
+    assert.equal(summary.counts.jsRuntime, 0)
+    assert.equal(summary.counts.rustCrates, 1)
+    const sbom = JSON.parse(fs.readFileSync(path.join(outDir, 'sbom.cdx.json'), 'utf8'))
+    assert.equal(sbom.metadata.component.version, '2.0.0')
+    assert.equal(sbom.metadata.component.licenses[0].license.name, 'Apache-2.0')
+    assert.ok(sbom.components.some((c) => c.purl === 'pkg:cargo/aeon-native@0.3.10'))
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})

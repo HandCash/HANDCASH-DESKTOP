@@ -164,7 +164,25 @@ function collectBuiltArtifacts(root) {
 }
 
 export function generateSbomAndNotices({ root, outDir, verifyOnly = false }) {
-  const rootPkg = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'))
+  const pkgJsonPath = path.join(root, 'package.json')
+  let rootPkg
+  if (fs.existsSync(pkgJsonPath)) {
+    rootPkg = JSON.parse(fs.readFileSync(pkgJsonPath, 'utf8'))
+  } else {
+    const versionFile = path.join(root, 'VERSION')
+    const cargoTomlPath = path.join(root, 'native-desktop', 'Cargo.toml')
+    const cargoToml = fs.existsSync(cargoTomlPath) ? fs.readFileSync(cargoTomlPath, 'utf8') : ''
+    const cargoVersion = cargoToml.match(/^\s*version\s*=\s*"([^"]+)"/m)?.[1]
+    const cargoLicense = cargoToml.match(/^\s*license\s*=\s*"([^"]+)"/m)?.[1]
+    const version = fs.existsSync(versionFile)
+      ? fs.readFileSync(versionFile, 'utf8').trim()
+      : cargoVersion || '0.0.0'
+    rootPkg = {
+      name: 'handcash-desktop',
+      version,
+      license: cargoLicense || 'Apache-2.0',
+    }
+  }
   const lockPath = path.join(root, 'package-lock.json')
   const hasJsLock = fs.existsSync(lockPath)
   const lockBytes = hasJsLock ? fs.readFileSync(lockPath) : null

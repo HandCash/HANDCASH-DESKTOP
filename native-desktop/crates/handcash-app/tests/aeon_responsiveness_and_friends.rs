@@ -374,16 +374,21 @@ fn measure_dashboard_hover_tab_scroll_and_friends_baseline() {
         "FriendsPanel still showed removed friend"
     );
     eprintln!("[FRIENDS] add -> rename -> remove live keep-alive updates all verified!");
-    // Responsiveness budgets (optimized local-install profile)
+    // Responsiveness budgets (strict on optimized profiles; loose sanity ceiling in debug CI)
+    let hover_avg = hover2_ms / (hover_changes2.max(1) as f64);
+    let scroll_avg = scroll_ms / (scroll_ticks.max(1) as f64);
+    let (hover_budget, scroll_budget) = if cfg!(debug_assertions) {
+        (50.0, 20.0)
+    } else {
+        (8.0, 3.0)
+    };
     assert!(
-        hover2_ms / (hover_changes2.max(1) as f64) < 8.0,
-        "Activity hover avg exceeded 8ms budget: {:.2}ms",
-        hover2_ms / (hover_changes2.max(1) as f64)
+        hover_avg < hover_budget,
+        "Activity hover avg exceeded {hover_budget:.0}ms budget: {hover_avg:.2}ms"
     );
     assert!(
-        scroll_ms / (scroll_ticks.max(1) as f64) < 3.0,
-        "Activity wheel scroll avg exceeded 3ms budget: {:.2}ms",
-        scroll_ms / (scroll_ticks.max(1) as f64)
+        scroll_avg < scroll_budget,
+        "Activity wheel scroll avg exceeded {scroll_budget:.0}ms budget: {scroll_avg:.2}ms"
     );
 
     let _ = std::fs::remove_dir_all(&dir);

@@ -104,7 +104,10 @@ async fn complete_create_onboarding_is_reachable() {
             n.attr("role") == Some("tab") && n.attr("aria-selected") == Some("false")
         }).expect("key slice tab").id;
         click(&mut session, slices, height);
-        let slice = find_class(&session, "key-slice-trigger");
+        // Select the default-expanded slice explicitly; slab freelist order after switching tabs is not index order.
+        let slice = session.tree.nodes.iter().flatten().find(|n| {
+            n.attr("class") == Some("key-slice-trigger") && n.attr("aria-expanded") == Some("true")
+        }).expect("default-expanded key slice").id;
         // First slice is expanded by default; exercise closing and reopening it.
         click(&mut session, slice, height);
         click(&mut session, slice, height);

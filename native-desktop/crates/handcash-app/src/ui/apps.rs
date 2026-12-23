@@ -272,6 +272,52 @@ fn open_launcher_tile(kind: &LauncherTileKind, mut nav_child: Signal<Option<NavC
     }
 }
 
+fn dock_spec_for_tile(kind: &LauncherTileKind) -> DockSpec {
+    match kind {
+        LauncherTileKind::NativeNotes => DockSpec {
+            aria_label: "Notes app actions",
+            secondary: Some(DockActionSpec::new(
+                "cancel-app",
+                "Cancel",
+                ActionTone::Secondary,
+                ActionIcon::Close,
+            )),
+            primary: DockActionSpec::new(
+                "open-app",
+                "Open Notes",
+                ActionTone::Primary,
+                ActionIcon::Launch,
+            )
+            .short_label("Open"),
+        },
+        LauncherTileKind::PeerApp(app) => {
+            let has_home = crate::ui::app_browser::decide_app_browser_target(&app.origin).is_ok();
+            DockSpec::three(
+                "App actions",
+                DockActionSpec::new(
+                    "cancel-app",
+                    "Cancel",
+                    ActionTone::Secondary,
+                    ActionIcon::Close,
+                ),
+                DockActionSpec::new(
+                    "manage-app",
+                    "Manage",
+                    ActionTone::Secondary,
+                    ActionIcon::Settings,
+                ),
+                DockActionSpec::new(
+                    "open-app",
+                    "Open",
+                    ActionTone::Primary,
+                    ActionIcon::Launch,
+                )
+                .disabled(!has_home),
+            )
+        }
+    }
+}
+
 /// Connected Apps launcher & list (Notes + connected peer apps; leverages WalletActionDock).
 #[component]
 pub fn ConnectedAppsPanel(
@@ -349,49 +395,7 @@ pub fn ConnectedAppsPanel(
     let dock = crate::ui::chrome::WalletActionDock::try_use();
     let has_dock = dock.is_some();
     let desired_dock = if is_visible {
-        focused_tile.as_ref().map(|tile| match &tile.kind {
-            LauncherTileKind::NativeNotes => DockSpec {
-                aria_label: "Notes app actions",
-                secondary: Some(DockActionSpec::new(
-                    "cancel-app",
-                    "Cancel",
-                    ActionTone::Secondary,
-                    ActionIcon::Close,
-                )),
-                primary: DockActionSpec::new(
-                    "open-app",
-                    "Open Notes",
-                    ActionTone::Primary,
-                    ActionIcon::Launch,
-                )
-                .short_label("Open"),
-            },
-            LauncherTileKind::PeerApp(app) => {
-                let has_home = crate::ui::app_browser::decide_app_browser_target(&app.origin).is_ok();
-                DockSpec::three(
-                    "App actions",
-                    DockActionSpec::new(
-                        "cancel-app",
-                        "Cancel",
-                        ActionTone::Secondary,
-                        ActionIcon::Close,
-                    ),
-                    DockActionSpec::new(
-                        "manage-app",
-                        "Manage",
-                        ActionTone::Secondary,
-                        ActionIcon::Settings,
-                    ),
-                    DockActionSpec::new(
-                        "open-app",
-                        "Open",
-                        ActionTone::Primary,
-                        ActionIcon::Launch,
-                    )
-                    .disabled(!has_home),
-                )
-            }
-        })
+        focused_tile.as_ref().map(|tile| dock_spec_for_tile(&tile.kind))
     } else {
         None
     };
@@ -538,6 +542,7 @@ pub fn ConnectedAppsPanel(
                                     let tlabel = tile.label.clone();
                                     let tsub = tile.subtitle.clone();
                                     let tkind = tile.kind.clone();
+                                    let tkind_dock = tile.kind.clone();
                                     let tkind_panel = tile.kind.clone();
                                     let tkind_open = tile.kind.clone();
                                     let kind_attr = tile.kind_attr();
@@ -592,7 +597,20 @@ pub fn ConnectedAppsPanel(
                                                 onclick: move |_| { crate::sound::click();
                                                     launcher.send(AppLauncherEvent::Tap { id: tid.clone() });
                                                     if is_open {
+                                                        if let Some(mut ext) = focused_tile_ext {
+                                                            ext.set(None);
+                                                        }
+                                                        if let Some(mut d) = dock {
+                                                            d.clear();
+                                                        }
                                                         open_launcher_tile(&tkind, nav_child);
+                                                    } else {
+                                                        if let Some(mut ext) = focused_tile_ext {
+                                                            ext.set(Some(tid.clone()));
+                                                        }
+                                                        if let Some(mut d) = dock {
+                                                            d.set(Some(dock_spec_for_tile(&tkind_dock)));
+                                                        }
                                                     }
                                                 },
                                                 span { class: "app-launcher-icon-frame",

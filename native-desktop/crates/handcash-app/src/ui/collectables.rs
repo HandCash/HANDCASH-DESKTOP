@@ -1482,7 +1482,11 @@ pub fn InventoryPanel(
     type GroupCacheKey = (usize, usize, usize, usize, String, String);
     let last_grouped =
         use_hook(|| std::rc::Rc::new(std::cell::RefCell::new(Option::<Arc<GroupedInventory>>::None)));
-    let mut last_seq = use_signal(|| dock_trigger.map(|t| t.read().seq).unwrap_or_default());
+    let last_seq = use_hook(|| {
+        std::rc::Rc::new(std::cell::Cell::new(
+            dock_trigger.map(|t| t.peek().seq).unwrap_or_default(),
+        ))
+    });
     let selected_bnt_ordered_ref =
         use_hook(|| std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new())));
 
@@ -1683,7 +1687,7 @@ pub fn InventoryPanel(
             return;
         };
         let trig = *trigger.read();
-        if trig.seq == *last_seq.peek() {
+        if trig.seq == last_seq.get() {
             return;
         }
         last_seq.set(trig.seq);
@@ -2669,7 +2673,7 @@ pub fn SendCollectablePanel(
     let services = use_context::<Arc<AppServices>>();
     let send_chart = use_aeon_machine::<AssetSendMachine>();
     let exec_chart = use_aeon_machine::<AsyncActionMachine>();
-    let mut last_seq = use_signal(|| dock_trigger.read().seq);
+    let last_seq = use_hook(|| std::rc::Rc::new(std::cell::Cell::new(dock_trigger.peek().seq)));
     let mut show_contacts = use_signal(|| false);
 
     let items = pick_items(&snap, &outpoints);
@@ -2768,7 +2772,7 @@ pub fn SendCollectablePanel(
         let svc_send = Arc::clone(&services);
         use_effect(move || {
             let trig = *dock_trigger.read();
-            if trig.seq == *last_seq.peek() {
+            if trig.seq == last_seq.get() {
                 return;
             }
             last_seq.set(trig.seq);
@@ -3093,7 +3097,7 @@ pub fn BurnAssetPanel(
     use_hook(move || {
         burn_chart.send(AssetBurnUiEvent::Open { amount: None });
     });
-    let mut last_seq = use_signal(|| dock_trigger.read().seq);
+    let last_seq = use_hook(|| std::rc::Rc::new(std::cell::Cell::new(dock_trigger.peek().seq)));
 
     let wanted: BTreeSet<&str> = outpoints.iter().map(String::as_str).collect();
     let items = pick_items(&snap, &outpoints);
@@ -3176,7 +3180,7 @@ pub fn BurnAssetPanel(
         let svc_burn = Arc::clone(&services);
         use_effect(move || {
             let trig = *dock_trigger.read();
-            if trig.seq == *last_seq.peek() {
+            if trig.seq == last_seq.get() {
                 return;
             }
             last_seq.set(trig.seq);

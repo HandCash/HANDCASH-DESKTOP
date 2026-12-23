@@ -1,0 +1,2 @@
+# Preserve LF bytes for SHA-256-pinned interop fixtures on Windows checkouts.
+fixtures/p2ppsr-interop/** text eol=lf
