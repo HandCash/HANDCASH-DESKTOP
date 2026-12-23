@@ -513,7 +513,7 @@ pub(crate) fn delegated_issuer_root(
     if summary.chain != chain {
         return None;
     }
-    let ledger = read_ledger(services, &summary);
+    let ledger = load_ledger(services, &summary);
     ledger.delegated_issuers.get(&target).cloned()
 }
 
