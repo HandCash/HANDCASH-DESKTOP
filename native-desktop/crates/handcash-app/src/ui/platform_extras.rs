@@ -130,13 +130,8 @@ pub fn UpdatePrompt(
     #[props(default)] on_dismiss: Option<EventHandler<()>>,
 ) -> Element {
     let update_chart = use_aeon_machine::<UpdateMachine>();
-    let live_services = use_hook(|| {
-        if live_from_services {
-            try_use_context::<std::sync::Arc<crate::state::AppServices>>()
-        } else {
-            None
-        }
-    });
+    let live_services = try_use_context::<std::sync::Arc<crate::state::AppServices>>()
+        .filter(|_| live_from_services);
     let status_from_json = |upd: &serde_json::Value| UpdateStatus {
         phase: UpdatePhase::parse(upd.get("phase").and_then(|v| v.as_str()).unwrap_or("idle")),
         mode: UpdateMode::parse(upd.get("mode").and_then(|v| v.as_str()).unwrap_or("default")),

@@ -1471,10 +1471,12 @@ pub fn DevKeysPanel(mut toast: Signal<Option<ToastNotice>>) -> Element {
     let action_chart = use_aeon_machine::<AsyncActionMachine>();
     let mut draft = use_signal(DevKeysUiDraft::default);
     let local_approval = try_use_context::<crate::ui::permissions::LocalApprovalSlot>();
-    let mut active_approval_id = use_signal(|| Option::<u64>::None);
+    let active_approval_id = use_hook(|| std::rc::Rc::new(std::cell::Cell::new(None::<u64>)));
     let svc_dec = Arc::clone(&services);
 
-    use_effect(move || {
+    {
+        let active_approval_id = std::rc::Rc::clone(&active_approval_id);
+        use_effect(move || {
         let Some(mut slot) = local_approval else {
             return;
         };
@@ -1485,7 +1487,7 @@ pub fn DevKeysPanel(mut toast: Signal<Option<ToastNotice>>) -> Element {
         AsyncActionState::Busy => "busy",
         AsyncActionState::Failure => "failure",
     };
-        let current_id = *active_approval_id.peek();
+        let current_id = active_approval_id.get();
         if let Some(c) = ctx.confirm {
             let id = match current_id {
                 Some(existing) => {
@@ -1525,15 +1527,18 @@ pub fn DevKeysPanel(mut toast: Signal<Option<ToastNotice>>) -> Element {
                 slot.request.set(None);
             }
         }
-    });
-    use_effect(move || {
+        });
+    }
+    {
+        let active_approval_id = std::rc::Rc::clone(&active_approval_id);
+        use_effect(move || {
         let Some(mut slot) = local_approval else {
             return;
         };
         let Some((dec_id, approved)) = *slot.decision.read() else {
             return;
         };
-        if *active_approval_id.peek() != Some(dec_id) {
+        if active_approval_id.get() != Some(dec_id) {
             return;
         }
         slot.decision.set(None);
@@ -1547,9 +1552,10 @@ pub fn DevKeysPanel(mut toast: Signal<Option<ToastNotice>>) -> Element {
             draft.write().pending_action = None;
             action_chart.send(AsyncActionEvent::Cancel);
         }
-    });
+        });
+    }
     use_drop(move || {
-        if let (Some(mut slot), Some(id)) = (local_approval, *active_approval_id.peek()) {
+        if let (Some(mut slot), Some(id)) = (local_approval, active_approval_id.get()) {
             if slot.request.peek().as_ref().is_some_and(|r| r.id == id) {
                 slot.request.set(None);
             }
