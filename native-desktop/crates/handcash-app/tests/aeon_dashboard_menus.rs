@@ -537,6 +537,9 @@ fn apps_focused_tile_panel_and_app_details_are_visible_across_viewports() {
             .expect("Manage button in expanded panel")
             .id;
         click_node(&mut session, manage_btn);
+        for _ in 0..4 {
+            session.sync();
+        }
 
         let details_title = find_by_id(&session, "app-details-title").expect("AppDetailsPanel title");
         let details_title_r = session.layout.get(details_title).unwrap().abs_rect;

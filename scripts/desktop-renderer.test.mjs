@@ -8,7 +8,7 @@ const read = (name) => readFileSync(new URL(name, import.meta.url), 'utf8')
 test('Desktop packaging defaults to handcash-aeon (aeon-native) and keeps handcash-desktop as opt-in fallback', () => {
   const source = read('package-native-desktop.mjs')
   assert.ok(
-    source.includes("['build', ...cargoProfileArgs, '-p', 'handcash-app', '--no-default-features', '--features', 'aeon', '--bin', 'handcash-aeon']"),
+    source.includes("['build', ...cargoProfileArgs, '-p', 'handcash-app', '--no-default-features', '--features', aeonFeatures, '--bin', 'handcash-aeon']"),
   )
   assert.ok(
     source.includes("['build', ...cargoProfileArgs, '-p', 'handcash-app', '--no-default-features', '--features', 'desktop', '--bin', 'handcash-desktop']"),

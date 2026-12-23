@@ -4010,6 +4010,322 @@ fn load_and_validate_collectable_tips(
     Ok(tips)
 }
 
+/// Result of a user-initiated Child Pays For Parent (CPFP) fee-bump attempt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum CpfpResult {
+    Broadcasted {
+        parent_txid: String,
+        child_txid: String,
+        child_fee_sats: u64,
+        package_sat_per_kb: u64,
+        delivery: SendDeliveryState,
+    },
+    Unavailable {
+        parent_txid: String,
+        reason: String,
+    },
+}
+
+/// Compute the child transaction fee rate (sat/kB) required so that `(parent + child)`
+/// meets `target_sat_per_kb` (floored at 150 sat/kB to stay safely above 100 sat/kB relay policy).
+pub fn compute_cpfp_child_sat_per_kb(
+    parent_bytes: u64,
+    parent_fee_sats: u64,
+    target_sat_per_kb: u64,
+) -> u64 {
+    let effective_target = target_sat_per_kb.max(150);
+    let parent_target_fee = parent_bytes
+        .max(1)
+        .saturating_mul(effective_target)
+        .div_ceil(1_000);
+    let parent_shortfall = parent_target_fee.saturating_sub(parent_fee_sats);
+    let extra_rate = parent_shortfall.saturating_mul(1_000).div_ceil(190);
+    effective_target
+        .saturating_add(extra_rate)
+        .max(effective_target.saturating_add(50))
+}
+
+fn inspect_parent_size_and_fee(store: &AccountStore, parent_txid: &str) -> (u64, u64) {
+    let Some((kind, bytes)) = store.get_tx_source_bytes(parent_txid).ok().flatten() else {
+        return (500, 0);
+    };
+    let (parent_tx, beef_opt) = if kind == "beef" {
+        match Beef::from_bytes(&bytes) {
+            Ok(b) => {
+                let tx = b.find_tx(parent_txid).cloned();
+                (tx, Some(b))
+            }
+            Err(_) => (None, None),
+        }
+    } else {
+        (Transaction::from_bytes(&bytes).ok(), None)
+    };
+    let Some(tx) = parent_tx else {
+        return (500, 0);
+    };
+    let parent_bytes = tx.to_bytes().map(|b| b.len()).unwrap_or(500).max(1) as u64;
+    let total_out: u64 = tx.outputs.iter().fold(0u64, |acc, o| acc.saturating_add(o.satoshis));
+    let mut total_in: u64 = 0;
+    let mut all_inputs_known = !tx.inputs.is_empty();
+    for inp in &tx.inputs {
+        let prev_id = inp.prev_txid.to_ascii_lowercase();
+        let prev_out_sats = beef_opt
+            .as_ref()
+            .and_then(|b| b.find_tx(&prev_id))
+            .and_then(|ptx| ptx.outputs.get(inp.prev_vout as usize))
+            .map(|o| o.satoshis)
+            .or_else(|| {
+                let raw = store.get_tx_raw_bytes(&prev_id).ok().flatten()?;
+                let ptx = Transaction::from_bytes(&raw).ok()?;
+                ptx.outputs.get(inp.prev_vout as usize).map(|o| o.satoshis)
+            });
+        if let Some(s) = prev_out_sats {
+            total_in = total_in.saturating_add(s);
+        } else {
+            all_inputs_known = false;
+            break;
+        }
+    }
+    let parent_fee = if all_inputs_known {
+        total_in.saturating_sub(total_out)
+    } else {
+        0
+    };
+    (parent_bytes, parent_fee)
+}
+
+impl WalletEngine {
+    /// Check whether the active account holds a spendable wallet output on `parent_txid`
+    /// (or an unconfirmed descendant) that `WalletEngine::cpfp_tx` can anchor directly
+    /// (`default`-basket BSV change or a `1sat` ordinal self-transfer).
+    pub fn has_cpfp_candidate_for_tx(
+        &self,
+        account_id: &str,
+        generation: u64,
+        parent_txid: &str,
+    ) -> Result<bool, EngineError> {
+        let store = self.fenced_store(account_id, generation)?;
+        if !store.list_cpfp_candidate_utxos_for_tx(parent_txid)?.is_empty() {
+            return Ok(true);
+        }
+        let items = store.list_cpfp_item_or_token_candidates_for_tx(parent_txid)?;
+        Ok(items.iter().any(|u| u.basket == "1sat"))
+    }
+
+    /// List `bntnft` / `bntft` UTXOs on `parent_txid` (or an unconfirmed descendant)
+    /// that can anchor a lossless BNT self-transfer CPFP.
+    pub fn list_cpfp_bnt_candidates_for_tx(
+        &self,
+        account_id: &str,
+        generation: u64,
+        parent_txid: &str,
+    ) -> Result<Vec<UtxoRecord>, EngineError> {
+        let store = self.fenced_store(account_id, generation)?;
+        let items = store.list_cpfp_item_or_token_candidates_for_tx(parent_txid)?;
+        Ok(items
+            .into_iter()
+            .filter(|u| u.basket == "bntnft" || u.basket == "bntft")
+            .collect())
+    }
+
+    /// Thaw a quarantined UTXO for a user-initiated CPFP fee-bump.
+    pub fn thaw_quarantined_utxo_for_cpfp(
+        &self,
+        account_id: &str,
+        generation: u64,
+        outpoint: &str,
+    ) -> Result<bool, EngineError> {
+        let store = self.fenced_store(account_id, generation)?;
+        store
+            .thaw_quarantined_utxo_for_cpfp(outpoint, now_ms())
+            .map_err(EngineError::Storage)
+    }
+
+    /// Estimate `(ancestor_bytes, ancestor_fee_sats, child_sat_per_kb)` for a CPFP child
+    /// anchoring on `anchor_txid` to accelerate `parent_txid`.
+    pub fn estimate_cpfp_package_and_rate(
+        &self,
+        account_id: &str,
+        generation: u64,
+        parent_txid: &str,
+        anchor_txid: &str,
+        target_sat_per_kb: u64,
+    ) -> Result<(u64, u64, u64), EngineError> {
+        let store = self.fenced_store(account_id, generation)?;
+        let (mut pkg_bytes, mut pkg_fee) = inspect_parent_size_and_fee(&store, parent_txid);
+        if !anchor_txid.eq_ignore_ascii_case(parent_txid) {
+            let (a_bytes, a_fee) = inspect_parent_size_and_fee(&store, anchor_txid);
+            pkg_bytes = pkg_bytes.saturating_add(a_bytes);
+            pkg_fee = pkg_fee.saturating_add(a_fee);
+        }
+        let child_rate = compute_cpfp_child_sat_per_kb(pkg_bytes, pkg_fee, target_sat_per_kb);
+        Ok((pkg_bytes, pkg_fee, child_rate))
+    }
+
+    /// Build, sign, commit, and broadcast a Child Pays For Parent (CPFP) self-spend
+    /// that spends a wallet-owned output of `parent_txid` (or an unconfirmed descendant,
+    /// including lossless `1sat` ordinal self-transfers) with a high enough fee to
+    /// bring the `(parent + child)` package above `target_sat_per_kb` (default 150 sat/kB).
+    pub async fn cpfp_tx(
+        &self,
+        account_id: &str,
+        generation: u64,
+        parent_txid: &str,
+        target_sat_per_kb: u64,
+        deriver: &KeyDeriver,
+    ) -> Result<CpfpResult, EngineError> {
+        let needle = parent_txid.trim().to_ascii_lowercase();
+        if needle.len() != 64 || !needle.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Ok(CpfpResult::Unavailable {
+                parent_txid: needle,
+                reason: "Invalid transaction ID.".into(),
+            });
+        }
+        let store = self.fenced_store(account_id, generation)?;
+        let status_map = store
+            .list_tx_statuses_and_reasons(std::slice::from_ref(&needle))
+            .map_err(EngineError::Storage)?;
+        if let Some((status, reason_opt)) = status_map.get(&needle) {
+            let st = status.trim().to_ascii_lowercase();
+            if st == "mined" {
+                return Ok(CpfpResult::Unavailable {
+                    parent_txid: needle,
+                    reason: "This transaction is already confirmed on-chain.".into(),
+                });
+            }
+            let reason_str = reason_opt.as_deref().unwrap_or("");
+            if matches!(st.as_str(), "invalidated" | "abandoned")
+                || handcash_net::is_explicit_double_spend_reason(reason_str)
+                || handcash_net::is_definite_permanent_consensus_rejection(reason_str)
+            {
+                return Ok(CpfpResult::Unavailable {
+                    parent_txid: needle,
+                    reason: "This transaction was permanently rejected or double-spent and cannot be accelerated with CPFP.".into(),
+                });
+            }
+        }
+
+        let default_candidate = store
+            .list_cpfp_candidate_utxos_for_tx(&needle)
+            .map_err(EngineError::Storage)?
+            .into_iter()
+            .next();
+        let one_sat_candidate = if default_candidate.is_none() {
+            store
+                .list_cpfp_item_or_token_candidates_for_tx(&needle)
+                .map_err(EngineError::Storage)?
+                .into_iter()
+                .find(|u| u.basket == "1sat")
+        } else {
+            None
+        };
+
+        let (mut anchor_utxo, is_one_sat_item) = match (default_candidate, one_sat_candidate) {
+            (Some(u), _) => (u, false),
+            (None, Some(u)) => (u, true),
+            (None, None) => {
+                return Ok(CpfpResult::Unavailable {
+                    parent_txid: needle,
+                    reason: "No spendable wallet output was found on this transaction to anchor a CPFP child.".into(),
+                });
+            }
+        };
+        if anchor_utxo.state == UtxoState::Quarantined {
+            let thawed = store
+                .thaw_quarantined_utxo_for_cpfp(&anchor_utxo.outpoint, now_ms())
+                .map_err(EngineError::Storage)?;
+            if !thawed {
+                return Ok(CpfpResult::Unavailable {
+                    parent_txid: needle,
+                    reason: "The output on this transaction is quarantined and cannot be spent for CPFP.".into(),
+                });
+            }
+            anchor_utxo.state = UtxoState::UnconfirmedChange;
+        }
+
+        let (mut parent_bytes, mut parent_fee_sats) = inspect_parent_size_and_fee(&store, &needle);
+        if !anchor_utxo.txid.eq_ignore_ascii_case(&needle) {
+            let (a_bytes, a_fee) = inspect_parent_size_and_fee(&store, &anchor_utxo.txid);
+            parent_bytes = parent_bytes.saturating_add(a_bytes);
+            parent_fee_sats = parent_fee_sats.saturating_add(a_fee);
+        }
+        let child_sat_per_kb =
+            compute_cpfp_child_sat_per_kb(parent_bytes, parent_fee_sats, target_sat_per_kb);
+        let cp_intent = format!("cpfp-{}-{}", &needle[..12], now_ms());
+
+        let (self_tx_out, self_spec, mark_items_dirty) = if is_one_sat_item {
+            let meta_val = anchor_utxo
+                .derivation_json
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok());
+            let origin = meta_val
+                .as_ref()
+                .and_then(|v| v.get("origin").and_then(|s| s.as_str()))
+                .unwrap_or(&anchor_utxo.outpoint);
+            let name = meta_val
+                .as_ref()
+                .and_then(|v| v.get("name").and_then(|s| s.as_str()))
+                .unwrap_or("Item");
+            let (item_out, item_spec) =
+                build_brc29_item_output(deriver, &cp_intent, 0, origin, name)?;
+            (item_out, item_spec, true)
+        } else {
+            let dummy_out = [TxOutput {
+                satoshis: 0,
+                locking_script: vec![0u8; P2PKH_SCRIPT_LEN],
+            }];
+            let est_1in_fee = estimate_p2pkh_fee(1, &dummy_out, child_sat_per_kb);
+            let dust_floor = DEFAULT_BSV_DUST_THRESHOLD_SATS.max(1);
+            let self_out_sats = if anchor_utxo.satoshis >= est_1in_fee.saturating_add(dust_floor) {
+                anchor_utxo.satoshis - est_1in_fee
+            } else {
+                dust_floor.max(100)
+            };
+            let (chg_out, chg_spec) =
+                build_brc29_change_output(deriver, &cp_intent, 0, self_out_sats)?;
+            (chg_out, chg_spec, false)
+        };
+
+        let req = SendBsvRequest {
+            account_id: account_id.to_string(),
+            generation,
+            outputs: vec![SendOutputSpec {
+                locking_script: self_tx_out.locking_script,
+                satoshis: self_tx_out.satoshis,
+            }],
+            description: format!("CPFP fee bump for {}…", &needle[..12]),
+            counterparty: None,
+            app_origin: Some("wallet".into()),
+            sat_per_kb: child_sat_per_kb,
+            broadcast: true,
+            extra_inputs: vec![anchor_utxo],
+            extra_new_outputs: vec![self_spec],
+            tx_type: Some("cpfp".into()),
+            mark_items_dirty,
+        };
+
+        let sent = self.send_bsv(req, deriver).await?;
+        let child_bytes = store
+            .get_tx_raw_bytes(&sent.txid)
+            .ok()
+            .flatten()
+            .map(|b| b.len() as u64)
+            .unwrap_or(192);
+        let package_bytes = parent_bytes.saturating_add(child_bytes).max(1);
+        let package_fee = parent_fee_sats.saturating_add(sent.fee_sats);
+        let package_sat_per_kb = package_fee.saturating_mul(1_000) / package_bytes;
+
+        Ok(CpfpResult::Broadcasted {
+            parent_txid: needle,
+            child_txid: sent.txid,
+            child_fee_sats: sent.fee_sats,
+            package_sat_per_kb,
+            delivery: sent.delivery_state,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

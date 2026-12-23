@@ -9,7 +9,7 @@
 
 use crate::browser_tabs::BrowserTabsStore;
 use crate::icons::{
-    CheckIcon, CodeIcon, CopyIcon, EyeIcon, EyeOffIcon, FileIcon, GlobeIcon, KeyIcon,
+    AppsIcon, CheckIcon, CodeIcon, CopyIcon, EyeIcon, EyeOffIcon, FileIcon, GlobeIcon, KeyIcon,
     LaunchIcon, SettingsIcon, ViewGridIcon,
 };
 use crate::machines::{CollectionView, NavChild, ToastNotice};
@@ -72,24 +72,6 @@ pub(crate) fn app_favicon_url(origin: &str) -> Option<String> {
     None
 }
 
-/// Canonical identity seed for a connected app: uses its cryptographic app key when
-/// `origin` is an `app:<pubkey>` principal, otherwise the normalized origin host.
-fn app_identity_id(origin: &str) -> String {
-    if let Some(key) = crate::app_identity_auth::parse_app_principal_key(origin) {
-        return key;
-    }
-    let trimmed = origin
-        .trim()
-        .trim_start_matches("https://")
-        .trim_start_matches("http://")
-        .trim_end_matches('/');
-    if !trimmed.is_empty() {
-        trimmed.to_string()
-    } else {
-        origin.trim().to_string()
-    }
-}
-
 /// 1:1 port of `src/components/AppAvatar.tsx`.
 #[component]
 pub fn AppAvatar(
@@ -98,15 +80,14 @@ pub fn AppAvatar(
     #[props(default = "md")] size: &'static str,
     #[props(default = false)] embedded: bool,
 ) -> Element {
-    let identicon_size = match size {
-        "lg" => 64,
-        "sm" => 36,
-        "xs" => 16,
-        _ => 48,
+    let icon_size = match size {
+        "lg" => 28,
+        "sm" => 18,
+        "xs" => 8,
+        _ => 22,
     };
     let icon_url = app_favicon_url(&origin);
     let initials = app_initials(&origin);
-    let identity_id = app_identity_id(&origin);
     let avatar_class = if embedded {
         format!("app-avatar app-avatar-{size} app-avatar-embedded")
     } else {
@@ -131,9 +112,12 @@ pub fn AppAvatar(
                 "data-aeon-state": cur_state,
                 "data-icon-transparent": if has_transparency { Some("true") } else { None },
                 title: "{name}",
-                if cur_state == "ready" {
+                if cur_state == "loading" {
+                    crate::ui::primitives::SkeletonAvatar { size: size.to_string() }
+                }
+                if cur_state != "fallback" {
                     img {
-                        class: "app-avatar-img is-ready",
+                        class: if cur_state == "ready" { "app-avatar-img is-ready" } else { "app-avatar-img" },
                         src: "{src_attr}",
                         "aeon-image": pixels,
                         alt: "",
@@ -142,10 +126,7 @@ pub fn AppAvatar(
                     span {
                         class: "app-avatar-fallback",
                         aria_label: "{initials}",
-                        crate::ui::primitives::ProfileIdenticon {
-                            id: identity_id.clone(),
-                            size: identicon_size,
-                        }
+                        AppsIcon { size: icon_size }
                     }
                 }
             }
@@ -163,15 +144,8 @@ pub fn AppAvatar(
                 "data-aeon-part": "avatar",
                 "data-aeon-state": cur_state,
                 title: "{name}",
-                if cur_state != "ready" {
-                    span {
-                        class: "app-avatar-fallback",
-                        aria_label: "{initials}",
-                        crate::ui::primitives::ProfileIdenticon {
-                            id: identity_id.clone(),
-                            size: identicon_size,
-                        }
-                    }
+                if cur_state == "loading" {
+                    crate::ui::primitives::SkeletonAvatar { size: size.to_string() }
                 }
                 if cur_state != "fallback" {
                     img {
@@ -180,6 +154,12 @@ pub fn AppAvatar(
                         alt: "",
                         onload: move |_| state.set("ready"),
                         onerror: move |_| state.set("fallback"),
+                    }
+                } else {
+                    span {
+                        class: "app-avatar-fallback",
+                        aria_label: "{initials}",
+                        AppsIcon { size: icon_size }
                     }
                 }
             }

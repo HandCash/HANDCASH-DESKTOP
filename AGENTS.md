@@ -51,12 +51,8 @@ Linux development and packaging use `handcash-aeon` (`--no-default-features --fe
 | BRC / migrate rules | `.cursor/rules/brc100-bsva.mdc` |
 | Wallet layer SSoT | `src/wallet/layers.ts` |
 | Lean specs (current behaviour) | `docs/specs/` |
-| Live ledgers (open work and status) | `docs/ledgers/` |
-| Superseded plans and audits (history only) | `docs/archive/` |
 | P2P / remittance / messagebox | `docs/wallet-p2p-messagebox.md` |
 | Coins of other chains, swaps, wrapping (held back from BSVA) | `docs/bsva/brcs/coins/README.md` |
-| Aeon engine (vendored) | `vendor/aeon-ui-engine/CONSUMER.md` |
-| Aeon engine (upstream, if cloned) | `~/AeonUI/AGENTS.md` |
 | App overview | `README.md` |
 | Versioning / releases | `VERSIONING.md` |
 
@@ -70,7 +66,7 @@ Linux development and packaging use `handcash-aeon` (`--no-default-features --fe
 
 ## Pushing & local install
 
-After completing any HandCash Desktop code or UI changes, automatically rebuild and update the local installation (`./scripts/install-local.sh` → `/home/spider/Applications/handcash/HandCash`) before finishing, without waiting to be asked.
+After completing any HandCash Desktop code or UI changes, automatically rebuild and update the local installation (`./scripts/install-local.sh` → `~/Applications/handcash/HandCash`) before finishing, without waiting to be asked.
 
 When pushing (and committing to push), inspect the whole repository—not just the current subfolder or your own chat's edits—and sweep in all completed work across the repo so finished changes do not get left behind, excluding only clearly incomplete or in-progress WIP (such as active edits from another running chat). See `.cursor/rules/version-on-push.mdc`.
 
@@ -79,10 +75,11 @@ Push completed work (including Rust work) to `master`.
 ## Commands
 
 ```bash
-npm run dev          # Vite + native shell (Mac / Win / Linux)
-npm run launch:mac   # packaged Mac local run
-npm run package:mac
-npm run package:linux  # thin shell zip → release/HandCash-*-linux.zip
-npm run brc:map # Jev: every wallet feature → BRC, plus features that need one → docs/brc-coverage.md
-# Linux zip: push tag vX.Y.Z → GitHub Actions Release Linux
+cd native-desktop
+cargo run -p handcash-app --bin handcash-aeon   # run desktop app
+cargo check-all                                # workspace check + tests
+cargo test-all                                 # workspace tests
+cargo clippy-all                               # workspace clippy
+./scripts/install-local.sh                     # build & install local Linux binary
+# Releases: push tag vX.Y.Z → GitHub Actions release workflows
 ```

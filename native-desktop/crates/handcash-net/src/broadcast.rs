@@ -523,7 +523,7 @@ pub fn is_permanent_rejection_reason(status: &str, failure_reason: Option<&str>)
         return false;
     }
     match failure_reason.map(str::trim) {
-        Some(r) if !r.is_empty() => !is_transient_arcade_reason(r),
+        Some(r) if !r.is_empty() => !is_transient_arcade_reason(r) && !is_insufficient_fee_reason(r),
         _ => false,
     }
 }
@@ -905,12 +905,40 @@ pub fn is_explicit_double_spend_reason(reason: &str) -> bool {
     .any(|code| low.contains(code))
 }
 
+/// True when a rejection reason indicates the transaction fee was below a node's
+/// minimum relay/policy fee (e.g. Arcade `TX_POLICY (39): insufficient-fee`).
+pub fn is_insufficient_fee_reason(reason: &str) -> bool {
+    let low = reason.trim().to_ascii_lowercase();
+    if low.is_empty() {
+        return false;
+    }
+    [
+        "insufficient-fee",
+        "insufficient fee",
+        "transaction fee is too low",
+        "fee is too low",
+        "fee too low",
+        "mempool min fee not met",
+        "min relay fee not met",
+        "too-low-fee",
+        "absurdly-low-fee",
+        "minfee",
+    ]
+    .iter()
+    .any(|marker| low.contains(marker))
+}
+
 /// True when a non-double-spend rejection reason represents definite consensus/script
 /// invalidity or pre-broadcast rejection (a tx that can never confirm on chain),
 /// as opposed to transient outages or node-specific mempool policy refusals (HC-S11-03, HC-S06-04).
 pub fn is_definite_permanent_consensus_rejection(reason: &str) -> bool {
     let low = reason.trim().to_ascii_lowercase();
-    if low.is_empty() || is_transient_arcade_reason(&low) || is_explicit_double_spend_reason(&low) {
+    if low.is_empty()
+        || is_transient_arcade_reason(&low)
+        || is_explicit_double_spend_reason(&low)
+        || low.contains("tx_policy")
+        || is_insufficient_fee_reason(&low)
+    {
         return false;
     }
     if low.contains("blocked by rejected ancestor") {
@@ -1087,6 +1115,11 @@ mod tests {
         ));
         assert!(!is_permanent_rejection_reason("proven_rejected", None));
         assert!(!is_permanent_rejection_reason("accepted", Some("TX_INVALID (31)")));
+        let wrapped_fee = "TX_INVALID (31): GoBDK fail to ValidateTransaction -> TX_POLICY (39): transaction fee is too low -> TX_POLICY (39): insufficient-fee";
+        assert!(is_insufficient_fee_reason(wrapped_fee));
+        assert!(!is_definite_permanent_consensus_rejection(wrapped_fee));
+        assert!(!is_permanent_rejection_reason("proven_rejected", Some(wrapped_fee)));
+        assert!(is_definite_permanent_consensus_rejection("TX_INVALID (31): Script failed an OP_EQUALVERIFY operation"));
     }
 
     #[test]

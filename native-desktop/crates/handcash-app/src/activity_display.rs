@@ -92,21 +92,24 @@ pub fn activity_lifecycle_state(
     {
         return "settled";
     }
+    let outbox_queued = meta
+        .and_then(|m| m.outbox_status.as_deref())
+        .is_some_and(|s| s.eq_ignore_ascii_case("queued"));
+    let retrying = outbox_queued || status_low == "queued" || row_low == "queued" || row_low.contains("retry");
+    let has_failure_reason = meta
+        .and_then(|m| m.failure_reason.as_deref())
+        .is_some_and(|s| !s.trim().is_empty());
     if status_low == "invalidated"
         || status_low == "proven_rejected"
         || row_low == "invalidated"
         || row_low == "proven_rejected"
-        || arc_low == "REJECTED"
+        || (arc_low == "REJECTED" && (!retrying || has_failure_reason))
     {
         return "invalidated";
     }
     if is_failed(row) {
         return "failed";
     }
-    let outbox_queued = meta
-        .and_then(|m| m.outbox_status.as_deref())
-        .is_some_and(|s| s.eq_ignore_ascii_case("queued"));
-    let retrying = outbox_queued || status_low == "queued" || row_low == "queued" || row_low.contains("retry");
     if retrying && arc_low != "SEEN_ON_NETWORK" && status_low != "seen" {
         return "retrying";
     }
@@ -222,6 +225,11 @@ pub fn activity_invalidation_reason(
             "A broadcast node was temporarily syncing and could not accept unmined transactions. Retry broadcast to submit via another node.".into(),
         );
     }
+    if raw_reason.is_some_and(handcash_net::is_insufficient_fee_reason) {
+        return Some(
+            "This transaction paid a fee below the network's minimum relay fee. Use Speed up (CPFP) to attach a child transaction that covers the remaining fee.".into(),
+        );
+    }
     if low_reason.contains("missing inputs") || low_reason.contains("parent") {
         return Some("This transaction spent change from an earlier transaction that was rejected.".into());
     }
@@ -230,6 +238,47 @@ pub fn activity_invalidation_reason(
             .unwrap_or("The network rejected this transaction.")
             .to_string(),
     )
+}
+
+/// True when an unconfirmed BSV transaction failed due to insufficient relay/policy fee
+/// (e.g. Arcade `TX_POLICY (39): insufficient-fee`).
+pub fn activity_is_insufficient_fee(
+    row: &ActivityRow,
+    meta: Option<&ActivityDisplayMeta>,
+) -> bool {
+    if activity_network_label(row, meta).is_some() {
+        return false;
+    }
+    if matches!(activity_lifecycle_state(row, meta), "settled" | "seen")
+        || activity_is_double_spent(row, meta)
+    {
+        return false;
+    }
+    let failure_matches = meta
+        .and_then(|m| m.failure_reason.as_deref())
+        .is_some_and(handcash_net::is_insufficient_fee_reason);
+    let outbox_queued = meta
+        .and_then(|m| m.outbox_status.as_deref())
+        .is_some_and(|s| s.eq_ignore_ascii_case("queued"));
+    let outbox_matches = outbox_queued
+        && meta
+            .and_then(|m| m.outbox_last_error.as_deref())
+            .is_some_and(handcash_net::is_insufficient_fee_reason);
+    failure_matches || outbox_matches
+}
+
+/// True when the tx viewer should offer a Child Pays For Parent (CPFP) fee-bump option.
+pub fn activity_can_cpfp(
+    row: &ActivityRow,
+    meta: Option<&ActivityDisplayMeta>,
+) -> bool {
+    let Some(txid) = row.txid.as_deref() else {
+        return false;
+    };
+    if txid.len() != 64 || !txid.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return false;
+    }
+    activity_is_insufficient_fee(row, meta)
 }
 
 /// Network prefix matching TS `activityNetworkLabel(entry)`.

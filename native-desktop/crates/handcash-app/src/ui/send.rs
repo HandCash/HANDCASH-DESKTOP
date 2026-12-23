@@ -136,9 +136,8 @@ pub fn SendPanel(
         } else {
             MarketCoin::Bsv
         };
-        (start_coin, SendUnit::Fiat, 0u64, 0u64, dock_trigger.peek().seq, None::<u64>)
+        (start_coin, SendUnit::Fiat, 0u64, 0u64, dock_trigger.peek().seq, None::<u64>, false)
     });
-    let mut show_contacts = use_signal(|| false);
     let initial_rec = initial_recipient.unwrap_or_default();
     let initial_chain = services
         .current_session_summary()
@@ -163,7 +162,7 @@ pub fn SendPanel(
         }
     });
 
-    let (draft_coin, current_unit, draft_fee, draft_total, _, _) = *ui_draft.read();
+    let (draft_coin, current_unit, draft_fee, draft_total, _, _, show_contacts) = *ui_draft.read();
     let coin = if accepted_coins == AcceptedCoins::All {
         draft_coin
     } else {
@@ -211,7 +210,7 @@ pub fn SendPanel(
         crate::ui_helpers::match_send_friends(
             &friends,
             &raw_recipient,
-            *show_contacts.read(),
+            show_contacts,
             5,
         )
     } else {
@@ -729,12 +728,12 @@ pub fn SendPanel(
                                             value: "{raw_recipient}",
                                             onfocus: move |_| {
                                                 if is_bsv {
-                                                    show_contacts.set(true);
+                                                    ui_draft.write().6 = true;
                                                 }
                                             },
                                             onclick: move |_| { crate::sound::click();
                                                 if is_bsv {
-                                                    show_contacts.set(true);
+                                                    ui_draft.write().6 = true;
                                                 }
                                             },
                                             oninput: move |e| send_chart.send(SendEvent::Edit(SendEdit {
@@ -775,7 +774,7 @@ pub fn SendPanel(
                                                                 r#type: "button",
                                                                 class: "friend-suggest-item",
                                                                 onclick: move |_| { crate::sound::click();
-                                                                    show_contacts.set(false);
+                                                                    ui_draft.write().6 = false;
                                                                     send_chart.send(SendEvent::Edit(SendEdit {
                                                                         to: Some(target.clone()),
                                                                         friend_label: Some(Some(flabel.clone())),

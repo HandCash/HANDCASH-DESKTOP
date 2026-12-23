@@ -7,7 +7,6 @@ HandCash Desktop is a self-custodial wallet. We take security reports covering v
 | Version / Branch | Supported |
 | --- | --- |
 | Latest release (`master`) | Yes |
-| Active Rust desktop branch (`rust`) | Yes |
 | Older releases | No |
 
 ## Reporting a Vulnerability

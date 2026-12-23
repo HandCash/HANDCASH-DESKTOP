@@ -616,3 +616,78 @@ fn app_launcher_icons_stay_centered_when_sibling_is_open() {
     }
 }
 
+#[test]
+fn accept_incoming_checkbox_reads_http_origin_toggles_icon_and_persists_before_allow() {
+    let (dir, services) = temp_services("accept-incoming-checkbox");
+    let origin = "http://localhost:4123";
+    services.save_connected_app(handcash_app::state::ConnectedAppRecord {
+        origin: origin.to_string(),
+        name: "Local App".to_string(),
+        connected_at: 1_700_000_000_000,
+        expires_at: None,
+        accept_incoming_funds: Some(true),
+    }).expect("save connected app");
+    #[derive(Clone)]
+    struct SeenCell(Arc<std::sync::Mutex<Option<Option<bool>>>>);
+    let seen = SeenCell(Arc::new(std::sync::Mutex::new(None)));
+    #[component]
+    fn Harness() -> Element {
+        let svc = use_context::<Arc<AppServices>>();
+        let seen = use_context::<SeenCell>();
+        let pending = handcash_app::ui::permissions::PendingPromptView {
+            id: 42, kind: "action".into(), origin: "http://localhost:4123".into(),
+            app_name: "Local App".into(), method: "internalizeAction".into(),
+            title: "Accept incoming funds".into(), summary: "Deposit 500 sats".into(),
+            details: vec!["Incoming plain BSV payment".into()], grant_duration: "month".into(),
+            amount_primary: Some("$0.02".into()), amount_secondary: Some("500 sats".into()),
+            amount_label: None, amount_note: None, item_outpoint: None, token_id: None,
+            item_name: None, item_image_url: None, preview_kind: None, monthly_cap: None,
+            signing_required: false,
+        };
+        let on_allow = Callback::new(move |_| {
+            let v = svc.find_connected_app_by_host("http://localhost:4123").and_then(|a| a.accept_incoming_funds);
+            *seen.0.lock().unwrap() = Some(v);
+            true
+        });
+        rsx! {
+            style { "{build_theme_override_css(&ResolvedTheme::dark_handcash())}" }
+            handcash_app::ui::permissions::PermissionRequestPanel { pending, placement: "inline".to_string(), on_allow: Some(on_allow) }
+        }
+    }
+    let dom = VirtualDom::new(Harness);
+    dom.provide_root_context(Arc::clone(&services));
+    dom.provide_root_context(seen.clone());
+    let mut s = AeonNativeSession::from_virtual_dom(dom, 1120.0, 760.0);
+    for _ in 0..4 { s.sync(); }
+    let state_of = |s: &AeonNativeSession| {
+        let t = s.tree.nodes.iter().flatten().find(|n| n.attr("class").is_some_and(|c| c.contains("auto-pay-toggle"))).expect("toggle");
+        let b = s.tree.nodes.iter().flatten().find(|n| n.attr("class").is_some_and(|c| c.contains("auto-pay-check"))).expect("check box");
+        let svg = b.children.iter().any(|&c| s.tree.get(c).is_some_and(|n| n.tag() == Some("svg")));
+        (t.attr("data-state").map(str::to_string), t.attr("aria-checked").map(str::to_string), svg)
+    };
+    assert_eq!(state_of(&s), (Some("checked".into()), Some("true".into()), true));
+    let click_node = |s: &mut AeonNativeSession, id: aeon_native::NodeId| {
+        let r = s.layout.get(id).expect("rect").abs_rect;
+        s.dispatch_pointer_down(r.x + r.width / 2.0, r.y + r.height / 2.0, dioxus::html::input_data::MouseButton::Primary);
+        s.dispatch_pointer_up(r.x + r.width / 2.0, r.y + r.height / 2.0, dioxus::html::input_data::MouseButton::Primary);
+        for _ in 0..4 { s.sync(); }
+    };
+    let toggle_id = s.tree.nodes.iter().flatten().find(|n| n.attr("class").is_some_and(|c| c.contains("auto-pay-toggle"))).unwrap().id;
+    click_node(&mut s, toggle_id);
+    assert_eq!(state_of(&s), (Some("unchecked".into()), Some("false".into()), false));
+    let has_text = |s: &AeonNativeSession, id: aeon_native::NodeId, target: &str| {
+        let mut stack = vec![id];
+        while let Some(cur) = stack.pop() {
+            if let Some(n) = s.tree.get(cur) {
+                if n.text().is_some_and(|t| t.trim() == target) { return true; }
+                stack.extend(n.children.iter().copied());
+            }
+        }
+        false
+    };
+    let approve_id = s.tree.nodes.iter().flatten().find(|n| n.tag() == Some("button") && (n.attr("aria-label") == Some("Approve") || has_text(&s, n.id, "Approve"))).expect("Approve button").id;
+    click_node(&mut s, approve_id);
+    assert_eq!(*seen.0.lock().unwrap(), Some(Some(false)));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+

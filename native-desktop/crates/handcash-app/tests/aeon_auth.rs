@@ -187,7 +187,7 @@ async fn complete_create_onboarding_is_reachable() {
             );
             let other = button_named(&restored, "Other restore methods");
             click(&mut restored, other, height);
-            let tab_id = button_named(&restored, ["Phrase", "Shares", "Key"][tab]);
+            let tab_id = button_named(&restored, ["Phrase", "Key slices", "Key"][tab]);
             click(&mut restored, tab_id, height);
             let input = restored.tree.nodes.iter().flatten().find(|n| n.attr("id") == Some(field)).unwrap().id;
             restored.tree.set_focus(Some(input));

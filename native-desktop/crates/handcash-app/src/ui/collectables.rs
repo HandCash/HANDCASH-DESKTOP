@@ -1233,7 +1233,7 @@ fn collect_grid_card(
                     nav_child.set(Some(NavChild::CollectableDetails(outpoint.clone())));
                 },
                 div { class: "collectable-media",
-                    if let Some(art_url) = art_url {
+                    if let Some(ref art_url) = art_url.filter(|u| !is_glb_model_item(&item.mime, Some(u.as_str()))) {
                         ArtworkImage { class: "collectable-img", src: art_url.clone(), alt: item.name.clone(), width: 160, height: 160 }
                     } else {
                         span { class: "collectable-media-fallback", "aria-hidden": "true",
@@ -2373,15 +2373,23 @@ pub fn CollectableDetailsPanel(
     }
     details.extend(meta.extras.iter().cloned());
 
-    let issuer_key = non_empty(item.issuer_key.as_deref())
+    let raw_issuer_key = non_empty(item.issuer_key.as_deref())
         .or_else(|| non_empty(meta.signer.as_deref()))
         .map(ToString::to_string);
+    let resolved_issuer_id = issuer
+        .as_ref()
+        .filter(|v| matches!(v.state, "listed" | "verified" | "imitation" | "shared-name"))
+        .and_then(|v| v.profile_id.clone());
+    let issuer_key = resolved_issuer_id.clone().or_else(|| raw_issuer_key.clone());
+    let signing_key = raw_issuer_key.filter(|raw| Some(raw) != resolved_issuer_id.as_ref());
     let issuer_label: &'static str = if meta.issuer_attested {
         "Issuer"
     } else {
         "Issuer claim"
     };
-    let bap_id = non_empty(meta.bap_id.as_deref()).map(ToString::to_string);
+    let bap_id = non_empty(meta.bap_id.as_deref())
+        .filter(|bid| Some(*bid) != issuer_key.as_deref())
+        .map(ToString::to_string);
     let collection_id = non_empty(meta.collection_id.as_deref()).map(ToString::to_string);
     let app_line = non_empty(meta.app.as_deref()).map(ToString::to_string);
 
@@ -2561,8 +2569,11 @@ pub fn CollectableDetailsPanel(
                 if let Some(key) = issuer_key {
                     MetaRow { label: issuer_label, value: key, toast }
                 }
+                if let Some(sk) = signing_key {
+                    MetaRow { label: "Signing key", value: sk, toast }
+                }
                 if let Some(id) = bap_id {
-                    MetaRow { label: "Profile ID", value: id, toast }
+                    MetaRow { label: "BAP attestation", value: id, toast }
                 }
                 if let Some((trust_state, trust_note)) = issuer_trust_row {
                     dt { "Verification" }
@@ -4016,6 +4027,33 @@ mod burn_economics_ts_port_tests {
         assert_eq!(duplicate.label, "Kindred Social");
         assert_eq!(duplicate.state, "shared-name");
         assert_eq!(duplicate.profile_id.as_deref(), Some(bap_id.as_str()));
+
+        // 4. Core identity key takes precedence over a linked BAP attestation, and an own
+        //    publicIdentities.v1 issuing sub-key resolves to its linked core identity profile.
+        let core_owner = "02".to_string() + &"aa".repeat(32);
+        let sub_signing_key = "02".to_string() + &"89".repeat(32);
+        services.durable.set(
+            &format!("handcash.identityProfiles.v1:main:{core_owner}"),
+            &serde_json::json!({ "name": "Core Studio", "description": "" }).to_string(),
+            false,
+        );
+        services.durable.set(
+            &format!("handcash.identityCards.v1:main"),
+            &serde_json::json!({
+                "version": 1,
+                "links": {
+                    wallet_key.clone(): { "bapId": bap_id, "issuedAt": "2026-11-07T15:27:53.230Z", "receivedAt": 1 },
+                    wallet_key_2.clone(): { "key": presented_key, "issuedAt": "2026-11-07T15:27:53.230Z", "receivedAt": 1 },
+                    sub_signing_key.clone(): { "key": core_owner, "issuedAt": "2026-11-07T15:27:53.230Z", "receivedAt": 1 }
+                }
+            })
+            .to_string(),
+            false,
+        );
+        let core_resolved = services.resolve_issuer_display("main", &sub_signing_key, None, true);
+        assert_eq!(core_resolved.label, "Core Studio");
+        assert_eq!(core_resolved.identity_key, core_owner);
+        assert_eq!(core_resolved.profile_id.as_deref(), Some(core_owner.as_str()));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

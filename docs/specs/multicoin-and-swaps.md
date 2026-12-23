@@ -1,6 +1,6 @@
 # Multi-Coin and Swaps
 
-Current behaviour at `rust` (`9230b967`, `v1.3.728`). Detailed companion: [`docs/multi-coin-and-swaps.md`](../multi-coin-and-swaps.md).
+Current behaviour on `master` (`v2.0.0`). Detailed companion: [`docs/multi-coin-and-swaps.md`](../multi-coin-and-swaps.md).
 
 ## Supported currencies
 
@@ -17,13 +17,13 @@ Current behaviour at `rust` (`9230b967`, `v1.3.728`). Detailed companion: [`docs
 
 **Hard boundaries:**
 - **No Ethereum mainnet (`ETH` / ERC-20 `USDC`).** Refused at every Arc gate (`assertArcUsdcOnly`).
-- **Arc USD ≠ BSVA ARC broadcaster.** `arc-usd` is Circle's native USDC on Circle Arc EVM; BSVA's ARC broadcaster lives in `packages/wallet-engine/` and `handcash-net/src/broadcast.rs`.
+- **Arc USD ≠ BSVA ARC broadcaster.** `arc-usd` is Circle's native USDC on Circle Arc EVM; BSVA's ARC broadcaster lives in `handcash-net/src/broadcast.rs`.
 - **BTC `1…` legacy addresses are refused** on sends to prevent cross-chain mis-sends to BSV P2PKH.
 - **Solana is direct-RPC only** (`https://api.mainnet-beta.solana.com` or user-configured HTTPS/localhost node), never proxied through HandCash servers.
 
 ## Key derivation & patent-pledge boundary
 
-All non-BSV coins derive keys via standard pre-2016 HD from an isolated per-account root (`HMAC-SHA512("handcash-standard-hd-account-seed-v1", accountRoot)`), with **zero BRC-42 / zero BRC-2 `V2C * P2S`** (`src/wallet/primitives/standardHd.ts`, wire-identical to `native-desktop/crates/handcash-primitives/src/standard_hd.rs`):
+All non-BSV coins derive keys via standard pre-2016 HD from an isolated per-account root (`HMAC-SHA512("handcash-standard-hd-account-seed-v1", accountRoot)`), with **zero BRC-42 / zero BRC-2 `V2C * P2S`** (`native-desktop/crates/handcash-primitives/src/standard_hd.rs`):
 
 | Coin | Standard | Derivation Path |
 |---|---|---|
@@ -45,7 +45,7 @@ All non-BSV coins derive keys via standard pre-2016 HD from an isolated per-acco
 
 ## Cross-chain swaps
 
-Swaps are chart-gated (`swapMachine` / `swapSettleMachine`; only `CONFIRM` moves coins) with no manual address entry (`src/wallet/swap/routing.ts`, `native-desktop/crates/handcash-app/src/swap_service.rs`, `swap_settle.rs`, `coin_tx.rs`).
+Swaps are chart-gated (`swapMachine` / `swapSettleMachine`; only `CONFIRM` moves coins) with no manual address entry (`native-desktop/crates/handcash-app/src/swap_service.rs`, `swap_settle.rs`, `coin_tx.rs`).
 
 Route ranking:
 1. **Direct P2P atomic HTLC offers** (BRC-256) paying taker ≥ custodial quote net of claim cost and fee (Labs flag `p2pAtomicSwaps` controls maker UX).
@@ -66,4 +66,3 @@ Direct HTLC swaps charge a **success-only 0.33% (`33 bps`)** hash-locked fee out
 
 - Detailed companion: [`docs/multi-coin-and-swaps.md`](../multi-coin-and-swaps.md)
 - Specs: [`docs/specs/brc100-and-identity.md`](./brc100-and-identity.md), [`docs/specs/security-and-licensing.md`](./security-and-licensing.md)
-- Ledger: [`docs/ledgers/security-remediation.md`](../ledgers/security-remediation.md) (open `W4.1` swap/DOGE items)

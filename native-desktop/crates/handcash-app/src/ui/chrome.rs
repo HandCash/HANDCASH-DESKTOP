@@ -735,11 +735,28 @@ pub fn WalletAccountMenu(
                                 svc_open.spawn_discover_new_vault_accounts();
                             }
                         },
-                        if let Some(ref prof) = current_prof {
-                            ProfileAvatar {
-                                label: prof.name.clone(),
-                                image_url: prof.image_data_url.clone(),
-                                identity_key: Some(prof.identity_key.clone()),
+                        {
+                            let trigger_label = current_prof
+                                .as_ref()
+                                .map(|p| p.name.clone())
+                                .unwrap_or_else(|| current_name.clone());
+                            let trigger_img = current_prof
+                                .as_ref()
+                                .and_then(|p| p.image_data_url.clone());
+                            let trigger_ik = current_prof
+                                .as_ref()
+                                .map(|p| p.identity_key.clone())
+                                .filter(|k| !k.trim().is_empty())
+                                .or_else(|| {
+                                    let k = current_ik.trim();
+                                    (!k.is_empty()).then(|| k.to_string())
+                                });
+                            rsx! {
+                                ProfileAvatar {
+                                    label: trigger_label,
+                                    image_url: trigger_img,
+                                    identity_key: trigger_ik,
+                                }
                             }
                         }
                         span { "{current_name}" }
@@ -811,7 +828,14 @@ pub fn WalletAccountMenu(
                                         format!("Publish a profile for {display_name}")
                                     };
                                     let avatar_img = acc_prof.as_ref().and_then(|p| p.image_data_url.clone());
-                                    let avatar_ik = acc_prof.as_ref().map(|p| p.identity_key.clone());
+                                    let avatar_ik = acc_prof
+                                        .as_ref()
+                                        .map(|p| p.identity_key.clone())
+                                        .filter(|k| !k.trim().is_empty())
+                                        .or_else(|| {
+                                            let k = acc.identity_key.trim();
+                                            (!k.is_empty()).then(|| k.to_string())
+                                        });
                                     rsx! {
                                         li { key: "{idx}",
                                             div { class: "wallet-account-row",

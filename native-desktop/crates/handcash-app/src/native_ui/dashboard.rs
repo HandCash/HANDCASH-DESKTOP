@@ -770,6 +770,40 @@ fn project_child(
                     }
                     if let Some(ref txid) = row.txid {
                         b.p(panel).inline_style("font-size:12px;opacity:0.8;").text(format!("txid: {txid}"));
+                        let can_cpfp = crate::activity_display::activity_can_cpfp(row, meta);
+                        let has_cpfp_anchor = can_cpfp && vm.services.can_cpfp_tx(txid);
+                        let can_rebroadcast = crate::ui::activity::activity_can_rebroadcast(row, meta);
+                        if can_cpfp || can_rebroadcast {
+                            let btn_row = b
+                                .div(panel)
+                                .inline_style("display:flex;flex-wrap:wrap;gap:8px;margin-top:8px;")
+                                .finish();
+                            if has_cpfp_anchor {
+                                let cpfp_btn = b
+                                    .button(btn_row)
+                                    .class("btn btn-primary")
+                                    .attr("data-aeon-part", "tx-cpfp-btn")
+                                    .clickable()
+                                    .text("Speed up (CPFP)")
+                                    .finish();
+                                actions.on_click(cpfp_btn, TreeAction::CpfpTx(txid.clone()));
+                            }
+                            if can_rebroadcast {
+                                let retry_btn = b
+                                    .button(btn_row)
+                                    .class(if has_cpfp_anchor { "btn btn-ghost" } else { "btn btn-primary" })
+                                    .attr("data-aeon-part", "tx-rebroadcast-btn")
+                                    .clickable()
+                                    .text("Retry broadcast now")
+                                    .finish();
+                                actions.on_click(retry_btn, TreeAction::RebroadcastTx(txid.clone()));
+                            }
+                            if can_cpfp && !has_cpfp_anchor {
+                                b.p(panel)
+                                    .inline_style("font-size:12px;opacity:0.75;")
+                                    .text("No spendable wallet output was found on this transaction; only a party holding an unspent output can CPFP it.");
+                            }
+                        }
                     }
                 } else {
                     b.p(panel)

@@ -24,7 +24,7 @@ Reviewed baseline documents:
 
 - `docs/bsva-apache-relicense.md`: On 11-12 Nov 2026, BSVA relicensed first-party `bsv-blockchain/ts-stack` code (`4760b26d`) from Open BSV v6 to Apache-2.0 and added `PATENTS` (`5226d0c7`). Desktop `package.json` now installs Apache-2.0 `@bsv/sdk@^4.2.2`, `@bsv/verifast@^0.3.11`, and `@bsv/webrtpay@^0.2.4`; `packages/wallet-engine` still carries the pre-2026 Wallet Toolbox v4 snapshot (`d215223a`, Open BSV v4 BSV-only).
 - `docs/licensing-audit.md` & `docs/licensing-launch-blockers.md`: Gate **L2** was closed in source/local packaging (`df57bc65`, restored v4 license texts + SBOM/notice bundler, preserved in git history after `packages/wallet-engine/` removal from `master`), while **L1 (restrictive BSV-only exposure), L3 (signed release artifact inventory), L4 (shipped SBOM provenance), L5 (ownership/patents/legal review), and T1 (independent crypto/security audit) remain OPEN**. Prior remediation moved TS non-BSV crypto off `@bsv/sdk` to `@noble/secp256k1` (`src/wallet/primitives/coinCrypto.ts`), addressing Open BSV copyright boundaries without evaluating patent coverage of the underlying BRC-42 algorithm.
-- `.alignity/insights/other-coin-crypto-boundary.md` & `.alignity/insights/restricted-code-replacement.md`: Mandate keeping non-BSV code off Open BSV v4/v6 packages and prohibiting any 'multicurrency is licence-clear' claim without counsel.
+- Engineering policy mandates keeping non-BSV code off Open BSV v4/v6 packages and prohibits claiming multichain license clearance without counsel review.
 
 ---
 

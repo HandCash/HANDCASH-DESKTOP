@@ -8,7 +8,7 @@ Current behaviour at `master` (`f8c50d98`, `v2.0.0`). **Technical status only â€
 - **Primary remediation commit:** `df8eabd6` (`rust` branch), with follow-up hardening through `9a372579` (removing remaining prod `.unwrap()` calls, URL/loopback validation, mutex-poison handling, TTL secret clipboard, `HandCash-request-v1` URL authority checks).
 - **Verified closed workstreams:** `W0.1`, `W0.2`, `W0.3`, `W1.1`, `W1.2`, `W2.1`, `W2.2`.
 - **Remaining open / unverified workstreams:** `W3.1` (native BNT/IPT spending, ancestry, canonical DAG-CBOR), `W3.2` (BRC-150 lineage, market/offer binding), `W4.1` (atomic swap crash recovery, v1 BSV refund, DOGE prevtx check), `W4.2` (BRC-103/104/33/78 auth, cert checks, WebView subframe IPC), `W5.1` (signed release manifest updater, remaining TS dev worker URLs), `W5.2` (remaining Medium/Low tail).
-- Full tracking table: [`docs/ledgers/security-remediation.md`](../ledgers/security-remediation.md).
+- Full tracking plan: [`docs/rust-security-audit-remediation-plan.md`](../rust-security-audit-remediation-plan.md).
 
 ## Key security invariants
 
@@ -44,4 +44,3 @@ Current behaviour at `master` (`f8c50d98`, `v2.0.0`). **Technical status only â€
 - Patent audit: [`docs/nchain-patent-pledge-audit.md`](../nchain-patent-pledge-audit.md)
 - Launch blockers: [`docs/licensing-launch-blockers.md`](../licensing-launch-blockers.md)
 - Public audit scope: [`docs/public-security-audit-scope.md`](../public-security-audit-scope.md)
-- Ledger: [`docs/ledgers/security-remediation.md`](../ledgers/security-remediation.md)

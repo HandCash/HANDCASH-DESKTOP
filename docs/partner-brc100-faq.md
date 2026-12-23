@@ -1,11 +1,6 @@
-/**
- * Partner FAQ — HandCash BRC-100 bridge (Desktop + Mobile)
- *
- * Answers for app developers integrating against the local wallet bridge
- * (e.g. Lil Bit / Plinko). Protocol: https://brc.dev/100
- */
+# HandCash BRC-100 Partner FAQ
 
-# HandCash BRC-100 partner FAQ
+Integration guide for app developers connecting to the local HandCash [BRC-100](https://brc.dev/100) wallet bridge on Desktop and Mobile.
 
 ## Which bridge URL should we use?
 

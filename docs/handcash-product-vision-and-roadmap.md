@@ -1,6 +1,6 @@
 # HandCash — Unified Product Vision & Roadmap Plan
 
-**Status:** Living product plan (December 2026, Desktop baseline `v1.3.724`)  
+**Status:** Living product plan (December 2026, Desktop baseline `v2.0.0`)
 **Brochure export:** [`docs/brochure/handcash-product-vision.pdf`](brochure/handcash-product-vision.pdf) ([HTML](brochure/handcash-product-vision.html) · [JSON spec](brochure/handcash-product-vision.json) · [PNG preview](brochure/handcash-product-vision.png))
 
 ---
@@ -73,7 +73,7 @@ HandCash is a **self-custodial, open-standards Bitcoin wallet** for desktop and 
 
 ### Phase 1 — Now (Stabilize Core, Complete Rust UI Parity & IPT Runtime)
 - **Desktop & Mobile Core:** Ship pending stability, activity account-isolation, and high-UTXO migration durability fixes across Desktop and pinned Mobile releases.
-- **IPT Countersigned Runtime:** Complete end-to-end IPT deploy, mint, countersigned transfer, beacon liveness, custodian release, and market conformance tests (`docs/bnt-ipt-delivery-plan.md`).
+- **IPT Countersigned Runtime:** Complete end-to-end IPT deploy, mint, countersigned transfer, beacon liveness, custodian release, and market conformance tests.
 - **Rust `handcash-aeon` Parity:** Finish remaining Settings, Collectables (`BntShelf`, deferred media), and interactive BRC-100 permission sheet slices with automated headless capture verification.
 
 ### Phase 2 — Next (Native Rust Cutover & `$handle` as `iptnft`)
@@ -103,10 +103,10 @@ HandCash is a **self-custodial, open-standards Bitcoin wallet** for desktop and 
 
 ## 6. Regenerating the Product Brochure
 
-The print-ready brochure is generated directly from [`docs/brochure/handcash-product-vision.json`](brochure/handcash-product-vision.json) using `aeon-brochure` in `/home/spider/Work/aeon-ui`:
+The print-ready brochure is generated from [`docs/brochure/handcash-product-vision.json`](brochure/handcash-product-vision.json) using `aeon-brochure`:
 
 ```bash
-cargo run --manifest-path /home/spider/Work/aeon-ui/Cargo.toml -p aeon-brochure -- \
+cargo run --manifest-path /path/to/aeon-ui/Cargo.toml -p aeon-brochure -- \
   --input docs/brochure/handcash-product-vision.json \
   --theme handcash \
   --html docs/brochure/handcash-product-vision.html \

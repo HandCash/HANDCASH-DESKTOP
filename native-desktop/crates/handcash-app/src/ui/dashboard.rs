@@ -244,7 +244,7 @@ pub fn Dashboard(
     };
     let pending_perm = permissions::use_pending_permission();
     let local_approval_req = local_approval.request.read().clone();
-    let (perm_nav_dock, perm_nav_trigger) = permissions::use_permission_nav_bridge();
+    let perm_nav_bridge = permissions::use_permission_nav_bridge();
     let cur = *currency.read();
     let accepted_now = *accepted_coins.read();
     let multi_coin = accepted_now == AcceptedCoins::All;
@@ -1056,8 +1056,7 @@ pub fn Dashboard(
                                                     on_deny: Some(Callback::new(move |_| {
                                                         crate::brc100_native::resolve_pending_permission(request_id, false)
                                                     })),
-                                                    nav_dock: Some(perm_nav_dock),
-                                                    nav_trigger: Some(perm_nav_trigger),
+                                                    nav_bridge: Some(perm_nav_bridge),
                                                 }
                                             }
                                         }
@@ -1076,8 +1075,7 @@ pub fn Dashboard(
                                                     on_deny: Some(Callback::new(move |_| {
                                                         crate::brc100_native::resolve_pending_permission(request_id, false)
                                                     })),
-                                                    nav_dock: Some(perm_nav_dock),
-                                                    nav_trigger: Some(perm_nav_trigger),
+                                                    nav_bridge: Some(perm_nav_bridge),
                                                 }
                                             }
                                         }
@@ -1701,8 +1699,9 @@ pub fn Dashboard(
                                     crate::brc100_native::PendingPermissionModal::Connect(v) => v,
                                     crate::brc100_native::PendingPermissionModal::Action(v) => v,
                                 };
-                                perm_nav_dock
+                                perm_nav_bridge
                                     .read()
+                                    .dock
                                     .as_ref()
                                     .filter(|d| d.request_id == view.id)
                                     .map(|d| d.cta)
@@ -1716,8 +1715,7 @@ pub fn Dashboard(
                                     permissions::CompactPermissionNavFooter {
                                         modal: modal.clone(),
                                         toast: Some(toast),
-                                        nav_dock: Some(perm_nav_dock),
-                                        nav_trigger: Some(perm_nav_trigger),
+                                        nav_bridge: Some(perm_nav_bridge),
                                     }
                                 } else if let Some(ref spec) = active_dock {
                                     WalletActionBarFooter {

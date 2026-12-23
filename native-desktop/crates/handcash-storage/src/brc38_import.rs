@@ -70,6 +70,7 @@ fn extract_item_catalog_metadata(
             if let Some(v) = map
                 .get("issuer")
                 .or_else(|| map.get("issuerKey"))
+                .or_else(|| map.get("issuerIdentityKey"))
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())

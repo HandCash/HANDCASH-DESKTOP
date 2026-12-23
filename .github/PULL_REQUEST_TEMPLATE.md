@@ -8,9 +8,9 @@
 
 ## Verification
 
-- [ ] `npm test`
-- [ ] `npm run build`
-- [ ] `npm run rust:check` / `npm run rust:test` (if `native-desktop/` changed)
+- [ ] `cargo check-all` (from `native-desktop/`)
+- [ ] `cargo test-all` (from `native-desktop/`)
+- [ ] `cargo clippy-all` (from `native-desktop/`)
 
 ## Checklist
 

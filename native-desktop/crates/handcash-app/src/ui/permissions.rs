@@ -12,7 +12,7 @@
 //! - `src/components/ConnectPermissionDialog.tsx`
 //! - `src/components/ActionPermissionDialog.tsx`
 
-use crate::icons::CollectablesIcon;
+use crate::icons::{CheckIcon, CollectablesIcon};
 use crate::ui::apps::{AppAvatar, ScopeIcon};
 use crate::ui::chrome::{
     use_wallet_action_dock, ActionIcon, ActionTone, DockActionSpec, DockSpec,
@@ -369,17 +369,30 @@ pub fn AutoPayControls(
             div {
                 class: "auto-pay-toggle",
                 role: "checkbox",
+                tabindex: "0",
                 aria_checked: if enabled { "true" } else { "false" },
+                "data-state": if enabled { "checked" } else { "unchecked" },
+                "data-checked": if enabled { Some("") } else { None },
                 onclick: move |_| { crate::sound::click();
                     if let Some(cb) = on_enabled_change {
                         cb.call(!enabled);
                     }
                 },
-                input {
-                    r#type: "checkbox",
-                    checked: enabled,
+                onkeydown: move |e: KeyboardEvent| {
+                    if matches!(e.key(), Key::Enter) || matches!(e.key(), Key::Character(ref s) if s == " ") {
+                        e.prevent_default();
+                        crate::sound::click();
+                        if let Some(cb) = on_enabled_change {
+                            cb.call(!enabled);
+                        }
+                    }
+                },
+                span { class: "auto-pay-check", aria_hidden: "true",
+                    if enabled {
+                        CheckIcon { size: 11 }
+                    }
                 }
-                span { "Auto-pay from {app_name}" }
+                span { class: "auto-pay-label", "Auto-pay from {app_name}" }
             }
             if enabled && !use_monthly_cap {
                 div { class: "auto-pay-params", role: "group", aria_label: "Auto-pay limits",
@@ -814,15 +827,16 @@ pub fn use_local_approval_slot() -> LocalApprovalSlot {
     }
 }
 
-/// Hook creating the paired (dock state, footer click trigger) signals for compact permission nav.
-pub fn use_permission_nav_bridge() -> (
-    Signal<Option<PermissionNavDockState>>,
-    Signal<Option<(u64, bool)>>,
-) {
-    (
-        use_signal(|| Option::<PermissionNavDockState>::None),
-        use_signal(|| Option::<(u64, bool)>::None),
-    )
+/// Combined compact/mobile permission dock state and footer click trigger.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PermissionNavBridgeState {
+    pub dock: Option<PermissionNavDockState>,
+    pub trigger: Option<(u64, bool)>,
+}
+
+/// Hook creating the shared state signal for compact permission nav dock and footer clicks.
+pub fn use_permission_nav_bridge() -> Signal<PermissionNavBridgeState> {
+    use_signal(PermissionNavBridgeState::default)
 }
 
 /// 1:1 port of `src/components/PermissionRequestPanel.tsx`.
@@ -834,8 +848,7 @@ pub fn PermissionRequestPanel(
     #[props(default)] on_duration_change: Option<EventHandler<String>>,
     #[props(default)] on_allow: Option<Callback<Option<AutoPayChoice>, bool>>,
     #[props(default)] on_deny: Option<Callback<(), bool>>,
-    #[props(default)] nav_dock: Option<Signal<Option<PermissionNavDockState>>>,
-    #[props(default)] nav_trigger: Option<Signal<Option<(u64, bool)>>>,
+    #[props(default)] nav_bridge: Option<Signal<PermissionNavBridgeState>>,
 ) -> Element {
     let decision = use_aeon_machine::<PermissionDecisionMachine>();
     let services_opt = try_use_context::<std::sync::Arc<crate::state::AppServices>>();
@@ -843,20 +856,23 @@ pub fn PermissionRequestPanel(
         let accept_incoming = services_opt
             .as_ref()
             .and_then(|svc| {
-                let host = crate::brc100_native::normalize_origin_host(origin);
-                svc.find_connected_app_by_host(&host)
+                svc.find_connected_app_by_host(origin)
                     .and_then(|a| a.accept_incoming_funds)
             })
             .unwrap_or(false);
         PromptDraft::for_prompt(services_opt.as_deref(), origin, grant_duration, accept_incoming)
     };
-    let mut draft_sig = use_signal(|| build_draft(&pending.origin, pending.grant_duration.clone()));
-    let mut prompt_owner = use_signal(|| (pending.id, pending.origin.clone()));
     let owner = (pending.id, pending.origin.clone());
-    if *prompt_owner.peek() != owner {
-        prompt_owner.set(owner.clone());
+    let mut prompt_state = use_signal(|| {
+        (
+            (pending.id, pending.origin.clone()),
+            build_draft(&pending.origin, pending.grant_duration.clone()),
+        )
+    });
+    if prompt_state.peek().0 != owner {
+        let next_draft = build_draft(&pending.origin, pending.grant_duration.clone());
+        prompt_state.set((owner.clone(), next_draft));
         decision.send(PermissionDecisionEvent::Reset);
-        draft_sig.set(build_draft(&pending.origin, pending.grant_duration.clone()));
     }
     let allow_owner = owner.clone();
     let deny_owner = owner;
@@ -873,7 +889,7 @@ pub fn PermissionRequestPanel(
     let show_auto_pay =
         is_connect || is_auto_payable_action(Some(&pending.kind), &pending.method, Some(&pending.title));
     let show_accept_incoming = !is_connect && pending.title == "Accept incoming funds";
-    let draft = draft_sig.read().clone();
+    let draft = prompt_state.read().1.clone();
     let limits_bad = auto_pay_limits_invalid(draft.enabled, &draft.max_usd, &draft.window_hours);
     let allow_disabled =
         committing || (show_auto_pay && pending.monthly_cap.is_none() && limits_bad);
@@ -900,34 +916,49 @@ pub fn PermissionRequestPanel(
     let on_primary = EventHandler::new(move |_| {
         // Re-read the chart synchronously: a rendered boolean is stale for a
         // second tap in the same frame. Claim the edge before calling out.
-        if allow_disabled || *prompt_owner.peek() != allow_owner
+        if allow_disabled || prompt_state.peek().0 != allow_owner
             || decision.state() != PermissionDecisionState::Pending { return; }
         decision.send(PermissionDecisionEvent::Approve);
-        let cur_draft = draft_sig.peek().clone();
+        let cur_draft = prompt_state.peek().1.clone();
         let choice = if show_auto_pay {
             Some(cur_draft.auto_pay_choice())
         } else {
             None
         };
+        let prev_accept_incoming = if show_accept_incoming {
+            services_opt.as_ref().and_then(|svc| {
+                svc.find_connected_app_by_host(&origin_for_allow)
+                    .map(|a| a.accept_incoming_funds)
+            })
+        } else {
+            None
+        };
+        // Persist before unblocking the BRC-100 HTTP handler so an immediate follow-up
+        // internalizeAction sees the updated setting instead of racing it.
+        if let (Some(prev), Some(ref svc)) = (prev_accept_incoming, &services_opt) {
+            if prev != Some(cur_draft.accept_incoming) {
+                let _ = svc.set_connected_app_accept_incoming(&origin_for_allow, cur_draft.accept_incoming);
+            }
+        }
         let accepted = on_allow.is_some_and(|cb| cb.call(choice));
         if accepted {
-            if show_accept_incoming {
-                if let Some(ref svc) = services_opt {
-                    let _ = svc.set_connected_app_accept_incoming(&origin_for_allow, cur_draft.accept_incoming);
-                }
-            }
             return;
         }
-        if *prompt_owner.peek() == allow_owner {
+        if let (Some(prev), Some(ref svc)) = (prev_accept_incoming, &services_opt) {
+            if prev != Some(cur_draft.accept_incoming) {
+                let _ = svc.set_connected_app_accept_incoming(&origin_for_allow, prev.unwrap_or(false));
+            }
+        }
+        if prompt_state.peek().0 == allow_owner {
             decision.send(PermissionDecisionEvent::Reset);
         }
     });
     let on_secondary = EventHandler::new(move |_| {
-        if *prompt_owner.peek() != deny_owner
+        if prompt_state.peek().0 != deny_owner
             || decision.state() != PermissionDecisionState::Pending { return; }
         decision.send(PermissionDecisionEvent::Cancel);
         let accepted = on_deny.is_some_and(|cb| cb.call(()));
-        if !accepted && *prompt_owner.peek() == deny_owner {
+        if !accepted && prompt_state.peek().0 == deny_owner {
             decision.send(PermissionDecisionEvent::Reset);
         }
     });
@@ -935,7 +966,7 @@ pub fn PermissionRequestPanel(
     // Sync compact nav dock state and consume footer Approve/Deny triggers so compact nav footer
     // drives the exact same PermissionDecisionMachine, validation, and auto-pay persistence.
     if placement == "nav" {
-        if let Some(mut dock_sig) = nav_dock {
+        if let Some(mut bridge_sig) = nav_bridge {
             let next_dock = PermissionNavDockState {
                 request_id: pending.id,
                 primary_label: actions.primary_label.clone(),
@@ -944,15 +975,13 @@ pub fn PermissionRequestPanel(
                 secondary_disabled: actions.secondary_disabled,
                 cta: if actions.primary_disabled { None } else { Some("primary") },
             };
-            if dock_sig.peek().as_ref() != Some(&next_dock) {
-                dock_sig.set(Some(next_dock));
+            if bridge_sig.peek().dock.as_ref() != Some(&next_dock) {
+                bridge_sig.write().dock = Some(next_dock);
             }
-        }
-        if let Some(mut trig_sig) = nav_trigger {
-            let trig_val = *trig_sig.read();
+            let trig_val = bridge_sig.read().trigger;
             if let Some((req_id, is_allow)) = trig_val {
                 if req_id == pending.id {
-                    trig_sig.set(None);
+                    bridge_sig.write().trigger = None;
                     if is_allow {
                         on_primary.call(());
                     } else {
@@ -978,7 +1007,7 @@ pub fn PermissionRequestPanel(
             state: Some(state),
             actions,
             placement,
-            use_dock: nav_dock.is_none(),
+            use_dock: nav_bridge.is_none(),
             on_secondary: Some(on_secondary),
             on_primary: Some(on_primary),
             div { class: "connect-app-hero",
@@ -1071,7 +1100,7 @@ pub fn PermissionRequestPanel(
                     pending_id: pending.id,
                     grant_duration: draft.grant_duration.clone(),
                     on_change: move |next: String| {
-                        draft_sig.write().grant_duration = next.clone();
+                        prompt_state.write().1.grant_duration = next.clone();
                         if let Some(cb) = on_duration_change {
                             cb.call(next);
                         }
@@ -1083,9 +1112,9 @@ pub fn PermissionRequestPanel(
                     max_usd: draft.max_usd.clone(),
                     window_hours: draft.window_hours.clone(),
                     monthly_cap: pending.monthly_cap.clone(),
-                    on_enabled_change: move |v| draft_sig.write().enabled = v,
-                    on_max_usd_change: move |v| draft_sig.write().max_usd = v,
-                    on_window_hours_change: move |v| draft_sig.write().window_hours = v,
+                    on_enabled_change: move |v| prompt_state.write().1.enabled = v,
+                    on_max_usd_change: move |v| prompt_state.write().1.max_usd = v,
+                    on_window_hours_change: move |v| prompt_state.write().1.window_hours = v,
                 }
                 p { class: "permission-note",
                     "{connect_permission_note(pending.monthly_cap.as_ref(), draft.enabled)}"
@@ -1118,16 +1147,28 @@ pub fn PermissionRequestPanel(
                         div {
                             class: "auto-pay-toggle",
                             role: "checkbox",
+                            tabindex: "0",
                             aria_checked: if draft.accept_incoming { "true" } else { "false" },
+                            "data-state": if draft.accept_incoming { "checked" } else { "unchecked" },
+                            "data-checked": if draft.accept_incoming { Some("") } else { None },
                             onclick: move |_| { crate::sound::click();
-                                let cur = draft_sig.peek().accept_incoming;
-                                draft_sig.write().accept_incoming = !cur;
+                                let cur = prompt_state.peek().1.accept_incoming;
+                                prompt_state.write().1.accept_incoming = !cur;
                             },
-                            input {
-                                r#type: "checkbox",
-                                checked: draft.accept_incoming,
+                            onkeydown: move |e: KeyboardEvent| {
+                                if matches!(e.key(), Key::Enter) || matches!(e.key(), Key::Character(ref s) if s == " ") {
+                                    e.prevent_default();
+                                    crate::sound::click();
+                                    let cur = prompt_state.peek().1.accept_incoming;
+                                    prompt_state.write().1.accept_incoming = !cur;
+                                }
+                            },
+                            span { class: "auto-pay-check", aria_hidden: "true",
+                                if draft.accept_incoming {
+                                    CheckIcon { size: 11 }
+                                }
                             }
-                            span { "Accept funds automatically from {pending.app_name}" }
+                            span { class: "auto-pay-label", "Accept funds automatically from {pending.app_name}" }
                         }
                     }
                 }
@@ -1149,9 +1190,9 @@ pub fn PermissionRequestPanel(
                         enabled: draft.enabled,
                         max_usd: draft.max_usd.clone(),
                         window_hours: draft.window_hours.clone(),
-                        on_enabled_change: move |v| draft_sig.write().enabled = v,
-                        on_max_usd_change: move |v| draft_sig.write().max_usd = v,
-                        on_window_hours_change: move |v| draft_sig.write().window_hours = v,
+                        on_enabled_change: move |v| prompt_state.write().1.enabled = v,
+                        on_max_usd_change: move |v| prompt_state.write().1.max_usd = v,
+                        on_window_hours_change: move |v| prompt_state.write().1.window_hours = v,
                     }
                 }
             }
@@ -1228,8 +1269,7 @@ pub fn LocalApprovalPanel(
 pub fn CompactPermissionNavFooter(
     modal: crate::brc100_native::PendingPermissionModal,
     #[props(default)] toast: Option<Signal<Option<crate::machines::ToastNotice>>>,
-    #[props(default)] nav_dock: Option<Signal<Option<PermissionNavDockState>>>,
-    #[props(default)] nav_trigger: Option<Signal<Option<(u64, bool)>>>,
+    #[props(default)] nav_bridge: Option<Signal<PermissionNavBridgeState>>,
 ) -> Element {
     let (is_connect, view) = match modal {
         crate::brc100_native::PendingPermissionModal::Connect(v) => (true, v),
@@ -1239,8 +1279,8 @@ pub fn CompactPermissionNavFooter(
     let origin = view.origin.clone();
     let app_name = view.app_name.clone();
     let title = view.title.clone();
-    let dock = nav_dock
-        .and_then(|s| s.read().clone())
+    let dock = nav_bridge
+        .and_then(|s| s.read().dock.clone())
         .filter(|d| d.request_id == request_id);
     let primary_disabled = dock.as_ref().map(|d| d.primary_disabled).unwrap_or(false);
     let secondary_disabled = dock.as_ref().map(|d| d.secondary_disabled).unwrap_or(false);
@@ -1279,8 +1319,8 @@ pub fn CompactPermissionNavFooter(
                     if secondary_disabled {
                         return;
                     }
-                    if let Some(mut trig) = nav_trigger {
-                        trig.set(Some((request_id, false)));
+                    if let Some(mut bridge) = nav_bridge {
+                        bridge.write().trigger = Some((request_id, false));
                     } else {
                         let _ = crate::brc100_native::resolve_pending_permission(request_id, false);
                     }
@@ -1289,8 +1329,8 @@ pub fn CompactPermissionNavFooter(
                     if primary_disabled {
                         return;
                     }
-                    if let Some(mut trig) = nav_trigger {
-                        trig.set(Some((request_id, true)));
+                    if let Some(mut bridge) = nav_bridge {
+                        bridge.write().trigger = Some((request_id, true));
                     } else {
                         let _ = resolve_permission_allow(
                             request_id,

@@ -1,10 +1,24 @@
 # Changelog
 
+## [2.1.0] - 2026-12-23
+
+### Added
+
+- **BNT `internalizeAction` metadata decoding:** Decode and persist bundled deploy-ancestor metadata (`icon`, `ctype`, `c`, `name`, `sym`, `iss`, `col`) when internalizing `bntnft` and `bntft` outputs.
+- **Engine, storage, network, and UI improvements:** Updated `handcash-engine`, `handcash-storage`, `handcash-net`, `handcash-app` UI/artwork/activity/permissions/collectables, and `legacy_import`.
+
+### Changed
+
+- Swept and cleaned up archived docs, release notes, and ledgers.
+
 ## [2.0.0] - 2026-12-23
 
 ### Changed
 
-- Major version bump to `2.0.0` (skips the existing published `v1.0.0` tag so existing `1.3.x` installs upgrade cleanly under SemVer).
+- **Pure-Rust desktop cutover:** HandCash Desktop now ships directly from the 13-crate Rust workspace (`native-desktop/`) with the native `handcash-aeon` renderer (`aeon-native`: Taffy + Parley + Vello), replacing the legacy TypeScript/WebView runtime.
+- **Multi-coin, swaps & tokens:** Native BSV, LTC, BCH, BTC, DOGE (SPV header verification), Arc USD, direct peer-to-peer atomic HTLC swaps + Exolix routing, 1Sat Ordinals (BRC-150), Bitcoin Native Tokens (BNT), and Issuer-Permissioned Tokens (IPT).
+- **Security hardening:** Incorporated fixes from the independent Rust security audit (`HC-Rust-Audit`) across key derivation, SPV verification, durable storage, and BRC-100 bridge permissions.
+- Bumped major version to `2.0.0` so existing `1.3.x` installs upgrade cleanly under SemVer.
 
 ## [1.3.735] - 2026-12-23
 

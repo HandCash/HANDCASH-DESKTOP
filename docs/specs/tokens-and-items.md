@@ -1,6 +1,6 @@
 # Tokens and Items
 
-Current behaviour at `rust` (`9230b967`, `v1.3.728`). Marketplace storefront UI is **out of scope** (lives in separate `HandCash/BRC-MARKET` repo).
+Current behaviour on `master` (`v2.0.0`). Marketplace storefront UI is **out of scope** (lives in separate `HandCash/BRC-MARKET` repo).
 
 ## Basket layout (`localState`)
 
@@ -31,13 +31,12 @@ Current behaviour at `rust` (`9230b967`, `v1.3.728`). Marketplace storefront UI 
 
 ## BNT & IPT (BRC-255 / BRC-253)
 
-- **TS engine:** `src/wallet/bnt/wallet.ts`, `proof.ts`, `validity.ts`, `art.ts`.
 - **Rust engine:** `native-desktop/crates/handcash-app/src/bnt_native.rs`.
 - **Compact format:** 3-byte marker + 20-byte asset ID (distinct from JSON inscription tokens). Every transfer carries its proof back to issuance.
-- **Status (`rust` @ `9230b967`):**
+- **Status (`master` `v2.0.0`):**
   - Open BNT (`bntft` / `bntnft`): core issue, mint, transfer, list, and activity companion grouping live.
-  - Countersigned IPT (`iptft` / `iptnft`): runtime, bridge methods, and scoped `p iptft` reads exist (`94203b67`); live two-wallet remote issuer accept can still return `pending-issuer`.
-  - **Open security remediation (`W3.1`):** See [`docs/ledgers/security-remediation.md`](../ledgers/security-remediation.md) for remaining native BNT/IPT audit items (`HC-S18-01`..`HC-S18-11`, `HC-S17-01`..`HC-S17-04`: real `extra_inputs` spending, full ancestry/conservation verification in `ingest_inbound`, strict canonical DAG-CBOR, beacon UTXO tracking, issuer signatures).
+  - Countersigned IPT (`iptft` / `iptnft`): runtime, bridge methods, and scoped `p iptft` reads exist; live two-wallet remote issuer accept can still return `pending-issuer`.
+  - **Open security remediation (`W3.1`):** See [`docs/rust-security-audit-remediation-plan.md`](../rust-security-audit-remediation-plan.md) for remaining native BNT/IPT audit items (`HC-S18-01`..`HC-S18-11`, `HC-S17-01`..`HC-S17-04`: real `extra_inputs` spending, full ancestry/conservation verification in `ingest_inbound`, strict canonical DAG-CBOR, beacon UTXO tracking, issuer signatures).
 
 ## Holdings reconciliation & projection
 
@@ -53,11 +52,10 @@ Storefront browsing belongs in the separate `HandCash/BRC-MARKET` repo. This rep
 - **Settlement (`marketSettlement.ts`, `market_seller_settlement.rs`):** One atomic tx (`item0 + offer1`). Abort is forbidden after `signAction`; seller internalizes proceeds and retires baskets before ACK.
 - **Direct offers (`direct_offer_native.rs`):** Peer-to-peer offers with interactive consent.
 - **Burn (`burnPlan.ts`, `burnMachine.ts`, `burn.ts`):** Explicit, irreversible spend with chart-gated confirmation — never local abandon.
-- **Open security remediation (`W3.2`):** Provenance/offer-token binding, `expiresAt` checks, seller settlement receipt gating, and broadcast-verdict gating tracked in [`docs/ledgers/security-remediation.md`](../ledgers/security-remediation.md).
+- **Open security remediation (`W3.2`):** Provenance/offer-token binding, `expiresAt` checks, seller settlement receipt gating, and broadcast-verdict gating tracked in [`docs/rust-security-audit-remediation-plan.md`](../rust-security-audit-remediation-plan.md).
 
 ## Related docs
 
 - BNT spec: [`docs/bnt-tokens.md`](../bnt-tokens.md)
 - Actions & permissions: [`docs/asset-actions-and-permissions.md`](../asset-actions-and-permissions.md)
 - Specs: [`docs/specs/brc100-and-identity.md`](./brc100-and-identity.md), [`docs/specs/p2p-and-messaging.md`](./p2p-and-messaging.md)
-- Ledger: [`docs/ledgers/security-remediation.md`](../ledgers/security-remediation.md)

@@ -318,7 +318,10 @@ fn status_is_rejected_ancestor(status: &str, reason: Option<&str>) -> bool {
         return true;
     }
     if matches!(st.as_str(), "proven_rejected" | "rejected") {
-        return !reason.is_some_and(handcash_net::is_transient_arcade_reason);
+        return !reason.is_some_and(|r| {
+            handcash_net::is_transient_arcade_reason(r)
+                || handcash_net::is_insufficient_fee_reason(r)
+        });
     }
     false
 }

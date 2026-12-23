@@ -6,23 +6,22 @@ If you have found a security vulnerability, **do not open a public issue or pull
 
 ## Repository Layout
 
-- `src/` — Shared `@handcash/wallet-ui` core (XState machines in `src/machines/`, wallet layers in `src/wallet/`, UI components in `src/components/`).
-- `native-desktop/` — Rust desktop workspace (`handcash-aeon`, local BRC-100 HTTP(S) bridge, host services).
+- `native-desktop/` — 13-crate Rust workspace: wallet primitives, Bitcoin/SPV, SQLite storage, network, spend engine, Aeon statecharts, BRC-100 bridge, desktop app (`handcash-aeon`), CLI (`handcash-cli`), and mobile libraries.
 - `native-macos/` — Swift AppKit host for macOS.
-- `packages/wallet-engine/` — Legacy durable BRC-100 wallet engine (retains its upstream third-party notices).
+- `mobile-android/` — Android host wrapper for `handcash-mobile-app`.
+- `docs/` — Protocol guides, technical specifications, and licensing documentation.
+- `scripts/` — Packaging, install, and release helper scripts.
 
 ## Architecture Conventions
 
-- **Statecharts before JSX:** Screen flows are modeled as XState machines under `src/machines/` and projected through Aeon UI. Keep `src/machines/aeonAdherence.test.ts` green and do not grow its allowlist.
-- **Wallet layer boundaries:** Keep custody, local state, chain ingest, and BRC-39 history backup separated per `src/wallet/layers.ts`.
+- **Statecharts first:** Screen flows are modeled as pure-Rust statecharts in `native-desktop/crates/handcash-machines/` and projected through Aeon UI (`handcash-app`). Keep `aeon_adherence` tests green.
+- **Wallet layer boundaries:** Keep custody (`handcash-primitives`), local state (`handcash-storage`), chain ingest (`handcash-net` / `handcash-engine`), and BRC-39 history backup strictly separated. See [`docs/specs/custody-and-sync.md`](docs/specs/custody-and-sync.md).
 - **Protocol surface:** Follow BRC-100 / BSVA open wallet standards for app connections and permissions.
-- **Branches:** Rust desktop work targets the `rust` branch.
-
-For deeper engineering context, see [`AGENTS.md`](AGENTS.md) and [`README.md`](README.md).
+- **Default branch:** Target pull requests against `master`.
 
 ## Local Development & Verification
 
-HandCash Desktop is pure Rust under `native-desktop/`.
+Requires Rust **1.89+** (`rustup` stable toolchain).
 
 ```bash
 cd native-desktop
@@ -33,9 +32,9 @@ Before opening a pull request, run the checks relevant to your changes:
 
 ```bash
 cd native-desktop
-cargo check -p handcash-app --tests
-cargo test --workspace
-cargo clippy --workspace --all-targets
+cargo check-all
+cargo test-all
+cargo clippy-all
 ```
 
 To build and install locally on Linux:
@@ -46,7 +45,7 @@ To build and install locally on Linux:
 
 ## Pull Requests
 
-- Keep PRs focused on one clear change.
-- Add or update unit/statechart tests for behavior changes and bug fixes.
+- Keep pull requests focused on one clear change.
+- Add or update unit and statechart tests for behavior changes and bug fixes.
 - Fill out the pull request template with what changed and which checks you ran.
 - Never commit secrets, `.env` files, private keys, or wallet data directories.

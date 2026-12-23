@@ -552,6 +552,204 @@ fn find_local_mined_double_spend_from_bytes(
     store.find_mined_input_conflict(&needle, &outpoints).ok()?
 }
 
+/// Check unproven ancestors inside `beef_bytes` for confirmed double-spends — first
+/// locally against mined transactions in SQLite, and optionally on-chain via
+/// `ChainFetcher::fetch_outpoint_spent` when a transaction is stuck in `PENDING_RETRY` /
+/// `TX_MISSING_PARENT`.
+///
+/// Marks every confirmed double-spent ancestor `invalidated` first (quarantining all of
+/// its outputs so nothing else spends them), then marks `subject_txid` `invalidated` with
+/// the exact set of dead-parent direct input outpoints so non-conflicting unspent inputs
+/// are automatically restored to `spendable` by `mark_tx_rejected_with_conflicts`.
+///
+/// Returns `Some(reason)` if `subject_txid` was voided as double-spent.
+async fn detect_and_void_double_spent_ancestors(
+    ctx: &BackgroundContext,
+    subject_txid: &str,
+    beef_bytes: &[u8],
+    check_onchain: bool,
+    now_ms: i64,
+) -> Option<String> {
+    let subject_low = subject_txid.trim().to_ascii_lowercase();
+    let ancestors = handcash_net::unproven_ancestor_txids(beef_bytes);
+    if ancestors.is_empty() {
+        return None;
+    }
+    let mut beef = handcash_bitcoin::beef::Beef::from_bytes(beef_bytes).ok()?;
+    beef.link_matching_bumps();
+    let anc_set: std::collections::HashSet<String> = ancestors.iter().cloned().collect();
+    let statuses = ctx.store.list_tx_statuses_and_reasons(&ancestors).ok().unwrap_or_default();
+
+    const MAX_ONCHAIN_SPENT_PROBES: usize = 20;
+    let mut probe_budget = if check_onchain { MAX_ONCHAIN_SPENT_PROBES } else { 0 };
+    // anc_txid -> competing txid (if known)
+    let mut dead_ancestors: std::collections::HashMap<String, Option<String>> =
+        std::collections::HashMap::new();
+    let mut first_competing: Option<String> = None;
+
+    for anc_txid in &ancestors {
+        if beef.has_matching_bump(anc_txid) {
+            continue;
+        }
+        if let Some((st, _reason)) = statuses.get(anc_txid) {
+            if st.eq_ignore_ascii_case("invalidated") {
+                dead_ancestors.entry(anc_txid.clone()).or_insert(None);
+                continue;
+            }
+        }
+        let Some(anc_tx) = beef.find_tx(anc_txid).cloned() else {
+            continue;
+        };
+        let anc_outpoints: Vec<String> = anc_tx
+            .inputs
+            .iter()
+            .map(|inp| format!("{}.{}", inp.prev_txid.to_ascii_lowercase(), inp.prev_vout))
+            .collect();
+
+        let mut conflict_ops: Vec<String> = Vec::new();
+        let mut competing: Option<String> = None;
+
+        // 1. Propagate any ancestor already known dead in this walk.
+        for inp in &anc_tx.inputs {
+            let prev = inp.prev_txid.to_ascii_lowercase();
+            if let Some(comp) = dead_ancestors.get(&prev) {
+                conflict_ops.push(format!("{prev}.{}", inp.prev_vout));
+                if competing.is_none() {
+                    competing = comp.clone();
+                }
+            }
+        }
+
+        // 2. Check local SQLite for confirmed mined input conflict (zero network).
+        if conflict_ops.is_empty() {
+            if let Ok(Some((op, miner_txid))) =
+                ctx.store.find_mined_input_conflict(anc_txid, &anc_outpoints)
+            {
+                conflict_ops.push(op);
+                competing = Some(miner_txid);
+            }
+        }
+
+        // 3. On-chain confirmed spent check for stuck missing-parent ancestors.
+        if conflict_ops.is_empty() && probe_budget > 0 {
+            for inp in &anc_tx.inputs {
+                if probe_budget == 0 {
+                    break;
+                }
+                let prev = inp.prev_txid.to_ascii_lowercase();
+                if anc_set.contains(&prev) {
+                    continue;
+                }
+                probe_budget -= 1;
+                if let Ok(Some(info)) = ctx.fetcher.fetch_outpoint_spent(&prev, inp.prev_vout).await {
+                    if info.confirmed && !info.txid.eq_ignore_ascii_case(anc_txid) {
+                        conflict_ops.push(format!("{prev}.{}", inp.prev_vout));
+                        if competing.is_none() {
+                            competing = Some(info.txid);
+                        }
+                    }
+                }
+            }
+        }
+
+        if !conflict_ops.is_empty() {
+            let comp_short = competing
+                .as_deref()
+                .map(|c| &c[..c.len().min(12)])
+                .unwrap_or("confirmed tx");
+            let first_op = &conflict_ops[0];
+            let reason = format!(
+                "DOUBLE_SPEND_ATTEMPTED: input {first_op} already spent by mined tx {comp_short}"
+            );
+            let _ = ctx.store.mark_tx_rejected_with_conflicts(
+                anc_txid,
+                "invalidated",
+                &reason,
+                competing.as_deref(),
+                &conflict_ops,
+                now_ms,
+            );
+            if first_competing.is_none() {
+                first_competing = competing.clone();
+            }
+            dead_ancestors.insert(anc_txid.clone(), competing);
+        }
+    }
+
+    if dead_ancestors.is_empty() {
+        return None;
+    }
+
+    let Some(subject_tx) = beef.find_tx(&subject_low).cloned() else {
+        return None;
+    };
+    let mut dead_direct_ops: Vec<String> = Vec::new();
+    let mut live_direct_ops: Vec<(String, u32)> = Vec::new();
+    for inp in &subject_tx.inputs {
+        let prev = inp.prev_txid.to_ascii_lowercase();
+        if let Some(comp) = dead_ancestors.get(&prev) {
+            dead_direct_ops.push(format!("{prev}.{}", inp.prev_vout));
+            if first_competing.is_none() {
+                first_competing = comp.clone();
+            }
+        } else {
+            live_direct_ops.push((prev, inp.prev_vout));
+        }
+    }
+    if dead_direct_ops.is_empty() {
+        return None;
+    }
+
+    // Before restoring non-conflicting direct inputs, flag any of them that are also
+    // already confirmed spent locally or on-chain so we never restore a spent coin.
+    let live_strings: Vec<String> = live_direct_ops
+        .iter()
+        .map(|(t, v)| format!("{t}.{v}"))
+        .collect();
+    if let Ok(Some((op, miner_txid))) =
+        ctx.store.find_mined_input_conflict(&subject_low, &live_strings)
+    {
+        dead_direct_ops.push(op);
+        if first_competing.is_none() {
+            first_competing = Some(miner_txid);
+        }
+    }
+    if check_onchain {
+        for (prev, vout) in &live_direct_ops {
+            let op_str = format!("{prev}.{vout}");
+            if dead_direct_ops.contains(&op_str) {
+                continue;
+            }
+            if let Ok(Some(info)) = ctx.fetcher.fetch_outpoint_spent(prev, *vout).await {
+                if info.confirmed && !info.txid.eq_ignore_ascii_case(&subject_low) {
+                    dead_direct_ops.push(op_str);
+                    if first_competing.is_none() {
+                        first_competing = Some(info.txid);
+                    }
+                }
+            }
+        }
+    }
+
+    let first_dead_op = &dead_direct_ops[0];
+    let comp_short = first_competing
+        .as_deref()
+        .map(|c| &c[..c.len().min(12)])
+        .unwrap_or("confirmed tx");
+    let reason = format!(
+        "DOUBLE_SPEND_ATTEMPTED: input {first_dead_op} descends from double-spent ancestor (competing tx {comp_short})"
+    );
+    let _ = ctx.store.mark_tx_rejected_with_conflicts(
+        &subject_low,
+        "invalidated",
+        &reason,
+        first_competing.as_deref(),
+        &dead_direct_ops,
+        now_ms,
+    );
+    Some(reason)
+}
+
 fn is_missing_parent_reason(reason: &str) -> bool {
     let low = reason.to_ascii_lowercase();
     low.contains("tx_missing_parent") || low.contains("parent not yet accepted")
@@ -668,6 +866,22 @@ pub async fn run_lane2_sync_pass(ctx: &BackgroundContext) -> Lane2SyncSummary {
             };
             let ts = now_ms();
             if let Some(txid) = &entry.txid {
+                if ctx
+                    .store
+                    .find_seen_or_mined_descendant(txid)
+                    .ok()
+                    .flatten()
+                    .is_some()
+                {
+                    let _ = ctx.store.mark_tx_seen_with_ancestors(
+                        txid,
+                        Some("SEEN_ON_NETWORK"),
+                        &[],
+                        ts,
+                    );
+                    out.txs_seen += 1;
+                    continue;
+                }
                 if let Some((conflict_op, conflict_txid)) =
                     find_local_mined_double_spend_from_bytes(&ctx.store, txid, "beef", &bytes)
                 {
@@ -683,6 +897,13 @@ pub async fn run_lane2_sync_pass(ctx: &BackgroundContext) -> Lane2SyncSummary {
                         &[conflict_op],
                         ts,
                     );
+                    out.broadcasts_rejected += 1;
+                    continue;
+                }
+                if detect_and_void_double_spent_ancestors(&ctx, txid, &bytes, false, ts)
+                    .await
+                    .is_some()
+                {
                     out.broadcasts_rejected += 1;
                     continue;
                 }
@@ -791,6 +1012,17 @@ pub async fn run_lane2_sync_pass(ctx: &BackgroundContext) -> Lane2SyncSummary {
                     }
                 }
                 BroadcastVerdict::Retryable { reason } => {
+                    if is_missing_parent_reason(&reason) {
+                        if let Some(txid) = &entry.txid {
+                            if detect_and_void_double_spent_ancestors(&ctx, txid, &bytes, true, ts)
+                                .await
+                                .is_some()
+                            {
+                                out.broadcasts_rejected += 1;
+                                continue;
+                            }
+                        }
+                    }
                     let backoff_ms = if is_missing_parent_reason(&reason) {
                         policy_rejection_backoff_ms(entry.attempts)
                     } else {
@@ -817,6 +1049,22 @@ pub async fn run_lane2_sync_pass(ctx: &BackgroundContext) -> Lane2SyncSummary {
                     break;
                 }
                 let ts = now_ms();
+                if ctx
+                    .store
+                    .find_seen_or_mined_descendant(&txid)
+                    .ok()
+                    .flatten()
+                    .is_some()
+                {
+                    let _ = ctx.store.mark_tx_seen_with_ancestors(
+                        &txid,
+                        Some("SEEN_ON_NETWORK"),
+                        &[],
+                        ts,
+                    );
+                    out.txs_seen += 1;
+                    continue;
+                }
                 if let Some((conflict_op, conflict_txid)) =
                     find_local_mined_double_spend(&ctx.store, &txid)
                 {
@@ -853,13 +1101,41 @@ pub async fn run_lane2_sync_pass(ctx: &BackgroundContext) -> Lane2SyncSummary {
                 }
                 match ctx.broadcaster.fetch_arcade_tx_status(&txid).await {
                     ArcadeTxQueryStatus::SeenOnNetwork { status } => {
-                        let _ = ctx.store.update_tx_status_with_arc(&txid, "seen", Some(&status), ts);
+                        let extra_ancestors = ctx
+                            .store
+                            .get_tx_source_bytes(&txid)
+                            .ok()
+                            .flatten()
+                            .filter(|(kind, _)| kind == "beef")
+                            .map(|(_, bytes)| handcash_net::unproven_ancestor_txids(&bytes))
+                            .unwrap_or_default();
+                        let _ = ctx.store.mark_tx_seen_with_ancestors(
+                            &txid,
+                            Some(&status),
+                            &extra_ancestors,
+                            ts,
+                        );
+                        let _ = ctx.store.enqueue_proof_request(&txid, ts);
                         out.txs_seen += 1;
                     }
                     ArcadeTxQueryStatus::Sent { status } => {
                         let _ = ctx.store.update_tx_status_with_arc(&txid, "accepted", Some(&status), ts);
                     }
                     ArcadeTxQueryStatus::PendingRetry { status, reason } => {
+                        // If Arcade is stuck on a missing parent, check whether any unproven
+                        // ancestor is already confirmed double-spent before looping fallbacks.
+                        if is_missing_parent_reason(&reason) {
+                            if let Ok(Some((kind, bytes))) = ctx.store.get_tx_source_bytes(&txid) {
+                                if kind == "beef"
+                                    && detect_and_void_double_spent_ancestors(&ctx, &txid, &bytes, true, ts)
+                                        .await
+                                        .is_some()
+                                {
+                                    out.broadcasts_rejected += 1;
+                                    continue;
+                                }
+                            }
+                        }
                         // Arcade stalled or its backing Teranode is syncing: immediately try
                         // non-Arcade fallback miners (Bitails -> WhatsOnChain) if we have the
                         // stored BEEF so valid sends land instead of looping on Arcade.
@@ -3226,6 +3502,117 @@ mod tests {
 
         let conflict = find_local_mined_double_spend(&store, &legacy_txid);
         assert_eq!(conflict, Some((format!("{parent_txid}.0"), mined_spender)));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn detect_and_void_double_spent_ancestors_voids_child_and_restores_live_input() {
+        let tmp = std::env::temp_dir().join(format!(
+            "hc-bg-anc-ds-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::create_dir_all(&tmp);
+        let store = Arc::new(AccountStore::open(&tmp.join("w.sqlite3"), 2).unwrap());
+        let now = 10_000i64;
+
+        // Build a dead unproven ancestor spending mined_parent.0 (already spent by mined_winner),
+        // plus a child sweep combining dead_anc.0 with a live confirmed UTXO (live_parent.0).
+        let mined_parent = "11".repeat(32);
+        let mined_winner = "22".repeat(32);
+        let live_parent = "33".repeat(32);
+
+        let dead_anc = Transaction {
+            version: 1,
+            inputs: vec![handcash_bitcoin::tx::TxInput {
+                prev_txid: mined_parent.clone(),
+                prev_vout: 0,
+                unlocking_script: vec![0x51],
+                sequence: 0xffff_ffff,
+            }],
+            outputs: vec![
+                handcash_bitcoin::tx::TxOutput { satoshis: 500, locking_script: vec![0x51] },
+                handcash_bitcoin::tx::TxOutput { satoshis: 60_000, locking_script: vec![0x51] },
+            ],
+            lock_time: 0,
+        };
+        let dead_anc_txid = dead_anc.txid_hex().unwrap();
+        let dead_anc_raw = dead_anc.to_bytes().unwrap();
+
+        let child = Transaction {
+            version: 1,
+            inputs: vec![
+                handcash_bitcoin::tx::TxInput {
+                    prev_txid: dead_anc_txid.clone(),
+                    prev_vout: 0,
+                    unlocking_script: vec![0x51],
+                    sequence: 0xffff_ffff,
+                },
+                handcash_bitcoin::tx::TxInput {
+                    prev_txid: live_parent.clone(),
+                    prev_vout: 0,
+                    unlocking_script: vec![0x51],
+                    sequence: 0xffff_ffff,
+                },
+            ],
+            outputs: vec![handcash_bitcoin::tx::TxOutput { satoshis: 100_000, locking_script: vec![0x51] }],
+            lock_time: 0,
+        };
+        let child_txid = child.txid_hex().unwrap();
+        let child_raw = child.to_bytes().unwrap();
+
+        let mut beef = Beef::default();
+        beef.atomic_txid = Some(child_txid.clone());
+        beef.merge_raw_tx(&dead_anc_raw).unwrap();
+        beef.merge_raw_tx(&child_raw).unwrap();
+        let beef_bytes = beef.to_atomic_bytes(&child_txid).unwrap();
+
+        // Seed DB: mined_winner spends mined_parent.0; dead_anc.1 sits spendable; child spends dead_anc.0 + live_parent.0.
+        let dead_anc_b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &dead_anc_raw);
+        let child_b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &child_raw);
+        let doc = serde_json::json!({
+            "brc": 38,
+            "schema": "brc-38",
+            "tables": {
+                "outputBaskets": [{ "basketId": 1, "name": "default" }],
+                "provenTxs": [{ "provenTxId": 1, "txid": mined_winner, "height": 961026 }],
+                "transactions": [
+                    { "transactionId": 1, "txid": mined_parent, "status": "completed", "satoshis": 61000, "provenTxId": 1 },
+                    { "transactionId": 2, "txid": mined_winner, "status": "completed", "isOutgoing": true, "satoshis": -100, "provenTxId": 1 },
+                    { "transactionId": 3, "txid": live_parent, "status": "completed", "satoshis": 100000, "provenTxId": 1 },
+                    { "transactionId": 4, "txid": dead_anc_txid, "status": "unproven", "isOutgoing": true, "satoshis": 60500, "rawTx": dead_anc_b64 },
+                    { "transactionId": 5, "txid": child_txid, "status": "sending", "isOutgoing": true, "satoshis": -500, "rawTx": child_b64 }
+                ],
+                "outputs": [
+                    { "outputId": 1, "transactionId": 1, "vout": 0, "satoshis": 61000, "basketId": 1, "spendable": false, "spentBy": 2 },
+                    { "outputId": 2, "transactionId": 3, "vout": 0, "satoshis": 100000, "basketId": 1, "spendable": false, "spentBy": 5, "change": true },
+                    { "outputId": 3, "transactionId": 4, "vout": 0, "satoshis": 500, "basketId": 1, "spendable": false, "spentBy": 5, "change": true },
+                    { "outputId": 4, "transactionId": 4, "vout": 1, "satoshis": 60000, "basketId": 1, "spendable": true, "change": true },
+                    { "outputId": 5, "transactionId": 5, "vout": 0, "satoshis": 100000, "basketId": 1, "spendable": true, "change": true }
+                ]
+            }
+        });
+        handcash_storage::import_brc38_json(&store, &doc.to_string(), now).unwrap();
+
+        let ctx = test_ctx(store.clone());
+
+        let res = detect_and_void_double_spent_ancestors(&ctx, &child_txid, &beef_bytes, false, now + 10).await;
+        assert!(res.is_some(), "expected child to be voided due to double-spent ancestor");
+
+        let statuses = store
+            .list_tx_statuses_and_reasons(&[dead_anc_txid.clone(), child_txid.clone()])
+            .unwrap();
+        assert_eq!(statuses[&dead_anc_txid].0, "invalidated");
+        assert_eq!(statuses[&child_txid].0, "invalidated");
+
+        // Live input restored to spendable; dead_anc.1 quarantined so it cannot be spent.
+        let spendable = store.list_spendable_funding_utxos().unwrap();
+        assert_eq!(spendable.len(), 1);
+        assert_eq!(spendable[0].outpoint, format!("{live_parent}.0"));
+        assert_eq!(spendable[0].satoshis, 100_000);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

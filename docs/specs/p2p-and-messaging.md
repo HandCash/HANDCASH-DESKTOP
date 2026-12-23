@@ -1,6 +1,6 @@
 # P2P and Messaging
 
-Current behaviour at `rust` (`9230b967`, `v1.3.728`). Detailed companion: [`docs/wallet-p2p-messagebox.md`](../wallet-p2p-messagebox.md).
+Current behaviour on `master` (`v2.0.0`). Detailed companion: [`docs/wallet-p2p-messagebox.md`](../wallet-p2p-messagebox.md).
 
 ## Trust boundaries
 
@@ -41,15 +41,13 @@ Device sync (`:3340`, BRC-39) and vault account holding are **same-identity** co
 
 ## Production endpoints note
 
-- Rust (`native-desktop/`) contains **zero** hardcoded `bcryderman.workers.dev` references (verified by grep on `9230b967`).
-- Legacy TS modules in `src/wallet/` still retain `brc-cloud.bcryderman.workers.dev` and `handcash-wallet-storage*.bcryderman.workers.dev` defaults (tracked under Dec 22 M4 / `W5.1` endpoint migration).
+- `native-desktop/` contains no hardcoded `bcryderman.workers.dev` dev endpoints.
 
 ## Open security remediation (`W4.2`)
 
-- Full BRC-103/104 peer/server mutual auth, BRC-33 wire/preimage conformance, BRC-78 sender binding for chat/calls, and authenticated comparison-code verification for device pairing are tracked in [`docs/ledgers/security-remediation.md`](../ledgers/security-remediation.md).
+- Full BRC-103/104 peer/server mutual auth, BRC-33 wire/preimage conformance, BRC-78 sender binding for chat/calls, and authenticated comparison-code verification for device pairing are tracked in [`docs/rust-security-audit-remediation-plan.md`](../rust-security-audit-remediation-plan.md).
 
 ## Related docs
 
 - Detailed companion: [`docs/wallet-p2p-messagebox.md`](../wallet-p2p-messagebox.md)
 - Specs: [`docs/specs/custody-and-sync.md`](./custody-and-sync.md), [`docs/specs/brc100-and-identity.md`](./brc100-and-identity.md)
-- Ledger: [`docs/ledgers/security-remediation.md`](../ledgers/security-remediation.md)

@@ -1,0 +1,186 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="520" viewBox="0 0 1600 520" fill="none">
+  <defs>
+    <!-- Deep Obsidian Midnight Canvas -->
+    <linearGradient id="bg" x1="0" y1="0" x2="1600" y2="520" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#020408"/>
+      <stop offset="48%" stop-color="#060c18"/>
+      <stop offset="100%" stop-color="#030710"/>
+    </linearGradient>
+
+    <!-- Atmospheric Lighting -->
+    <radialGradient id="emerald-aura" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate(1220 260) scale(470 390)">
+      <stop offset="0%" stop-color="#56FF97" stop-opacity="0.28"/>
+      <stop offset="38%" stop-color="#19b86c" stop-opacity="0.11"/>
+      <stop offset="100%" stop-color="#060c18" stop-opacity="0"/>
+    </radialGradient>
+
+    <radialGradient id="horizon-glow" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate(320 500) scale(640 240)">
+      <stop offset="0%" stop-color="#56FF97" stop-opacity="0.13"/>
+      <stop offset="100%" stop-color="#020408" stop-opacity="0"/>
+    </radialGradient>
+
+    <linearGradient id="beam-1" x1="900" y1="0" x2="1320" y2="520" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#56FF97" stop-opacity="0"/>
+      <stop offset="50%" stop-color="#56FF97" stop-opacity="0.09"/>
+      <stop offset="100%" stop-color="#56FF97" stop-opacity="0"/>
+    </linearGradient>
+
+    <linearGradient id="ring-grad" x1="980" y1="40" x2="1460" y2="480" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#56FF97" stop-opacity="0.85"/>
+      <stop offset="45%" stop-color="#38bdf8" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#56FF97" stop-opacity="0.06"/>
+    </linearGradient>
+
+    <linearGradient id="release-grad" x1="92" y1="0" x2="720" y2="0" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#56FF97"/>
+      <stop offset="65%" stop-color="#a7f3d0"/>
+      <stop offset="100%" stop-color="#ffffff"/>
+    </linearGradient>
+
+    <linearGradient id="time-chip" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#56FF97"/>
+      <stop offset="100%" stop-color="#19b86c"/>
+    </linearGradient>
+
+    <linearGradient id="border-edge" x1="0" y1="0" x2="1600" y2="520" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#56FF97" stop-opacity="0.35"/>
+      <stop offset="50%" stop-color="#334155" stop-opacity="0.2"/>
+      <stop offset="100%" stop-color="#56FF97" stop-opacity="0.45"/>
+    </linearGradient>
+
+    <clipPath id="banner-clip">
+      <rect x="0" y="0" width="1600" height="520"/>
+    </clipPath>
+
+    <filter id="neon" x="-40%" y="-40%" width="180%" height="180%">
+      <feGaussianBlur stdDeviation="6" result="b1"/>
+      <feGaussianBlur stdDeviation="14" result="b2"/>
+      <feMerge>
+        <feMergeNode in="b2"/>
+        <feMergeNode in="b1"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+
+    <filter id="soft" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur stdDeviation="3" result="b"/>
+      <feMerge>
+        <feMergeNode in="b"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+
+    <pattern id="dot-matrix" width="28" height="28" patternUnits="userSpaceOnUse">
+      <circle cx="1.5" cy="1.5" r="1" fill="#94a3b8" fill-opacity="0.09"/>
+    </pattern>
+  </defs>
+
+  <g clip-path="url(#banner-clip)">
+    <!-- Base & Atmosphere -->
+    <rect width="1600" height="520" fill="url(#bg)"/>
+    <rect width="1600" height="520" fill="url(#dot-matrix)"/>
+    <rect width="1600" height="520" fill="url(#emerald-aura)"/>
+    <rect width="1600" height="520" fill="url(#horizon-glow)"/>
+
+    <!-- Diagonal Cinematic Light Beams -->
+    <polygon points="820,0 1080,0 1540,520 1240,520" fill="url(#beam-1)"/>
+    <polygon points="1040,0 1120,0 1600,520 1480,520" fill="#56FF97" fill-opacity="0.035"/>
+
+    <!-- Crescent Eclipse Arcs (Right Backdrop) -->
+    <circle cx="1220" cy="260" r="340" stroke="#56FF97" stroke-opacity="0.08" stroke-width="1"/>
+    <circle cx="1220" cy="260" r="286" stroke="#94a3b8" stroke-opacity="0.12" stroke-width="1" stroke-dasharray="4 10"/>
+    <circle cx="1220" cy="260" r="236" stroke="url(#ring-grad)" stroke-width="2.5"/>
+    <circle cx="1220" cy="260" r="222" fill="#040811" fill-opacity="0.72" stroke="#56FF97" stroke-opacity="0.22" stroke-width="1"/>
+
+    <!-- 12 Precision Clock Ticks -->
+    <g transform="translate(1220 260)" stroke-linecap="round">
+      <!-- 12 o'clock glowing tick -->
+      <line x1="0" y1="-208" x2="0" y2="-182" stroke="#56FF97" stroke-width="4" filter="url(#soft)"/>
+      <line x1="0" y1="208" x2="0" y2="188" stroke="#475569" stroke-width="2.5"/>
+      <line x1="-208" y1="0" x2="-188" y2="0" stroke="#475569" stroke-width="2.5"/>
+      <line x1="208" y1="0" x2="188" y2="0" stroke="#475569" stroke-width="2.5"/>
+      <!-- Minor hour ticks -->
+      <g stroke="#334155" stroke-width="2">
+        <line x1="0" y1="-204" x2="0" y2="-192" transform="rotate(30)"/>
+        <line x1="0" y1="-204" x2="0" y2="-192" transform="rotate(60)"/>
+        <line x1="0" y1="-204" x2="0" y2="-192" transform="rotate(120)"/>
+        <line x1="0" y1="-204" x2="0" y2="-192" transform="rotate(150)"/>
+        <line x1="0" y1="-204" x2="0" y2="-192" transform="rotate(210)"/>
+        <line x1="0" y1="-204" x2="0" y2="-192" transform="rotate(240)"/>
+        <line x1="0" y1="-204" x2="0" y2="-192" transform="rotate(300)"/>
+        <line x1="0" y1="-204" x2="0" y2="-192" transform="rotate(330)"/>
+      </g>
+
+      <!-- Authentic HandCash Logo Mark inside the Midnight Dial (exact geometry from public/brand/handcash-logo-black-green.svg) -->
+      <g transform="scale(0.25) translate(-512 -512)" opacity="0.22">
+        <g transform="translate(512 512) scale(0.676000) rotate(-13.80)" fill="#56FF97">
+          <path d="M -86.920 -492.387 A 500.000 500.000 0 0 0 -86.920 492.387 L -86.920 336.638 A 347.678 347.678 0 0 1 -86.920 -336.638 Z"/>
+          <path d="M 86.920 -492.387 A 500.000 500.000 0 0 1 86.920 492.387 L 86.920 336.638 A 347.678 347.678 0 0 0 86.920 -336.638 Z"/>
+          <circle cx="1.133" cy="3.398" r="173.839"/>
+          <rect x="1.133" y="-83.522" width="486.538" height="174.405"/>
+        </g>
+      </g>
+
+      <!-- Sweeping Arc right before Midnight (11:59) -->
+      <path d="M -42 -218 A 222 222 0 0 1 -8 -221.8" stroke="#56FF97" stroke-width="5" stroke-linecap="round" filter="url(#neon)"/>
+
+      <!-- Clock Hands set to 11:59 -->
+      <!-- Hour hand (~11:59 = -0.5 deg) -->
+      <line x1="0" y1="18" x2="0" y2="-118" transform="rotate(-1.5)" stroke="#f8fafc" stroke-width="6" stroke-linecap="round"/>
+      <!-- Minute hand (59 min = -6 deg) -->
+      <line x1="0" y1="26" x2="0" y2="-174" transform="rotate(-6)" stroke="#56FF97" stroke-width="3.5" stroke-linecap="round" filter="url(#soft)"/>
+      <!-- Center cap -->
+      <circle cx="0" cy="0" r="10" fill="#040811" stroke="#56FF97" stroke-width="3"/>
+      <circle cx="0" cy="0" r="4" fill="#56FF97"/>
+
+      <!-- Sharp 11:59 PM Digital Readout floating on dial rim -->
+      <g transform="translate(-76, 86)">
+        <rect width="152" height="44" rx="22" fill="#060e1a" fill-opacity="0.92" stroke="#56FF97" stroke-opacity="0.65" stroke-width="1.5"/>
+        <text x="76" y="29" text-anchor="middle" font-family="JetBrains Mono, ui-monospace, monospace" font-size="19" font-weight="800" letter-spacing="1.2" fill="#56FF97">11:59 PM</text>
+      </g>
+    </g>
+
+    <!-- Starlight Specks -->
+    <g fill="#e2e8f0">
+      <circle cx="88" cy="54" r="1.4" opacity="0.5"/>
+      <circle cx="310" cy="40" r="1.1" opacity="0.35"/>
+      <circle cx="680" cy="68" r="1.6" opacity="0.45"/>
+      <circle cx="860" cy="46" r="1.2" opacity="0.4"/>
+      <circle cx="1510" cy="84" r="1.5" opacity="0.55"/>
+      <circle cx="1440" cy="440" r="1.4" opacity="0.45"/>
+      <circle cx="960" cy="466" r="1.2" opacity="0.35"/>
+      <circle cx="720" cy="458" r="1.0" opacity="0.3"/>
+      <circle cx="156" cy="468" r="1.3" opacity="0.4"/>
+    </g>
+
+    <!-- LEFT EDITORIAL CONTENT -->
+    <g transform="translate(92, 0)">
+      <!-- Authentic HandCash Logo Lockup -->
+      <g transform="translate(0, 74)">
+        <g transform="scale(0.05664)">
+          <rect width="1024" height="1024" rx="224" ry="224" fill="#000000"/>
+          <g transform="translate(512 512) scale(0.676000) rotate(-13.80)" fill="#56FF97">
+            <path d="M -86.920 -492.387 A 500.000 500.000 0 0 0 -86.920 492.387 L -86.920 336.638 A 347.678 347.678 0 0 1 -86.920 -336.638 Z"/>
+            <path d="M 86.920 -492.387 A 500.000 500.000 0 0 1 86.920 492.387 L 86.920 336.638 A 347.678 347.678 0 0 0 86.920 -336.638 Z"/>
+            <circle cx="1.133" cy="3.398" r="173.839"/>
+            <rect x="1.133" y="-83.522" width="486.538" height="174.405"/>
+          </g>
+        </g>
+        <text x="74" y="37" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="24" font-weight="800" letter-spacing="6" fill="#f1f5f9">HANDCASH</text>
+      </g>
+
+      <!-- Dramatic Stacked Typography -->
+      <text x="-4" y="250" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="112" font-weight="900" letter-spacing="-4.5" fill="#f8fafc">Midnight</text>
+      <text x="-4" y="346" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="112" font-weight="900" letter-spacing="-4.5" fill="url(#release-grad)">Release</text>
+
+      <!-- Bold 11:59 PM Highlight Pill -->
+      <g transform="translate(0, 386)">
+        <rect width="232" height="58" rx="14" fill="url(#time-chip)"/>
+        <text x="116" y="39" text-anchor="middle" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="31" font-weight="900" letter-spacing="0.5" fill="#030710">11:59 PM</text>
+      </g>
+    </g>
+
+    <!-- Crisp Outer Rim -->
+    <rect x="1" y="1" width="1598" height="518" fill="none" stroke="url(#border-edge)" stroke-width="2"/>
+  </g>
+</svg>

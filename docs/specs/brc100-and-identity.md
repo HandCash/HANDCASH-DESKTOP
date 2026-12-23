@@ -1,6 +1,6 @@
 # BRC-100 Bridge and Identity
 
-Current behaviour at `rust` (`9230b967`, `v1.3.728`). Source of truth: `native-desktop/src/brc100_server.rs`, `native-desktop/crates/handcash-app/src/brc100_native.rs`, `src/wallet/brc100Handler.ts`.
+Current behaviour on `master` (`v2.0.0`). Source of truth: `native-desktop/src/brc100_server.rs`, `native-desktop/crates/handcash-app/src/brc100_native.rs`.
 
 ## Local bridge surface
 
@@ -21,7 +21,7 @@ The pure-Rust bridge listens on loopback only:
 
 ## Key-space isolation (`HC-S01-01`, `HC-S15-03`)
 
-Both Rust (`handcash-primitives/src/keys.rs`) and TS (`src/wallet/vaultAccounts.ts`) block external apps from deriving or signing over reserved internal protocols (`403 RESERVED_KEY_REFUSED`):
+`handcash-primitives/src/keys.rs` blocks external apps from deriving or signing over reserved internal protocols (`403 RESERVED_KEY_REFUSED`):
 
 - BRC-29 inbound payment / change keys (`3241645161d8`)
 - HandCash app identity (`[2, 'handcash app identity']`)
@@ -59,4 +59,3 @@ Both Rust (`handcash-primitives/src/keys.rs`) and TS (`src/wallet/vaultAccounts.
 
 - Bridge feature map: [`docs/brc-wallet-feature-map.md`](../brc-wallet-feature-map.md)
 - Specs: [`docs/specs/tokens-and-items.md`](./tokens-and-items.md), [`docs/specs/multicoin-and-swaps.md`](./multicoin-and-swaps.md), [`docs/specs/p2p-and-messaging.md`](./p2p-and-messaging.md)
-- Ledgers: [`docs/ledgers/brc-coverage.md`](../ledgers/brc-coverage.md), [`docs/ledgers/security-remediation.md`](../ledgers/security-remediation.md)

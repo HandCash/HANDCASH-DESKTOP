@@ -51,10 +51,10 @@ pub use inbox_sweep::{
 pub use projector::{DirtySlices, EngineViewPatch, ViewProjector};
 pub use scheduler::{Lane, WorkScheduler};
 pub use send::{
-    BurnCollectablesRequest, CancelMarketListingRequest, CoinSelection, CustomInputAuth,
-    CustomTxInput, ExecuteCustomInputsTxRequest, PurchaseMarketListingRequest,
-    PurchaseTokenMarketListingRequest, SendBsvRequest, SendBsvResult, SendDeliveryState,
-    SendOutputSpec, TransferCollectablesRequest,
+    compute_cpfp_child_sat_per_kb, BurnCollectablesRequest, CancelMarketListingRequest,
+    CoinSelection, CpfpResult, CustomInputAuth, CustomTxInput, ExecuteCustomInputsTxRequest,
+    PurchaseMarketListingRequest, PurchaseTokenMarketListingRequest, SendBsvRequest,
+    SendBsvResult, SendDeliveryState, SendOutputSpec, TransferCollectablesRequest,
 };
 pub use handcash_bitcoin::{verify_beef_spv, VerifiedBeef};
 pub use spend_pipeline::{

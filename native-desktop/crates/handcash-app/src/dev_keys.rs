@@ -1982,6 +1982,144 @@ fn list_outputs_rpc_params(
     ])
 }
 
+/// Build a BRC-100 `ValidInternalizeActionArgs` RPC payload for Toolbox `StorageServer`.
+fn internalize_action_rpc_params(
+    auth_id: Value,
+    tx_arr: Vec<u64>,
+    output_index: u32,
+    derivation_prefix: &str,
+    derivation_suffix: &str,
+    sender_identity_key: &str,
+) -> Value {
+    json!([
+        auth_id,
+        {
+            "tx": tx_arr,
+            "description": "Funded from HandCash",
+            "labels": [],
+            "seekPermission": true,
+            "outputs": [{
+                "outputIndex": output_index,
+                "protocol": "wallet payment",
+                "paymentRemittance": {
+                    "derivationPrefix": derivation_prefix,
+                    "derivationSuffix": derivation_suffix,
+                    "senderIdentityKey": sender_identity_key,
+                }
+            }]
+        }
+    ])
+}
+
+/// Verify Toolbox `internalizeAction` affirmatively accepted and persisted the output.
+/// Mirrors `Wallet.ts` `throwIfUnsuccessfulInternalizeAction`: when broadcast of an unmined tx
+/// fails, `StorageKnex.internalizeAction` aborts before inserting the output and returns
+/// HTTP 200 with `notDelayedResults` instead of a JSON-RPC error.
+fn check_internalize_action_result(result: &Value) -> Result<(), String> {
+    if result.get("accepted").and_then(Value::as_bool) != Some(true) {
+        return Err("Wallet storage did not accept the internalized action".into());
+    }
+    if let Some(is_merge) = result.get("isMerge") {
+        if !is_merge.is_boolean() {
+            return Err("Wallet storage returned an invalid internalization merge verdict".into());
+        }
+    }
+    let ndrs = result.get("notDelayedResults").and_then(Value::as_array);
+    let swrs = result.get("sendWithResults").and_then(Value::as_array);
+    if let Some(ndrs) = ndrs {
+        let all_swrs_unproven = swrs.is_some_and(|arr| {
+            !arr.is_empty()
+                && arr
+                    .iter()
+                    .all(|r| r.get("status").and_then(Value::as_str) == Some("unproven"))
+        });
+        if !all_swrs_unproven {
+            if let Some(bad) = ndrs
+                .iter()
+                .find(|r| r.get("status").and_then(Value::as_str) != Some("success"))
+            {
+                let status = bad
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown");
+                let txid = bad.get("txid").and_then(Value::as_str).unwrap_or("");
+                let short = &txid[..txid.len().min(12)];
+                return Err(format!(
+                    "Wallet storage did not complete internalization for {short} (status: {status})"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Verify Toolbox `processAction` did not reject broadcast of the recovery transaction.
+fn check_process_action_result(result: &Value) -> Result<(), String> {
+    if let Some(ndrs) = result.get("notDelayedResults").and_then(Value::as_array) {
+        if let Some(bad) = ndrs.iter().find(|r| {
+            matches!(
+                r.get("status").and_then(Value::as_str),
+                Some("doubleSpend" | "invalidTx" | "serviceError" | "failed")
+            )
+        }) {
+            let status = bad
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("failed");
+            return Err(format!(
+                "Wallet storage rejected recovery broadcast (status: {status})"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Build a BRC-100 `ValidCreateActionArgs` RPC payload for Toolbox `StorageServer`.
+/// `StorageServer` skips client-side `validateCreateActionArgs`, so `createActionCore`
+/// throws `WERR_INTERNAL` (`"An internal error has occurred."`) if `isNewTx` is omitted.
+fn create_action_rpc_params(
+    auth_id: Value,
+    locking_script_hex: &str,
+    amount: u64,
+    custom_instructions: &str,
+) -> Value {
+    json!([
+        auth_id,
+        {
+            "description": "Recover to HandCash",
+            "inputs": [],
+            "outputs": [{
+                "lockingScript": locking_script_hex,
+                "satoshis": amount,
+                "outputDescription": "Recover to HandCash",
+                "customInstructions": custom_instructions,
+                "tags": [],
+            }],
+            "lockTime": 0,
+            "version": 1,
+            "labels": [],
+            "options": {
+                "signAndProcess": true,
+                "acceptDelayedBroadcast": false,
+                "knownTxids": [],
+                "returnTXIDOnly": false,
+                "noSend": false,
+                "noSendChange": [],
+                "sendWith": [],
+                "randomizeOutputs": false,
+            },
+            "isSendWith": false,
+            "isDelayed": false,
+            "isNoSend": false,
+            "isNewTx": true,
+            "isRemixChange": false,
+            "isSignAction": false,
+            "includeAllSourceTransactions": false,
+            "isTestWerrReviewActions": false,
+        }
+    ])
+}
+
 struct ToolboxStorageClient {
     http: reqwest::Client,
     endpoint_url: String,
@@ -2202,7 +2340,7 @@ impl ToolboxStorageClient {
                 .or_else(|| err.get("description").and_then(Value::as_str))
                 .map(ToString::to_string)
                 .unwrap_or_else(|| err.to_string());
-            return Err(msg);
+            return Err(format!("Storage RPC {method}: {msg}"));
         }
         Ok(parsed.get("result").cloned().unwrap_or(Value::Null))
     }
@@ -2296,28 +2434,20 @@ impl ToolboxStorageClient {
         sender_identity_key: &str,
     ) -> Result<(), String> {
         let tx_arr: Vec<u64> = atomic_beef.iter().map(|b| *b as u64).collect();
-        let _ = self
+        let res = self
             .rpc_call(
                 "internalizeAction",
-                json!([
+                internalize_action_rpc_params(
                     self.auth_id(),
-                    {
-                        "tx": tx_arr,
-                        "description": "Funded from HandCash",
-                        "outputs": [{
-                            "outputIndex": output_index,
-                            "protocol": "wallet payment",
-                            "paymentRemittance": {
-                                "derivationPrefix": derivation_prefix,
-                                "derivationSuffix": derivation_suffix,
-                                "senderIdentityKey": sender_identity_key,
-                            }
-                        }]
-                    }
-                ]),
+                    tx_arr,
+                    output_index,
+                    derivation_prefix,
+                    derivation_suffix,
+                    sender_identity_key,
+                ),
             )
             .await?;
-        Ok(())
+        check_internalize_action_result(&res)
     }
 
     async fn spend_recover_to(
@@ -2354,28 +2484,12 @@ impl ToolboxStorageClient {
             let create_res = self
                 .rpc_call(
                     "createAction",
-                    json!([
+                    create_action_rpc_params(
                         self.auth_id(),
-                        {
-                            "description": "Recover to HandCash",
-                            "inputs": [],
-                            "outputs": [{
-                                "lockingScript": locking_script_hex,
-                                "satoshis": amount,
-                                "outputDescription": "Recover to HandCash",
-                                "customInstructions": custom_instructions,
-                                "tags": [],
-                            }],
-                            "labels": [],
-                            "options": {
-                                "randomizeOutputs": false,
-                                "acceptDelayedBroadcast": false,
-                                "signAndProcess": true,
-                                "noSend": false,
-                                "returnTXIDOnly": false,
-                            }
-                        }
-                    ]),
+                        &locking_script_hex,
+                        amount,
+                        &custom_instructions,
+                    ),
                 )
                 .await;
             match create_res {
@@ -2490,15 +2604,49 @@ impl ToolboxStorageClient {
             });
             input_meta.push((source_sats, lock_script, sk));
         }
+        let create_derivation_prefix = create_res
+            .get("derivationPrefix")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         for out in outputs_arr {
             let sats = out.get("satoshis").and_then(Value::as_u64).unwrap_or(0);
-            let script_hex = out
+            let explicit_script_hex = out
                 .get("lockingScript")
                 .and_then(Value::as_str)
                 .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| "Missing lockingScript in recovery output".to_string())?;
-            let script = decode_hex(script_hex).map_err(|e| e.to_string())?;
+                .filter(|s| !s.is_empty());
+            let script = if let Some(script_hex) = explicit_script_hex {
+                decode_hex(script_hex).map_err(|e| e.to_string())?
+            } else if out.get("providedBy").and_then(Value::as_str) == Some("storage")
+                && out.get("purpose").and_then(Value::as_str) == Some("change")
+            {
+                let prefix = create_derivation_prefix.ok_or_else(|| {
+                    "Server storage createAction missing derivationPrefix for change output"
+                        .to_string()
+                })?;
+                let suffix = out
+                    .get("derivationSuffix")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        "Server storage createAction change output missing derivationSuffix"
+                            .to_string()
+                    })?;
+                let pk = self
+                    .deriver
+                    .derive_public_key(
+                        BRC29_PROTOCOL,
+                        &format!("{prefix} {suffix}"),
+                        Counterparty::SelfParty,
+                        true,
+                    )
+                    .map_err(|e| format!("Could not derive recovery change key: {e}"))?;
+                p2pkh_locking_script_from_pubkey(&pk)
+            } else {
+                return Err("Missing lockingScript in recovery output".to_string());
+            };
             tx.outputs.push(handcash_bitcoin::tx::TxOutput {
                 satoshis: sats,
                 locking_script: script,
@@ -2518,7 +2666,7 @@ impl ToolboxStorageClient {
         let raw_tx = tx.to_bytes().map_err(|e| e.to_string())?;
         let txid = tx.txid_hex().map_err(|e| e.to_string())?;
         let raw_tx_arr: Vec<u64> = raw_tx.iter().map(|b| *b as u64).collect();
-        let _ = self
+        let proc_res = self
             .rpc_call(
                 "processAction",
                 json!([
@@ -2536,6 +2684,7 @@ impl ToolboxStorageClient {
                 ]),
             )
             .await?;
+        check_process_action_result(&proc_res)?;
 
         // Build AtomicBEEF from inputBeef (if provided) + signed recovery tx
         let mut beef = create_res
@@ -4274,5 +4423,309 @@ mod tests {
         let _ = server_pub;
 
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn create_action_rpc_params_includes_required_valid_args_fields() {
+        let params = create_action_rpc_params(
+            json!({ "identityKey": "02" }),
+            "76a914000000000000000000000000000000000000000088ac",
+            4_500,
+            "{}",
+        );
+        let args = params.get(1).and_then(Value::as_object).unwrap();
+        assert_eq!(args.get("isNewTx"), Some(&json!(true)));
+        assert_eq!(args.get("isSignAction"), Some(&json!(false)));
+        assert_eq!(args.get("isSendWith"), Some(&json!(false)));
+        assert_eq!(args.get("isDelayed"), Some(&json!(false)));
+        assert_eq!(args.get("isNoSend"), Some(&json!(false)));
+        assert_eq!(args.get("isRemixChange"), Some(&json!(false)));
+        assert_eq!(args.get("includeAllSourceTransactions"), Some(&json!(false)));
+        assert_eq!(args.get("isTestWerrReviewActions"), Some(&json!(false)));
+        assert_eq!(args.get("lockTime"), Some(&json!(0)));
+        assert_eq!(args.get("version"), Some(&json!(1)));
+        let opts = args.get("options").and_then(Value::as_object).unwrap();
+        assert_eq!(opts.get("signAndProcess"), Some(&json!(true)));
+        assert_eq!(opts.get("acceptDelayedBroadcast"), Some(&json!(false)));
+        assert_eq!(opts.get("returnTXIDOnly"), Some(&json!(false)));
+        assert_eq!(opts.get("noSend"), Some(&json!(false)));
+        assert_eq!(opts.get("randomizeOutputs"), Some(&json!(false)));
+        assert_eq!(opts.get("knownTxids"), Some(&json!([])));
+        assert_eq!(opts.get("noSendChange"), Some(&json!([])));
+        assert_eq!(opts.get("sendWith"), Some(&json!([])));
+        // Prefixed RPC errors still feed fee_shortfall and dev_key_wallet_note
+        assert_eq!(
+            fee_shortfall("Storage RPC createAction: 42 more satoshis are needed"),
+            Some(42)
+        );
+        let note = dev_key_wallet_note(
+            &DevWalletStatus::Unreachable {
+                summary: None,
+                error: "Storage RPC createAction: An internal error has occurred.".into(),
+            },
+            "storage.example",
+        );
+        assert!(note.starts_with("storage.example error:"), "{note}");
+    }
+
+    #[test]
+    fn internalize_action_rpc_params_and_result_validation() {
+        let params = internalize_action_rpc_params(
+            json!({ "identityKey": "02" }),
+            vec![1, 2, 3],
+            1,
+            "prefix",
+            "suffix",
+            "03",
+        );
+        let args = params.get(1).and_then(Value::as_object).unwrap();
+        assert_eq!(args.get("labels"), Some(&json!([])));
+        assert_eq!(args.get("seekPermission"), Some(&json!(true)));
+        assert_eq!(args["outputs"][0]["outputIndex"], json!(1));
+        assert_eq!(args["outputs"][0]["protocol"], json!("wallet payment"));
+
+        assert!(check_internalize_action_result(&json!({
+            "accepted": true,
+            "isMerge": false,
+            "txid": "aa".repeat(32),
+            "satoshis": 1000
+        }))
+        .is_ok());
+        assert!(check_internalize_action_result(&json!({
+            "accepted": true,
+            "isMerge": false,
+            "notDelayedResults": [{ "txid": "aa".repeat(32), "status": "success" }],
+            "sendWithResults": [{ "txid": "aa".repeat(32), "status": "unproven" }]
+        }))
+        .is_ok());
+        assert!(check_internalize_action_result(&json!({
+            "accepted": false
+        }))
+        .is_err());
+        let err = check_internalize_action_result(&json!({
+            "accepted": true,
+            "isMerge": false,
+            "notDelayedResults": [{ "txid": "aa".repeat(32), "status": "doubleSpend" }],
+            "sendWithResults": [{ "txid": "aa".repeat(32), "status": "failed" }]
+        }))
+        .unwrap_err();
+        assert!(err.contains("doubleSpend"), "{err}");
+        assert!(check_internalize_action_result(&json!({
+            "accepted": true,
+            "isMerge": false,
+            "notDelayedResults": [{ "txid": "bb".repeat(32), "status": "serviceError" }]
+        }))
+        .is_err());
+        assert!(check_process_action_result(&json!({
+            "notDelayedResults": [{ "txid": "aa".repeat(32), "status": "success" }]
+        }))
+        .is_ok());
+        assert!(check_process_action_result(&json!({
+            "notDelayedResults": [{ "txid": "aa".repeat(32), "status": "doubleSpend" }]
+        }))
+        .is_err());
+    }
+
+    #[tokio::test]
+    async fn recover_rpc_sends_is_new_tx_and_handles_storage_change_output() {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let addr = server.server_addr().to_ip().unwrap();
+        let server_sk = SecretKeyBytes::from_hex(&"a1".repeat(32)).unwrap();
+        let server_ik = server_sk.public_key_hex().unwrap().to_ascii_lowercase();
+        let server_deriver = KeyDeriver::new(server_sk);
+        let client_sk = SecretKeyBytes::from_hex(&"a2".repeat(32)).unwrap();
+        let client_deriver = KeyDeriver::new(client_sk.clone());
+        let client_ik = client_sk.public_key_hex().unwrap().to_ascii_lowercase();
+        let recipient_ik = SecretKeyBytes::from_hex(&"a3".repeat(32))
+            .unwrap()
+            .public_key_hex()
+            .unwrap()
+            .to_ascii_lowercase();
+
+        let in_prefix = base64::engine::general_purpose::STANDARD.encode([0x11u8; 16]);
+        let in_suffix = base64::engine::general_purpose::STANDARD.encode([0x22u8; 16]);
+        let in_pub = client_deriver
+            .derive_public_key(
+                BRC29_PROTOCOL,
+                &format!("{in_prefix} {in_suffix}"),
+                Counterparty::PublicKeyHex(recipient_ik.clone()),
+                true,
+            )
+            .unwrap();
+        let in_script_hex = encode_hex(&p2pkh_locking_script_from_pubkey(&in_pub));
+        let chg_prefix = base64::engine::general_purpose::STANDARD.encode([0x33u8; 16]);
+        let chg_suffix = base64::engine::general_purpose::STANDARD.encode([0x44u8; 16]);
+        let expected_chg_script = p2pkh_locking_script_from_pubkey(
+            &client_deriver
+                .derive_public_key(
+                    BRC29_PROTOCOL,
+                    &format!("{chg_prefix} {chg_suffix}"),
+                    Counterparty::SelfParty,
+                    true,
+                )
+                .unwrap(),
+        );
+
+        let server_ik_thread = server_ik.clone();
+        let recipient_ik_thread = recipient_ik.clone();
+        let expected_chg_hex = encode_hex(&expected_chg_script);
+        let handle = std::thread::spawn(move || {
+            let server_nonce_bytes = [0x61u8; 32];
+            let server_nonce =
+                base64::engine::general_purpose::STANDARD.encode(server_nonce_bytes);
+            let mut client_nonce = String::new();
+            let mut saw_create_is_new_tx = false;
+            let mut saw_change_script = false;
+            for _ in 0..5 {
+                let Ok(mut req) = server.recv() else { break };
+                let path = req.url().to_string();
+                let mut body = String::new();
+                let _ = req.as_reader().read_to_string(&mut body);
+                if path == "/.well-known/auth" {
+                    let parsed: Value = serde_json::from_str(&body).unwrap();
+                    client_nonce = parsed["initialNonce"].as_str().unwrap().to_string();
+                    let c_bytes = base64::engine::general_purpose::STANDARD
+                        .decode(&client_nonce)
+                        .unwrap();
+                    let mut preimage = Vec::new();
+                    preimage.extend_from_slice(&c_bytes);
+                    preimage.extend_from_slice(&server_nonce_bytes);
+                    let sig = server_deriver
+                        .create_signature(
+                            (2, "auth message signature"),
+                            &format!("{client_nonce} {server_nonce}"),
+                            Counterparty::PublicKeyHex(client_ik.clone()),
+                            Some(&preimage),
+                            None,
+                        )
+                        .unwrap();
+                    let reply = json!({
+                        "version": AUTH_VERSION,
+                        "messageType": "initialResponse",
+                        "identityKey": server_ik_thread,
+                        "initialNonce": server_nonce,
+                        "yourNonce": client_nonce,
+                        "signature": sig.iter().map(|&b| b as u64).collect::<Vec<_>>(),
+                    })
+                    .to_string();
+                    let _ = req.respond(
+                        tiny_http::Response::from_string(reply).with_header(
+                            tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..])
+                                .unwrap(),
+                        ),
+                    );
+                    continue;
+                }
+                let parsed: Value = serde_json::from_str(&body).unwrap();
+                let method = parsed["method"].as_str().unwrap();
+                let req_id_b64 = req
+                    .headers()
+                    .iter()
+                    .find(|h| h.field.equiv("x-bsv-auth-request-id"))
+                    .unwrap()
+                    .value
+                    .as_str()
+                    .to_string();
+                let req_id: [u8; 32] = base64::engine::general_purpose::STANDARD
+                    .decode(&req_id_b64)
+                    .unwrap()
+                    .try_into()
+                    .unwrap();
+                let result = match method {
+                    "makeAvailable" => json!({ "storageIdentityKey": server_ik_thread }),
+                    "findOrInsertUser" => json!({ "user": {}, "isNew": false }),
+                    "createAction" => {
+                        let vargs = &parsed["params"][1];
+                        assert_eq!(vargs["isNewTx"], json!(true));
+                        assert_eq!(vargs["isSignAction"], json!(false));
+                        assert_eq!(vargs["isDelayed"], json!(false));
+                        assert_eq!(vargs["isNoSend"], json!(false));
+                        assert_eq!(vargs["isSendWith"], json!(false));
+                        saw_create_is_new_tx = true;
+                        let out_script = vargs["outputs"][0]["lockingScript"].as_str().unwrap();
+                        let out_sats = vargs["outputs"][0]["satoshis"].as_u64().unwrap();
+                        json!({
+                            "reference": "ref-123",
+                            "version": 1,
+                            "lockTime": 0,
+                            "derivationPrefix": chg_prefix,
+                            "inputs": [{
+                                "sourceTxid": "11".repeat(32),
+                                "sourceVout": 0,
+                                "sourceSatoshis": 10_000,
+                                "sourceLockingScript": in_script_hex,
+                                "derivationPrefix": in_prefix,
+                                "derivationSuffix": in_suffix,
+                                "senderIdentityKey": recipient_ik_thread,
+                            }],
+                            "outputs": [
+                                {
+                                    "satoshis": out_sats,
+                                    "lockingScript": out_script,
+                                },
+                                {
+                                    "satoshis": 1_000,
+                                    "lockingScript": "",
+                                    "providedBy": "storage",
+                                    "purpose": "change",
+                                    "derivationSuffix": chg_suffix,
+                                }
+                            ]
+                        })
+                    }
+                    "processAction" => {
+                        let raw_bytes: Vec<u8> = parsed["params"][1]["rawTx"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .map(|v| v.as_u64().unwrap() as u8)
+                            .collect();
+                        let tx = Transaction::from_bytes(&raw_bytes).unwrap();
+                        assert_eq!(tx.outputs.len(), 2);
+                        assert_eq!(encode_hex(&tx.outputs[1].locking_script), expected_chg_hex);
+                        saw_change_script = true;
+                        json!({
+                            "notDelayedResults": [{ "txid": tx.txid_hex().unwrap(), "status": "success" }]
+                        })
+                    }
+                    other => panic!("unexpected RPC method {other}"),
+                };
+                let rpc_body = json!({
+                    "jsonrpc": "2.0",
+                    "result": result,
+                    "id": parsed["id"],
+                })
+                .to_string();
+                let msg_nonce = base64::engine::general_purpose::STANDARD.encode([0x71u8; 32]);
+                let payload = serialize_brc104_response(&req_id, 200, &[], rpc_body.as_bytes());
+                let sig = server_deriver
+                    .create_signature(
+                        (2, "auth message signature"),
+                        &format!("{msg_nonce} {client_nonce}"),
+                        Counterparty::PublicKeyHex(client_ik.clone()),
+                        Some(&payload),
+                        None,
+                    )
+                    .unwrap();
+                let resp = tiny_http::Response::from_string(rpc_body)
+                    .with_header(tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap())
+                    .with_header(tiny_http::Header::from_bytes(&b"x-bsv-auth-version"[..], AUTH_VERSION.as_bytes()).unwrap())
+                    .with_header(tiny_http::Header::from_bytes(&b"x-bsv-auth-identity-key"[..], server_ik_thread.as_bytes()).unwrap())
+                    .with_header(tiny_http::Header::from_bytes(&b"x-bsv-auth-nonce"[..], msg_nonce.as_bytes()).unwrap())
+                    .with_header(tiny_http::Header::from_bytes(&b"x-bsv-auth-your-nonce"[..], client_nonce.as_bytes()).unwrap())
+                    .with_header(tiny_http::Header::from_bytes(&b"x-bsv-auth-request-id"[..], req_id_b64.as_bytes()).unwrap())
+                    .with_header(tiny_http::Header::from_bytes(&b"x-bsv-auth-signature"[..], encode_hex(&sig).as_bytes()).unwrap());
+                let _ = req.respond(resp);
+            }
+            assert!(saw_create_is_new_tx);
+            assert!(saw_change_script);
+        });
+
+        let mut client = ToolboxStorageClient::connect(client_sk, &format!("http://{addr}/"), Some(&server_ik))
+            .await
+            .unwrap();
+        let pending = client.spend_recover_to(&recipient_ik, 8_500).await.unwrap();
+        assert_eq!(pending.satoshis, 8_500);
+        handle.join().unwrap();
     }
 }

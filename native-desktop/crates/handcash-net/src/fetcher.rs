@@ -77,6 +77,13 @@ fn parse_retry_after_header(resp: &reqwest::Response) -> Option<Duration> {
     Some(Duration::from_secs(secs.min(60)))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutpointSpentInfo {
+    pub txid: String,
+    pub vin: u32,
+    pub confirmed: bool,
+}
+
 impl ChainFetcher {
     pub fn new(testnet: bool) -> Result<Self, FetchError> {
         let client = Client::builder()
@@ -617,6 +624,84 @@ impl ChainFetcher {
             .map_err(|e| FetchError::Transport(e.to_string()))?;
         Ok(parse_woc_unspent_json(&val))
     }
+
+    /// Query WhatsOnChain `/tx/{txid}/{vout}/spent` to check whether an outpoint has
+    /// already been spent on chain. Returns `Ok(None)` when unspent (404 / empty JSON);
+    /// callers must check `info.confirmed` before treating a spend as final.
+    pub async fn fetch_outpoint_spent(
+        &self,
+        txid: &str,
+        vout: u32,
+    ) -> Result<Option<OutpointSpentInfo>, FetchError> {
+        let needle = txid.trim().to_ascii_lowercase();
+        if needle.len() != 64 || !needle.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(FetchError::InvalidTxid(needle));
+        }
+        let host = "api.whatsonchain.com";
+        let _permit = self
+            .limiter
+            .acquire(host, Duration::from_secs(6))
+            .await
+            .map_err(|_| FetchError::Transport("whatsonchain rate-limited".into()))?;
+        let url = format!(
+            "https://{host}/v1/bsv/{}/tx/{needle}/{vout}/spent",
+            self.chain
+        );
+        let resp = self
+            .client
+            .get(&url)
+            .send()
+            .await
+            .map_err(|e| FetchError::Transport(e.to_string()))?;
+        let code = resp.status().as_u16();
+        if code == 404 {
+            self.limiter.note_success(host).await;
+            return Ok(None);
+        }
+        if code == 429 || resp.status().is_server_error() {
+            let retry_after = parse_retry_after_header(&resp);
+            self.limiter.note_rate_limited(host, retry_after).await;
+            return Err(FetchError::Transport(format!("woc spent {code}")));
+        }
+        if !resp.status().is_success() {
+            return Err(FetchError::Transport(format!("woc spent {code}")));
+        }
+        self.limiter.note_success(host).await;
+        let text = resp
+            .text()
+            .await
+            .map_err(|e| FetchError::Transport(e.to_string()))?;
+        let trimmed = text.trim();
+        if trimmed.is_empty() || trimmed == "null" || trimmed == "{}" {
+            return Ok(None);
+        }
+        let val: serde_json::Value = serde_json::from_str(trimmed)
+            .map_err(|e| FetchError::Transport(format!("woc spent invalid json: {e}")))?;
+        Ok(parse_woc_outpoint_spent_json(&val))
+    }
+}
+
+/// Parse a WhatsOnChain `/tx/{txid}/{vout}/spent` JSON response.
+pub fn parse_woc_outpoint_spent_json(val: &serde_json::Value) -> Option<OutpointSpentInfo> {
+    let obj = val.as_object()?;
+    let txid = obj
+        .get("txid")
+        .and_then(|v| v.as_str())?
+        .trim()
+        .to_ascii_lowercase();
+    if txid.len() != 64 || !txid.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let vin = obj.get("vin").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+    let confirmed = obj
+        .get("status")
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| s.eq_ignore_ascii_case("confirmed"));
+    Some(OutpointSpentInfo {
+        txid,
+        vin,
+        confirmed,
+    })
 }
 
 fn dedup_unspent_rows(rows: Vec<AddressUnspentRow>) -> Vec<AddressUnspentRow> {
@@ -789,5 +874,22 @@ mod unspent_tests {
         assert_eq!(c[0].satoshis, 2500);
         assert_eq!(c[0].height, Some(900200));
         assert!(parse_brc_cloud_unspent_json(&serde_json::json!({"error": "unavailable"})).is_none());
+    }
+
+    #[test]
+    fn parses_woc_outpoint_spent_json_strictly() {
+        let spender = "b".repeat(64);
+        let conf = serde_json::json!({ "txid": spender.to_uppercase(), "vin": 2, "status": "confirmed" });
+        let parsed = parse_woc_outpoint_spent_json(&conf).expect("confirmed spend");
+        assert_eq!(parsed.txid, spender);
+        assert_eq!(parsed.vin, 2);
+        assert!(parsed.confirmed);
+
+        let mempool = serde_json::json!({ "txid": spender, "vin": 0, "status": "unconfirmed" });
+        let parsed_unconf = parse_woc_outpoint_spent_json(&mempool).expect("unconfirmed spend");
+        assert!(!parsed_unconf.confirmed);
+
+        assert!(parse_woc_outpoint_spent_json(&serde_json::json!({})).is_none());
+        assert!(parse_woc_outpoint_spent_json(&serde_json::json!({ "txid": "not-hex", "status": "confirmed" })).is_none());
     }
 }

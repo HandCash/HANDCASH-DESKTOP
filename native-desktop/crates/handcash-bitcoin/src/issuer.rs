@@ -571,6 +571,7 @@ pub fn extract_issuer_from_custom_instructions(
     if let Some(iss) = v
         .get("issuer")
         .or_else(|| v.get("issuerKey"))
+        .or_else(|| v.get("issuerIdentityKey"))
         .and_then(Value::as_str)
         .and_then(normalize_issuer_identity_key)
     {

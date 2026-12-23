@@ -192,7 +192,7 @@ commitmentHex = SHA-256("handcash-claim:v1\n" + key + "\n" + evidenceClass + "\n
 
 ## 6. Scoped AI-Agent Evidence Views (BRC-261 Alignment)
 
-Aligned with `docs/archive/plans/02-agent-spending-brc-mcp.md`, AI agents operating over MCP (`brc261-mcp/1`) should inspect proofs and capability windows without receiving raw custody material or widening disclosure:
+For AI agents operating over MCP (`brc261-mcp/1`), agents should inspect proofs and capability windows without receiving raw custody material or widening disclosure:
 
 - `buildAgentReceiptView(bundle, scope)` — verifies the receipt, strips `beefB64`, `provenance.beefB64`, raw DER signatures, and (by default) `memo`, returning only verification verdicts, `bundleHash`, `settlementStatus`, `outpoints`, `satoshis`, and `readOnly: true`.
 - `buildAgentHandoverView(bundle, scope)` — same least-information projection for asset handovers.

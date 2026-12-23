@@ -1471,12 +1471,6 @@ textarea,
 .app-avatar-fallback {{
   color: #f5f5f5;
 }}
-.app-avatar-fallback > .profile-identicon {{
-  width: 100%;
-  height: 100%;
-  display: block;
-  flex-shrink: 0;
-}}
 /* Docked WalletActionBar slots inside the unified pill */
 .wallet-action-bar.wallet-action-bar--nav {{
   display: flex;
@@ -4124,20 +4118,37 @@ a.history-row-link:focus-visible,
   width: 100%;
   font-size: var(--hc-text-sm);
   line-height: 1.3;
+  cursor: pointer;
 }}
-.auto-pay-toggle input {{
-  width: 16px !important;
-  min-width: 16px !important;
-  max-width: 16px !important;
-  height: 16px !important;
-  min-height: 16px !important;
-  max-height: 16px !important;
-  flex: 0 0 16px !important;
-  align-self: center !important;
-  padding: 0 !important;
-  margin: 0 !important;
+.auto-pay-toggle > .auto-pay-check {{
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  min-width: 16px;
+  max-width: 16px;
+  height: 16px;
+  min-height: 16px;
+  max-height: 16px;
+  flex: 0 0 16px;
+  align-self: center;
+  border: 1px solid color-mix(in srgb, var(--hc-muted) 65%, transparent);
+  border-radius: var(--hc-radius-sm);
+  background: var(--hc-surface);
+  color: var(--hc-accent-ink, #060a08);
+  box-sizing: border-box;
 }}
-.auto-pay-toggle span {{
+.auto-pay-toggle[data-state="checked"] > .auto-pay-check,
+.auto-pay-toggle[aria-checked="true"] > .auto-pay-check {{
+  border-color: var(--hc-accent);
+  background: var(--hc-accent);
+  color: var(--hc-accent-ink, #060a08);
+}}
+.auto-pay-toggle:focus-visible > .auto-pay-check {{
+  outline: 2px solid color-mix(in srgb, var(--hc-accent) 50%, transparent);
+  outline-offset: 2px;
+}}
+.auto-pay-toggle > .auto-pay-label {{
   min-width: 0;
   flex: 1 1 0;
   white-space: normal;

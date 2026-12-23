@@ -9523,7 +9523,7 @@ html[data-aeon-mode='light']
 
 .payment-details-meta {
   display: grid;
-  grid-template-columns: 72px minmax(0, 1fr);
+  grid-template-columns: 112px minmax(0, 1fr);
   gap: var(--hc-space-2) var(--hc-space-3);
   min-width: 0;
   max-width: 100%;

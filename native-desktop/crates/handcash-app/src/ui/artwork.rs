@@ -223,6 +223,152 @@ mod loader {
         load_capped_shared_meta(src, max_dim).await.map(|d| d.pixels)
     }
 
+    fn is_allowed_artwork_url(url: &reqwest::Url) -> bool {
+        match url.scheme() {
+            "https" => true,
+            "http" => matches!(
+                url.host_str(),
+                Some("localhost" | "127.0.0.1" | "[::1]" | "::1")
+            ),
+            _ => false,
+        }
+    }
+
+    async fn fetch_and_decode(url: reqwest::Url, max_dim: u32) -> Option<DecodedArtwork> {
+        if !is_allowed_artwork_url(&url) {
+            return None;
+        }
+        let mut response = http_client()
+            .get(url)
+            .send()
+            .await
+            .ok()?
+            .error_for_status()
+            .ok()?;
+        if response.content_length().is_some_and(|n| n > MAX_ENCODED as u64) {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await.ok()? {
+            if bytes.len() + chunk.len() > MAX_ENCODED {
+                return None;
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        tokio::task::spawn_blocking(move || decode_capped_meta(&bytes, max_dim))
+            .await
+            .ok()?
+    }
+
+    fn extract_attr<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
+        let lower = tag.to_ascii_lowercase();
+        let bytes = lower.as_bytes();
+        let mut idx = 0;
+        while let Some(found) = lower[idx..].find(name) {
+            let start = idx + found;
+            let before_ok = start == 0 || bytes[start - 1].is_ascii_whitespace();
+            let after = start + name.len();
+            idx = after;
+            if !before_ok {
+                continue;
+            }
+            let rest = &tag[after..];
+            let trimmed = rest.trim_start();
+            let Some(after_eq) = trimmed.strip_prefix('=') else {
+                continue;
+            };
+            let val = after_eq.trim_start();
+            if let Some(q) = val.strip_prefix('"') {
+                return q.split_once('"').map(|(v, _)| v);
+            }
+            if let Some(q) = val.strip_prefix('\'') {
+                return q.split_once('\'').map(|(v, _)| v);
+            }
+            let end = val
+                .find(|c: char| c.is_ascii_whitespace() || c == '>' || c == '/')
+                .unwrap_or(val.len());
+            return Some(&val[..end]);
+        }
+        None
+    }
+
+    fn extract_html_icon_urls(html: &str, base: &reqwest::Url) -> Vec<reqwest::Url> {
+        let mut urls = Vec::new();
+        let lower = html.to_ascii_lowercase();
+        let mut pos = 0;
+        while let Some(rel_idx) = lower[pos..].find("<link") {
+            let start = pos + rel_idx;
+            let Some(end_rel) = lower[start..].find('>') else {
+                break;
+            };
+            let end = start + end_rel + 1;
+            let tag = &html[start..end];
+            let tag_lower = &lower[start..end];
+            pos = end;
+            let has_icon_rel = extract_attr(tag_lower, "rel")
+                .is_some_and(|r| r.split_whitespace().any(|tok| tok == "icon" || tok == "apple-touch-icon"));
+            if !has_icon_rel {
+                continue;
+            }
+            if let Some(href) = extract_attr(tag, "href") {
+                let href = href.trim();
+                if href.is_empty() || href.starts_with("data:") {
+                    continue;
+                }
+                if let Ok(resolved) = base.join(href) {
+                    if is_allowed_artwork_url(&resolved) && !urls.contains(&resolved) {
+                        urls.push(resolved);
+                        if urls.len() >= 4 {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        urls
+    }
+
+    async fn fetch_favicon_fallback(favicon_url: &reqwest::Url, max_dim: u32) -> Option<DecodedArtwork> {
+        const MAX_HTML: usize = 256 * 1024;
+        let mut base = favicon_url.clone();
+        base.set_path("/");
+        base.set_query(None);
+        base.set_fragment(None);
+        let mut candidates: Vec<reqwest::Url> = Vec::new();
+        if let Ok(resp) = http_client().get(base.clone()).send().await {
+            if let Ok(mut resp) = resp.error_for_status() {
+                let final_url = resp.url().clone();
+                let mut html_bytes = Vec::new();
+                while let Ok(Some(chunk)) = resp.chunk().await {
+                    let take = (MAX_HTML.saturating_sub(html_bytes.len())).min(chunk.len());
+                    html_bytes.extend_from_slice(&chunk[..take]);
+                    if html_bytes.len() >= MAX_HTML {
+                        break;
+                    }
+                }
+                if let Ok(html) = std::str::from_utf8(&html_bytes) {
+                    candidates.extend(extract_html_icon_urls(html, &final_url));
+                }
+            }
+        }
+        for path in ["/favicon.svg", "/favicon.png", "/apple-touch-icon.png"] {
+            if let Ok(u) = base.join(path) {
+                if !candidates.contains(&u) {
+                    candidates.push(u);
+                }
+            }
+        }
+        for candidate in candidates {
+            if candidate == *favicon_url {
+                continue;
+            }
+            if let Some(decoded) = fetch_and_decode(candidate, max_dim).await {
+                return Some(decoded);
+            }
+        }
+        None
+    }
+
     pub async fn load_capped_shared_meta(src: Arc<str>, max_dim: u32) -> Option<DecodedArtwork> {
         let max_dim = max_dim.clamp(64, 512);
         if let Some(decoded) = get_cached_meta(&src, max_dim) {
@@ -248,29 +394,14 @@ mod loader {
             .ok()??
         } else {
             let url = reqwest::Url::parse(&src).ok()?;
-            if url.scheme() != "https" {
+            if !is_allowed_artwork_url(&url) {
                 return None;
             }
-            let mut response = http_client()
-                .get(url)
-                .send()
-                .await
-                .ok()?
-                .error_for_status()
-                .ok()?;
-            if response.content_length().is_some_and(|n| n > MAX_ENCODED as u64) {
-                return None;
+            match fetch_and_decode(url.clone(), max_dim).await {
+                Some(decoded) => decoded,
+                None if url.path() == "/favicon.ico" => fetch_favicon_fallback(&url, max_dim).await?,
+                None => return None,
             }
-            let mut bytes = Vec::new();
-            while let Some(chunk) = response.chunk().await.ok()? {
-                if bytes.len() + chunk.len() > MAX_ENCODED {
-                    return None;
-                }
-                bytes.extend_from_slice(&chunk);
-            }
-            tokio::task::spawn_blocking(move || decode_capped_meta(&bytes, max_dim))
-                .await
-                .ok()??
         };
         if let Ok(mut state) = cache().lock() {
             let px_size = decoded.pixels.width() as usize * decoded.pixels.height() as usize * 4;
@@ -650,6 +781,72 @@ mod tests {
         let trans_svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><circle cx="8" cy="8" r="6" fill="white"/></svg>"##;
         let svg_decoded = loader::decode_capped_meta(trans_svg, 64).unwrap();
         assert!(svg_decoded.has_transparency, "SVG with transparent corners must report has_transparency = true");
+
+        let mut ico_buf = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(16, 16, image::Rgba([40, 120, 240, 255])))
+            .write_to(&mut ico_buf, image::ImageFormat::Ico)
+            .unwrap();
+        let ico_decoded = loader::decode_capped_meta(&ico_buf.into_inner(), 64).unwrap();
+        assert_eq!((ico_decoded.pixels.width(), ico_decoded.pixels.height()), (16, 16));
+    }
+
+    #[test]
+    fn favicon_loader_decodes_ico_and_html_link_icon_fallback() {
+        let mut ico_buf = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(16, 16, image::Rgba([10, 200, 80, 255])))
+            .write_to(&mut ico_buf, image::ImageFormat::Ico)
+            .unwrap();
+        let ico_bytes = ico_buf.into_inner();
+
+        let mut png_buf = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(24, 24, image::Rgba([200, 60, 180, 255])))
+            .write_to(&mut png_buf, image::ImageFormat::Png)
+            .unwrap();
+        let png_bytes = png_buf.into_inner();
+
+        let ico_server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let ico_addr = ico_server.server_addr().to_ip().unwrap();
+        let ico_handle = std::thread::spawn(move || {
+            if let Ok(req) = ico_server.recv() {
+                let _ = req.respond(tiny_http::Response::from_data(ico_bytes));
+            }
+        });
+        let ico_url = format!("http://{ico_addr}/favicon.ico");
+        let loaded_ico = loader::runtime()
+            .block_on(loader::load_capped_meta(ico_url, 96))
+            .expect("ICO favicon must load and decode");
+        assert_eq!((loaded_ico.pixels.width(), loaded_ico.pixels.height()), (16, 16));
+        let _ = ico_handle.join();
+
+        let html_server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let html_addr = html_server.server_addr().to_ip().unwrap();
+        let html_handle = std::thread::spawn(move || {
+            for _ in 0..3 {
+                let Ok(req) = html_server.recv() else { break };
+                match req.url() {
+                    "/favicon.ico" => {
+                        let _ = req.respond(tiny_http::Response::empty(404));
+                    }
+                    "/" => {
+                        let body = "<!doctype html><html><head><link rel='icon' href='/brand.png'></head></html>";
+                        let _ = req.respond(tiny_http::Response::from_string(body));
+                    }
+                    "/brand.png" => {
+                        let _ = req.respond(tiny_http::Response::from_data(png_bytes.clone()));
+                        break;
+                    }
+                    _ => {
+                        let _ = req.respond(tiny_http::Response::empty(404));
+                    }
+                }
+            }
+        });
+        let fallback_url = format!("http://{html_addr}/favicon.ico");
+        let loaded_html_icon = loader::runtime()
+            .block_on(loader::load_capped_meta(fallback_url, 96))
+            .expect("HTML link icon fallback must load and decode");
+        assert_eq!((loaded_html_icon.pixels.width(), loaded_html_icon.pixels.height()), (24, 24));
+        let _ = html_handle.join();
     }
 
     #[test]

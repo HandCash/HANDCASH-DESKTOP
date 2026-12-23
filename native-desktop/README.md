@@ -1,36 +1,40 @@
-# HandCash Unified Rust Workspace (Linux / macOS / Windows / Android / iOS)
+# HandCash Rust Workspace
 
-Pure-Rust HandCash wallet workspace built on Aeon UI (`aeon-ui` / `aeon-dioxus` / `aeon-native`: Taffy + Parley + Vello — zero Electron, zero Blitz, zero WebKitGTK, zero Node runtime).
+Pure-Rust HandCash wallet workspace targeting Linux, macOS, Windows, Android, and iOS, built on Aeon UI (`aeon-native`: Taffy layout, Parley text, Vello GPU rendering).
 
 ## Workspace Crates
 
-All crates inherit package metadata (`edition = 2021`, `rust-version = 1.85`, `Apache-2.0`) and shared dependency versions from the root `[workspace.package]` and `[workspace.dependencies]` in `native-desktop/Cargo.toml`.
+All crates inherit package metadata (`edition = 2021`, `rust-version = 1.89`, `Apache-2.0`) and shared dependency versions from `[workspace.package]` and `[workspace.dependencies]` in [`Cargo.toml`](Cargo.toml).
 
 | Crate | Role | Targets |
 | --- | --- | --- |
-| `handcash-primitives` | Crypto, BIP-39/BRC-42/BRC-43 keys, vault, BRC-39/140 encoding | Linux, macOS, Windows, Android, iOS |
-| `handcash-bitcoin` | Transactions, BEEF/BUMP, BRC-150 provenance, script & signing | Linux, macOS, Windows, Android, iOS |
-| `handcash-storage` | Bundled SQLite WAL toolbox store, BRC-38 import/export | Linux, macOS, Windows, Android, iOS |
-| `handcash-net` | Rustls HTTP/ARC/WhatsOnChain/header fetchers & rate limiting | Linux, macOS, Windows, Android, iOS |
-| `handcash-engine` | Wallet layers, spend pipeline, coin selection, projections | Linux, macOS, Windows, Android, iOS |
-| `handcash-machines` | Pure-Rust Aeon statecharts (61-chart manifest) | Linux, macOS, Windows, Android, iOS |
-| `handcash-shell` | BRC-100 HTTP/HTTPS bridge, LAN peer, durable store, OS seal, `handcash-sidecar` | Linux, macOS, Windows, Android (lib), iOS (lib) |
-| `handcash-app` | Shared `HandCashApp` UI (`aeon-native` desktop binary `handcash-aeon`, mobile lib) | Linux, macOS, Windows, Android (lib), iOS (lib) |
+| `handcash-primitives` | Crypto, BIP-39/44/84, SLIP-0010, BRC-42/43 keys, vault, BRC-39/140 encoding | Desktop, Android, iOS |
+| `handcash-platform` | Platform-neutral storage, clipboard TTL, and OS abstractions | Desktop, Android, iOS |
+| `handcash-bitcoin` | Headers, PoW/chainwork, BEEF/SPV verification, script/BIP-143, 1Sat `ord`, BRC-150 provenance | Desktop, Android, iOS |
+| `handcash-storage` | Bundled SQLite WAL store, BRC-38 import/export, history overwrite guards | Desktop, Android, iOS |
+| `handcash-net` | Rustls HTTP clients, ARC/chain fetchers, header sync, rate limiting | Desktop, Android, iOS |
+| `handcash-engine` | Spend pipeline, coin selection, background sweeps, projections | Desktop, Android, iOS |
+| `handcash-machines` | Pure-Rust Aeon statecharts (`aeon-primitives`) | Desktop, Android, iOS |
+| `handcash-shell` | Local BRC-100 HTTP/HTTPS bridge, LAN peer, durable store, OS keyring seal, `handcash-sidecar` | Desktop, Android (lib), iOS (lib) |
+| `handcash-app` | Shared wallet UI and services (`handcash-aeon` primary binary, `handcash-desktop` fallback) | Desktop, Android (lib), iOS (lib) |
+| `handcash-cli` | CLI wallet and BRC-105 HTTP 402 client | Desktop |
+| `handcash-webview` | Optional sandboxed guest browser process for Labs in-app browser | Desktop |
+| `handcash-mobile-ffi` | C-FFI bridge for mobile hosts | Android, iOS |
+| `handcash-mobile-app` | Android `aeon-native` library and platform adapters | Android |
 
-## Target-Specific Dependencies & Feature Gates
+## Target-Specific Dependencies & Profiles
 
-- **Desktop-only OS crates** (`arboard`, `rfd`, `open`, `ctrlc`) are gated under `cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))` and accessed through `handcash_app::platform`.
-- **Linux Wayland clipboard** (`arboard/wayland-data-control`) is gated strictly under `cfg(target_os = "linux")`.
-- **OS Credential Store (`keyring`)**:
-  - macOS & iOS: `apple-native` (Keychain)
-  - Windows: `windows-native` (Credential Manager)
-  - Linux: default workspace `keyring` config
-  - Android: gated out in `seal.rs` (fails closed until Android Keystore JNI adapter is wired)
-- **Profiles**: `dev` (opt-level 2 for `aeon-native`/`taffy`/`cssparser`/`selectors`), `release` (full LTO), `local-install` (thin LTO, 16 CGUs), and `mobile-release` (`opt-level = "z"`, thin LTO).
+- **Desktop-only OS crates** (`arboard`, `rfd`, `open`, `ctrlc`) are gated under `cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))`.
+- **OS Credential Store (`keyring`):** macOS/iOS use `apple-native` (Keychain), Windows uses `windows-native` (Credential Manager), Linux uses the system secret service, and Android uses its native Keystore adapter.
+- **Build profiles:**
+  - `dev` — `opt-level = 2` for layout/CSS crates (`aeon-native`, `taffy`, `cssparser`, `selectors`).
+  - `release` — `lto = "thin"`, `codegen-units = 16`, `strip = true`.
+  - `local-install` — fast incremental optimized build (`opt-level = 1`, no LTO) used by `scripts/install-local.sh`.
+  - `mobile-release` — size-optimized (`opt-level = "z"`, `lto = "thin"`, `codegen-units = 1`, `strip = true`).
 
-## Toolchain & Cross-Platform Targets
+## Supported Target Triples
 
-Toolchain is pinned via `native-desktop/rust-toolchain.toml` (`stable`, `rustfmt`, `clippy`) and target flags/aliases live in `native-desktop/.cargo/config.toml`.
+Toolchain is pinned via [`rust-toolchain.toml`](rust-toolchain.toml) (`stable`, `rustfmt`, `clippy`); target flags and aliases live in [`.cargo/config.toml`](.cargo/config.toml).
 
 | Platform | Target Triples |
 | --- | --- |
@@ -40,25 +44,16 @@ Toolchain is pinned via `native-desktop/rust-toolchain.toml` (`stable`, `rustfmt
 | Android | `aarch64-linux-android`, `x86_64-linux-android` |
 | iOS | `aarch64-apple-ios`, `aarch64-apple-ios-sim`, `x86_64-apple-ios` |
 
-## Build, Test & Package
+## Build & Test
 
 ```bash
-# From repo root (unified helper)
-npm run rust:check
-npm run rust:test
-npm run rust:clippy
-npm run rust:build
-node scripts/rust-build.mjs --list-targets
+# From native-desktop/
+cargo run -p handcash-app --bin handcash-aeon
 
-# Direct Cargo aliases (from native-desktop/)
+# Workspace aliases (.cargo/config.toml)
 cargo check-all
 cargo test-all
 cargo clippy-all
 cargo build-aeon
 cargo build-sidecar
-
-# Package desktop releases
-npm run package:linux   # release/HandCash-*-linux.zip (handcash-aeon)
-npm run package:win     # release/HandCash-*-win.zip (handcash-aeon.exe)
-npm run package:mac     # release/HandCash-*-mac.{dmg,zip}
 ```

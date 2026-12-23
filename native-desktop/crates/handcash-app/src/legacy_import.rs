@@ -1731,6 +1731,37 @@ fn active_session_matches_scope(
     Some(summary)
 }
 
+fn is_default_vault_account_name(index: u32, name: &str) -> bool {
+    let trimmed = name.trim();
+    if index == 0 {
+        trimmed.eq_ignore_ascii_case("Primary")
+    } else {
+        trimmed.eq_ignore_ascii_case(&format!("Wallet {index}"))
+    }
+}
+
+/// Returns true when the account already displays a user-set name that migration
+/// must not shadow or replace (any non-empty profile resolved via `account_profile_for`
+/// — including a presented profile on another identity key, a linked BAP identity on
+/// this key, or a sibling card — or a custom non-default vault account label).
+/// Called only when `identity_profile_for` for `scope.identity_key` is `None`.
+fn has_protected_account_display_name(services: &AppServices, scope: &AccountScope) -> bool {
+    if services
+        .account_profile_for(&scope.chain, scope.account_index, &scope.identity_key)
+        .is_some_and(|p| !p.name.trim().is_empty())
+    {
+        return true;
+    }
+    services
+        .list_vault_accounts()
+        .into_iter()
+        .find(|a| a.index == scope.account_index)
+        .is_some_and(|a| {
+            let trimmed = a.name.trim();
+            !trimmed.is_empty() && !is_default_vault_account_name(a.index, trimmed)
+        })
+}
+
 /// Populate the active account's self-published profile (name and avatar) from imported
 /// account metadata without overwriting fields the user has already customized.
 /// Returns `Ok(true)` if the profile was written, `Ok(false)` if skipped/already complete.
@@ -1751,6 +1782,8 @@ pub fn apply_imported_account_profile(
         if !prof.name.trim().is_empty() && prof.image_data_url.is_some() {
             return Ok(false);
         }
+    } else if has_protected_account_display_name(services, scope) {
+        return Ok(false);
     }
     let final_name = match existing {
         Some(ref prof) if !prof.name.trim().is_empty() => prof.name.clone(),
@@ -1787,12 +1820,31 @@ pub fn apply_imported_account_profile(
     let Some(summary) = active_session_matches_scope(services, scope, expected_generation) else {
         return Ok(false);
     };
+    // Re-check right before writing so a user edit made during avatar fetch is never overwritten.
+    let latest_direct = services.identity_profile_for(&scope.chain, &scope.identity_key);
+    let (write_name, write_desc, write_avatar) = if let Some(ref prof) = latest_direct {
+        let keep_name = if !prof.name.trim().is_empty() {
+            prof.name.clone()
+        } else {
+            final_name
+        };
+        let keep_avatar = prof.image_data_url.clone().or(final_avatar);
+        if keep_avatar == prof.image_data_url && keep_name == prof.name {
+            return Ok(false);
+        }
+        (keep_name, prof.description.clone(), keep_avatar)
+    } else {
+        if has_protected_account_display_name(services, scope) {
+            return Ok(false);
+        }
+        (final_name, final_desc, final_avatar)
+    };
     services.save_public_identity_profile(
         &summary,
         &scope.identity_key,
-        &final_name,
-        &final_desc,
-        final_avatar.as_deref(),
+        &write_name,
+        &write_desc,
+        write_avatar.as_deref(),
     )?;
     services.notify_snapshot_changed();
     Ok(true)
@@ -1812,6 +1864,9 @@ pub fn sync_legacy_handcash_profile_via_bsvalias(
         return Ok(false);
     }
     let existing = services.identity_profile_for(&scope.chain, &scope.identity_key);
+    if existing.is_none() && has_protected_account_display_name(services, scope) {
+        return Ok(false);
+    }
     let has_name = existing.as_ref().is_some_and(|p| !p.name.trim().is_empty());
     let has_avatar = existing.as_ref().is_some_and(|p| p.image_data_url.is_some());
     if has_name && has_avatar {
@@ -2759,18 +2814,16 @@ fn classify_woc_bulk_spent_entry(entry: &serde_json::Value) -> OutpointProbeStat
         .and_then(|v| v.as_str())
         .map(|s| s.trim())
         .unwrap_or("");
-    if status.eq_ignore_ascii_case("confirmed") {
-        let has_txid = spent_obj
-            .get("txid")
-            .and_then(|v| v.as_str())
-            .is_some_and(|s| is_hex_len(s.trim(), 64));
-        if has_txid {
-            OutpointProbeStatus::Spent
-        } else {
-            OutpointProbeStatus::Unknown
-        }
-    } else if status.eq_ignore_ascii_case("unknown utxo") {
-        OutpointProbeStatus::NotFound
+    if status.eq_ignore_ascii_case("unknown utxo") {
+        return OutpointProbeStatus::NotFound;
+    }
+    let has_nonzero_txid = spent_obj
+        .get("txid")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .is_some_and(|s| is_hex_len(s, 64) && !s.bytes().all(|b| b == b'0'));
+    if has_nonzero_txid {
+        OutpointProbeStatus::Spent
     } else {
         OutpointProbeStatus::Unknown
     }
@@ -4159,7 +4212,6 @@ where
         // and only falling back to WoC for NotFound/Unknown entries or Teranode outages.
         let (stale_items, _) = stale_outpoints_with_client(&client, net, &items, &woc_gate, false);
         if !stale_items.is_empty() {
-            let before = items.len();
             src.item_utxos.retain(|u| !stale_items.contains(&outpoint_key(u)));
             items.retain(|u| !stale_items.contains(&outpoint_key(u)));
             for k in &stale_items {
@@ -4167,7 +4219,6 @@ where
                     skipped_stale = skipped_stale.saturating_add(1);
                 }
             }
-            let _ = before;
             src.checkpoint.updated_at_ms = now_ms();
             let _ = save_source_for_account_mode(services, scope, src.clone(), false);
             if items.is_empty() {
@@ -4175,308 +4226,365 @@ where
             }
         }
 
-        let mut inputs = Vec::with_capacity(items.len() + 2);
-        let mut input_outpoints = Vec::with_capacity(items.len() + 2);
-        let mut outputs = Vec::with_capacity(items.len() + 1);
-        let mut total_in = 0u64;
-        for item in &items {
-            let &key_idx = key_map
-                .get(&item.address)
-                .ok_or_else(|| {
-                    format!(
-                        "Missing signing key for item {}{}",
-                        item.address,
-                        progress_suffix(total_swept, txs_sent)
-                    )
-                })?;
-            let dk = &src.keys[key_idx];
-            let locking_script = verify_p2pkh_key_matches_address(dk, &item.address)
-                .map_err(|e| format!("{e}{}", progress_suffix(total_swept, txs_sent)))?;
-            total_in = total_in.saturating_add(item.satoshis);
-            input_outpoints.push(outpoint_key(item));
-            inputs.push(SigningInputSpec {
-                prev_txid: item.txid.clone(),
-                prev_vout: item.vout,
-                satoshis: item.satoshis,
-                locking_script,
-                privkey: dk.privkey.clone(),
-            });
-            // Preserve 1-sat output continuity in index order for BRC-150 lineage.
-            outputs.push(TxOutput {
-                satoshis: 1,
-                locking_script: dest_script.clone(),
-            });
-        }
-        // Pick just enough verified funding cash UTXOs to cover the fee.
-        // If a newly selected cash UTXO has not yet been probed in this run, probe it first
-        // (double-checked via Teranode + WoC) so we never sign with a stale fee input.
-        // If the legacy source is short, automatically top up from the active main wallet.
-        let item_sats = items.len() as u64;
-        let base_inputs_len = inputs.len();
-        let base_outpoints_len = input_outpoints.len();
-        let base_total_in = total_in;
-        let mut funding_change_addr: Option<String>;
-        let mut funding_change_script: Option<Vec<u8>>;
-        let mut tried_main_wallet_funding = false;
-        loop {
-            inputs.truncate(base_inputs_len);
-            input_outpoints.truncate(base_outpoints_len);
-            total_in = base_total_in;
-            funding_change_addr = None;
-            funding_change_script = None;
-            let selected_funding = select_funding_utxos(
-                &src.cash_utxos,
-                total_in,
-                items.len(),
-                &outputs,
-                DEFAULT_SAT_PER_KB,
-            );
-            let unprobed_cash: Vec<LegacyUtxo> = selected_funding
-                .iter()
-                .map(|&idx| &src.cash_utxos[idx])
-                .filter(|u| {
-                    let k = outpoint_key(u);
-                    !fresh_funding_outpoints.contains(&k) && !probed_fresh_cash.contains(&k)
-                })
-                .cloned()
-                .collect();
-            if !unprobed_cash.is_empty() {
-                let (stale_cash, _) = stale_outpoints_with_client(&client, net, &unprobed_cash, &woc_gate, true);
-                if !stale_cash.is_empty() {
-                    src.cash_utxos.retain(|u| !stale_cash.contains(&outpoint_key(u)));
-                    src.checkpoint.updated_at_ms = now_ms();
-                    let _ = save_source_for_account_mode(services, scope, src.clone(), false);
-                }
-                for u in &unprobed_cash {
-                    let k = outpoint_key(u);
-                    if !stale_cash.contains(&k) {
-                        probed_fresh_cash.insert(k);
-                    }
-                }
-                if !stale_cash.is_empty() {
-                    continue;
-                }
-            }
-            for &idx in &selected_funding {
-                let utxo = &src.cash_utxos[idx];
-                let Some(&key_idx) = key_map.get(&utxo.address) else {
-                    continue;
-                };
+        let mut missing_retries = 0u32;
+        let (txid, input_outpoints, change, change_vout, funding_change_addr, remaining_after) = loop {
+            let mut inputs = Vec::with_capacity(items.len() + 2);
+            let mut input_outpoints = Vec::with_capacity(items.len() + 2);
+            let mut outputs = Vec::with_capacity(items.len() + 1);
+            let mut total_in = 0u64;
+            for item in &items {
+                let &key_idx = key_map
+                    .get(&item.address)
+                    .ok_or_else(|| {
+                        format!(
+                            "Missing signing key for item {}{}",
+                            item.address,
+                            progress_suffix(total_swept, txs_sent)
+                        )
+                    })?;
                 let dk = &src.keys[key_idx];
-                let locking_script = verify_p2pkh_key_matches_address(dk, &utxo.address)
+                let locking_script = verify_p2pkh_key_matches_address(dk, &item.address)
                     .map_err(|e| format!("{e}{}", progress_suffix(total_swept, txs_sent)))?;
-                if funding_change_addr.is_none() {
-                    funding_change_addr = Some(utxo.address.clone());
-                    funding_change_script = Some(locking_script.clone());
-                }
-                total_in = total_in.saturating_add(utxo.satoshis);
-                input_outpoints.push(outpoint_key(utxo));
+                total_in = total_in.saturating_add(item.satoshis);
+                input_outpoints.push(outpoint_key(item));
                 inputs.push(SigningInputSpec {
-                    prev_txid: utxo.txid.clone(),
-                    prev_vout: utxo.vout,
-                    satoshis: utxo.satoshis,
+                    prev_txid: item.txid.clone(),
+                    prev_vout: item.vout,
+                    satoshis: item.satoshis,
                     locking_script,
                     privkey: dk.privkey.clone(),
                 });
+                // Preserve 1-sat output continuity in index order for BRC-150 lineage.
+                outputs.push(TxOutput {
+                    satoshis: 1,
+                    locking_script: dest_script.clone(),
+                });
             }
-            let fee = estimate_p2pkh_fee(inputs.len(), &outputs, DEFAULT_SAT_PER_KB);
-            if total_in >= item_sats.saturating_add(fee) {
-                break;
-            }
-            if tried_main_wallet_funding {
-                let _ = save_source_for_account_mode(services, scope, src.clone(), true);
-                return Err(format!(
-                    "Legacy source needs at least {} sats to cover fee ({fee} sats) for {} item(s){}.",
-                    item_sats.saturating_add(fee),
+            // Pick just enough verified funding cash UTXOs to cover the fee.
+            // If a newly selected cash UTXO has not yet been probed in this run, probe it first
+            // (double-checked via Teranode + WoC) so we never sign with a stale fee input.
+            // If the legacy source is short, automatically top up from the active main wallet.
+            let item_sats = items.len() as u64;
+            let base_inputs_len = inputs.len();
+            let base_outpoints_len = input_outpoints.len();
+            let base_total_in = total_in;
+            let mut funding_change_addr: Option<String>;
+            let mut funding_change_script: Option<Vec<u8>>;
+            let mut tried_main_wallet_funding = false;
+            loop {
+                inputs.truncate(base_inputs_len);
+                input_outpoints.truncate(base_outpoints_len);
+                total_in = base_total_in;
+                funding_change_addr = None;
+                funding_change_script = None;
+                let selected_funding = select_funding_utxos(
+                    &src.cash_utxos,
+                    total_in,
                     items.len(),
-                    progress_suffix(total_swept, txs_sent)
-                ));
-            }
-            tried_main_wallet_funding = true;
-            let funding_addr = items[0].address.clone();
-            let existing_cash_sats: u64 = src.cash_utxos.iter().map(|u| u.satoshis).sum();
-            let remaining_lens: Vec<usize> = batches[batch_idx + 1..]
-                .iter()
-                .map(|b| b.len())
-                .collect();
-            let (preferred_top_up, min_top_up) = plan_main_wallet_fee_top_up(
-                existing_cash_sats,
-                src.cash_utxos.len(),
-                items.len(),
-                &remaining_lens,
-                &dest_script,
-                DEFAULT_SAT_PER_KB,
-            );
-            match fund_legacy_source_from_main_wallet(
-                services,
-                scope,
-                net,
-                &funding_addr,
-                preferred_top_up,
-                min_top_up,
-            ) {
-                Ok((utxo, _top_up_txid)) => {
-                    main_wallet_funded_sats = main_wallet_funded_sats.saturating_add(utxo.satoshis);
-                    let fkey = outpoint_key(&utxo);
-                    fresh_funding_outpoints.insert(fkey.clone());
-                    probed_fresh_cash.insert(fkey);
-                    src.cash_utxos.push(utxo);
-                    src.checkpoint.updated_at_ms = now_ms();
-                    save_source_for_account(services, scope, src.clone())?;
-                    continue;
+                    &outputs,
+                    DEFAULT_SAT_PER_KB,
+                );
+                let unprobed_cash: Vec<LegacyUtxo> = selected_funding
+                    .iter()
+                    .map(|&idx| &src.cash_utxos[idx])
+                    .filter(|u| {
+                        let k = outpoint_key(u);
+                        !fresh_funding_outpoints.contains(&k) && !probed_fresh_cash.contains(&k)
+                    })
+                    .cloned()
+                    .collect();
+                if !unprobed_cash.is_empty() {
+                    let (stale_cash, _) = stale_outpoints_with_client(&client, net, &unprobed_cash, &woc_gate, true);
+                    if !stale_cash.is_empty() {
+                        src.cash_utxos.retain(|u| !stale_cash.contains(&outpoint_key(u)));
+                        src.checkpoint.updated_at_ms = now_ms();
+                        let _ = save_source_for_account_mode(services, scope, src.clone(), false);
+                    }
+                    for u in &unprobed_cash {
+                        let k = outpoint_key(u);
+                        if !stale_cash.contains(&k) {
+                            probed_fresh_cash.insert(k);
+                        }
+                    }
+                    if !stale_cash.is_empty() {
+                        continue;
+                    }
                 }
-                Err(fund_err) => {
+                for &idx in &selected_funding {
+                    let utxo = &src.cash_utxos[idx];
+                    let Some(&key_idx) = key_map.get(&utxo.address) else {
+                        continue;
+                    };
+                    let dk = &src.keys[key_idx];
+                    let locking_script = verify_p2pkh_key_matches_address(dk, &utxo.address)
+                        .map_err(|e| format!("{e}{}", progress_suffix(total_swept, txs_sent)))?;
+                    if funding_change_addr.is_none() {
+                        funding_change_addr = Some(utxo.address.clone());
+                        funding_change_script = Some(locking_script.clone());
+                    }
+                    total_in = total_in.saturating_add(utxo.satoshis);
+                    input_outpoints.push(outpoint_key(utxo));
+                    inputs.push(SigningInputSpec {
+                        prev_txid: utxo.txid.clone(),
+                        prev_vout: utxo.vout,
+                        satoshis: utxo.satoshis,
+                        locking_script,
+                        privkey: dk.privkey.clone(),
+                    });
+                }
+                let fee = estimate_p2pkh_fee(inputs.len(), &outputs, DEFAULT_SAT_PER_KB);
+                if total_in >= item_sats.saturating_add(fee) {
+                    break;
+                }
+                if tried_main_wallet_funding {
                     let _ = save_source_for_account_mode(services, scope, src.clone(), true);
                     return Err(format!(
-                        "Legacy source needs at least {} sats to cover fee ({fee} sats) for {} item(s){}. Could not fund fee from main wallet: {fund_err}",
+                        "Legacy source needs at least {} sats to cover fee ({fee} sats) for {} item(s){}.",
                         item_sats.saturating_add(fee),
                         items.len(),
                         progress_suffix(total_swept, txs_sent)
                     ));
                 }
-            }
-        };
-        let batch_set: HashSet<String> = items.iter().map(outpoint_key).collect();
-        let remaining_after = src
-            .item_utxos
-            .iter()
-            .filter(|u| {
-                let k = outpoint_key(u);
-                !batch_set.contains(&k) && !src.checkpoint.swept_outpoints.contains(&k)
-            })
-            .count();
-        // Include the change output byte cost when computing change.
-        let change_script = if remaining_after > 0 {
-            funding_change_script.unwrap_or_else(|| dest_script.clone())
-        } else {
-            dest_script.clone()
-        };
-        let mut with_change = outputs.clone();
-        with_change.push(TxOutput {
-            satoshis: 0,
-            locking_script: change_script.clone(),
-        });
-        let fee_with_change = estimate_p2pkh_fee(inputs.len(), &with_change, DEFAULT_SAT_PER_KB);
-        let change = total_in.saturating_sub(item_sats.saturating_add(fee_with_change));
-        let change_vout = if change >= 1 {
-            let vout = outputs.len() as u32;
-            outputs.push(TxOutput {
-                satoshis: change,
-                locking_script: change_script,
+                tried_main_wallet_funding = true;
+                let funding_addr = items[0].address.clone();
+                let existing_cash_sats: u64 = src.cash_utxos.iter().map(|u| u.satoshis).sum();
+                let remaining_lens: Vec<usize> = batches[batch_idx + 1..]
+                    .iter()
+                    .map(|b| b.len())
+                    .collect();
+                let (preferred_top_up, min_top_up) = plan_main_wallet_fee_top_up(
+                    existing_cash_sats,
+                    src.cash_utxos.len(),
+                    items.len(),
+                    &remaining_lens,
+                    &dest_script,
+                    DEFAULT_SAT_PER_KB,
+                );
+                match fund_legacy_source_from_main_wallet(
+                    services,
+                    scope,
+                    net,
+                    &funding_addr,
+                    preferred_top_up,
+                    min_top_up,
+                ) {
+                    Ok((utxo, _top_up_txid)) => {
+                        main_wallet_funded_sats = main_wallet_funded_sats.saturating_add(utxo.satoshis);
+                        let fkey = outpoint_key(&utxo);
+                        fresh_funding_outpoints.insert(fkey.clone());
+                        probed_fresh_cash.insert(fkey);
+                        src.cash_utxos.push(utxo);
+                        src.checkpoint.updated_at_ms = now_ms();
+                        save_source_for_account(services, scope, src.clone())?;
+                        continue;
+                    }
+                    Err(fund_err) => {
+                        let _ = save_source_for_account_mode(services, scope, src.clone(), true);
+                        return Err(format!(
+                            "Legacy source needs at least {} sats to cover fee ({fee} sats) for {} item(s){}. Could not fund fee from main wallet: {fund_err}",
+                            item_sats.saturating_add(fee),
+                            items.len(),
+                            progress_suffix(total_swept, txs_sent)
+                        ));
+                    }
+                }
+            };
+            let batch_set: HashSet<String> = items.iter().map(outpoint_key).collect();
+            let remaining_after = src
+                .item_utxos
+                .iter()
+                .filter(|u| {
+                    let k = outpoint_key(u);
+                    !batch_set.contains(&k) && !src.checkpoint.swept_outpoints.contains(&k)
+                })
+                .count();
+            // Include the change output byte cost when computing change.
+            let change_script = if remaining_after > 0 {
+                funding_change_script.unwrap_or_else(|| dest_script.clone())
+            } else {
+                dest_script.clone()
+            };
+            let mut with_change = outputs.clone();
+            with_change.push(TxOutput {
+                satoshis: 0,
+                locking_script: change_script.clone(),
             });
-            Some(vout)
-        } else {
-            None
+            let fee_with_change = estimate_p2pkh_fee(inputs.len(), &with_change, DEFAULT_SAT_PER_KB);
+            let change = total_in.saturating_sub(item_sats.saturating_add(fee_with_change));
+            let change_vout = if change >= 1 {
+                let vout = outputs.len() as u32;
+                outputs.push(TxOutput {
+                    satoshis: change,
+                    locking_script: change_script,
+                });
+                Some(vout)
+            } else {
+                None
+            };
+            let (tx, _, _) = build_and_sign_p2pkh_tx(&inputs, outputs, None, DEFAULT_SAT_PER_KB)
+                .map_err(|e| {
+                    let _ = save_source_for_account_mode(services, scope, src.clone(), true);
+                    format!(
+                        "Could not sign 1-sat item sweep tx: {e}{}",
+                        progress_suffix(total_swept, txs_sent)
+                    )
+                })?;
+            let raw_bytes = tx
+                .to_bytes()
+                .map_err(|e| format!("Could not serialize item sweep tx: {e}"))?;
+            let raw_hex = encode_hex(&raw_bytes);
+            let txid = tx
+                .txid_hex()
+                .map_err(|e| format!("Could not compute item sweep txid: {e}"))?;
+
+            for op in &input_outpoints {
+                src.checkpoint.swept_outpoints.insert(op.clone());
+            }
+            src.checkpoint.signed_sweeps.push(SignedSweepRecord {
+                txid: txid.clone(),
+                raw_tx_hex: raw_hex.clone(),
+                destination: destination_address.to_string(),
+                input_outpoints: input_outpoints.clone(),
+                satoshis: item_sats.saturating_add(change),
+                broadcast_confirmed: false,
+                created_at_ms: now_ms(),
+                attempt_count: 0,
+                last_attempt_ms: now_ms(),
+                last_error: None,
+            });
+            src.checkpoint.updated_at_ms = now_ms();
+            // Durable pre-broadcast checkpoint on disk (no cloud metadata sync storm per batch).
+            save_source_for_account_mode(services, scope, src.clone(), false)?;
+
+            on_progress(SweepProgress {
+                message: format!(
+                    "Batch {}/{total_batches} · broadcasting {} item(s) ({total_swept}/{total_items} swept)…",
+                    batch_idx + 1,
+                    items.len()
+                ),
+                percent: Some(pct),
+                swept_items: total_swept,
+                total_items,
+                txs_sent,
+                batch: batch_idx + 1,
+                total_batches,
+            });
+
+            match broadcast_raw_tx_with_client(&client, net, &raw_hex, &woc_gate) {
+                Ok(()) => break (txid, input_outpoints, change, change_vout, funding_change_addr, remaining_after),
+                Err(SweepBroadcastError::MissingOrSpent(reason)) => {
+                    rollback_rejected_sweep(&mut src, &txid, &input_outpoints);
+                    // Re-probe every input in this rejected batch against BOTH Teranode and WoC
+                    // (including unconfirmed spends) so we can drop the bad input(s) and retry.
+                    if missing_retries < 2 {
+                        let input_set: HashSet<String> = input_outpoints.iter().cloned().collect();
+                        let mut batch_utxos: Vec<LegacyUtxo> = items.clone();
+                        for u in &src.cash_utxos {
+                            if input_set.contains(&outpoint_key(u)) {
+                                batch_utxos.push(u.clone());
+                            }
+                        }
+                        let (stale_batch, _) = stale_outpoints_with_client(
+                            &client,
+                            net,
+                            &batch_utxos,
+                            &woc_gate,
+                            true,
+                        );
+                        let (dropped_items, dropped_cash) = prune_stale_from_batch_utxos(
+                            &mut src,
+                            &mut items,
+                            &stale_batch,
+                            &mut stale_seen,
+                            &mut fresh_funding_outpoints,
+                            &mut probed_fresh_cash,
+                        );
+                        if dropped_items > 0 || dropped_cash > 0 {
+                            skipped_stale = skipped_stale.saturating_add(dropped_items);
+                            src.checkpoint.updated_at_ms = now_ms();
+                            let _ = save_source_for_account_mode(services, scope, src.clone(), false);
+                            missing_retries = missing_retries.saturating_add(1);
+                            if items.is_empty() {
+                                break (String::new(), Vec::new(), 0, None, None, remaining_after);
+                            }
+                            on_progress(SweepProgress {
+                                message: format!(
+                                    "Batch {}/{total_batches} · skipped {} spent/missing input(s), retrying {} item(s)…",
+                                    batch_idx + 1,
+                                    dropped_items.saturating_add(dropped_cash),
+                                    items.len()
+                                ),
+                                percent: Some(pct),
+                                swept_items: total_swept,
+                                total_items,
+                                txs_sent,
+                                batch: batch_idx + 1,
+                                total_batches,
+                            });
+                            continue;
+                        }
+                    }
+                    let sample_ops = format_short_outpoints(&input_outpoints, 4);
+                    src.last_sweep_summary = Some(format!(
+                        "Stopped after {total_swept}/{total_items} 1-sat item(s): missing/spent input on batch {}/{total_batches}",
+                        batch_idx + 1
+                    ));
+                    src.checkpoint.updated_at_ms = now_ms();
+                    let _ = save_source_for_account_mode(services, scope, src, true);
+                    return Err(format!(
+                        "{reason} — cleared the rejected sweep{} (inputs: {sample_ops}; dual-source re-check did not mark them spent — wait for unconfirmed inputs or explorer sync, then retry).",
+                        progress_suffix(total_swept, txs_sent)
+                    ));
+                }
+                Err(SweepBroadcastError::PermanentInvalid(reason)) => {
+                    rollback_rejected_sweep(&mut src, &txid, &input_outpoints);
+                    src.last_sweep_summary = Some(format!(
+                        "Stopped after {total_swept}/{total_items} 1-sat item(s): invalid tx rejected on batch {}/{total_batches}",
+                        batch_idx + 1
+                    ));
+                    src.checkpoint.updated_at_ms = now_ms();
+                    let _ = save_source_for_account_mode(services, scope, src, true);
+                    return Err(format!(
+                        "{reason} — cleared the invalid sweep{} so it will not retry.",
+                        progress_suffix(total_swept, txs_sent)
+                    ));
+                }
+                Err(SweepBroadcastError::ChainLimit(reason)) => {
+                    if let Some(last) = src.checkpoint.signed_sweeps.iter_mut().rev().find(|r| r.txid == txid) {
+                        last.attempt_count = last.attempt_count.saturating_add(1);
+                        last.last_attempt_ms = now_ms();
+                        last.last_error = Some(reason.clone());
+                    }
+                    src.last_sweep_summary = Some(format!(
+                        "Paused at unconfirmed chain limit after {total_swept}/{total_items} 1-sat item(s) in {txs_sent} tx(s) ({remaining_after} remaining)"
+                    ));
+                    src.checkpoint.updated_at_ms = now_ms();
+                    let _ = save_source_for_account_mode(services, scope, src, true);
+                    return Err(format!(
+                        "{reason} — wait for earlier batches to confirm, then resume{}",
+                        progress_suffix(total_swept, txs_sent)
+                    ));
+                }
+                Err(SweepBroadcastError::Retryable(reason)) => {
+                    if let Some(last) = src.checkpoint.signed_sweeps.iter_mut().rev().find(|r| r.txid == txid) {
+                        last.attempt_count = last.attempt_count.saturating_add(1);
+                        last.last_attempt_ms = now_ms();
+                        last.last_error = Some(reason.clone());
+                    }
+                    src.last_sweep_summary = Some(format!(
+                        "Paused after {total_swept}/{total_items} 1-sat item(s) in {txs_sent} tx(s) ({remaining_after} remaining; pending retry)"
+                    ));
+                    src.checkpoint.updated_at_ms = now_ms();
+                    let _ = save_source_for_account_mode(services, scope, src, true);
+                    return Err(format!(
+                        "{reason}{}",
+                        progress_suffix(total_swept, txs_sent)
+                    ));
+                }
+            }
         };
-        let (tx, _, _) = build_and_sign_p2pkh_tx(&inputs, outputs, None, DEFAULT_SAT_PER_KB)
-            .map_err(|e| {
-                let _ = save_source_for_account_mode(services, scope, src.clone(), true);
-                format!(
-                    "Could not sign 1-sat item sweep tx: {e}{}",
-                    progress_suffix(total_swept, txs_sent)
-                )
-            })?;
-        let raw_bytes = tx
-            .to_bytes()
-            .map_err(|e| format!("Could not serialize item sweep tx: {e}"))?;
-        let raw_hex = encode_hex(&raw_bytes);
-        let txid = tx
-            .txid_hex()
-            .map_err(|e| format!("Could not compute item sweep txid: {e}"))?;
-
-        for op in &input_outpoints {
-            src.checkpoint.swept_outpoints.insert(op.clone());
-        }
-        src.checkpoint.signed_sweeps.push(SignedSweepRecord {
-            txid: txid.clone(),
-            raw_tx_hex: raw_hex.clone(),
-            destination: destination_address.to_string(),
-            input_outpoints: input_outpoints.clone(),
-            satoshis: item_sats.saturating_add(change),
-            broadcast_confirmed: false,
-            created_at_ms: now_ms(),
-            attempt_count: 0,
-            last_attempt_ms: now_ms(),
-            last_error: None,
-        });
-        src.checkpoint.updated_at_ms = now_ms();
-        // Durable pre-broadcast checkpoint on disk (no cloud metadata sync storm per batch).
-        save_source_for_account_mode(services, scope, src.clone(), false)?;
-
-        on_progress(SweepProgress {
-            message: format!(
-                "Batch {}/{total_batches} · broadcasting {} item(s) ({total_swept}/{total_items} swept)…",
-                batch_idx + 1,
-                items.len()
-            ),
-            percent: Some(pct),
-            swept_items: total_swept,
-            total_items,
-            txs_sent,
-            batch: batch_idx + 1,
-            total_batches,
-        });
-
-        match broadcast_raw_tx_with_client(&client, net, &raw_hex, &woc_gate) {
-            Ok(()) => {}
-            Err(SweepBroadcastError::MissingOrSpent(reason)) => {
-                rollback_rejected_sweep(&mut src, &txid, &input_outpoints);
-                src.last_sweep_summary = Some(format!(
-                    "Stopped after {total_swept}/{total_items} 1-sat item(s): missing/spent input on batch {}/{total_batches}",
-                    batch_idx + 1
-                ));
-                src.checkpoint.updated_at_ms = now_ms();
-                let _ = save_source_for_account_mode(services, scope, src, true);
-                return Err(format!(
-                    "{reason} — cleared the rejected sweep{} so you can Rescan and retry with unspent coins only.",
-                    progress_suffix(total_swept, txs_sent)
-                ));
-            }
-            Err(SweepBroadcastError::PermanentInvalid(reason)) => {
-                rollback_rejected_sweep(&mut src, &txid, &input_outpoints);
-                src.last_sweep_summary = Some(format!(
-                    "Stopped after {total_swept}/{total_items} 1-sat item(s): invalid tx rejected on batch {}/{total_batches}",
-                    batch_idx + 1
-                ));
-                src.checkpoint.updated_at_ms = now_ms();
-                let _ = save_source_for_account_mode(services, scope, src, true);
-                return Err(format!(
-                    "{reason} — cleared the invalid sweep{} so it will not retry.",
-                    progress_suffix(total_swept, txs_sent)
-                ));
-            }
-            Err(SweepBroadcastError::ChainLimit(reason)) => {
-                if let Some(last) = src.checkpoint.signed_sweeps.iter_mut().rev().find(|r| r.txid == txid) {
-                    last.attempt_count = last.attempt_count.saturating_add(1);
-                    last.last_attempt_ms = now_ms();
-                    last.last_error = Some(reason.clone());
-                }
-                src.last_sweep_summary = Some(format!(
-                    "Paused at unconfirmed chain limit after {total_swept}/{total_items} 1-sat item(s) in {txs_sent} tx(s) ({remaining_after} remaining)"
-                ));
-                src.checkpoint.updated_at_ms = now_ms();
-                let _ = save_source_for_account_mode(services, scope, src, true);
-                return Err(format!(
-                    "{reason} — wait for earlier batches to confirm, then resume{}",
-                    progress_suffix(total_swept, txs_sent)
-                ));
-            }
-            Err(SweepBroadcastError::Retryable(reason)) => {
-                if let Some(last) = src.checkpoint.signed_sweeps.iter_mut().rev().find(|r| r.txid == txid) {
-                    last.attempt_count = last.attempt_count.saturating_add(1);
-                    last.last_attempt_ms = now_ms();
-                    last.last_error = Some(reason.clone());
-                }
-                src.last_sweep_summary = Some(format!(
-                    "Paused after {total_swept}/{total_items} 1-sat item(s) in {txs_sent} tx(s) ({remaining_after} remaining; pending retry)"
-                ));
-                src.checkpoint.updated_at_ms = now_ms();
-                let _ = save_source_for_account_mode(services, scope, src, true);
-                return Err(format!(
-                    "{reason}{}",
-                    progress_suffix(total_swept, txs_sent)
-                ));
-            }
+        if items.is_empty() {
+            continue;
         }
 
         if let Some(last) = src.checkpoint.signed_sweeps.iter_mut().rev().find(|r| r.txid == txid) {
@@ -4574,6 +4682,60 @@ fn progress_suffix(total_swept: usize, txs_sent: usize) -> String {
         String::new()
     } else {
         format!(" ({total_swept} item(s) already swept across {txs_sent} tx(s))")
+    }
+}
+
+fn prune_stale_from_batch_utxos(
+    src: &mut StoredLegacySource,
+    items: &mut Vec<LegacyUtxo>,
+    stale: &BTreeSet<String>,
+    stale_seen: &mut BTreeSet<String>,
+    fresh_funding_outpoints: &mut BTreeSet<String>,
+    probed_fresh_cash: &mut BTreeSet<String>,
+) -> (usize, usize) {
+    if stale.is_empty() {
+        return (0, 0);
+    }
+    let mut dropped_items = 0usize;
+    items.retain(|u| {
+        let k = outpoint_key(u);
+        if stale.contains(&k) {
+            if stale_seen.insert(k) {
+                dropped_items = dropped_items.saturating_add(1);
+            }
+            false
+        } else {
+            true
+        }
+    });
+    src.item_utxos.retain(|u| !stale.contains(&outpoint_key(u)));
+    let cash_before = src.cash_utxos.len();
+    src.cash_utxos.retain(|u| !stale.contains(&outpoint_key(u)));
+    let dropped_cash = cash_before.saturating_sub(src.cash_utxos.len());
+    for k in stale {
+        fresh_funding_outpoints.remove(k);
+        probed_fresh_cash.remove(k);
+    }
+    (dropped_items, dropped_cash)
+}
+
+fn format_short_outpoints(outpoints: &[String], limit: usize) -> String {
+    let shown: Vec<String> = outpoints
+        .iter()
+        .take(limit)
+        .map(|op| {
+            if let Some((txid, vout)) = op.split_once('_') {
+                let prefix = &txid[..txid.len().min(8)];
+                format!("{prefix}…:{vout}")
+            } else {
+                op.clone()
+            }
+        })
+        .collect();
+    if outpoints.len() > limit {
+        format!("{} +{} more", shown.join(", "), outpoints.len() - limit)
+    } else {
+        shown.join(", ")
     }
 }
 
@@ -5753,6 +5915,259 @@ mod tests {
         assert_eq!(merged.name, "Custom Name");
         assert_eq!(merged.description, "Custom Bio");
         assert_eq!(merged.image_data_url.as_deref(), Some(tiny_data_url.as_str()));
+
+        svc.lock();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn woc_bulk_spent_catches_unconfirmed_and_batch_prune_drops_bad_inputs() {
+        let spender = "a".repeat(64);
+        let zero = "0".repeat(64);
+        assert_eq!(
+            classify_woc_bulk_spent_entry(&serde_json::json!({
+                "spentIn": { "txid": spender, "status": "unconfirmed" }
+            })),
+            OutpointProbeStatus::Spent
+        );
+        assert_eq!(
+            classify_woc_bulk_spent_entry(&serde_json::json!({
+                "spentIn": { "txid": spender }
+            })),
+            OutpointProbeStatus::Spent
+        );
+        assert_eq!(
+            classify_woc_bulk_spent_entry(&serde_json::json!({
+                "spentIn": { "txid": zero, "status": "Unknown UTXO" }
+            })),
+            OutpointProbeStatus::NotFound
+        );
+        assert_eq!(
+            classify_woc_bulk_spent_entry(&serde_json::json!({ "spentIn": null })),
+            OutpointProbeStatus::Unspent
+        );
+        assert_eq!(
+            classify_woc_bulk_spent_entry(&serde_json::json!({
+                "spentIn": { "txid": zero, "status": "unconfirmed" }
+            })),
+            OutpointProbeStatus::Unknown
+        );
+
+        let bad_item = LegacyUtxo { txid: "1".repeat(64), vout: 0, satoshis: 1, address: "1A".into() };
+        let good_item = LegacyUtxo { txid: "2".repeat(64), vout: 1, satoshis: 1, address: "1A".into() };
+        let bad_cash = LegacyUtxo { txid: "3".repeat(64), vout: 0, satoshis: 5000, address: "1A".into() };
+        let good_cash = LegacyUtxo { txid: "4".repeat(64), vout: 2, satoshis: 9000, address: "1A".into() };
+        let mut src = StoredLegacySource {
+            id: "src-prune".into(),
+            kind: ImportSourceKind::Wif,
+            label: "Prune".into(),
+            handle: None,
+            testnet: false,
+            created_at: 0,
+            updated_at: 0,
+            js_secret: None,
+            keys: Vec::new(),
+            handcash_shares: None,
+            cash_utxos: vec![bad_cash.clone(), good_cash.clone()],
+            item_utxos: vec![bad_item.clone(), good_item.clone()],
+            cached_cash_sats: 0,
+            cached_item_count: 0,
+            has_scan: true,
+            scan_complete: true,
+            scan_error: None,
+            last_sweep_txid: None,
+            last_sweep_summary: None,
+            checkpoint: ScanCheckpoint::default(),
+        };
+        let mut items = vec![bad_item.clone(), good_item.clone()];
+        let stale: BTreeSet<String> = [outpoint_key(&bad_item), outpoint_key(&bad_cash)].into_iter().collect();
+        let mut stale_seen = BTreeSet::new();
+        let mut fresh = [outpoint_key(&bad_cash)].into_iter().collect();
+        let mut probed = [outpoint_key(&bad_cash), outpoint_key(&good_cash)].into_iter().collect();
+        let (di, dc) = prune_stale_from_batch_utxos(&mut src, &mut items, &stale, &mut stale_seen, &mut fresh, &mut probed);
+        assert_eq!((di, dc), (1, 1));
+        assert_eq!(items.len(), 1);
+        assert_eq!(src.item_utxos.len(), 1);
+        assert_eq!(src.cash_utxos.len(), 1);
+        assert!(!fresh.contains(&outpoint_key(&bad_cash)));
+        assert!(!probed.contains(&outpoint_key(&bad_cash)));
+        assert!(probed.contains(&outpoint_key(&good_cash)));
+
+        let short = format_short_outpoints(&[outpoint_key(&bad_item), outpoint_key(&good_item)], 1);
+        assert_eq!(short, "11111111…:0 +1 more");
+    }
+
+    #[test]
+    fn imported_profile_never_overwrites_presented_profile_or_custom_account_name() {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("hc-legacy-display-name-{nanos}"));
+        let _ = std::fs::create_dir_all(&dir);
+        let svc = AppServices::open_in(dir.clone(), false).unwrap();
+        svc.create_vault("nameuser", "password1234", "main").unwrap();
+        let summary = svc.current_session_summary().unwrap();
+        let scope = AccountScope::from_summary(&summary);
+
+        // 1. Custom vault account name prevents migration from writing a profile that hides it.
+        let va_key = format!("handcash.vault-accounts.v1:{}", summary.identity_key);
+        svc.durable.set(
+            &va_key,
+            &serde_json::json!({
+                "version": 1,
+                "accounts": [{ "index": 0, "name": "My Custom Wallet", "identityKey": summary.identity_key, "holding": { "kind": "here", "seq": 1 } }]
+            }).to_string(),
+            false,
+        );
+        assert!(has_protected_account_display_name(&svc, &scope));
+        let wrote = apply_imported_account_profile(
+            &svc,
+            &scope,
+            Some(summary.generation),
+            Some("legacy"),
+            Some("Legacy Name"),
+            None,
+            None,
+        ).unwrap();
+        assert!(!wrote);
+        assert!(svc.identity_profile_for(&summary.chain, &summary.identity_key).is_none());
+
+        // 2. Default account name + presented profile on another identity key also blocks overwrite.
+        svc.durable.set(
+            &va_key,
+            &serde_json::json!({
+                "version": 1,
+                "accounts": [{ "index": 0, "name": "Primary", "identityKey": summary.identity_key, "holding": { "kind": "here", "seq": 1 } }]
+            }).to_string(),
+            false,
+        );
+        let other_ik = format!("02{}", "ab".repeat(32));
+        let prof_key = format!("handcash.identityProfiles.v1:{}:{other_ik}", summary.chain);
+        svc.durable.set(
+            &prof_key,
+            &serde_json::json!({ "name": "Chosen Display Name", "description": "" }).to_string(),
+            false,
+        );
+        let pub_key = format!("handcash.publicIdentities.v1:wallet:{}:{}:{}", summary.chain, summary.account_index, summary.identity_key.to_ascii_lowercase());
+        svc.durable.set(
+            &pub_key,
+            &serde_json::json!({ "version": 2, "owner": summary.identity_key.to_ascii_lowercase(), "presented": other_ik }).to_string(),
+            false,
+        );
+        assert!(has_protected_account_display_name(&svc, &scope));
+        let wrote2 = apply_imported_account_profile(
+            &svc,
+            &scope,
+            Some(summary.generation),
+            Some("legacy"),
+            Some("Legacy Overwrite"),
+            None,
+            None,
+        ).unwrap();
+        assert!(!wrote2);
+        assert!(svc.identity_profile_for(&summary.chain, &summary.identity_key).is_none());
+        assert_eq!(
+            svc.account_profile_for(&summary.chain, summary.account_index, &summary.identity_key).unwrap().name,
+            "Chosen Display Name"
+        );
+
+        // 3. sync_legacy_handcash_profile_via_bsvalias also skips without writing.
+        let wrote3 = sync_legacy_handcash_profile_via_bsvalias(
+            &svc,
+            &scope,
+            Some(summary.generation),
+            "$legacy",
+            "http://127.0.0.1:1",
+        ).unwrap();
+        assert!(!wrote3);
+
+        // 4. Published BAP identity on scope.identity_key (same key, no identityProfiles.v1 entry)
+        // must also prevent migration from writing a shadowing self-published profile.
+        use handcash_bitcoin::beef::Beef;
+        use handcash_primitives::keys::{bap_id_for_address, sign_bsm, SecretKeyBytes};
+        use handcash_bitcoin::tx::{Transaction, TxInput, TxOutput};
+        fn push_bap_data(script: &mut Vec<u8>, data: &[u8]) {
+            if data.len() <= 75 {
+                script.push(data.len() as u8);
+            } else if data.len() <= 255 {
+                script.push(0x4c);
+                script.push(data.len() as u8);
+            } else {
+                script.push(0x4d);
+                script.extend_from_slice(&(data.len() as u16).to_le_bytes());
+            }
+            script.extend_from_slice(data);
+        }
+        let bap_sk = SecretKeyBytes::from_hex(&"33".repeat(32)).unwrap();
+        let bap_addr = bap_sk.p2pkh_address(false).unwrap();
+        let bap_id = bap_id_for_address(&bap_addr);
+        let alias_json = r#"{"name":"BAP Display Name","description":"Verified BAP"}"#;
+        let bap_prefix = b"1BAPSuaPnfGnSBM3GLV9yhxUdYe4vGbdMT";
+        let aip_prefix = b"15PciHG22SNLQJXMoSUaWVi7WSqc7hCfva";
+        let mut script = vec![0x6a];
+        let parts: [&[u8]; 5] = [bap_prefix, b"ALIAS", bap_id.as_bytes(), alias_json.as_bytes(), b"|"];
+        let mut aip_msg = vec![0x6a];
+        for p in &parts {
+            push_bap_data(&mut script, p);
+            aip_msg.extend_from_slice(p);
+        }
+        let sig = sign_bsm(&bap_sk, &aip_msg).unwrap();
+        push_bap_data(&mut script, aip_prefix);
+        push_bap_data(&mut script, b"BITCOIN_ECDSA");
+        push_bap_data(&mut script, bap_addr.as_bytes());
+        push_bap_data(&mut script, &sig);
+        let bap_tx = Transaction {
+            version: 1,
+            inputs: vec![TxInput {
+                prev_txid: "bb".repeat(32),
+                prev_vout: 0,
+                unlocking_script: vec![],
+                sequence: u32::MAX,
+            }],
+            outputs: vec![TxOutput { satoshis: 0, locking_script: script }],
+            lock_time: 0,
+        };
+        let mut bap_beef = Beef::default();
+        bap_beef.merge_raw_tx(&bap_tx.to_bytes().unwrap()).unwrap();
+        let bap_beef_b64 = BASE64.encode(bap_beef.to_bytes().unwrap());
+        svc.durable.set(
+            &format!("handcash.issuerIdentities.v1:{}", summary.chain),
+            &serde_json::json!({ "version": 1, "entries": [{ "bapId": bap_id, "storedAt": 1 }] }).to_string(),
+            false,
+        );
+        svc.durable.set(
+            &format!("handcash.issuerIdentities.v1:{}:{bap_id}", summary.chain),
+            &serde_json::json!({ "v": 1, "bapId": bap_id, "beefB64": bap_beef_b64 }).to_string(),
+            false,
+        );
+        let own_ik = summary.identity_key.to_ascii_lowercase();
+        svc.durable.set(
+            &pub_key,
+            &serde_json::json!({
+                "version": 2,
+                "owner": own_ik,
+                "identities": [{ "identityKey": own_ik, "published": bap_id }]
+            }).to_string(),
+            false,
+        );
+        assert!(svc.identity_profile_for(&summary.chain, &summary.identity_key).is_none());
+        let bap_view = svc.account_profile_for(&summary.chain, summary.account_index, &summary.identity_key).unwrap();
+        assert_eq!(bap_view.name, "BAP Display Name");
+        assert!(bap_view.identity_key.eq_ignore_ascii_case(&summary.identity_key));
+        assert!(has_protected_account_display_name(&svc, &scope));
+        let wrote4 = apply_imported_account_profile(
+            &svc,
+            &scope,
+            Some(summary.generation),
+            Some("legacy"),
+            Some("Legacy Shadow"),
+            None,
+            None,
+        ).unwrap();
+        assert!(!wrote4);
+        assert!(svc.identity_profile_for(&summary.chain, &summary.identity_key).is_none());
+        assert_eq!(
+            svc.account_profile_for(&summary.chain, summary.account_index, &summary.identity_key).unwrap().name,
+            "BAP Display Name"
+        );
 
         svc.lock();
         let _ = std::fs::remove_dir_all(&dir);

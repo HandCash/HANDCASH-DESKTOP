@@ -22,7 +22,7 @@ HandCash Desktop is a self-custodial, multi-coin wallet built on the [BRC-100](h
 ### Important boundaries
 
 - **No Ethereum mainnet:** Ethereum mainnet (`ETH` and Ethereum ERC-20 `USDC`) is **not supported** and is refused at every Arc plan/execute gate (`assertArcUsdcOnly`).
-- **Arc USD is not the BSVA ARC broadcaster:** `arc-usd` is Circle's native USDC on Circle Arc EVM (`https://docs.arc.io`), distinct from BSVA's ARC transaction broadcaster in `packages/wallet-engine/`.
+- **Arc USD is not the BSVA ARC broadcaster:** `arc-usd` is Circle's native USDC on Circle Arc EVM (`https://docs.arc.io`), distinct from BSVA's ARC transaction broadcaster in `native-desktop/crates/handcash-net/src/broadcast.rs`.
 - **Bitcoin `1…` addresses are refused on BTC sends:** Because legacy `1…` addresses are visually identical to BSV P2PKH addresses, BTC sends only pay `bc1q`, `bc1p`, or `3…` outputs to prevent cross-chain mis-sends.
 - **Solana is privacy-first and direct:** Solana traffic talks directly to `https://api.mainnet-beta.solana.com` or a user-configured HTTPS / localhost RPC node — never proxied through HandCash servers. Offline token metadata resolves well-known SPL assets (including Solana **USDC** and **USDT** at $1 peg, plus JUP, BONK, WIF, PYTH, RAY, mSOL, JitoSOL) without leaking holdings to third-party indexers.
 
@@ -30,7 +30,7 @@ HandCash Desktop is a self-custodial, multi-coin wallet built on the [BRC-100](h
 
 ## 2. Key Derivation & Privacy Boundary
 
-All non-BSV coins derive keys using standard pre-2016 HD derivation from an isolated per-account root (`HMAC-SHA512("handcash-standard-hd-account-seed-v1", accountRoot)`), with **zero BRC-42 / zero BRC-2 `V2C * P2S`** (`src/wallet/primitives/standardHd.ts`, wire-identical to Rust `native-desktop/crates/handcash-primitives/src/standard_hd.rs`):
+All non-BSV coins derive keys using standard pre-2016 HD derivation from an isolated per-account root (`HMAC-SHA512("handcash-standard-hd-account-seed-v1", accountRoot)`), with **zero BRC-42 / zero BRC-2 `V2C * P2S`** (`native-desktop/crates/handcash-primitives/src/standard_hd.rs`):
 
 | Coin | Standard | Derivation Path |
 |---|---|---|
@@ -41,7 +41,7 @@ All non-BSV coins derive keys using standard pre-2016 HD derivation from an isol
 | **Arc USD (EVM)** | BIP-44 | `m/44'/60'/account'/0/index` |
 | **Solana (SOL / SPL)** | SLIP-0010 (Ed25519) | `m/44'/501'/account'/index'` |
 
-- **Identity payments on UTXO chains (BRC-213 §7):** When sending to a peer's `identityKey` whose signed profile advertises the target chain, the wallet derives a one-time recipient script using 2013/2014 **Ephemeral Stealth Addresses** (`handcash-ephemeral-stealth-v1:`) and delivers the payment notice via the peer's coin payment box (`src/wallet/coins/coinPaymentBox.ts`).
+- **Identity payments on UTXO chains (BRC-213 §7):** When sending to a peer's `identityKey` whose signed profile advertises the target chain, the wallet derives a one-time recipient script using 2013/2014 **Ephemeral Stealth Addresses** (`handcash-ephemeral-stealth-v1:`) and delivers the payment notice via the peer's coin payment box.
 - **Legacy recovery:** Read-only legacy BRC-42 recovery helpers remain strictly for sweeping pre-migration beta funds. See [`docs/nchain-patent-pledge-audit.md`](./nchain-patent-pledge-audit.md).
 
 ---

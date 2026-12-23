@@ -69,7 +69,7 @@ zeroize = { version = "1", features = ["derive"] }
 
 # Networking, runtime & media
 if-addrs = "0.15"
-image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp", "ico"] }
 png = "0.17"
 qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }

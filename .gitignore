@@ -21,6 +21,7 @@ out/
 tsconfig.tsbuildinfo
 
 # local scratch
+.local-archive/
 .release-*
 .feature-peer-chat/
 .tools/

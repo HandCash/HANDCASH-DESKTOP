@@ -618,6 +618,172 @@ impl AccountStore {
         self.list_spendable_default_basket_utxos(0)
     }
 
+    /// List wallet-owned `default`-basket outputs (`satoshis > 1`) created by `txid`
+    /// or any unconfirmed descendant of `txid` that can safely anchor a Child Pays For
+    /// Parent (CPFP) fee-bump transaction.
+    /// Strictly excludes `1sat`, `bnt*`, `ipt*`, spent, reserved, and double-spent outputs.
+    pub fn list_cpfp_candidate_utxos_for_tx(&self, txid: &str) -> Result<Vec<UtxoRecord>, StorageError> {
+        let needle = txid.trim().to_ascii_lowercase();
+        if needle.len() != 64 || !needle.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Ok(Vec::new());
+        }
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare(
+                "WITH RECURSIVE chain(txid, depth) AS (
+                    SELECT ?1, 0
+                    UNION
+                    SELECT lower(u.spent_by_txid), c.depth + 1
+                    FROM chain c
+                    JOIN utxos u ON lower(u.txid) = c.txid
+                    LEFT JOIN transactions t ON lower(t.txid) = lower(u.spent_by_txid)
+                    WHERE u.spent_by_txid IS NOT NULL
+                      AND length(u.spent_by_txid) = 64
+                      AND c.depth < 32
+                      AND COALESCE(lower(t.status), '') NOT IN ('mined', 'invalidated', 'abandoned')
+                )
+                SELECT u.outpoint, u.txid, u.vout, u.satoshis, u.basket, u.state, u.is_change,
+                       u.derivation_json, u.script_blob_hash, u.spent_by_txid
+                FROM utxos u
+                JOIN chain c ON lower(u.txid) = c.txid
+                WHERE u.basket = 'default'
+                  AND u.satoshis > 1
+                  AND u.state IN ('spendable', 'unconfirmed_change', 'quarantined')
+                ORDER BY
+                   c.depth ASC,
+                   CASE u.state WHEN 'quarantined' THEN 1 ELSE 0 END,
+                   u.satoshis DESC,
+                   u.vout ASC",
+            )?;
+            let rows = stmt.query_map([&needle], |r| {
+                let state_str: String = r.get(5)?;
+                let is_change_i: i64 = r.get(6)?;
+                Ok(UtxoRecord {
+                    outpoint: r.get(0)?,
+                    txid: r.get(1)?,
+                    vout: r.get::<_, i64>(2)? as u32,
+                    satoshis: r.get::<_, i64>(3)?.max(0) as u64,
+                    basket: r.get(4)?,
+                    state: UtxoState::parse(&state_str).unwrap_or(UtxoState::Spendable),
+                    is_change: is_change_i != 0,
+                    derivation_json: r.get(7)?,
+                    script_blob_hash: r.get(8)?,
+                    spent_by_txid: r.get(9)?,
+                })
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
+    }
+
+    /// List wallet-owned `1sat`, `bntnft`, or `bntft` outputs created by `txid` (or an
+    /// unconfirmed descendant) that can anchor a lossless self-transfer CPFP when no
+    /// `default`-basket BSV change output exists on the transaction.
+    pub fn list_cpfp_item_or_token_candidates_for_tx(
+        &self,
+        txid: &str,
+    ) -> Result<Vec<UtxoRecord>, StorageError> {
+        let needle = txid.trim().to_ascii_lowercase();
+        if needle.len() != 64 || !needle.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Ok(Vec::new());
+        }
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare(
+                "WITH RECURSIVE chain(txid, depth) AS (
+                    SELECT ?1, 0
+                    UNION
+                    SELECT lower(u.spent_by_txid), c.depth + 1
+                    FROM chain c
+                    JOIN utxos u ON lower(u.txid) = c.txid
+                    LEFT JOIN transactions t ON lower(t.txid) = lower(u.spent_by_txid)
+                    WHERE u.spent_by_txid IS NOT NULL
+                      AND length(u.spent_by_txid) = 64
+                      AND c.depth < 32
+                      AND COALESCE(lower(t.status), '') NOT IN ('mined', 'invalidated', 'abandoned')
+                )
+                SELECT u.outpoint, u.txid, u.vout, u.satoshis, u.basket, u.state, u.is_change,
+                       u.derivation_json, u.script_blob_hash, u.spent_by_txid
+                FROM utxos u
+                JOIN chain c ON lower(u.txid) = c.txid
+                WHERE u.basket IN ('1sat', 'bntnft', 'bntft')
+                  AND u.satoshis >= 1
+                  AND u.state IN ('spendable', 'unconfirmed_change', 'quarantined')
+                ORDER BY
+                   c.depth ASC,
+                   CASE u.basket WHEN '1sat' THEN 0 WHEN 'bntnft' THEN 1 ELSE 2 END,
+                   CASE u.state WHEN 'quarantined' THEN 1 ELSE 0 END,
+                   u.vout ASC",
+            )?;
+            let rows = stmt.query_map([&needle], |r| {
+                let state_str: String = r.get(5)?;
+                let is_change_i: i64 = r.get(6)?;
+                Ok(UtxoRecord {
+                    outpoint: r.get(0)?,
+                    txid: r.get(1)?,
+                    vout: r.get::<_, i64>(2)? as u32,
+                    satoshis: r.get::<_, i64>(3)?.max(0) as u64,
+                    basket: r.get(4)?,
+                    state: UtxoState::parse(&state_str).unwrap_or(UtxoState::Spendable),
+                    is_change: is_change_i != 0,
+                    derivation_json: r.get(7)?,
+                    script_blob_hash: r.get(8)?,
+                    spent_by_txid: r.get(9)?,
+                })
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
+    }
+
+    /// Thaw a `quarantined` output back to `unconfirmed_change` specifically for a user-initiated
+    /// CPFP fee-bump, refusing if the parent tx is mined, invalidated, double-spent, or permanently
+    /// consensus-invalid.
+    pub fn thaw_quarantined_utxo_for_cpfp(&self, outpoint: &str, now_ms: i64) -> Result<bool, StorageError> {
+        let op = outpoint.trim();
+        if op.is_empty() {
+            return Ok(false);
+        }
+        self.with_writer(|conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let row: Option<(String, String, Option<String>, Option<String>)> = tx
+                .query_row(
+                    "SELECT u.state, u.txid, t.status, t.failure_reason
+                     FROM utxos u
+                     LEFT JOIN transactions t ON lower(t.txid) = lower(u.txid)
+                     WHERE u.outpoint = ?1",
+                    [op],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .optional()?;
+            let Some((state, _txid, tx_status, failure_reason)) = row else {
+                return Ok(false);
+            };
+            if state != "quarantined" {
+                return Ok(false);
+            }
+            let st = tx_status.unwrap_or_default().to_ascii_lowercase();
+            let reason = failure_reason.unwrap_or_default();
+            if matches!(st.as_str(), "mined" | "invalidated" | "abandoned")
+                || is_explicit_double_spend_reason(&reason)
+                || is_definite_permanent_consensus_rejection(&reason)
+            {
+                return Ok(false);
+            }
+            let changed = tx.execute(
+                "UPDATE utxos SET state = 'unconfirmed_change', updated_at_ms = ?1
+                 WHERE outpoint = ?2 AND state = 'quarantined'",
+                params![now_ms, op],
+            )?;
+            tx.commit()?;
+            Ok(changed > 0)
+        })
+    }
+
     fn list_spendable_default_basket_utxos(&self, min_satoshis_exclusive: i64) -> Result<Vec<UtxoRecord>, StorageError> {
         self.with_reader(|conn| {
             let mut stmt = conn.prepare(
@@ -2180,9 +2346,15 @@ impl AccountStore {
             tx.execute(
                 "UPDATE transactions
                  SET status = 'mined', block_height = ?1, merkle_root = ?2,
-                     bump_blob_hash = ?3, updated_at_ms = ?4
+                     bump_blob_hash = ?3, failure_reason = NULL, updated_at_ms = ?4
                  WHERE txid = ?5",
                 params![block_height as i64, merkle_root, bump_hash, now_ms, txid],
+            )?;
+            tx.execute(
+                "UPDATE outbox
+                 SET status = 'delivered', last_error = NULL, updated_at_ms = ?1
+                 WHERE lower(txid) = lower(?2) AND kind = 'broadcast'",
+                params![now_ms, txid],
             )?;
             tx.execute(
                 "UPDATE utxos
@@ -2196,6 +2368,11 @@ impl AccountStore {
             )?;
             // Auto-prune proof_requests once mined — prevents multi-MB proof-req bloat forever.
             tx.execute("DELETE FROM proof_requests WHERE txid = ?1", [txid])?;
+
+            // Any unconfirmed local ancestor spent by a mined transaction is necessarily on the
+            // network; promote it to 'seen' (never 'mined' without its own BUMP, HC-S13-04) so
+            // stale low-fee retry banners clear and proof polling picks up its own BUMP.
+            let _ = propagate_seen_to_ancestors_in_tx(&tx, &txid.trim().to_ascii_lowercase(), &[], now_ms)?;
 
             let fact_body = serde_json::json!({
                 "txid": txid,
@@ -2920,6 +3097,10 @@ impl AccountStore {
     }
 
     /// Update transaction status and optional ARC status without ever downgrading `mined`.
+    ///
+    /// When advancing to `seen`, delegates to [`Self::mark_tx_seen_with_ancestors`] so the
+    /// transaction's broadcast outbox row is closed, stale failure reasons are cleared, and
+    /// unconfirmed local ancestors (e.g. a low-fee parent accelerated by CPFP) advance to `seen`.
     pub fn update_tx_status_with_arc(
         &self,
         txid: &str,
@@ -2932,6 +3113,10 @@ impl AccountStore {
         } else {
             status
         };
+        if normalized.eq_ignore_ascii_case("seen") {
+            let _ = self.mark_tx_seen_with_ancestors(txid, arc_status, &[], now_ms)?;
+            return Ok(());
+        }
         self.with_writer(|conn| {
             conn.execute(
                 "UPDATE transactions
@@ -2948,6 +3133,136 @@ impl AccountStore {
                 params![normalized, txid],
             )?;
             Ok(())
+        })
+    }
+
+    /// Mark `txid` as `seen` on the network, close its broadcast outbox row, clear stale
+    /// retry errors, enqueue a BUMP proof request, and propagate `seen` (never `mined`)
+    /// to unconfirmed local ancestors (via `utxos.spent_by_txid` and `extra_ancestor_txids`).
+    ///
+    /// Never downgrades `mined` and never promotes `invalidated`, double-spent, or permanently
+    /// consensus-rejected transactions. Returns the number of ancestors promoted.
+    pub fn mark_tx_seen_with_ancestors(
+        &self,
+        txid: &str,
+        arc_status: Option<&str>,
+        extra_ancestor_txids: &[String],
+        now_ms: i64,
+    ) -> Result<usize, StorageError> {
+        let needle = txid.trim().to_ascii_lowercase();
+        if needle.is_empty() {
+            return Ok(0);
+        }
+        let arc_to_set = arc_status
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("SEEN_ON_NETWORK");
+        self.with_writer(|conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let current: Option<(String, Option<String>)> = tx
+                .query_row(
+                    "SELECT status, failure_reason FROM transactions WHERE lower(txid) = ?1",
+                    [&needle],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let Some((cur_status, cur_reason)) = current else {
+                return Ok(0);
+            };
+            let st_low = cur_status.trim().to_ascii_lowercase();
+            let reason_str = cur_reason.as_deref().unwrap_or("");
+            if matches!(st_low.as_str(), "invalidated" | "abandoned")
+                || (st_low == "proven_rejected"
+                    && (is_explicit_double_spend_reason(reason_str)
+                        || is_definite_permanent_consensus_rejection(reason_str)))
+            {
+                return Ok(0);
+            }
+            if st_low != "mined" {
+                tx.execute(
+                    "UPDATE transactions
+                     SET status = 'seen',
+                         arc_status = CASE WHEN upper(COALESCE(arc_status, '')) = 'MINED' THEN arc_status ELSE ?1 END,
+                         failure_reason = NULL,
+                         updated_at_ms = ?2
+                     WHERE lower(txid) = ?3",
+                    params![arc_to_set, now_ms, needle],
+                )?;
+                tx.execute(
+                    "UPDATE activity_view
+                     SET status = CASE WHEN status = 'mined' THEN 'mined' ELSE 'seen' END
+                     WHERE lower(txid) = ?1",
+                    [&needle],
+                )?;
+                tx.execute(
+                    "UPDATE outbox
+                     SET status = 'delivered', last_error = NULL, updated_at_ms = ?1
+                     WHERE lower(txid) = ?2 AND kind = 'broadcast'",
+                    params![now_ms, needle],
+                )?;
+                tx.execute(
+                    "UPDATE utxos
+                     SET state = 'unconfirmed_change', updated_at_ms = ?1
+                     WHERE lower(txid) = ?2 AND state = 'quarantined'",
+                    params![now_ms, needle],
+                )?;
+                tx.execute(
+                    "INSERT OR IGNORE INTO proof_requests (txid, state, attempts, next_retry_at_ms, notified, updated_at_ms)
+                     VALUES (?1, 'pending', 0, ?2, 0, ?2)",
+                    params![needle, now_ms],
+                )?;
+            } else {
+                tx.execute(
+                    "UPDATE outbox
+                     SET status = 'delivered', last_error = NULL, updated_at_ms = ?1
+                     WHERE lower(txid) = ?2 AND kind = 'broadcast'",
+                    params![now_ms, needle],
+                )?;
+            }
+            let promoted = propagate_seen_to_ancestors_in_tx(&tx, &needle, extra_ancestor_txids, now_ms)?;
+            tx.commit()?;
+            Ok(promoted)
+        })
+    }
+
+    /// Return `Some((descendant_txid, status))` if any local descendant spending an output
+    /// of `txid` (transitively via `utxos.spent_by_txid`) is already `seen` or `mined`.
+    pub fn find_seen_or_mined_descendant(
+        &self,
+        txid: &str,
+    ) -> Result<Option<(String, String)>, StorageError> {
+        let needle = txid.trim().to_ascii_lowercase();
+        if needle.len() != 64 || !needle.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Ok(None);
+        }
+        self.with_reader(|conn| {
+            conn.query_row(
+                "WITH RECURSIVE desc_tx(txid, depth) AS (
+                    SELECT lower(u.spent_by_txid), 1
+                    FROM utxos u
+                    WHERE lower(u.txid) = ?1
+                      AND u.spent_by_txid IS NOT NULL
+                      AND length(u.spent_by_txid) = 64
+                      AND lower(u.spent_by_txid) != ?1
+                    UNION
+                    SELECT lower(u.spent_by_txid), d.depth + 1
+                    FROM utxos u
+                    JOIN desc_tx d ON lower(u.txid) = d.txid
+                    WHERE d.depth < 32
+                      AND u.spent_by_txid IS NOT NULL
+                      AND length(u.spent_by_txid) = 64
+                      AND lower(u.spent_by_txid) != ?1
+                )
+                SELECT lower(t.txid), lower(t.status)
+                FROM desc_tx d
+                JOIN transactions t ON lower(t.txid) = d.txid
+                WHERE lower(t.status) IN ('seen', 'mined')
+                   OR upper(COALESCE(t.arc_status, '')) IN ('SEEN_ON_NETWORK', 'MINED')
+                LIMIT 1",
+                [&needle],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(StorageError::from)
         })
     }
 
@@ -3796,7 +4111,7 @@ impl AccountStore {
                 return Ok(None);
             };
             let st_low = status.to_ascii_lowercase();
-            if st_low == "mined" || st_low == "invalidated" || st_low == "abandoned" {
+            if matches!(st_low.as_str(), "mined" | "seen" | "invalidated" | "abandoned") {
                 return Ok(None);
             }
             let Some(hash) = beef_hash.filter(|h| !h.trim().is_empty()) else {
@@ -3912,8 +4227,28 @@ impl AccountStore {
     ) -> Result<(), StorageError> {
         self.with_writer(|conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let is_image = content_type.trim().to_ascii_lowercase().starts_with("image/");
-            let art_hash = if let Some(bytes) = art_bytes.filter(|b| is_image && !b.is_empty()) {
+            let base_ct = content_type
+                .trim()
+                .to_ascii_lowercase()
+                .split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let is_image = base_ct.starts_with("image/");
+            let art_hash = if let Some(bytes) = art_bytes.filter(|b| {
+                if b.is_empty() {
+                    return false;
+                }
+                if is_image {
+                    return true;
+                }
+                if b.len() > 1_048_576 {
+                    return false;
+                }
+                (base_ct == "model/gltf-binary" && b.starts_with(b"glTF"))
+                    || base_ct == "model/gltf+json"
+            }) {
                 let h = encode_hex(&sha256(bytes));
                 tx.execute(
                     "INSERT OR IGNORE INTO blobs (sha256, kind, byte_len, data, created_at_ms)
@@ -4224,6 +4559,113 @@ pub fn is_explicit_double_spend_reason(reason: &str) -> bool {
     .any(|code| low.contains(code))
 }
 
+fn propagate_seen_to_ancestors_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    root_txid: &str,
+    extra_ancestor_txids: &[String],
+    now_ms: i64,
+) -> Result<usize, StorageError> {
+    let root = root_txid.trim().to_ascii_lowercase();
+    let mut candidates: BTreeSet<String> = BTreeSet::new();
+    for t in extra_ancestor_txids {
+        let low = t.trim().to_ascii_lowercase();
+        if low.len() == 64 && low.bytes().all(|b| b.is_ascii_hexdigit()) && low != root {
+            candidates.insert(low);
+        }
+    }
+    if root.len() == 64 && root.bytes().all(|b| b.is_ascii_hexdigit()) {
+        let mut stmt = tx.prepare(
+            "WITH RECURSIVE anc(txid, depth) AS (
+                SELECT lower(u.txid), 1
+                FROM utxos u
+                WHERE lower(u.spent_by_txid) = ?1
+                  AND length(u.txid) = 64
+                  AND lower(u.txid) != ?1
+                UNION
+                SELECT lower(u.txid), a.depth + 1
+                FROM utxos u
+                JOIN anc a ON lower(u.spent_by_txid) = a.txid
+                WHERE a.depth < 32
+                  AND length(u.txid) = 64
+                  AND lower(u.txid) != ?1
+            )
+            SELECT DISTINCT txid FROM anc",
+        )?;
+        for row in stmt.query_map([&root], |r| r.get::<_, String>(0))? {
+            let anc = row?;
+            if anc != root {
+                candidates.insert(anc);
+            }
+        }
+    }
+    let mut promoted = 0usize;
+    for anc in candidates {
+        let current: Option<(String, Option<String>)> = tx
+            .query_row(
+                "SELECT status, failure_reason FROM transactions WHERE lower(txid) = ?1",
+                [&anc],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((cur_status, cur_reason)) = current else {
+            continue;
+        };
+        let st_low = cur_status.trim().to_ascii_lowercase();
+        let reason_str = cur_reason.as_deref().unwrap_or("");
+        if matches!(st_low.as_str(), "mined" | "invalidated" | "abandoned")
+            || (st_low == "proven_rejected"
+                && (is_explicit_double_spend_reason(reason_str)
+                    || is_definite_permanent_consensus_rejection(reason_str)))
+        {
+            continue;
+        }
+        if st_low == "seen" && cur_reason.is_none() {
+            tx.execute(
+                "UPDATE outbox
+                 SET status = 'delivered', last_error = NULL, updated_at_ms = ?1
+                 WHERE lower(txid) = ?2 AND kind = 'broadcast'
+                   AND (status != 'delivered' OR last_error IS NOT NULL)",
+                params![now_ms, anc],
+            )?;
+            continue;
+        }
+        tx.execute(
+            "UPDATE transactions
+             SET status = 'seen',
+                 arc_status = CASE WHEN upper(COALESCE(arc_status, '')) = 'MINED' THEN arc_status ELSE 'SEEN_ON_NETWORK' END,
+                 failure_reason = NULL,
+                 updated_at_ms = ?1
+             WHERE lower(txid) = ?2",
+            params![now_ms, anc],
+        )?;
+        tx.execute(
+            "UPDATE activity_view
+             SET status = CASE WHEN status = 'mined' THEN 'mined' ELSE 'seen' END
+             WHERE lower(txid) = ?1",
+            [&anc],
+        )?;
+        tx.execute(
+            "UPDATE outbox
+             SET status = 'delivered', last_error = NULL, updated_at_ms = ?1
+             WHERE lower(txid) = ?2 AND kind = 'broadcast'",
+            params![now_ms, anc],
+        )?;
+        tx.execute(
+            "UPDATE utxos
+             SET state = 'unconfirmed_change', updated_at_ms = ?1
+             WHERE lower(txid) = ?2 AND state = 'quarantined'",
+            params![now_ms, anc],
+        )?;
+        tx.execute(
+            "INSERT OR IGNORE INTO proof_requests (txid, state, attempts, next_retry_at_ms, notified, updated_at_ms)
+             VALUES (?1, 'pending', 0, ?2, 0, ?2)",
+            params![anc, now_ms],
+        )?;
+        promoted += 1;
+    }
+    Ok(promoted)
+}
+
 /// Definite pre-broadcast or permanent consensus/script rejection (non-double-spend)
 /// whose transaction can never confirm on chain (HC-S11-03, HC-S06-04).
 pub fn is_definite_permanent_consensus_rejection(reason: &str) -> bool {
@@ -4237,6 +4679,17 @@ pub fn is_definite_permanent_consensus_rejection(reason: &str) -> bool {
         || low.contains("temporarily")
         || low.contains("timeout")
         || low.contains("timed out")
+        || low.contains("tx_policy")
+        || low.contains("insufficient-fee")
+        || low.contains("insufficient fee")
+        || low.contains("transaction fee is too low")
+        || low.contains("fee is too low")
+        || low.contains("fee too low")
+        || low.contains("mempool min fee not met")
+        || low.contains("min relay fee not met")
+        || low.contains("too-low-fee")
+        || low.contains("absurdly-low-fee")
+        || low.contains("minfee")
     {
         return false;
     }
@@ -5802,6 +6255,121 @@ mod tests {
             Some((op.clone(), mined_winner.clone()))
         );
         assert_eq!(store.find_mined_input_conflict(&mined_winner, &[op]).unwrap(), None);
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+    }
+
+    #[test]
+    fn seen_and_mined_descendant_heals_insufficient_fee_parent_without_promoting_invalidated() {
+        let path = temp_db("cpfp-parent-seen");
+        let store = AccountStore::open(&path, 2).unwrap();
+        let now = 2_000_000_000_000i64;
+        let parent_low_fee = "a1".repeat(32);
+        let parent_double_spent = "a2".repeat(32);
+        let child_cpfp = "b1".repeat(32);
+
+        store
+            .with_writer(|conn| {
+                conn.execute(
+                    "INSERT INTO transactions (txid, status, arc_status, failure_reason, is_outgoing, satoshis, fee_sats, description, beef_blob_hash, created_at_ms, updated_at_ms)
+                     VALUES (?1, 'proven_rejected', 'REJECTED', 'TX_POLICY (39): insufficient-fee', 1, -100, 1, 'og low fee', 'beef_og', ?2, ?2)",
+                    params![parent_low_fee, now],
+                )?;
+                conn.execute(
+                    "INSERT INTO transactions (txid, status, arc_status, failure_reason, is_outgoing, satoshis, fee_sats, description, created_at_ms, updated_at_ms)
+                     VALUES (?1, 'invalidated', 'DOUBLE_SPEND_ATTEMPTED', 'already spent', 1, -100, 1, 'ds parent', ?2, ?2)",
+                    params![parent_double_spent, now],
+                )?;
+                conn.execute(
+                    "INSERT INTO transactions (txid, status, arc_status, is_outgoing, satoshis, fee_sats, description, created_at_ms, updated_at_ms)
+                     VALUES (?1, 'queued', 'PENDING_RETRY', 1, -50, 200, 'cpfp child', ?2, ?2)",
+                    params![child_cpfp, now],
+                )?;
+                conn.execute(
+                    "INSERT INTO activity_view (activity_id, txid, kind, direction, satoshis, status, title, sort_ts_ms)
+                     VALUES ('tx:og', ?1, 'payment', 'out', -100, 'proven_rejected', 'OG', ?2)",
+                    params![parent_low_fee, now],
+                )?;
+                conn.execute(
+                    "INSERT INTO outbox (id, kind, txid, payload_blob_hash, attempts, next_retry_at_ms, status, last_error, created_at_ms, updated_at_ms)
+                     VALUES (?1, 'broadcast', ?2, 'beef_og', 9, ?3, 'queued', 'TX_POLICY (39): insufficient-fee', ?4, ?4)",
+                    params![format!("broadcast:{parent_low_fee}"), parent_low_fee, now + 60_000, now],
+                )?;
+                conn.execute(
+                    "INSERT INTO utxos (outpoint, txid, vout, satoshis, basket, state, is_change, spent_by_txid, created_at_ms, updated_at_ms)
+                     VALUES (?1, ?2, 0, 1000, 'default', 'spent', 1, ?3, ?4, ?4)",
+                    params![format!("{parent_low_fee}.0"), parent_low_fee, child_cpfp, now],
+                )?;
+                conn.execute(
+                    "INSERT INTO utxos (outpoint, txid, vout, satoshis, basket, state, is_change, created_at_ms, updated_at_ms)
+                     VALUES (?1, ?2, 1, 500, 'default', 'quarantined', 1, ?3, ?3)",
+                    params![format!("{parent_low_fee}.1"), parent_low_fee, now],
+                )?;
+                conn.execute(
+                    "INSERT INTO utxos (outpoint, txid, vout, satoshis, basket, state, is_change, spent_by_txid, created_at_ms, updated_at_ms)
+                     VALUES (?1, ?2, 0, 500, 'default', 'spent', 1, ?3, ?4, ?4)",
+                    params![format!("{parent_double_spent}.0"), parent_double_spent, child_cpfp, now],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        // Before child is seen, parent has no seen/mined descendant.
+        assert_eq!(store.find_seen_or_mined_descendant(&parent_low_fee).unwrap(), None);
+
+        // Marking child seen promotes the low-fee parent to seen, closes its outbox,
+        // clears failure_reason/last_error, un-quarantines change, and skips invalidated parent.
+        let promoted = store
+            .mark_tx_seen_with_ancestors(&child_cpfp, Some("SEEN_ON_NETWORK"), &[], now + 1_000)
+            .unwrap();
+        assert_eq!(promoted, 1);
+        assert_eq!(
+            store.find_seen_or_mined_descendant(&parent_low_fee).unwrap(),
+            Some((child_cpfp.clone(), "seen".into()))
+        );
+        let (og_status, og_arc, og_reason, ds_status, ob_status, ob_err, chg_state): (
+            String,
+            Option<String>,
+            Option<String>,
+            String,
+            String,
+            Option<String>,
+            String,
+        ) = store
+            .with_reader(|conn| {
+                let (st, arc, rs): (String, Option<String>, Option<String>) = conn.query_row(
+                    "SELECT status, arc_status, failure_reason FROM transactions WHERE txid = ?1",
+                    [&parent_low_fee],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )?;
+                let ds: String = conn.query_row(
+                    "SELECT status FROM transactions WHERE txid = ?1",
+                    [&parent_double_spent],
+                    |r| r.get(0),
+                )?;
+                let (obs, obe): (String, Option<String>) = conn.query_row(
+                    "SELECT status, last_error FROM outbox WHERE txid = ?1",
+                    [&parent_low_fee],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?;
+                let cs: String = conn.query_row(
+                    "SELECT state FROM utxos WHERE outpoint = ?1",
+                    [format!("{parent_low_fee}.1")],
+                    |r| r.get(0),
+                )?;
+                Ok((st, arc, rs, ds, obs, obe, cs))
+            })
+            .unwrap();
+        assert_eq!(og_status, "seen");
+        assert_eq!(og_arc.as_deref(), Some("SEEN_ON_NETWORK"));
+        assert_eq!(og_reason, None);
+        assert_eq!(ds_status, "invalidated");
+        assert_eq!(ob_status, "delivered");
+        assert_eq!(ob_err, None);
+        assert_eq!(chg_state, "unconfirmed_change");
+        assert!(store.requeue_outbox_broadcast_now(&parent_low_fee, now + 2_000).unwrap().is_none());
 
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(format!("{}-wal", path.display()));

@@ -604,7 +604,7 @@ impl WalletEngine {
         })
     }
 
-    fn fenced_store(&self, account_id: &str, generation: u64) -> Result<Arc<AccountStore>, EngineError> {
+    pub(crate) fn fenced_store(&self, account_id: &str, generation: u64) -> Result<Arc<AccountStore>, EngineError> {
         Ok(self.fenced_context(account_id, generation)?.store)
     }
 
@@ -709,6 +709,35 @@ impl WalletEngine {
         }
         let ctx = self.fenced_context(account_id, generation)?;
         let now = now_ms();
+        if ctx
+            .store
+            .find_seen_or_mined_descendant(&needle)
+            .ok()
+            .flatten()
+            .is_some()
+        {
+            let _ = ctx.store.mark_tx_seen_with_ancestors(
+                &needle,
+                Some("SEEN_ON_NETWORK"),
+                &[],
+                now,
+            );
+            ctx.projector.mark_dirty(
+                account_id,
+                generation,
+                DirtySlices {
+                    balance: true,
+                    items: false,
+                    activity: true,
+                    sync: true,
+                },
+                ctx.store.balance_summary().ok(),
+            );
+            return Ok(RebroadcastResult::Unavailable {
+                txid: needle,
+                reason: "This transaction is already on the network via a descendant transaction.".into(),
+            });
+        }
         let entry = ctx
             .store
             .requeue_outbox_broadcast_now(&needle, now)
@@ -873,7 +902,7 @@ impl WalletEngine {
                 let next_attempts = entry.attempts.saturating_add(1);
                 let backoff_ms = 15_000i64 * (1i64 << entry.attempts.min(5));
                 let next_retry_at_ms = ts + backoff_ms;
-                let _ = ctx.store.update_tx_status_with_arc(&needle, "queued", Some("REJECTED"), ts);
+                let _ = ctx.store.update_tx_status_with_arc(&needle, "queued", Some("PENDING_RETRY"), ts);
                 let _ = ctx
                     .store
                     .bump_outbox_retry_with_error(&entry.id, next_retry_at_ms, &reason, ts);

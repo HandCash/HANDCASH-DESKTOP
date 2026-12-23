@@ -3525,12 +3525,31 @@ fn dispatch_brc100_request_with_caller(
                                 vout,
                                 &basket,
                                 &tx_out.locking_script,
+                                Some(tx),
+                                Some(tx_bytes.as_slice()),
+                                custom_instructions.as_deref(),
                                 &tags,
                                 Some(description.as_str()),
                                 origin.as_deref(),
                                 "receive-collectable",
                             );
                             internalized_item_count += 1;
+                        } else if basket == "bntnft" || basket == "bntft" {
+                            if crate::bnt_native::persist_internalized_bnt_output(
+                                services,
+                                &summary,
+                                &beef,
+                                tid,
+                                vout,
+                                tx_out,
+                                &basket,
+                                custom_instructions.as_deref(),
+                                &tags,
+                                &description,
+                                origin.as_deref(),
+                            ) {
+                                internalized_item_count += 1;
+                            }
                         }
                     }
                 }
@@ -4378,6 +4397,7 @@ fn extract_item_name_from_ord(
     "Collectable".to_string()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn persist_and_record_item_output(
     services: &AppServices,
     summary: &crate::state::SessionSummary,
@@ -4385,6 +4405,9 @@ fn persist_and_record_item_output(
     vout: u32,
     basket: &str,
     locking_script: &[u8],
+    subject_tx: Option<&handcash_bitcoin::tx::Transaction>,
+    beef_bytes: Option<&[u8]>,
+    custom_instructions: Option<&str>,
     tags: &[String],
     output_description: Option<&str>,
     origin: Option<&str>,
@@ -4396,11 +4419,81 @@ fn persist_and_record_item_output(
         .as_ref()
         .map(|e| e.content_type.clone())
         .unwrap_or_default();
+    let base_mime = mime
+        .trim()
+        .to_ascii_lowercase()
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let is_image_art = base_mime.starts_with("image/");
+    let is_glb_art = matches!(base_mime.as_str(), "model/gltf-binary" | "model/gltf+json");
     let art_bytes = ord
         .as_ref()
-        .filter(|e| e.content_type.to_ascii_lowercase().starts_with("image/") && !e.body.is_empty())
+        .filter(|e| {
+            if e.body.is_empty() {
+                return false;
+            }
+            if is_image_art {
+                return e.body.len() <= 256 * 1024;
+            }
+            if is_glb_art {
+                return e.body.len() <= crate::bnt_native::BNT_MAX_CONTENT_BYTES
+                    && (base_mime != "model/gltf-binary" || e.body.starts_with(b"glTF"));
+            }
+            false
+        })
         .map(|e| e.body.clone());
-    let item_origin = format!("{txid}_{vout}");
+    let fallback_origin = format!("{txid}_{vout}");
+    let mut item_origin = fallback_origin.clone();
+    for tag in tags {
+        if let Some(rest) = tag.strip_prefix("origin:").map(str::trim).filter(|s| !s.is_empty()) {
+            item_origin = rest.to_string();
+            break;
+        }
+    }
+    let mut issuer_key: Option<String> = None;
+    if let Some(ci) = custom_instructions.map(str::trim).filter(|s| !s.is_empty()) {
+        let ex = handcash_bitcoin::issuer::extract_issuer_from_custom_instructions(ci, &item_origin);
+        if let Some(po) = ex.provenance_origin {
+            item_origin = po;
+        }
+        if ex.issuer_key.is_some() {
+            issuer_key = ex.issuer_key;
+        }
+    }
+    if let Some(beef) = beef_bytes {
+        if let Some(from_beef) = handcash_bitcoin::issuer::extract_issuer_from_beef(beef, &item_origin) {
+            if from_beef.issuer_key.is_some() {
+                issuer_key = from_beef.issuer_key;
+            }
+            if let Some(po) = from_beef.provenance_origin {
+                item_origin = po;
+            }
+        }
+    }
+    if issuer_key.is_none() {
+        if let Some(tx) = subject_tx {
+            issuer_key = handcash_bitcoin::issuer::extract_issuer_from_tx(tx, vout as usize).issuer_key;
+        }
+    }
+    if issuer_key.is_none() {
+        issuer_key = handcash_bitcoin::issuer::issuer_metadata_from_script(locking_script).issuer;
+    }
+    if issuer_key.is_none() {
+        for tag in tags {
+            if let Some(rest) = tag
+                .strip_prefix("issuer:")
+                .or_else(|| tag.strip_prefix("creator:"))
+            {
+                if let Some(norm) = handcash_bitcoin::issuer::normalize_issuer_identity_key(rest) {
+                    issuer_key = Some(norm);
+                    break;
+                }
+            }
+        }
+    }
     let outpoint = format!("{txid}.{vout}");
     let now = crate::state::now_ms();
     // HC-S44-02: Never stamp newly created dApp items `proven_brc150` without full BRC-150 proof.
@@ -4411,7 +4504,7 @@ fn persist_and_record_item_output(
         authenticity_status: "unproven".to_string(),
         authenticity_reason: None,
         verified_at_ms: None,
-        issuer_key: None,
+        issuer_key,
         name: name.clone(),
         mime: mime.clone(),
         art_blob_hash: None,
@@ -4427,7 +4520,7 @@ fn persist_and_record_item_output(
             art_bytes.clone(),
         ));
     let image_url = art_bytes.as_ref().and_then(|bytes| {
-        if bytes.len() <= 256 * 1024 && !mime.is_empty() {
+        if is_image_art && bytes.len() <= 256 * 1024 && !mime.is_empty() {
             use base64::Engine as _;
             Some(format!(
                 "data:{mime};base64,{}",
@@ -4587,6 +4680,9 @@ fn execute_brc100_outputs(
                 vout,
                 &basket,
                 &out.spec.locking_script,
+                None,
+                Some(&sent.atomic_beef),
+                out.custom_instructions.as_deref(),
                 &out.tags,
                 out.output_description.as_deref().or(Some(description)),
                 origin.as_deref(),
@@ -7640,7 +7736,11 @@ pub fn claim_cloud_handle(
 ) -> BridgeReply {
     let base = resolve_handles_base_url(services);
     let reply = claim_cloud_handle_with_base(services, summary, deriver, body, &base, HOME_HANDLE_CERTIFIER_PUB);
-    if reply.status == 200 && !services.is_network_disabled() {
+    let is_legacy_migration = body
+        .get("legacyProof")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+    if reply.status == 200 && is_legacy_migration && !services.is_network_disabled() {
         if let Some(claimed) = read_claimed_cloud_handle(services, summary) {
             let scope = crate::legacy_import::AccountScope::from_summary(summary);
             let _ = crate::legacy_import::sync_legacy_handcash_profile_via_bsvalias(
@@ -12628,6 +12728,9 @@ mod brc100_extended_tests {
             0,
             "1sat",
             &[0x6a],
+            None,
+            None,
+            None,
             &[],
             Some("dApp Mint"),
             Some("https://evil.example"),
@@ -12642,6 +12745,76 @@ mod brc100_extended_tests {
         assert_eq!(item.authenticity_status, "unproven");
         assert_eq!(item.verified_at_ms, None);
         assert_eq!(item.issuer_key, None);
+
+        let glb = crate::handle_card_3d::build_minimal_card_glb();
+        let mut ord_glb = vec![0x00, 0x63, 3];
+        ord_glb.extend_from_slice(b"ord");
+        ord_glb.push(0x51);
+        ord_glb.push(17);
+        ord_glb.extend_from_slice(b"model/gltf-binary");
+        ord_glb.push(0x00);
+        if glb.len() <= 0xff {
+            ord_glb.push(0x4c);
+            ord_glb.push(glb.len() as u8);
+        } else {
+            ord_glb.push(0x4d);
+            ord_glb.extend_from_slice(&(glb.len() as u16).to_le_bytes());
+        }
+        ord_glb.extend_from_slice(&glb);
+        ord_glb.push(0x68);
+        let txid2 = "ef".repeat(32);
+        let outpoint2 = format!("{txid2}.0");
+        let issuer_ik = format!("02{}", "ab".repeat(32));
+        let ci = json!({ "issuerIdentityKey": issuer_ik }).to_string();
+        svc.engine
+            .runtime_handle()
+            .block_on(svc.engine.upsert_utxo_with_script(
+                &summary.account_id,
+                summary.generation,
+                handcash_storage::UtxoRecord {
+                    outpoint: outpoint2.clone(),
+                    txid: txid2.clone(),
+                    vout: 0,
+                    satoshis: 1,
+                    basket: "1sat".to_string(),
+                    state: handcash_storage::UtxoState::Spendable,
+                    is_change: false,
+                    derivation_json: None,
+                    script_blob_hash: None,
+                    spent_by_txid: None,
+                },
+                Some(ord_glb.clone()),
+            ))
+            .expect("upsert glb 1sat utxo");
+        persist_and_record_item_output(
+            &svc,
+            &summary,
+            &txid2,
+            0,
+            "1sat",
+            &ord_glb,
+            None,
+            None,
+            Some(&ci),
+            &[],
+            Some("3D Card"),
+            Some("https://example.com"),
+            "receive-collectable",
+        );
+        let snap2 = svc.read_snapshot();
+        let glb_item = snap2
+            .items
+            .iter()
+            .find(|i| i.outpoint == outpoint2)
+            .expect("glb item recorded");
+        assert_eq!(glb_item.authenticity_status, "unproven");
+        assert_eq!(glb_item.verified_at_ms, None);
+        assert_eq!(glb_item.issuer_key.as_deref(), Some(issuer_ik.as_str()));
+        assert_eq!(glb_item.mime, "model/gltf-binary");
+        assert!(snap2
+            .item_art
+            .get(&outpoint2)
+            .is_some_and(|u| u.starts_with("data:model/gltf-binary;base64,")));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -184,6 +184,8 @@ pub enum TreeAction {
     ToggleInAppBrowser,
     RemoveFriend(String),
     DeleteNote(String),
+    CpfpTx(String),
+    RebroadcastTx(String),
     ReviewSend,
     LockWallet,
     // BRC-100 permission modals
@@ -556,6 +558,8 @@ enum SwapAsyncEvent {
     RecoverTxFailed(String),
     ResendNoticeDone(String),
     ResendNoticeFailed(String),
+    CpfpDone(Result<handcash_engine::CpfpResult, String>),
+    RebroadcastDone(Result<handcash_engine::RebroadcastResult, String>),
     DevKeyRefreshed,
     DevKeyCopiedClear(u64),
     DevKeyFunded { n: u32, satoshis: u64 },
@@ -1481,6 +1485,95 @@ impl HandCashTreeApp {
                         body: Some(err),
                         tone: "error",
                     });
+                }
+                SwapAsyncEvent::CpfpDone(res) => {
+                    if let Some(ref svc) = self.services {
+                        self.snap = svc.read_snapshot();
+                    }
+                    match res {
+                        Ok(handcash_engine::CpfpResult::Broadcasted {
+                            child_txid,
+                            child_fee_sats,
+                            package_sat_per_kb,
+                            delivery,
+                            ..
+                        }) => {
+                            let short = if child_txid.len() > 16 {
+                                format!("{}…{}", &child_txid[..8], &child_txid[child_txid.len() - 6..])
+                            } else {
+                                child_txid
+                            };
+                            let detail = match delivery {
+                                handcash_engine::SendDeliveryState::Accepted { provider, .. } => {
+                                    format!("Child {short} accepted via {provider} ({child_fee_sats} sat fee, ~{package_sat_per_kb} sat/kB combined).")
+                                }
+                                handcash_engine::SendDeliveryState::QueuedForRetry { reason } => {
+                                    format!("Child {short} queued ({child_fee_sats} sat fee, ~{package_sat_per_kb} sat/kB combined): {reason}")
+                                }
+                                handcash_engine::SendDeliveryState::Rejected { reason, .. } => {
+                                    format!("Child {short} rejected: {reason}")
+                                }
+                                handcash_engine::SendDeliveryState::NotBroadcast => {
+                                    format!("Child {short} created ({child_fee_sats} sat fee).")
+                                }
+                            };
+                            self.toast = Some(ToastNotice {
+                                title: "CPFP fee bump submitted".into(),
+                                body: Some(detail),
+                                tone: "success",
+                            });
+                        }
+                        Ok(handcash_engine::CpfpResult::Unavailable { reason, .. }) => {
+                            self.toast = Some(ToastNotice {
+                                title: "CPFP unavailable".into(),
+                                body: Some(reason),
+                                tone: "error",
+                            });
+                        }
+                        Err(err) => {
+                            self.toast = Some(ToastNotice {
+                                title: "CPFP failed".into(),
+                                body: Some(err),
+                                tone: "error",
+                            });
+                        }
+                    }
+                }
+                SwapAsyncEvent::RebroadcastDone(res) => {
+                    if let Some(ref svc) = self.services {
+                        self.snap = svc.read_snapshot();
+                    }
+                    match res {
+                        Ok(handcash_engine::RebroadcastResult::Accepted { provider, .. }) => {
+                            self.toast = Some(ToastNotice {
+                                title: "Broadcast accepted".into(),
+                                body: Some(format!("Submitted via {provider}.")),
+                                tone: "success",
+                            });
+                        }
+                        Ok(handcash_engine::RebroadcastResult::Queued { last_error, .. }) => {
+                            self.toast = Some(ToastNotice {
+                                title: "Broadcast queued".into(),
+                                body: last_error.or_else(|| Some("Will retry automatically.".into())),
+                                tone: "info",
+                            });
+                        }
+                        Ok(handcash_engine::RebroadcastResult::Rejected { reason, .. })
+                        | Ok(handcash_engine::RebroadcastResult::Unavailable { reason, .. }) => {
+                            self.toast = Some(ToastNotice {
+                                title: "Broadcast rejected".into(),
+                                body: Some(reason),
+                                tone: "error",
+                            });
+                        }
+                        Err(err) => {
+                            self.toast = Some(ToastNotice {
+                                title: "Retry failed".into(),
+                                body: Some(err),
+                                tone: "error",
+                            });
+                        }
+                    }
                 }
                 SwapAsyncEvent::ResumeHandlePurchasesDone { issued, errors } => {
                     self.identity_handle.busy = false;
@@ -3589,6 +3682,52 @@ impl HandCashTreeApp {
                         Err(err) => SwapAsyncEvent::ResendNoticeFailed(err),
                     };
                     let _ = tx.send(ev);
+                    if let Some(w) = wake {
+                        w.wake();
+                    }
+                });
+                true
+            }
+            TreeAction::CpfpTx(txid) => {
+                let Some(svc) = self.services.clone() else {
+                    return false;
+                };
+                self.toast = Some(ToastNotice {
+                    title: "Speeding up transaction…".into(),
+                    body: Some("Building and broadcasting CPFP child transaction.".into()),
+                    tone: "info",
+                });
+                let tx = self.swap_async_tx.clone();
+                let wake = self.wake_handle.clone();
+                let svc_run = Arc::clone(&svc);
+                svc.engine.runtime_handle().spawn(async move {
+                    let res = tokio::task::spawn_blocking(move || svc_run.cpfp_tx_now(&txid))
+                        .await
+                        .unwrap_or_else(|e| Err(e.to_string()));
+                    let _ = tx.send(SwapAsyncEvent::CpfpDone(res));
+                    if let Some(w) = wake {
+                        w.wake();
+                    }
+                });
+                true
+            }
+            TreeAction::RebroadcastTx(txid) => {
+                let Some(svc) = self.services.clone() else {
+                    return false;
+                };
+                self.toast = Some(ToastNotice {
+                    title: "Retrying broadcast…".into(),
+                    body: None,
+                    tone: "info",
+                });
+                let tx = self.swap_async_tx.clone();
+                let wake = self.wake_handle.clone();
+                let svc_run = Arc::clone(&svc);
+                svc.engine.runtime_handle().spawn(async move {
+                    let res = tokio::task::spawn_blocking(move || svc_run.rebroadcast_tx_now(&txid))
+                        .await
+                        .unwrap_or_else(|e| Err(e.to_string()));
+                    let _ = tx.send(SwapAsyncEvent::RebroadcastDone(res));
                     if let Some(w) = wake {
                         w.wake();
                     }

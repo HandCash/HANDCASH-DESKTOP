@@ -213,8 +213,7 @@ pub fn DeferredModelViewer(
     let cur_yaw = viewer.context().yaw_deg;
     let cur_pitch = viewer.context().pitch_deg;
     let cur_zoom = viewer.context().zoom_pct;
-    let mut drag_state = use_signal(|| Option::<(f64, f64, f64, f64)>::None);
-    let mut last_press_ms = use_signal(|| 0i64);
+    let mut pointer_state = use_signal(|| (Option::<(f64, f64, f64, f64)>::None, 0i64));
     let is_remote = src.starts_with("http://") || src.starts_with("https://");
     let is_allowed_remote =
         is_remote && handcash_shell::bridge_protocol::is_allowed_https_or_loopback_url(&src);
@@ -236,7 +235,7 @@ pub fn DeferredModelViewer(
         }
         Some(bytes.to_vec())
     }));
-    let is_dragging = drag_state.read().is_some();
+    let is_dragging = pointer_state.read().0.is_some();
     let parsed_source = use_memo(use_reactive((&src,), move |(s,)| {
         let inline_bytes = crate::native_media_auth::decode_glb_data_uri(&s);
         let bytes = inline_bytes.or_else(|| remote_glb.read().clone().flatten())?;
@@ -298,7 +297,7 @@ pub fn DeferredModelViewer(
                 if let Some(ref png_uri) = f.shaded_uri {
                     div {
                         class: "collectable-model-preview",
-                        style: if drag_state.read().is_some() { "cursor:grabbing;user-select:none;" } else { "cursor:grab;user-select:none;" },
+                        style: if pointer_state.read().0.is_some() { "cursor:grabbing;user-select:none;" } else { "cursor:grab;user-select:none;" },
                         onmousedown: move |e| {
                             let primary = e
                                 .trigger_button()
@@ -307,36 +306,34 @@ pub fn DeferredModelViewer(
                                 return;
                             }
                             let now = crate::state::now_ms();
-                            let prev = *last_press_ms.read();
+                            let prev = pointer_state.read().1;
                             if prev > 0 && now.saturating_sub(prev) < 350 {
-                                last_press_ms.set(0);
-                                drag_state.set(None);
+                                pointer_state.set((None, 0));
                                 viewer.send(ModelViewerEvent::ResetView);
                                 return;
                             }
-                            last_press_ms.set(now);
                             let c = e.client_coordinates();
-                            drag_state.set(Some((c.x, c.y, 0.0, 0.0)));
+                            pointer_state.set((Some((c.x, c.y, 0.0, 0.0)), now));
                         },
                         onmousemove: move |e| {
-                            if drag_state.read().is_none() {
+                            if pointer_state.read().0.is_none() {
                                 return;
                             }
                             if !e
                                 .held_buttons()
                                 .contains(dioxus_elements::input_data::MouseButton::Primary)
                             {
-                                drag_state.set(None);
+                                pointer_state.write().0 = None;
                                 return;
                             }
-                            let mut st = drag_state.write();
-                            if let Some((lx, ly, acc_x, acc_y)) = *st {
+                            let mut st = pointer_state.write();
+                            if let Some((lx, ly, acc_x, acc_y)) = st.0 {
                                 let c = e.client_coordinates();
                                 let nx = acc_x + (c.x - lx) * 0.9;
                                 let ny = acc_y + (c.y - ly) * 0.7;
                                 let dyaw = nx.trunc() as i32;
                                 let dpitch = ny.trunc() as i32;
-                                *st = Some((c.x, c.y, nx - dyaw as f64, ny - dpitch as f64));
+                                st.0 = Some((c.x, c.y, nx - dyaw as f64, ny - dpitch as f64));
                                 if dyaw != 0 || dpitch != 0 {
                                     viewer.send(ModelViewerEvent::Orbit {
                                         delta_yaw_deg: dyaw,
@@ -345,8 +342,8 @@ pub fn DeferredModelViewer(
                                 }
                             }
                         },
-                        onmouseup: move |_| drag_state.set(None),
-                        onmouseleave: move |_| drag_state.set(None),
+                        onmouseup: move |_| pointer_state.write().0 = None,
+                        onmouseleave: move |_| pointer_state.write().0 = None,
                         onwheel: move |e| {
                             let dy = match e.delta() {
                                 dioxus_elements::geometry::WheelDelta::Pixels(p) => p.y,
@@ -359,8 +356,7 @@ pub fn DeferredModelViewer(
                             }
                         },
                         ondoubleclick: move |_| {
-                            last_press_ms.set(0);
-                            drag_state.set(None);
+                            pointer_state.set((None, 0));
                             viewer.send(ModelViewerEvent::ResetView);
                         },
                         img {
@@ -869,8 +865,7 @@ pub fn BntShelf(
     let holdings_chart = use_aeon_machine_with::<BntHoldingsMachine>(BntHoldingsInput {
         key: "bnt-shelf".to_string(),
     });
-    let mut recipient = use_signal(String::new);
-    let mut amount = use_signal(String::new);
+    let mut draft = use_signal(|| (String::new(), String::new()));
     let action_chart = use_aeon_machine::<handcash_machines::async_action::AsyncActionMachine>();
 
     // Keep `BntHoldingsMachine` fed with all held BNT assets so it enters `ready.browsing`
@@ -1026,10 +1021,10 @@ pub fn BntShelf(
                                 input {
                                     id: "bnt-recipient",
                                     class: "input",
-                                    value: "{recipient}",
+                                    value: "{draft.read().0}",
                                     disabled: is_busy,
                                     placeholder: "$handle or identity key",
-                                    oninput: move |e| recipient.set(e.value()),
+                                    oninput: move |e| draft.write().0 = e.value(),
                                 }
                             }
                             if asset.kind != "item" {
@@ -1038,10 +1033,10 @@ pub fn BntShelf(
                                     input {
                                         id: "bnt-amount",
                                         class: "input",
-                                        value: "{amount}",
+                                        value: "{draft.read().1}",
                                         disabled: is_busy,
                                         placeholder: "0",
-                                        oninput: move |e| amount.set(e.value()),
+                                        oninput: move |e| draft.write().1 = e.value(),
                                     }
                                 }
                             }
@@ -1076,7 +1071,7 @@ pub fn BntShelf(
                                         let units = if asset_kind_burn == "item" {
                                             Some("1".to_string())
                                         } else {
-                                            parse_token_amount(&amount.read(), asset_dec as u32)
+                                            parse_token_amount(&draft.read().1, asset_dec as u32)
                                         };
                                         let Some(units) = units else {
                                             action_chart.send(handcash_machines::async_action::AsyncActionEvent::Fail {
@@ -1120,7 +1115,7 @@ pub fn BntShelf(
                                                 .unwrap_or_else(|e| Err(format!("Burn task failed: {e}")));
                                             match res {
                                                 Ok(()) => {
-                                                    amount.set(String::new());
+                                                    draft.write().1 = String::new();
                                                     action_chart.send(handcash_machines::async_action::AsyncActionEvent::Succeed);
                                                     if let Some(mut ext) = composing_ext {
                                                         ext.set(None);
@@ -1147,7 +1142,7 @@ pub fn BntShelf(
                                         let units = if asset_kind_send == "item" {
                                             Some("1".to_string())
                                         } else {
-                                            parse_token_amount(&amount.read(), asset_dec as u32)
+                                            parse_token_amount(&draft.read().1, asset_dec as u32)
                                         };
                                         let Some(units) = units else {
                                             action_chart.send(handcash_machines::async_action::AsyncActionEvent::Fail {
@@ -1155,7 +1150,7 @@ pub fn BntShelf(
                                             });
                                             return;
                                         };
-                                        let raw_rec = recipient.read().clone();
+                                        let raw_rec = draft.read().0.clone();
                                         let aid = asset_id_send.clone();
                                         let mode = asset_mode.clone();
                                         action_chart.send(handcash_machines::async_action::AsyncActionEvent::Start {
@@ -1209,8 +1204,7 @@ pub fn BntShelf(
                                                 .unwrap_or_else(|e| Err(format!("Transfer task failed: {e}")));
                                             match res {
                                                 Ok(()) => {
-                                                    recipient.set(String::new());
-                                                    amount.set(String::new());
+                                                    draft.set((String::new(), String::new()));
                                                     action_chart.send(handcash_machines::async_action::AsyncActionEvent::Succeed);
                                                     if let Some(mut ext) = composing_ext {
                                                         ext.set(None);
@@ -1246,9 +1240,7 @@ pub fn BntAssetDetailsPanel(
         use_wallet_action_dock, ActionIcon, ActionTone, DockActionSpec, DockSpec, WalletActionDock,
     };
     let services = use_context::<Arc<crate::state::AppServices>>();
-    let mut confirm_drop = use_signal(|| false);
-    let mut dropping_local = use_signal(|| false);
-    let mut drop_err = use_signal(|| None::<String>);
+    let mut drop_state = use_signal(|| (false, false, None::<String>));
 
     let asset_opt = snap
         .bnt_assets
@@ -1272,20 +1264,21 @@ pub fn BntAssetDetailsPanel(
             ActionIcon::Send,
         )
         .short_label("Send");
-        if confirm_drop() {
+        if drop_state.read().0 {
+            let dropping = drop_state.read().1;
             DockSpec {
                 aria_label: "Confirm local drop",
                 secondary: Some(
                     DockActionSpec::new("cancel-drop", "Cancel", ActionTone::Secondary, ActionIcon::Close)
-                        .disabled(dropping_local()),
+                        .disabled(dropping),
                 ),
                 primary: DockActionSpec::new(
                     "confirm-drop",
-                    if dropping_local() { "Dropping…" } else { "Confirm drop" },
+                    if dropping { "Dropping…" } else { "Confirm drop" },
                     ActionTone::Danger,
                     ActionIcon::Close,
                 )
-                .disabled(dropping_local()),
+                .disabled(dropping),
             }
         } else {
             let drop_local = DockActionSpec::new(
@@ -1331,22 +1324,20 @@ pub fn BntAssetDetailsPanel(
         let lbl = bnt_asset_view_from_snapshot(a).display_label();
         match action_id {
             "drop-local" => {
-                confirm_drop.set(true);
-                drop_err.set(None);
+                drop_state.set((true, false, None));
             }
             "cancel-drop" => {
-                if dropping_local() {
+                if drop_state.read().1 {
                     return;
                 }
-                confirm_drop.set(false);
-                drop_err.set(None);
+                drop_state.set((false, false, None));
             }
             "confirm-drop" => {
-                if dropping_local() {
+                if drop_state.read().1 {
                     return;
                 }
-                dropping_local.set(true);
-                drop_err.set(None);
+                drop_state.write().1 = true;
+                drop_state.write().2 = None;
                 let svc = Arc::clone(&svc_for_drop);
                 let aid = a.asset_id.clone();
                 spawn(async move {
@@ -1375,8 +1366,8 @@ pub fn BntAssetDetailsPanel(
                             nav_child.set(None);
                         }
                         Err(e) => {
-                            dropping_local.set(false);
-                            drop_err.set(Some(e));
+                            drop_state.write().1 = false;
+                            drop_state.write().2 = Some(e);
                         }
                     }
                 });
@@ -1574,7 +1565,7 @@ pub fn BntAssetDetailsPanel(
                             span { "Copy ID" }
                         }
                     }
-                    if let Some(err) = drop_err() {
+                    if let Some(err) = drop_state.read().2.clone() {
                         p { class: "error", role: "alert", "{err}" }
                     }
                 }
@@ -2189,9 +2180,7 @@ pub fn BurnBntPanel(
     };
 
     let services = use_context::<Arc<crate::state::AppServices>>();
-    let mut confirm_drop = use_signal(|| false);
-    let mut dropping_local = use_signal(|| false);
-    let mut drop_err = use_signal(|| None::<String>);
+    let mut drop_state = use_signal(|| (false, false, None::<String>));
     let asset_opt = snap
         .bnt_assets
         .iter()
@@ -2235,20 +2224,21 @@ pub fn BurnBntPanel(
     let can_review = asset_opt.is_some() && parsed_units.is_some() && !over_balance;
 
     let desired_dock = asset_opt.as_ref().map(|_| {
-        if confirm_drop() {
+        if drop_state.read().0 {
+            let dropping = drop_state.read().1;
             DockSpec {
                 aria_label: "Confirm local drop",
                 secondary: Some(
                     DockActionSpec::new("cancel-drop", "Cancel", ActionTone::Secondary, ActionIcon::Close)
-                        .disabled(dropping_local()),
+                        .disabled(dropping),
                 ),
                 primary: DockActionSpec::new(
                     "confirm-drop",
-                    if dropping_local() { "Dropping…" } else { "Confirm drop" },
+                    if dropping { "Dropping…" } else { "Confirm drop" },
                     ActionTone::Danger,
                     ActionIcon::Close,
                 )
-                .disabled(dropping_local()),
+                .disabled(dropping),
             }
         } else if is_failure {
             DockSpec::three(
@@ -2318,23 +2308,21 @@ pub fn BurnBntPanel(
     let units_dock = parsed_units.clone();
     use_wallet_action_dock(dock, desired_dock, move |action_id| match action_id {
         "drop-local" => {
-            confirm_drop.set(true);
-            drop_err.set(None);
+            drop_state.set((true, false, None));
         }
         "cancel-drop" => {
-            if dropping_local() {
+            if drop_state.read().1 {
                 return;
             }
-            confirm_drop.set(false);
-            drop_err.set(None);
+            drop_state.set((false, false, None));
         }
         "confirm-drop" => {
-            if dropping_local() {
+            if drop_state.read().1 {
                 return;
             }
             let Some(ref a) = asset_dock else { return; };
-            dropping_local.set(true);
-            drop_err.set(None);
+            drop_state.write().1 = true;
+            drop_state.write().2 = None;
             let svc = Arc::clone(&svc_drop_dock);
             let aid = a.asset_id.clone();
             let lbl = bnt_asset_view_from_snapshot(a).display_label();
@@ -2364,8 +2352,8 @@ pub fn BurnBntPanel(
                         nav_child.set(None);
                     }
                     Err(e) => {
-                        dropping_local.set(false);
-                        drop_err.set(Some(e));
+                        drop_state.write().1 = false;
+                        drop_state.write().2 = Some(e);
                     }
                 }
             });
@@ -2536,7 +2524,7 @@ pub fn BurnBntPanel(
                         p { class: "burn-note",
                             "Old or invalid format? Drop it from this wallet locally — nothing is sent on chain."
                         }
-                        if let Some(err) = drop_err() {
+                        if let Some(err) = drop_state.read().2.clone() {
                             p { class: "error", role: "alert", "{err}" }
                         }
                     }

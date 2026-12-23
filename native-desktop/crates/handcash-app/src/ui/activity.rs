@@ -69,21 +69,24 @@ pub fn activity_lifecycle_state(
     {
         return "settled";
     }
+    let outbox_queued = meta
+        .and_then(|m| m.outbox_status.as_deref())
+        .is_some_and(|s| s.eq_ignore_ascii_case("queued"));
+    let retrying = outbox_queued || status_low == "queued" || row_low == "queued" || row_low.contains("retry");
+    let has_failure_reason = meta
+        .and_then(|m| m.failure_reason.as_deref())
+        .is_some_and(|s| !s.trim().is_empty());
     if status_low == "invalidated"
         || status_low == "proven_rejected"
         || row_low == "invalidated"
         || row_low == "proven_rejected"
-        || arc_low == "REJECTED"
+        || (arc_low == "REJECTED" && (!retrying || has_failure_reason))
     {
         return "invalidated";
     }
     if is_failed(row) {
         return "failed";
     }
-    let outbox_queued = meta
-        .and_then(|m| m.outbox_status.as_deref())
-        .is_some_and(|s| s.eq_ignore_ascii_case("queued"));
-    let retrying = outbox_queued || status_low == "queued" || row_low == "queued" || row_low.contains("retry");
     if retrying && arc_low != "SEEN_ON_NETWORK" && status_low != "seen" {
         return "retrying";
     }
@@ -284,6 +287,13 @@ pub fn activity_can_rebroadcast(
 /// Formatted retry diagnostics line (`Attempts: N · Next retry ... · <error>`).
 pub fn format_retry_meta_line(meta: Option<&ActivityDisplayMeta>, now_ms_val: i64) -> Option<String> {
     let m = meta?;
+    let outbox_delivered = m
+        .outbox_status
+        .as_deref()
+        .is_some_and(|s| s.eq_ignore_ascii_case("delivered"));
+    if outbox_delivered {
+        return None;
+    }
     let outbox_queued = m
         .outbox_status
         .as_deref()
@@ -2132,7 +2142,11 @@ pub fn PaymentDetailsPanel(
     let is_double_spent = activity_is_double_spent(&row, meta.as_ref());
     let status_label = activity_status_label(&row, meta.as_ref());
     let invalidation_reason = activity_invalidation_reason(&row, meta.as_ref());
-    let retry_meta_line = format_retry_meta_line(meta.as_ref(), now_ms());
+    let retry_meta_line = if matches!(lc_state, "settled" | "seen") {
+        None
+    } else {
+        format_retry_meta_line(meta.as_ref(), now_ms())
+    };
     let conflict_txid = meta.as_ref().and_then(|m| m.conflict_txid.clone());
     let conflict_explorer_url = conflict_txid
         .as_ref()
@@ -2143,8 +2157,10 @@ pub fn PaymentDetailsPanel(
         .map(|m| m.double_spent_outpoints.clone())
         .unwrap_or_default();
     let can_rebroadcast = activity_can_rebroadcast(&row, meta.as_ref());
+    let can_cpfp = crate::activity_display::activity_can_cpfp(&row, meta.as_ref());
     let can_clear = failed || matches!(lc_state, "invalidated" | "failed");
     let show_attempt_banner = matches!(lc_state, "invalidated" | "failed" | "retrying" | "orphaned")
+        || can_cpfp
         || can_rebroadcast
         || retry_meta_line.is_some();
     let services_ctx = try_use_context::<std::sync::Arc<AppServices>>();
@@ -2261,8 +2277,63 @@ pub fn PaymentDetailsPanel(
                             "{retry_line}"
                         }
                     }
-                    if can_rebroadcast || conflict_explorer_url.is_some() || can_clear {
+                    if can_cpfp || can_rebroadcast || conflict_explorer_url.is_some() || can_clear {
                         div { class: "payment-attempt-buttons",
+                            if can_cpfp {
+                                if let (Some(txid_cpfp), Some(svc_cpfp)) = (row.txid.clone(), services_ctx.clone()) {
+                                    button::Root {
+                                        variant: button::ButtonVariant::Solid,
+                                        class: "btn btn-primary",
+                                        disabled: action_busy,
+                                        onclick: move |_| { crate::sound::click();
+                                            if matches!(action_chart.state(), handcash_machines::async_action::AsyncActionState::Busy) { return; }
+                                            action_chart.send(handcash_machines::async_action::AsyncActionEvent::Start { action: "cpfp".into() });
+                                            let svc = svc_cpfp.clone();
+                                            let tx = txid_cpfp.clone();
+                                            spawn(async move {
+                                                let res = tokio::task::spawn_blocking(move || svc.cpfp_tx_now(&tx)).await;
+                                                match res {
+                                                    Ok(Ok(handcash_engine::CpfpResult::Broadcasted { child_txid, child_fee_sats, package_sat_per_kb, delivery, .. })) => {
+                                                        action_chart.send(handcash_machines::async_action::AsyncActionEvent::Succeed);
+                                                        let short = if child_txid.len() > 16 { format!("{}…{}", &child_txid[..8], &child_txid[child_txid.len() - 6..]) } else { child_txid };
+                                                        let detail = match delivery {
+                                                            handcash_engine::SendDeliveryState::Accepted { provider, .. } => format!("Child {short} accepted via {provider} ({child_fee_sats} sat fee, ~{package_sat_per_kb} sat/kB combined)."),
+                                                            handcash_engine::SendDeliveryState::QueuedForRetry { reason } => format!("Child {short} queued ({child_fee_sats} sat fee, ~{package_sat_per_kb} sat/kB combined): {reason}"),
+                                                            handcash_engine::SendDeliveryState::Rejected { reason, .. } => format!("Child {short} rejected: {reason}"),
+                                                            handcash_engine::SendDeliveryState::NotBroadcast => format!("Child {short} created ({child_fee_sats} sat fee)."),
+                                                        };
+                                                        toast.set(Some(ToastNotice {
+                                                            title: "CPFP fee bump submitted".into(),
+                                                            body: Some(detail),
+                                                            tone: "success",
+                                                        }));
+                                                    }
+                                                    Ok(Ok(handcash_engine::CpfpResult::Unavailable { reason, .. })) => {
+                                                        action_chart.send(handcash_machines::async_action::AsyncActionEvent::Fail { error: reason.clone() });
+                                                        toast.set(Some(ToastNotice {
+                                                            title: "CPFP unavailable".into(),
+                                                            body: Some(reason),
+                                                            tone: "error",
+                                                        }));
+                                                    }
+                                                    Ok(Err(e)) => {
+                                                        action_chart.send(handcash_machines::async_action::AsyncActionEvent::Fail { error: e.clone() });
+                                                        toast.set(Some(ToastNotice {
+                                                            title: "CPFP failed".into(),
+                                                            body: Some(e),
+                                                            tone: "error",
+                                                        }));
+                                                    }
+                                                    Err(e) => {
+                                                        action_chart.send(handcash_machines::async_action::AsyncActionEvent::Fail { error: e.to_string() });
+                                                    }
+                                                }
+                                            });
+                                        },
+                                        button::Label { "Speed up (CPFP)" }
+                                    }
+                                }
+                            }
                             if can_rebroadcast {
                                 if let (Some(txid_retry), Some(svc_retry)) = (row.txid.clone(), services_ctx.clone()) {
                                     button::Root {
@@ -4356,6 +4427,22 @@ mod activity_subcomponent_tests {
         let pending_row = row("payment", "out", -5000, "pending", "Outgoing", None, None);
         assert_eq!(activity_lifecycle_state(&pending_row, None), "signed");
         assert_eq!(activity_status_label(&pending_row, None), "Signed");
+        // Stale arc_status=REJECTED on an actively queued row with no failure_reason stays retrying.
+        let queued_stale_rej = row("sweep", "out", -206, "queued", "Vault sweep", None, None);
+        let queued_stale_meta = ActivityDisplayMeta {
+            tx_status: Some("queued".into()),
+            arc_status: Some("REJECTED".into()),
+            failure_reason: None,
+            outbox_status: Some("queued".into()),
+            outbox_attempts: 4,
+            has_beef: true,
+            ..Default::default()
+        };
+        assert_eq!(activity_lifecycle_state(&queued_stale_rej, Some(&queued_stale_meta)), "retrying");
+        assert_eq!(activity_status_label(&queued_stale_rej, Some(&queued_stale_meta)), "Retrying (4)");
+        assert!(activity_can_rebroadcast(&queued_stale_rej, Some(&queued_stale_meta)));
+        assert!(activity_invalidation_reason(&queued_stale_rej, Some(&queued_stale_meta)).is_none());
+        assert_eq!(crate::activity_display::activity_lifecycle_state(&queued_stale_rej, Some(&queued_stale_meta)), "retrying");
         let mut pending_no_tx = pending_row.clone();
         pending_no_tx.txid = None;
         assert_eq!(activity_lifecycle_state(&pending_no_tx, None), "pending");
@@ -4428,5 +4515,39 @@ mod activity_subcomponent_tests {
         let ipt_grouped = group_bnt_mint_rows(vec![&ipt_mint, &ipt_issue, &unrelated], &ipt_meta);
         let ipt_ids: Vec<&str> = ipt_grouped.iter().map(|r| r.activity_id.as_str()).collect();
         assert_eq!(ipt_ids, vec!["ipt-mint-1", "other-1"]);
+    }
+
+    #[test]
+    fn seen_tx_hides_stale_cpfp_and_delivered_retry_banner() {
+        let r = ActivityRow {
+            activity_id: "tx:og".into(),
+            txid: Some("aa".repeat(32)),
+            kind: "payment".into(),
+            direction: "out".into(),
+            satoshis: -1000,
+            status: "queued".into(),
+            title: "Sent".into(),
+            counterparty: None,
+            app_origin: None,
+            sort_ts_ms: 1_000,
+        };
+        let seen_meta = ActivityDisplayMeta {
+            tx_status: Some("seen".into()),
+            arc_status: Some("SEEN_ON_NETWORK".into()),
+            failure_reason: None,
+            outbox_status: Some("delivered".into()),
+            outbox_attempts: 9,
+            outbox_last_error: Some("TX_POLICY (39): insufficient-fee".into()),
+            has_beef: true,
+            ..Default::default()
+        };
+        assert_eq!(crate::activity_display::activity_lifecycle_state(&r, Some(&seen_meta)), "seen");
+        assert!(!crate::activity_display::activity_can_cpfp(&r, Some(&seen_meta)));
+        assert!(!activity_can_rebroadcast(&r, Some(&seen_meta)));
+        assert_eq!(format_retry_meta_line(Some(&seen_meta), 2_000), None);
+
+        let mut stale_queued = seen_meta;
+        stale_queued.outbox_status = Some("queued".into());
+        assert!(!crate::activity_display::activity_can_cpfp(&r, Some(&stale_queued)));
     }
 }
