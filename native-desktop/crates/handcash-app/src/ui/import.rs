@@ -13,7 +13,10 @@ use crate::ui::primitives::{DeferredImage, SearchField, SettingsSection};
 use aeon_dioxus::{use_aeon_machine, use_aeon_machine_with};
 use aeon_ui::{button, field};
 use dioxus::prelude::*;
-use handcash_machines::import_item_browser::{ImportItemBrowserInput, ImportItemBrowserMachine};
+use handcash_machines::import_item_browser::{
+    ImportItemBrowserEvent, ImportItemBrowserInput, ImportItemBrowserMachine, ImportItemPage,
+    IMPORT_PAGE_SIZE,
+};
 use handcash_machines::legacy_import::{
     LegacyImportEvent, LegacyImportMachine, LegacyImportSourceState, LegacyImportState,
 };
@@ -188,14 +191,14 @@ pub fn ImportSecretForm(
                     variant: button::ButtonVariant::Solid,
                     class: "btn btn-primary",
                     disabled: !ready || saving,
-                    onclick: move |_| on_submit.call(submit_fields.clone()),
+                    onclick: move |_| { crate::sound::click(); on_submit.call(submit_fields.clone()) },
                     button::Label { if saving { "Saving…" } else { "Save and scan" } }
                 }
                 button::Root {
                     variant: button::ButtonVariant::Ghost,
                     class: "btn btn-ghost",
                     disabled: saving,
-                    onclick: move |_| on_back.call(()),
+                    onclick: move |_| { crate::sound::click(); on_back.call(()) },
                     button::Label { "Back" }
                 }
             }
@@ -206,6 +209,8 @@ pub fn ImportSecretForm(
 pub use crate::ui_helpers::{ImportBrowserItem, ImportedSourceView};
 
 /// 1:1 port of `src/components/import/ImportItemBrowser.tsx`.
+/// Paginates strictly at `IMPORT_PAGE_SIZE` (60 rows) so large wallets (e.g. 6,000+ 1-sat items)
+/// never mount thousands of DOM nodes or freeze layout in `aeon-native`.
 #[component]
 pub fn ImportItemBrowser(
     source_label: String,
@@ -216,7 +221,6 @@ pub fn ImportItemBrowser(
     let browser_chart = use_aeon_machine_with::<ImportItemBrowserMachine>(ImportItemBrowserInput {
         source_id: source_label.clone(),
     });
-    let _ = browser_chart.state();
     let mut query = use_signal(String::new);
     let q = query.read().trim().to_ascii_lowercase();
     let filtered: Vec<ImportBrowserItem> = items
@@ -228,8 +232,24 @@ pub fn ImportItemBrowser(
                 || it.outpoint.to_ascii_lowercase().contains(&q)
         })
         .collect();
+    let total = filtered.len();
+    let page_count = total.max(1).div_ceil(IMPORT_PAGE_SIZE);
+    let raw_page = browser_chart.context().last.unwrap_or(0);
+    let page = raw_page.min(page_count.saturating_sub(1));
+    let start = page.saturating_mul(IMPORT_PAGE_SIZE);
+    let end = (start + IMPORT_PAGE_SIZE).min(total);
+    let visible: Vec<ImportBrowserItem> = if start < total {
+        filtered[start..end].to_vec()
+    } else {
+        Vec::new()
+    };
+    let count_label = if total > crate::legacy_import::MAX_ITEMS_PER_SWEEP_TX {
+        format!("{total} items · {}/tx", crate::legacy_import::MAX_ITEMS_PER_SWEEP_TX)
+    } else {
+        format!("{total} items")
+    };
     let import_outpoints: Vec<String> = filtered.iter().map(|it| it.outpoint.clone()).collect();
-    let import_disabled = import_outpoints.is_empty() || on_import_items.is_none();
+    let import_disabled = total == 0 || on_import_items.is_none();
     let dock = crate::ui::chrome::WalletActionDock::try_use();
     let desired_dock = crate::ui::chrome::DockSpec {
         aria_label: "Import items",
@@ -267,6 +287,29 @@ pub fn ImportItemBrowser(
         Some(desired_dock.clone()),
         dispatch_import,
     );
+    let page_label = format!(
+        "Page {} of {} ({}–{} of {total})",
+        page + 1,
+        page_count,
+        start + 1,
+        end
+    );
+    let set_page = move |next_page: usize, q_now: String| {
+        // Keep `ctx.open` non-empty so `Filter` enters `PageRegionState::Reading` even for empty queries.
+        if browser_chart.context().open.is_none() {
+            browser_chart.send(ImportItemBrowserEvent::Open {
+                group: Some("all".to_string()),
+            });
+        }
+        browser_chart.send(ImportItemBrowserEvent::Filter { query: q_now });
+        browser_chart.send(ImportItemBrowserEvent::ReadPageDone {
+            page: ImportItemPage {
+                items: Vec::new(),
+                last: Some(next_page),
+                more: next_page + 1 < page_count,
+            },
+        });
+    };
     rsx! {
         div {
             class: "nav-child-panel import-item-browser",
@@ -274,7 +317,7 @@ pub fn ImportItemBrowser(
             "data-aeon-state": "ready",
             div { class: "connected-panel-head",
                 h3 { "{source_label}" }
-                span { class: "settings-row-desc", "{filtered.len()} items" }
+                span { class: "settings-row-desc", "{count_label}" }
             }
             div { class: "root-search friends-search", role: "search",
                 SearchField {
@@ -282,10 +325,13 @@ pub fn ImportItemBrowser(
                     label: "Search items".to_string(),
                     placeholder: Some("Name, app or id".to_string()),
                     value: query.read().clone(),
-                    on_value_change: move |next| query.set(next),
+                    on_value_change: move |next: String| {
+                        query.set(next.clone());
+                        set_page(0, next);
+                    },
                 }
             }
-            if filtered.is_empty() {
+            if visible.is_empty() {
                 div { class: "friends-empty",
                     strong { if q.is_empty() { "No items left." } else { "No items found" } }
                     if !q.is_empty() {
@@ -294,10 +340,35 @@ pub fn ImportItemBrowser(
                 }
             } else {
                 ul { class: "connected-app-list", "data-aeon-part": "items",
-                    for item in filtered {
+                    for item in visible {
                         li { key: "{item.outpoint}", class: "connected-app-row",
                             strong { "{item.name}" }
                             span { class: "settings-row-desc", "{item.shelf_label}" }
+                        }
+                    }
+                }
+                if page_count > 1 {
+                    div { class: "actions", "data-aeon-part": "pagination",
+                        button::Root {
+                            variant: button::ButtonVariant::Ghost,
+                            class: "btn btn-ghost",
+                            disabled: page == 0,
+                            onclick: {
+                                let q_prev = q.clone();
+                                move |_| set_page(page.saturating_sub(1), q_prev.clone())
+                            },
+                            button::Label { "Previous" }
+                        }
+                        span { class: "settings-row-desc", "{page_label}" }
+                        button::Root {
+                            variant: button::ButtonVariant::Ghost,
+                            class: "btn btn-ghost",
+                            disabled: page + 1 >= page_count,
+                            onclick: {
+                                let q_next = q.clone();
+                                move |_| set_page(page + 1, q_next.clone())
+                            },
+                            button::Label { "Next" }
                         }
                     }
                 }
@@ -313,6 +384,30 @@ pub fn ImportItemBrowser(
 }
 
 const MIGRATE_LOGIN_URL: &str = "https://migrate.handcash.io/login";
+
+static SWEEP_STOP_FLAG: std::sync::OnceLock<std::sync::Mutex<Option<Arc<std::sync::atomic::AtomicBool>>>> =
+    std::sync::OnceLock::new();
+
+fn reset_sweep_stop_flag() -> Arc<std::sync::atomic::AtomicBool> {
+    let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let slot = SWEEP_STOP_FLAG.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(mut guard) = slot.lock() {
+        if let Some(prev) = guard.replace(flag.clone()) {
+            prev.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    flag
+}
+
+fn request_sweep_pause() {
+    if let Some(slot) = SWEEP_STOP_FLAG.get() {
+        if let Ok(guard) = slot.lock() {
+            if let Some(flag) = guard.as_ref() {
+                flag.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    }
+}
 
 fn format_bsv_sats(sats: u64) -> String {
     let whole = sats / 100_000_000;
@@ -363,7 +458,10 @@ pub fn ImportSourceView(
     #[props(default)] confirming_remove: bool,
     #[props(default)] removing: bool,
     #[props(default)] error: Option<String>,
+    #[props(default)] progress: Option<String>,
+    #[props(default)] percent: Option<u8>,
     #[props(default)] sweep_txid: Option<String>,
+    #[props(default)] on_pause: Option<EventHandler<()>>,
     #[props(default)] on_sweep_coins: Option<EventHandler<()>>,
     #[props(default)] on_confirm_sweep: Option<EventHandler<()>>,
     #[props(default)] on_cancel_sweep: Option<EventHandler<()>>,
@@ -557,10 +655,38 @@ pub fn ImportSourceView(
             if let Some(ref err) = error {
                 p { class: "error", role: "alert", "{err}" }
             }
+            if busy {
+                if let Some(ref msg) = progress {
+                    div { class: "status-banner", "data-tone": "info", "data-aeon-part": "progress", role: "status",
+                        strong {
+                            if let Some(pct) = percent {
+                                "{msg} ({pct}%)"
+                            } else {
+                                "{msg}"
+                            }
+                        }
+                        if let Some(cb) = on_pause {
+                            div { class: "actions",
+                                button::Root {
+                                    variant: button::ButtonVariant::Ghost,
+                                    class: "btn btn-ghost",
+                                    onclick: move |_| { crate::sound::click(); cb.call(()); },
+                                    button::Label { "Pause after batch" }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             if let Some(ref summary) = source.last_sweep_summary {
                 p { class: "settings-row-desc", "data-aeon-part": "last-sweep", "{summary}" }
             } else if let Some(ref txid) = sweep_txid {
                 p { class: "settings-row-desc mono", "data-aeon-part": "last-sweep", "Last sweep tx: {txid}" }
+            }
+            if !busy && !confirming_remove && !removing && source.cash_sats == 0 && source.item_count > 0 {
+                p { class: "settings-hint", "data-aeon-part": "fee-note",
+                    "No BSV on this source — item sweep fees will be paid from your main wallet."
+                }
             }
             if !busy && !confirming_remove && !removing && source.has_scan && source.cash_sats == 0 && source.item_count == 0 {
                 p { class: "settings-hint", "data-aeon-part": "empty",
@@ -578,8 +704,7 @@ pub fn ImportSourceView(
                             variant: button::ButtonVariant::Solid,
                             class: "btn btn-primary",
                             disabled: busy,
-                            onclick: move |_| { if let Some(cb) = on_sweep_coins { cb.call(()); } },
-                            button::Label { if busy { "Sweeping…" } else { "Import coins" } }
+                            onclick: move |_| { crate::sound::click(); if let Some(cb) = on_sweep_coins { cb.call(()); } },                            button::Label { if busy { "Sweeping…" } else { "Import coins" } }
                         }
                     }
                     if source.item_count > 0 {
@@ -587,7 +712,7 @@ pub fn ImportSourceView(
                             variant: button::ButtonVariant::Ghost,
                             class: "btn btn-ghost",
                             disabled: busy,
-                            onclick: move |_| on_open_items.call(()),
+                            onclick: move |_| { crate::sound::click(); on_open_items.call(()) },
                             button::Label { "Choose items" }
                         }
                     }
@@ -596,14 +721,14 @@ pub fn ImportSourceView(
                             variant: if source.cash_sats > 0 { button::ButtonVariant::Ghost } else { button::ButtonVariant::Solid },
                             class: if source.cash_sats > 0 { "btn btn-ghost" } else { "btn btn-primary" },
                             disabled: busy,
-                            onclick: move |_| cb.call(()),
+                            onclick: move |_| { crate::sound::click(); cb.call(()) },
                             button::Label { if busy { "Scanning…" } else if source.has_scan { "Rescan" } else { "Scan" } }
                         }
                     }
                     button::Root {
                         variant: button::ButtonVariant::Ghost,
                         class: "btn btn-ghost",
-                        onclick: move |_| on_back.call(()),
+                        onclick: move |_| { crate::sound::click(); on_back.call(()) },
                         button::Label { "Back" }
                     }
                 }
@@ -613,7 +738,7 @@ pub fn ImportSourceView(
                             variant: button::ButtonVariant::Ghost,
                             class: "btn btn-ghost",
                             disabled: busy,
-                            onclick: move |_| cb.call(()),
+                            onclick: move |_| { crate::sound::click(); cb.call(()) },
                             button::Label { "Remove this wallet" }
                         }
                     }
@@ -777,9 +902,9 @@ pub fn ImportPanel() -> Element {
                 scan_complete: false,
                 last_sweep_summary: None,
             });
-        let items = stored.as_ref().map(|s| s.browser_items()).unwrap_or_default();
         let sweep_txid = stored.as_ref().and_then(|s| s.last_sweep_txid.clone());
         if sub == LegacyImportSourceState::Browsing {
+            let items = stored.as_ref().map(|s| s.browser_items()).unwrap_or_default();
             let sid_items = source_id.clone();
             let svc_items = services.clone();
             let dest_items = active_dest_addr.clone();
@@ -804,24 +929,46 @@ pub fn ImportPanel() -> Element {
                         };
                         let scope = crate::legacy_import::AccountScope::from_summary(&summary);
                         let sid = sid_items.clone();
+                        // LegacyImportMachine only enters Sweeping via Viewing -> Reviewing -> Sweeping.
+                        import_chart.send(LegacyImportEvent::Back);
                         import_chart.send(LegacyImportEvent::Review);
                         import_chart.send(LegacyImportEvent::Confirm);
+                        let stop_flag = reset_sweep_stop_flag();
+                        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+                        let handle = tokio::task::spawn_blocking(move || {
+                            let sel = if outpoints.is_empty() { None } else { Some(outpoints.as_slice()) };
+                            crate::legacy_import::sweep_source_items_with_progress(
+                                &svc,
+                                &scope,
+                                &sid,
+                                sel,
+                                &dest,
+                                Some(stop_flag.as_ref()),
+                                |p| { let _ = tx.send(p); },
+                            )
+                        });
                         spawn(async move {
-                            let res = tokio::task::spawn_blocking(move || {
-                                let sel = if outpoints.is_empty() { None } else { Some(outpoints.as_slice()) };
-                                crate::legacy_import::sweep_source_items(&svc, &scope, &sid, sel, &dest)
-                            })
-                            .await;
+                            while let Some(p) = rx.recv().await {
+                                import_chart.send(LegacyImportEvent::Progress {
+                                    message: p.message,
+                                    percent: p.percent,
+                                });
+                            }
+                            let res = handle.await;
                             match res {
-                                Ok(Ok(_txid)) => {
+                                Ok(Ok(_outcome)) => {
                                     let next = *sources_rev.read() + 1;
                                     sources_rev.set(next);
                                     import_chart.send(LegacyImportEvent::Swept);
                                 }
-                                Ok(Err(error)) => import_chart.send(LegacyImportEvent::Fail {
-                                    error,
-                                    address_walk_available: false,
-                                }),
+                                Ok(Err(error)) => {
+                                    let next = *sources_rev.read() + 1;
+                                    sources_rev.set(next);
+                                    import_chart.send(LegacyImportEvent::Fail {
+                                        error,
+                                        address_walk_available: false,
+                                    });
+                                }
                                 Err(e) => import_chart.send(LegacyImportEvent::Fail {
                                     error: format!("Item sweep task failed: {e}"),
                                     address_walk_available: false,
@@ -849,7 +996,15 @@ pub fn ImportPanel() -> Element {
                 confirming_remove,
                 removing,
                 error: import_ctx.error.clone(),
+                progress: import_ctx.progress.clone(),
+                percent: import_ctx.percent,
                 sweep_txid,
+                on_pause: (sub == LegacyImportSourceState::Sweeping).then(|| {
+                    EventHandler::new(move |_| {
+                        request_sweep_pause();
+                        import_chart.send(LegacyImportEvent::Pause);
+                    })
+                }),
                 on_rescan: {
                     let svc_rescan = services.clone();
                     move |_| {
@@ -926,10 +1081,14 @@ pub fn ImportPanel() -> Element {
                                 sources_rev.set(next);
                                 import_chart.send(LegacyImportEvent::Swept);
                             }
-                            Ok(Err(error)) => import_chart.send(LegacyImportEvent::Fail {
-                                error,
-                                address_walk_available: false,
-                            }),
+                            Ok(Err(error)) => {
+                                let next = *sources_rev.read() + 1;
+                                sources_rev.set(next);
+                                import_chart.send(LegacyImportEvent::Fail {
+                                    error,
+                                    address_walk_available: false,
+                                });
+                            }
                             Err(e) => import_chart.send(LegacyImportEvent::Fail {
                                 error: format!("Sweep task failed: {e}"),
                                 address_walk_available: false,
@@ -993,13 +1152,12 @@ pub fn ImportPanel() -> Element {
                         button::Root {
                             variant: button::ButtonVariant::Ghost,
                             class: "btn btn-ghost",
-                            onclick: move |_| { let _ = crate::platform::open_external_url(MIGRATE_LOGIN_URL); },
-                            button::Label { "Open sign-in again" }
+                            onclick: move |_| { crate::sound::click(); let _ = crate::platform::open_external_url(MIGRATE_LOGIN_URL); },                            button::Label { "Open sign-in again" }
                         }
                         button::Root {
                             variant: button::ButtonVariant::Ghost,
                             class: "btn btn-ghost",
-                            onclick: move |_| import_chart.send(LegacyImportEvent::Back),
+                            onclick: move |_| { crate::sound::click(); import_chart.send(LegacyImportEvent::Back) },
                             button::Label { "Back to imports" }
                         }
                     }
@@ -1033,7 +1191,7 @@ pub fn ImportPanel() -> Element {
                                             class: "settings-nav-row",
                                             "data-aeon-scope": "listRow",
                                             "data-aeon-part": "root",
-                                            onclick: move |_| {
+                                            onclick: move |_| { crate::sound::click();
                                                 import_chart.send(LegacyImportEvent::Open { source_id: sid.clone() });
                                             },
                                             span { "aria-hidden": "true", "data-aeon-scope": "listRow", "data-aeon-part": "leading",
@@ -1052,7 +1210,7 @@ pub fn ImportPanel() -> Element {
                     button::Root {
                         variant: button::ButtonVariant::Ghost,
                         class: "btn btn-ghost",
-                        onclick: move |_| import_chart.send(LegacyImportEvent::Add),
+                        onclick: move |_| { crate::sound::click(); import_chart.send(LegacyImportEvent::Add) },
                         button::Label { "Add another wallet" }
                     }
                 }
@@ -1067,7 +1225,7 @@ pub fn ImportPanel() -> Element {
                                     class: "settings-nav-row",
                                     "data-aeon-scope": "listRow",
                                     "data-aeon-part": "root",
-                                    onclick: move |_| import_chart.send(LegacyImportEvent::Pick { kind: kind.as_str().to_string() }),
+                                    onclick: move |_| { crate::sound::click(); import_chart.send(LegacyImportEvent::Pick { kind: kind.as_str().to_string() }) },
                                     span { "aria-hidden": "true", "data-aeon-scope": "listRow", "data-aeon-part": "leading",
                                         ImportSourceIcon { kind }
                                     }
@@ -1087,7 +1245,7 @@ pub fn ImportPanel() -> Element {
                                     class: "settings-nav-row",
                                     "data-aeon-scope": "listRow",
                                     "data-aeon-part": "root",
-                                    onclick: move |_| import_chart.send(LegacyImportEvent::Pick { kind: kind.as_str().to_string() }),
+                                    onclick: move |_| { crate::sound::click(); import_chart.send(LegacyImportEvent::Pick { kind: kind.as_str().to_string() }) },
                                     span { "aria-hidden": "true", "data-aeon-scope": "listRow", "data-aeon-part": "leading",
                                         ImportSourceIcon { kind }
                                     }
@@ -1103,7 +1261,7 @@ pub fn ImportPanel() -> Element {
                         button::Root {
                             variant: button::ButtonVariant::Ghost,
                             class: "btn btn-ghost",
-                            onclick: move |_| import_chart.send(LegacyImportEvent::Back),
+                            onclick: move |_| { crate::sound::click(); import_chart.send(LegacyImportEvent::Back) },
                             button::Label { "Back" }
                         }
                     }
@@ -1114,7 +1272,7 @@ pub fn ImportPanel() -> Element {
                     button::Root {
                         variant: button::ButtonVariant::Solid,
                         class: "btn btn-primary",
-                        onclick: move |_| {
+                        onclick: move |_| { crate::sound::click();
                             import_chart.send(LegacyImportEvent::SignIn { now_ms: crate::state::now_ms().max(0) as u64 });
                             if let Err(error) = crate::platform::open_external_url(MIGRATE_LOGIN_URL) {
                                 import_chart.send(LegacyImportEvent::Fail { error, address_walk_available: false });

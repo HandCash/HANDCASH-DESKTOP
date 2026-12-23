@@ -1178,7 +1178,7 @@ pub fn SwapPanel(
                                             class: "send-currency-opt",
                                             "data-active": if fiat_mode { Some("") } else { None },
                                             aria_pressed: fiat_mode,
-                                            onclick: move |_| {
+                                            onclick: move |_| { crate::sound::click();
                                                 let changed = {
                                                     let mut w = draft.write();
                                                     if !w.fiat_mode {
@@ -1207,7 +1207,7 @@ pub fn SwapPanel(
                                             class: "send-currency-opt",
                                             "data-active": if !fiat_mode { Some("") } else { None },
                                             aria_pressed: !fiat_mode,
-                                            onclick: move |_| {
+                                            onclick: move |_| { crate::sound::click();
                                                 let changed = {
                                                     let mut w = draft.write();
                                                     if w.fiat_mode {
@@ -1239,7 +1239,7 @@ pub fn SwapPanel(
                         "data-aeon-part": "flip",
                         aria_label: "Swap direction",
                         disabled: held_to == 0,
-                        onclick: move |_| {
+                        onclick: move |_| { crate::sound::click();
                             {
                                 let mut w = draft.write();
                                 let old_from = w.from;
@@ -1310,7 +1310,7 @@ pub fn SwapPanel(
                                                 aria_checked: selected,
                                                 "data-aeon-state": if selected { "selected" } else { "idle" },
                                                 "data-route": "{r.kind}",
-                                                onclick: move |_| swap_chart.send(SwapEvent::Pick { index: idx }),
+                                                onclick: move |_| { crate::sound::click(); swap_chart.send(SwapEvent::Pick { index: idx }) },
                                                 SwapRouteBadge { kind: r.kind.clone() }
                                                 div { class: "settings-row-copy",
                                                     strong { "{r.label}" }
@@ -1475,7 +1475,7 @@ pub fn SwapPanel(
                                     r#type: "button",
                                     class: "settings-row",
                                     disabled: publishing,
-                                    onclick: move |_| swap_chart.send(SwapEvent::Parts { allow: !allow_parts }),
+                                    onclick: move |_| { crate::sound::click(); swap_chart.send(SwapEvent::Parts { allow: !allow_parts }) },
                                     div { class: "settings-row-copy",
                                         strong { "Let takers fill part of it" }
                                         span { class: "settings-row-desc", if allow_parts { "Enabled" } else { "Whole offer only" } }
@@ -1562,7 +1562,7 @@ pub fn SwapPanel(
                                     button {
                                         r#type: "button",
                                         class: "settings-row",
-                                        onclick: move |_| nav_child.set(Some(NavChild::SwapDetail(rec_id.clone()))),
+                                        onclick: move |_| { crate::sound::click(); nav_child.set(Some(NavChild::SwapDetail(rec_id.clone()))) },
                                         SwapPairMark { from: rec.from.as_str().to_string(), to: rec.to.as_str().to_string(), size: 22 }
                                         div { class: "settings-row-copy",
                                             strong { "{title}" }
@@ -1982,7 +1982,7 @@ pub fn SwapOffersPanel(
                                             variant: button::ButtonVariant::Ghost,
                                             class: "btn btn-ghost",
                                             disabled: st == SwapOffersState::Cancelling,
-                                            onclick: move |_| {
+                                            onclick: move |_| { crate::sound::click();
                                                 let nonce = nonce_cancel.clone();
                                                 chart.send(SwapOffersEvent::Cancel { nonce: nonce.clone() });
                                                 if let Some(ref svc) = svc_cancel {
@@ -2248,7 +2248,7 @@ pub fn SwapDetailPanel(
             button::Root {
                 variant: button::ButtonVariant::Ghost,
                 class: "btn btn-ghost",
-                onclick: move |_| {
+                onclick: move |_| { crate::sound::click();
                     if let Some(cb) = on_swap_again { cb.call(()); }
                 },
                 button::Label { "Swap again" }

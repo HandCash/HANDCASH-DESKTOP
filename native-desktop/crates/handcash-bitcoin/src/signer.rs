@@ -173,6 +173,90 @@ pub fn bip143_preimage(
     Ok(preimage)
 }
 
+/// Precomputed transaction-wide BIP-143 digests for `O(N)` multi-input signing.
+/// Covers the common `SIGHASH_ALL` (without `ANYONECANPAY`) case; other sighash modes
+/// fall back to `bip143_preimage`.
+#[derive(Clone, Debug)]
+pub struct Bip143DigestCache {
+    hash_prevouts: [u8; 32],
+    hash_sequence: [u8; 32],
+    hash_outputs: [u8; 32],
+    prev_txids: Vec<[u8; 32]>,
+}
+
+impl Bip143DigestCache {
+    pub fn new(tx: &Transaction) -> Result<Self, BitcoinError> {
+        let mut prevouts_buf = Vec::with_capacity(tx.inputs.len() * 36);
+        let mut seq_buf = Vec::with_capacity(tx.inputs.len() * 4);
+        let mut prev_txids = Vec::with_capacity(tx.inputs.len());
+        for inp in &tx.inputs {
+            let raw = decode_hex(&inp.prev_txid)
+                .map_err(|e| BitcoinError::InvalidHex(e.to_string()))?;
+            if raw.len() != 32 {
+                return Err(BitcoinError::InvalidHex("prev_txid must be 32 bytes".into()));
+            }
+            let mut arr = [0u8; 32];
+            arr.copy_from_slice(&raw);
+            let rev = reverse_32(arr);
+            prevouts_buf.extend_from_slice(&rev);
+            prevouts_buf.extend_from_slice(&inp.prev_vout.to_le_bytes());
+            seq_buf.extend_from_slice(&inp.sequence.to_le_bytes());
+            prev_txids.push(rev);
+        }
+        let mut outputs_buf = Vec::with_capacity(tx.outputs.len() * 34);
+        for o in &tx.outputs {
+            outputs_buf.extend_from_slice(&o.satoshis.to_le_bytes());
+            write_varint(&mut outputs_buf, o.locking_script.len() as u64);
+            outputs_buf.extend_from_slice(&o.locking_script);
+        }
+        Ok(Self {
+            hash_prevouts: double_sha256(&prevouts_buf),
+            hash_sequence: double_sha256(&seq_buf),
+            hash_outputs: double_sha256(&outputs_buf),
+            prev_txids,
+        })
+    }
+}
+
+/// Compute the 32-byte BIP-143 sighash reusing `cache` when signing `SIGHASH_ALL` without `ANYONECANPAY`.
+pub fn bip143_sighash_cached(
+    tx: &Transaction,
+    cache: &Bip143DigestCache,
+    input_index: usize,
+    prev_locking_script: &[u8],
+    prev_satoshis: u64,
+    sighash_type: u32,
+) -> Result<[u8; 32], BitcoinError> {
+    validate_bsv_sighash_type(sighash_type)?;
+    let base_scope = sighash_type & 0x1f;
+    let anyone_can_pay = (sighash_type & SIGHASH_ANYONECANPAY) != 0;
+    if anyone_can_pay || base_scope != SIGHASH_ALL {
+        return bip143_sighash(tx, input_index, prev_locking_script, prev_satoshis, sighash_type);
+    }
+    let input = tx
+        .inputs
+        .get(input_index)
+        .ok_or(BitcoinError::UnexpectedEof)?;
+    let prev_rev = cache
+        .prev_txids
+        .get(input_index)
+        .ok_or(BitcoinError::UnexpectedEof)?;
+    let mut preimage = Vec::with_capacity(156 + prev_locking_script.len());
+    preimage.extend_from_slice(&tx.version.to_le_bytes());
+    preimage.extend_from_slice(&cache.hash_prevouts);
+    preimage.extend_from_slice(&cache.hash_sequence);
+    preimage.extend_from_slice(prev_rev);
+    preimage.extend_from_slice(&input.prev_vout.to_le_bytes());
+    write_varint(&mut preimage, prev_locking_script.len() as u64);
+    preimage.extend_from_slice(prev_locking_script);
+    preimage.extend_from_slice(&prev_satoshis.to_le_bytes());
+    preimage.extend_from_slice(&input.sequence.to_le_bytes());
+    preimage.extend_from_slice(&cache.hash_outputs);
+    preimage.extend_from_slice(&tx.lock_time.to_le_bytes());
+    preimage.extend_from_slice(&sighash_type.to_le_bytes());
+    Ok(double_sha256(&preimage))
+}
+
 /// Compute the 32-byte BIP-143 sighash (`double_sha256(preimage)`).
 pub fn bip143_sighash(
     tx: &Transaction,
@@ -183,6 +267,30 @@ pub fn bip143_sighash(
 ) -> Result<[u8; 32], BitcoinError> {
     let pre = bip143_preimage(tx, input_index, prev_locking_script, prev_satoshis, sighash_type)?;
     Ok(double_sha256(&pre))
+}
+
+/// Sign a single P2PKH input using precomputed BIP-143 digests.
+pub fn sign_p2pkh_input_cached(
+    tx: &mut Transaction,
+    cache: &Bip143DigestCache,
+    input_index: usize,
+    privkey: &SecretKeyBytes,
+    prev_locking_script: &[u8],
+    prev_satoshis: u64,
+    sighash_type: u32,
+) -> Result<(), BitcoinError> {
+    let digest = bip143_sighash_cached(tx, cache, input_index, prev_locking_script, prev_satoshis, sighash_type)?;
+    let mut sig = sign_ecdsa_der(privkey, &digest)
+        .map_err(|e| BitcoinError::SpvFailed(e.to_string()))?;
+    sig.push((sighash_type & 0xff) as u8);
+    let pubkey = privkey
+        .public_key_compressed()
+        .map_err(|e| BitcoinError::SpvFailed(e.to_string()))?;
+    let mut unlocking = Vec::with_capacity(sig.len() + pubkey.len() + 4);
+    push_script_data(&mut unlocking, &sig);
+    push_script_data(&mut unlocking, &pubkey);
+    tx.inputs[input_index].unlocking_script = unlocking;
+    Ok(())
 }
 
 /// Sign a single P2PKH input with low-S DER ECDSA + `sighash_type` byte + compressed pubkey.
@@ -357,9 +465,11 @@ pub fn build_and_sign_p2pkh_tx(
         lock_time: 0,
     };
 
+    let cache = Bip143DigestCache::new(&tx)?;
     for (idx, spec) in inputs.iter().enumerate() {
-        sign_p2pkh_input(
+        sign_p2pkh_input_cached(
             &mut tx,
+            &cache,
             idx,
             &spec.privkey,
             &spec.locking_script,
@@ -551,5 +661,39 @@ mod tests {
         assert_eq!(change, None);
         assert_eq!(fee, 200);
         assert_eq!(built.outputs.len(), 1);
+    }
+
+    #[test]
+    fn bip143_digest_cache_matches_uncached_multi_input_sighash() {
+        let root = SecretKeyBytes::from_hex(&"11".repeat(32)).unwrap();
+        let peer = SecretKeyBytes::from_hex(&"22".repeat(32)).unwrap();
+        let script_a = address_to_locking_script(&root.p2pkh_address(false).unwrap()).unwrap();
+        let script_b = address_to_locking_script(&peer.p2pkh_address(false).unwrap()).unwrap();
+        let tx = Transaction {
+            version: 1,
+            inputs: vec![
+                TxInput { prev_txid: "aa".repeat(32), prev_vout: 0, unlocking_script: vec![], sequence: 0xffff_ffff },
+                TxInput { prev_txid: "bb".repeat(32), prev_vout: 2, unlocking_script: vec![], sequence: 0xffff_fffe },
+                TxInput { prev_txid: "cc".repeat(32), prev_vout: 1, unlocking_script: vec![], sequence: 0xffff_ffff },
+            ],
+            outputs: vec![
+                TxOutput { satoshis: 1, locking_script: script_b.clone() },
+                TxOutput { satoshis: 1, locking_script: script_b.clone() },
+                TxOutput { satoshis: 5_000, locking_script: script_a.clone() },
+            ],
+            lock_time: 0,
+        };
+        let cache = Bip143DigestCache::new(&tx).unwrap();
+        for idx in 0..tx.inputs.len() {
+            for &flag in &[
+                SIGHASH_ALL_FORKID,
+                SIGHASH_SINGLE | SIGHASH_FORKID,
+                SIGHASH_ALL_FORKID | SIGHASH_ANYONECANPAY,
+            ] {
+                let uncached = bip143_sighash(&tx, idx, &script_a, 10_000 + idx as u64, flag).unwrap();
+                let cached = bip143_sighash_cached(&tx, &cache, idx, &script_a, 10_000 + idx as u64, flag).unwrap();
+                assert_eq!(cached, uncached, "mismatch idx={idx} flag=0x{flag:x}");
+            }
+        }
     }
 }

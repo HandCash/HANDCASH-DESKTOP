@@ -132,7 +132,7 @@ pub fn ChatSidebar(
             class: "btn btn-ghost btn-icon",
             title: "Add friend",
             aria_label: "Add friend",
-            onclick: move |_| on_add_friend.call(()),
+            onclick: move |_| { crate::sound::click(); on_add_friend.call(()) },
             PersonAddIcon { size: 18 }
         }
     };
@@ -183,7 +183,7 @@ pub fn ChatSidebar(
                                         r#type: "button",
                                         class: "chat-peer-row",
                                         "data-selected": if selected { Some("") } else { None },
-                                        onclick: move |_| on_select_peer.call(pid.clone()),
+                                        onclick: move |_| { crate::sound::click(); on_select_peer.call(pid.clone()) },
                                         PeerAvatar {
                                             label: peer.label.clone(),
                                             image_url: peer.image_url.clone(),
@@ -234,7 +234,7 @@ pub fn ChatThreadHeader(
                     variant: button::ButtonVariant::Ghost,
                     class: "chat-back-btn btn btn-ghost btn-icon",
                     aria_label: "Back to conversations",
-                    onclick: move |_| back_cb.call(()),
+                    onclick: move |_| { crate::sound::click(); back_cb.call(()) },
                     button::Label { "←" }
                 }
             }
@@ -254,7 +254,7 @@ pub fn ChatThreadHeader(
                 aria_label: call_label.clone(),
                 title: call_label,
                 "data-aeon-state": "ready",
-                onclick: move |_| {
+                onclick: move |_| { crate::sound::click();
                     if let Some(cb) = on_call {
                         cb.call(());
                     } else if crate::ui::friends::is_verified_friend_identity_key(&call_peer_id) {
@@ -268,7 +268,7 @@ pub fn ChatThreadHeader(
                 button::Root {
                     variant: button::ButtonVariant::Ghost,
                     class: "btn btn-ghost",
-                    onclick: move |_| pay_cb.call(()),
+                    onclick: move |_| { crate::sound::click(); pay_cb.call(()) },
                     SendIcon { size: 15 }
                     button::Label { "Pay" }
                 }
@@ -292,7 +292,7 @@ pub fn ChatThreadTabs(
                     class: "chat-thread-tab",
                     "data-active": if section == sec { Some("") } else { None },
                     aria_current: if section == sec { Some("page") } else { None },
-                    onclick: move |_| on_section_change.call(sec),
+                    onclick: move |_| { crate::sound::click(); on_section_change.call(sec) },
                     "{label}"
                 }
             }
@@ -404,7 +404,7 @@ pub fn MessageBubble(
                                 button {
                                     r#type: "button",
                                     class: "chat-card-btn chat-card-btn-ghost",
-                                    onclick: move |_| {
+                                    onclick: move |_| { crate::sound::click();
                                         if let Some(cb) = on_cancel_pay {
                                             cb.call(msg_id_cancel.clone());
                                         }
@@ -414,7 +414,7 @@ pub fn MessageBubble(
                                 button {
                                     r#type: "button",
                                     class: "chat-card-btn chat-card-btn-primary",
-                                    onclick: move |_| {
+                                    onclick: move |_| { crate::sound::click();
                                         if let Some(cb) = on_confirm_pay {
                                             cb.call(msg_id_confirm.clone());
                                         }
@@ -482,7 +482,7 @@ pub fn MessageBubble(
                             r#type: "button",
                             class: "chat-bind-btn",
                             aria_label: "Reply to bind tip",
-                            onclick: move |_| cb.call(msg_id_reply.clone()),
+                            onclick: move |_| { crate::sound::click(); cb.call(msg_id_reply.clone()) },
                             "Reply"
                         }
                     }
@@ -565,7 +565,7 @@ pub fn ChatComposer(
                         li { key: "{verb}",
                             button {
                                 r#type: "button",
-                                onclick: move |_| {
+                                onclick: move |_| { crate::sound::click();
                                     show_commands.set(false);
                                     on_draft_change.call(format!("/{verb} "));
                                 },
@@ -584,7 +584,7 @@ pub fn ChatComposer(
                     aria_label: "Attach file",
                     "data-aeon-state": if can_attach { "ready" } else { "disabled" },
                     disabled: !can_attach,
-                    onclick: move |_| {
+                    onclick: move |_| { crate::sound::click();
                         if let Some(cb) = on_attach {
                             cb.call(());
                         } else if let Ok(Some(att)) = crate::p2p_chat_calls::pick_chat_attachment() {
@@ -599,7 +599,7 @@ pub fn ChatComposer(
                     title: "Commands",
                     aria_label: "Commands",
                     aria_expanded: commands_open,
-                    onclick: move |_| {
+                    onclick: move |_| { crate::sound::click();
                         let next = !*show_commands.read();
                         show_commands.set(next);
                     },
@@ -610,7 +610,7 @@ pub fn ChatComposer(
                     class: "chat-action-btn",
                     title: "Pay",
                     aria_label: "Pay",
-                    onclick: move |_| {
+                    onclick: move |_| { crate::sound::click();
                         if let Some(cb) = on_fill_command {
                             cb.call("pay");
                         } else {
@@ -624,7 +624,7 @@ pub fn ChatComposer(
                     class: "chat-action-btn",
                     title: "Request",
                     aria_label: "Request",
-                    onclick: move |_| {
+                    onclick: move |_| { crate::sound::click();
                         if let Some(cb) = on_fill_command {
                             cb.call("request");
                         } else {
@@ -655,7 +655,7 @@ pub fn ChatComposer(
                     class: "chat-send-btn",
                     aria_label: "Send",
                     disabled: trimmed_empty,
-                    onclick: move |_| {
+                    onclick: move |_| { crate::sound::click();
                         if !trimmed_empty {
                             show_commands.set(false);
                             on_submit.call(());

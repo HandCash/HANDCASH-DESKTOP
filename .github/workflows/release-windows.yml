@@ -71,6 +71,8 @@ jobs:
 
       - name: Build Windows pure-Rust package
         shell: bash
+        env:
+          HANDCASH_RELEASE_SIGNING_PUBLIC_KEY_HEX: ${{ secrets.HANDCASH_RELEASE_SIGNING_PUBLIC_KEY_HEX }}
         run: |
           set -euo pipefail
           rm -rf release

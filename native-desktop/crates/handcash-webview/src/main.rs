@@ -955,7 +955,7 @@ fn main() {
                     }
                     "solana" => {
                         if !solana_enabled {
-                            Err(json!({ "code": "SOLANA_LAB_DISABLED", "description": "Enable Settings -> Labs -> Solana & SPL tokens first." }))
+                            Err(json!({ "code": "SOLANA_LAB_DISABLED", "description": "Enable Settings -> Labs -> Solana dApp bridge first." }))
                         } else {
                             let action = msg.action.as_deref().unwrap_or("");
                             let path = format!("/solana-wallet-standard/{action}");

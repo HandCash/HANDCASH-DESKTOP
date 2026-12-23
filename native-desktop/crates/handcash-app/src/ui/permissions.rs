@@ -20,7 +20,7 @@ use crate::ui::chrome::{
 };
 use crate::ui::primitives::{DeferredImage, ProfileIdenticon};
 use aeon_dioxus::use_aeon_machine;
-use aeon_ui::{button, prompt, segment_group};
+use aeon_ui::{button, dialog, prompt, segment_group};
 use dioxus::prelude::*;
 use handcash_machines::permission_decision::{
     PermissionDecisionEvent, PermissionDecisionMachine, PermissionDecisionState,
@@ -370,7 +370,7 @@ pub fn AutoPayControls(
                 class: "auto-pay-toggle",
                 role: "checkbox",
                 aria_checked: if enabled { "true" } else { "false" },
-                onclick: move |_| {
+                onclick: move |_| { crate::sound::click();
                     if let Some(cb) = on_enabled_change {
                         cb.call(!enabled);
                     }
@@ -490,7 +490,7 @@ pub fn IdentityPublishReview(
         div {
             class: "permission-backdrop",
             "data-hc-dismiss": if dismiss_allowed { Some("true") } else { None },
-            onclick: move |_| {
+            onclick: move |_| { crate::sound::click();
                 if dismiss_allowed {
                     if let Some(cb) = on_backdrop_dismiss { cb.call(()); }
                 }
@@ -548,7 +548,7 @@ pub fn IdentityPublishReview(
                     if stage_str == "refused" {
                         prompt::Primary {
                             class: "btn btn-primary",
-                            onclick: move |_| {
+                            onclick: move |_| { crate::sound::click();
                                 if let Some(cb) = on_dismiss { cb.call(()); }
                             },
                             "Back"
@@ -557,7 +557,7 @@ pub fn IdentityPublishReview(
                         prompt::Secondary {
                             class: "btn btn-ghost",
                             disabled: stage_str == "publishing",
-                            onclick: move |_| {
+                            onclick: move |_| { crate::sound::click();
                                 if let Some(cb) = on_cancel { cb.call(()); }
                             },
                             "Cancel"
@@ -565,7 +565,7 @@ pub fn IdentityPublishReview(
                         prompt::Primary {
                             class: "btn btn-primary",
                             disabled: stage_str != "reviewing",
-                            onclick: move |_| {
+                            onclick: move |_| { crate::sound::click();
                                 if let Some(cb) = on_approve { cb.call(()); }
                             },
                             if stage_str == "publishing" { "Signing…" } else { "{approve_label}" }
@@ -632,7 +632,7 @@ pub fn PermissionDetailsPanel(
                     button::Root {
                         variant: button::ButtonVariant::Ghost,
                         class: "btn btn-ghost btn-compact",
-                        onclick: move |_| {
+                        onclick: move |_| { crate::sound::click();
                             if let Some(cb) = on_clear_auto_pay { cb.call(()); }
                         },
                         button::Label { "Turn off" }
@@ -645,7 +645,7 @@ pub fn PermissionDetailsPanel(
                     button::Root {
                         variant: button::ButtonVariant::Ghost,
                         class: "btn btn-ghost btn-compact",
-                        onclick: move |_| {
+                        onclick: move |_| { crate::sound::click();
                             if let Some(cb) = on_require_receive_approval { cb.call(()); }
                         },
                         button::Label { "Require approval" }
@@ -695,6 +695,11 @@ pub fn resolve_permission_allow(
     if !crate::brc100_native::resolve_pending_permission(id, true) {
         return false;
     }
+    crate::sound::play(if is_connect {
+        crate::sound::WalletSound::Connect
+    } else {
+        crate::sound::WalletSound::Approve
+    });
     if let Some(ap) = auto_pay {
         if let Some(svc) = try_use_context::<std::sync::Arc<crate::state::AppServices>>() {
             let _ = svc.set_auto_pay_settings(origin, ap.enabled, ap.max_usd, ap.window_hours);
@@ -773,6 +778,40 @@ pub struct PermissionNavDockState {
     pub secondary_label: String,
     pub secondary_disabled: bool,
     pub cta: Option<&'static str>,
+}
+
+/// Local wallet confirmation routed into the same approval area as BRC-100 prompts
+/// (`DashboardSideColumn` on desktop, `.compact-only-permission` on compact widths).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocalApprovalRequest {
+    pub id: u64,
+    pub eyebrow: String,
+    pub title: String,
+    pub body: String,
+    pub confirm_label: String,
+    pub cancel_label: String,
+    pub danger: bool,
+    pub state_attr: &'static str,
+}
+
+/// Context slot connecting local panels (e.g. Developer keys) to the shared approval area.
+#[derive(Clone, Copy)]
+pub struct LocalApprovalSlot {
+    pub request: Signal<Option<LocalApprovalRequest>>,
+    /// `(request_id, approved)` set by the approval UI when the user clicks confirm or cancel.
+    pub decision: Signal<Option<(u64, bool)>>,
+}
+
+pub fn next_local_approval_id() -> u64 {
+    static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn use_local_approval_slot() -> LocalApprovalSlot {
+    LocalApprovalSlot {
+        request: use_signal(|| Option::<LocalApprovalRequest>::None),
+        decision: use_signal(|| Option::<(u64, bool)>::None),
+    }
 }
 
 /// Hook creating the paired (dock state, footer click trigger) signals for compact permission nav.
@@ -1080,7 +1119,7 @@ pub fn PermissionRequestPanel(
                             class: "auto-pay-toggle",
                             role: "checkbox",
                             aria_checked: if draft.accept_incoming { "true" } else { "false" },
-                            onclick: move |_| {
+                            onclick: move |_| { crate::sound::click();
                                 let cur = draft_sig.peek().accept_incoming;
                                 draft_sig.write().accept_incoming = !cur;
                             },
@@ -1115,6 +1154,70 @@ pub fn PermissionRequestPanel(
                         on_window_hours_change: move |v| draft_sig.write().window_hours = v,
                     }
                 }
+            }
+        }
+    }
+}
+
+/// Shared approval panel for local wallet confirmations (e.g. Developer keys actions)
+/// reusing `WalletRequestTemplate` and `.permission-side-panel` chrome without fake external-app copy.
+#[component]
+pub fn LocalApprovalPanel(
+    request: LocalApprovalRequest,
+    #[props(default = "inline".to_string())] placement: String,
+    on_confirm: EventHandler<()>,
+    on_cancel: EventHandler<()>,
+) -> Element {
+    let primary_tone = if request.danger {
+        ActionTone::Danger
+    } else {
+        ActionTone::Primary
+    };
+    let primary_icon = if request.danger {
+        ActionIcon::Close
+    } else {
+        ActionIcon::Check
+    };
+    let spec = DockSpec {
+        aria_label: "Wallet confirmation",
+        secondary: Some(DockActionSpec::new_owned(
+            "secondary",
+            request.cancel_label.clone(),
+            ActionTone::Secondary,
+            ActionIcon::Close,
+        )),
+        primary: DockActionSpec::new_owned(
+            "primary",
+            request.confirm_label.clone(),
+            primary_tone,
+            primary_icon,
+        ),
+    };
+    let actions = WalletRequestActions {
+        aria_label: "Wallet confirmation".to_string(),
+        secondary_label: request.cancel_label.clone(),
+        secondary_disabled: false,
+        primary_label: request.confirm_label.clone(),
+        primary_disabled: false,
+    };
+    rsx! {
+        WalletRequestTemplate {
+            scope: "local-approval".to_string(),
+            state: Some(request.state_attr.to_string()),
+            actions,
+            placement,
+            dock_spec_override: Some(spec),
+            use_dock: false,
+            on_secondary: Some(EventHandler::new(move |_| on_cancel.call(()))),
+            on_primary: Some(EventHandler::new(move |_| on_confirm.call(()))),
+            div { class: "connect-app-hero",
+                div { class: "connect-app-hero-copy",
+                    p { class: "permission-eyebrow", "{request.eyebrow}" }
+                    h2 { class: "permission-request-title", "{request.title}" }
+                }
+            }
+            dl { class: "permission-meta",
+                div { dt { "What for" } dd { "{request.body}" } }
             }
         }
     }
@@ -1220,37 +1323,45 @@ pub fn ConnectPermissionDialog(
             "data-aeon-scope": "connect-permission",
             "data-aeon-state": if open { "pending" } else { "idle" },
             if let Some(p) = pending {
-                div {
-                    class: "permission-backdrop",
-                    "data-hc-dismiss": "true",
-                    onclick: move |_| {
-                        if let Some(cb) = on_deny {
-                            cb.call(());
-                        }
-                    },
-                    onkeydown: move |e: KeyboardEvent| {
-                        if e.key() == Key::Escape {
-                            e.stop_propagation();
+                dialog::Root {
+                    open: Some(true),
+                    on_open_change: move |next_open: bool| {
+                        if !next_open {
                             if let Some(cb) = on_deny {
                                 cb.call(());
                             }
                         }
                     },
-                    div {
-                        style: "display: flex; max-width: 100%; max-height: 100%;",
-                        onclick: move |e| e.stop_propagation(),
-                        prompt::Root {
-                            status: prompt::PromptStatus::Pending,
-                            class: "panel modal permission-modal connect-permission-modal",
-                            role: "dialog",
-                            aria_modal: "true",
-                            tabindex: "-1",
-                            PermissionRequestPanel {
-                                pending: p,
-                                placement: "inline".to_string(),
-                                on_duration_change,
-                                on_allow,
-                                on_deny,
+                    dialog::Portal {
+                        dialog::Backdrop {
+                            class: "permission-backdrop",
+                            "data-hc-dismiss": "true",
+                        }
+                        dialog::Positioner { class: "permission-positioner",
+                            div {
+                                style: "display: flex; max-width: 100%; max-height: 100%;",
+                                onkeydown: move |e: KeyboardEvent| {
+                                    if e.key() == Key::Escape {
+                                        e.stop_propagation();
+                                        if let Some(cb) = on_deny {
+                                            cb.call(());
+                                        }
+                                    }
+                                },
+                                prompt::Root {
+                                    status: prompt::PromptStatus::Pending,
+                                    class: "panel modal permission-modal connect-permission-modal",
+                                    role: "dialog",
+                                    aria_modal: "true",
+                                    tabindex: "-1",
+                                    PermissionRequestPanel {
+                                        pending: p,
+                                        placement: "inline".to_string(),
+                                        on_duration_change,
+                                        on_allow,
+                                        on_deny,
+                                    }
+                                }
                             }
                         }
                     }
@@ -1273,37 +1384,45 @@ pub fn ActionPermissionDialog(
             "data-aeon-scope": "action-permission",
             "data-aeon-state": "{state}",
             if let Some(p) = pending {
-                div {
-                    class: "permission-backdrop",
-                    "data-hc-dismiss": "true",
-                    onclick: move |_| {
-                        if let Some(cb) = on_deny {
-                            cb.call(());
-                        }
-                    },
-                    onkeydown: move |e: KeyboardEvent| {
-                        if e.key() == Key::Escape {
-                            e.stop_propagation();
+                dialog::Root {
+                    open: Some(true),
+                    on_open_change: move |next_open: bool| {
+                        if !next_open {
                             if let Some(cb) = on_deny {
                                 cb.call(());
                             }
                         }
                     },
-                    div {
-                        style: "display: flex; max-width: 100%; max-height: 100%;",
-                        onclick: move |e| e.stop_propagation(),
-                        prompt::Root {
-                            status: prompt::PromptStatus::Pending,
-                            class: "panel modal permission-modal action-permission-modal",
-                            role: "dialog",
-                            aria_modal: "true",
-                            tabindex: "-1",
-                            PermissionRequestPanel {
-                                pending: p,
-                                placement: "inline".to_string(),
-                                secondary_label: Some("Cancel".to_string()),
-                                on_allow,
-                                on_deny,
+                    dialog::Portal {
+                        dialog::Backdrop {
+                            class: "permission-backdrop",
+                            "data-hc-dismiss": "true",
+                        }
+                        dialog::Positioner { class: "permission-positioner",
+                            div {
+                                style: "display: flex; max-width: 100%; max-height: 100%;",
+                                onkeydown: move |e: KeyboardEvent| {
+                                    if e.key() == Key::Escape {
+                                        e.stop_propagation();
+                                        if let Some(cb) = on_deny {
+                                            cb.call(());
+                                        }
+                                    }
+                                },
+                                prompt::Root {
+                                    status: prompt::PromptStatus::Pending,
+                                    class: "panel modal permission-modal action-permission-modal",
+                                    role: "dialog",
+                                    aria_modal: "true",
+                                    tabindex: "-1",
+                                    PermissionRequestPanel {
+                                        pending: p,
+                                        placement: "inline".to_string(),
+                                        secondary_label: Some("Cancel".to_string()),
+                                        on_allow,
+                                        on_deny,
+                                    }
+                                }
                             }
                         }
                     }
@@ -1343,7 +1462,11 @@ pub fn PermissionModalHost(
                                 resolve_permission_allow(request_id, true, &origin, &app_name, &title, choice, toast)
                             })),
                             on_deny: Some(Callback::new(move |_| {
-                                crate::brc100_native::resolve_pending_permission(request_id, false)
+                                let ok = crate::brc100_native::resolve_pending_permission(request_id, false);
+                                if ok {
+                                    crate::sound::play(crate::sound::WalletSound::Deny);
+                                }
+                                ok
                             })),
                         }
                     }
@@ -1360,7 +1483,11 @@ pub fn PermissionModalHost(
                                 resolve_permission_allow(request_id, false, &origin, &app_name, &title, choice, toast)
                             })),
                             on_deny: Some(Callback::new(move |_| {
-                                crate::brc100_native::resolve_pending_permission(request_id, false)
+                                let ok = crate::brc100_native::resolve_pending_permission(request_id, false);
+                                if ok {
+                                    crate::sound::play(crate::sound::WalletSound::Deny);
+                                }
+                                ok
                             })),
                         }
                     }

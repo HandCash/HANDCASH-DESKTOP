@@ -876,6 +876,15 @@ impl HandCashTreeApp {
         let Some(ref svc) = self.services else {
             return;
         };
+        if self.auth_form.backup_option == OnboardBackupMode::HandCash
+            && !svc.has_saved_history_backup_prefs()
+        {
+            let mut prefs = svc.load_history_backup_prefs();
+            prefs.base_url = crate::state::SUGGESTED_HISTORY_BACKUP_BASE_URL.to_string();
+            prefs.service_identity_key =
+                Some(crate::service_directory::HANDCASH_SERVICE_ROOT_KEY.to_string());
+            svc.save_history_backup_prefs(&prefs);
+        }
         let summary = self
             .auth_form
             .pending_summary
@@ -1920,6 +1929,9 @@ impl HandCashTreeApp {
     }
 
     fn apply_action(&mut self, action: TreeAction) -> bool {
+        if !matches!(action, TreeAction::ToggleSfx) {
+            crate::sound::click();
+        }
         match action {
             TreeAction::RetryBootstrap => self.bootstrap.send(BootstrapEvent::Retry),
             TreeAction::StartScanLogin => self.start_scan_login(),
@@ -2640,7 +2652,11 @@ impl HandCashTreeApp {
             TreeAction::ToggleSfx => {
                 if let Some(ref svc) = self.services {
                     let cur = svc.sfx_enabled();
-                    svc.set_sfx_enabled(!cur);
+                    let next = !cur;
+                    svc.set_sfx_enabled(next);
+                    if next {
+                        crate::sound::play_force(crate::sound::WalletSound::Receive);
+                    }
                     return true;
                 }
                 false
@@ -2668,6 +2684,16 @@ impl HandCashTreeApp {
             TreeAction::ResolvePermission(id, approved) => {
                 let modal = self.pending_permission.clone().or_else(current_pending_permission);
                 let ok = resolve_pending_permission(id, approved);
+                if ok {
+                    crate::sound::play(if approved {
+                        match modal.as_ref() {
+                            Some(PendingPermissionModal::Connect(_)) => crate::sound::WalletSound::Connect,
+                            _ => crate::sound::WalletSound::Approve,
+                        }
+                    } else {
+                        crate::sound::WalletSound::Deny
+                    });
+                }
                 if ok && approved {
                     if let (Some(ref svc), Some(PendingPermissionModal::Action(view))) =
                         (&self.services, modal.as_ref())
@@ -3615,14 +3641,8 @@ impl HandCashTreeApp {
                     let next = !cur;
                     svc.set_lab_enabled(feat, next);
                     if feat == LabFeature::Solana {
-                        if next {
+                        if next && self.settings_sub.solana_rpc_draft.is_empty() {
                             self.settings_sub.solana_rpc_draft = crate::solana::rpc_url(svc);
-                            self.settings_sub.solana_rpc_status = None;
-                        } else {
-                            if self.selected_coin == MarketCoin::Sol {
-                                self.selected_coin = MarketCoin::Bsv;
-                            }
-                            self.settings_sub.solana_rpc_status = None;
                         }
                     }
                     return true;
@@ -5421,7 +5441,7 @@ mod tests {
 
         let labs_btn = find_button_by_text(&host, "Labs");
         click_node(&mut host, labs_btn);
-        let lab_sol = find_button_by_text(&host, "[ ] Solana & SPL tokens");
+        let lab_sol = find_button_by_text(&host, "[ ] Solana dApp bridge");
         click_node(&mut host, lab_sol);
         assert!(svc.lab_enabled(LabFeature::Solana));
         let back5 = find_button_by_text(&host, "Back");
@@ -5782,6 +5802,56 @@ mod tests {
         click_node(&mut host, file_btn);
         assert_eq!(crate::native_services::resolved_history_base_url(&svc), None);
         assert!(tree_contains_text(&host, "File-only (no cloud backup)"));
+
+        svc.lock();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn onboarding_finish_persists_proxy_backup_url_and_migrates_legacy_workers_dev() {
+        let _guard = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _perm_lock = crate::brc100_native::lock_pending_permissions_for_test();
+        crate::brc100_native::cancel_all_pending_permissions();
+
+        // 1. Legacy saved workers.dev URL transparently normalizes to https://handcash.io/services.
+        let migrated = crate::state::HistoryBackupPrefs::from_stored(
+            Some(r#"{"baseUrl":"https://brc-cloud.bcryderman.workers.dev"}"#),
+            None,
+        );
+        assert_eq!(migrated.base_url, "https://handcash.io/services");
+        assert_eq!(
+            crate::state::HistoryBackupPrefs::from_stored(Some(r#"{"baseUrl":""}"#), None).base_url,
+            ""
+        );
+        assert_eq!(
+            crate::state::HistoryBackupPrefs::from_stored(
+                Some(r#"{"baseUrl":"https://my-backup.example"}"#),
+                None
+            )
+            .base_url,
+            "https://my-backup.example"
+        );
+
+        // 2. Onboarding completion persists the HandCash proxy backup URL when unset (e.g. Joined route).
+        let dir = temp_dir("onboard-backup-proxy");
+        let svc = AppServices::open_in(dir.clone(), false).unwrap();
+        let _ = svc.create_vault("alice", "StrongPass1234!", "main").unwrap();
+        let mut app = HandCashTreeApp::with_services(svc.clone());
+        app.auth_form.backup_option = OnboardBackupMode::HandCash;
+        app.finish_onboarding_session();
+        assert_eq!(
+            crate::native_services::resolved_history_base_url(&svc).as_deref(),
+            Some("https://handcash.io/services")
+        );
+
+        // 3. Explicit file-only opt-out is never overwritten by finish_onboarding_session.
+        svc.save_history_backup_prefs(&crate::state::HistoryBackupPrefs {
+            base_url: String::new(),
+            ..Default::default()
+        });
+        app.auth_form.backup_option = OnboardBackupMode::HandCash;
+        app.finish_onboarding_session();
+        assert_eq!(crate::native_services::resolved_history_base_url(&svc), None);
 
         svc.lock();
         let _ = std::fs::remove_dir_all(&dir);

@@ -3,7 +3,7 @@
 //!
 //! Exposed on the local bridge at `/solana-wallet-standard/{action}` ONLY when:
 //! 1. The request carries the per-process `X-HandCash-Webview-Token` header
-//! 2. Settings -> Labs -> Solana & SPL tokens is enabled
+//! 2. Settings -> Labs -> Solana dApp bridge is enabled
 //! 3. The wallet is unlocked and the user approves the connection/signing prompt
 
 use crate::brc100_native::{
@@ -134,7 +134,7 @@ pub fn handle_request(
         return err_reply(
             403,
             "SOLANA_LAB_DISABLED",
-            "Enable Settings -> Labs -> Solana & SPL tokens first.",
+            "Enable Settings -> Labs -> Solana dApp bridge first.",
         );
     }
 

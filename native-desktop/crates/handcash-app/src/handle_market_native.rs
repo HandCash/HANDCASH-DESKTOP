@@ -41,9 +41,9 @@ pub fn claim_handle_url() -> String {
         .unwrap_or_else(|| "https://market.handcash.io/claim-handle".to_string())
 }
 
-/// Browser handle market page hosted on BRC-CLOUD.
+/// Browser handle market page hosted via the HandCash services proxy.
 pub fn handle_market_web_url() -> String {
-    format!("{}/handles", PUBLIC_BRC_CLOUD_ORIGIN.trim_end_matches('/'))
+    format!("{}/handles", handcash_primitives::HANDCASH_SERVICES_PROXY_URL)
 }
 
 /// Whether the handles market is enabled on the client (BRC-CLOUD remains the live gate).
@@ -79,10 +79,6 @@ pub fn save_claimed_handle_record(
     issued: &HandleIssueResult,
 ) {
     let ik_lower = profile.identity_key.trim().to_ascii_lowercase();
-    let key = format!(
-        "handcash.brc100.claimedHandle:wallet:{}:{}:{}",
-        profile.chain, profile.account_index, ik_lower
-    );
     let mut payload = json!({
         "handle": issued.handle,
         "display": issued.display,
@@ -98,7 +94,13 @@ pub fn save_claimed_handle_record(
         });
     }
     if let Ok(raw) = serde_json::to_string(&payload) {
-        let _ = services.durable.set(&key, &raw, false);
+        for base in ["handcash.brc169.claimedHandle.v1", "handcash.brc100.claimedHandle"] {
+            let key = format!(
+                "{base}:wallet:{}:{}:{}",
+                profile.chain, profile.account_index, ik_lower
+            );
+            let _ = services.durable.set(&key, &raw, false);
+        }
     }
 }
 
@@ -720,12 +722,13 @@ impl HandleMarketProvider for WalletHandleMarketProvider {
             // HC-S14-01: Cryptographically verify the BRC-169 / BRC-52 handle certificate before storing.
             let is_home_domain = domain == brc100_native::HOME_HANDLE_DOMAIN || domain == HOME_HANDLE_DOMAIN;
             let pinned = is_home_domain.then_some(self.pinned_certifier.as_str());
-            let verified_cert = match brc100_native::verify_handle_certificate(
+            let verified_cert = match brc100_native::verify_handle_certificate_with_server_cert(
                 &raw_certificate,
                 &returned_handle,
                 &domain,
                 &returned_ik,
                 pinned,
+                claim_data.get("serverCertificate"),
             ) {
                 brc100_native::HandleCertificateVerdict::Verified(c) => c,
                 brc100_native::HandleCertificateVerdict::Refused(reason) => {
@@ -762,65 +765,80 @@ impl HandleMarketProvider for WalletHandleMarketProvider {
                 .session
                 .lock()
                 .ok()
-                .and_then(|g| g.as_ref().map(|s| s.deriver.clone()));
-            let mut ipt_asset_id = None;
-            let mut ipt_txid = None;
-            let mut ipt_outpoint = None;
-            if let Some(deriver) = active_deriver {
-                match crate::handle_card_3d::fetch_handle_card_assets(
-                    &self.client,
-                    &self.base_url,
-                    &returned_handle,
-                    &returned_ik,
-                )
-                .await
-                {
-                    Ok(assets) => {
-                        let svc_mint = Arc::clone(&self.services);
-                        let sum_mint = summary.clone();
-                        let h_mint = returned_handle.clone();
-                        let mint_res = tokio::task::spawn_blocking(move || {
-                            crate::bnt_native::issue_handle_card_ipt(
-                                &svc_mint,
-                                &sum_mint,
-                                &deriver,
-                                &h_mint,
-                                assets.glb,
-                                assets.image_media_type,
-                                assets.image_bytes,
-                                Some(WALLET_ORIGIN.to_string()),
-                            )
-                        })
-                        .await
-                        .map_err(|e| format!("Handle card IPT mint task failed: {e}"))
-                        .and_then(|r| r);
-                        match mint_res {
-                            Ok(minted) => {
-                                ipt_asset_id = Some(minted.asset_id);
-                                ipt_txid = Some(minted.txid);
-                                ipt_outpoint = Some(minted.outpoint);
-                            }
-                            Err(err) => {
-                                if self.require_card_ipt {
-                                    return Err(HandleIssueError::new(
-                                        HandleIssueErrorCode::Failed,
-                                        err,
-                                        Some("handle-card-ipt-mint-failed".to_string()),
-                                    ));
+                .and_then(|g| {
+                    g.as_ref().and_then(|s| {
+                        (s.summary.account_id == summary.account_id
+                            && s.summary.generation == summary.generation
+                            && s.summary.identity_key.eq_ignore_ascii_case(&returned_ik))
+                            .then(|| s.deriver.clone())
+                    })
+                });
+            let server_ipt =
+                brc100_native::parse_claimed_handle_ipt(&claim_data, &returned_handle, &returned_ik);
+            let mut ipt_asset_id = server_ipt.as_ref().map(|i| i.asset_id.clone());
+            let mut ipt_txid = server_ipt.as_ref().and_then(|i| i.txid.clone());
+            let mut ipt_outpoint = server_ipt.as_ref().map(|i| i.outpoint.clone());
+            let has_server_iptnft = claim_data.get("iptnft").is_some_and(Value::is_object);
+            if server_ipt.is_none() && has_server_iptnft {
+                eprintln!("[handle-claim] server returned iptnft that failed handle/identityKey verification; skipping local mint");
+            }
+            if server_ipt.is_none() && !has_server_iptnft {
+                if let Some(deriver) = active_deriver {
+                    match crate::handle_card_3d::fetch_handle_card_assets(
+                        &self.client,
+                        &self.base_url,
+                        &returned_handle,
+                        &returned_ik,
+                    )
+                    .await
+                    {
+                        Ok(assets) => {
+                            let svc_mint = Arc::clone(&self.services);
+                            let sum_mint = summary.clone();
+                            let h_mint = returned_handle.clone();
+                            let mint_res = tokio::task::spawn_blocking(move || {
+                                crate::bnt_native::issue_handle_card_ipt(
+                                    &svc_mint,
+                                    &sum_mint,
+                                    &deriver,
+                                    &h_mint,
+                                    assets.glb,
+                                    assets.image_media_type,
+                                    assets.image_bytes,
+                                    Some(WALLET_ORIGIN.to_string()),
+                                )
+                            })
+                            .await
+                            .map_err(|e| format!("Handle card IPT mint task failed: {e}"))
+                            .and_then(|r| r);
+                            match mint_res {
+                                Ok(minted) => {
+                                    ipt_asset_id = Some(minted.asset_id);
+                                    ipt_txid = Some(minted.txid);
+                                    ipt_outpoint = Some(minted.outpoint);
                                 }
-                                eprintln!("[handle-claim] 3D handle card IPT mint skipped: {err}");
+                                Err(err) => {
+                                    if self.require_card_ipt {
+                                        return Err(HandleIssueError::new(
+                                            HandleIssueErrorCode::Failed,
+                                            err,
+                                            Some("handle-card-ipt-mint-failed".to_string()),
+                                        ));
+                                    }
+                                    eprintln!("[handle-claim] 3D handle card IPT mint skipped: {err}");
+                                }
                             }
                         }
-                    }
-                    Err(err) => {
-                        if self.require_card_ipt {
-                            return Err(HandleIssueError::new(
-                                HandleIssueErrorCode::Failed,
-                                err,
-                                Some("handle-card-assets-failed".to_string()),
-                            ));
+                        Err(err) => {
+                            if self.require_card_ipt {
+                                return Err(HandleIssueError::new(
+                                    HandleIssueErrorCode::Failed,
+                                    err,
+                                    Some("handle-card-assets-failed".to_string()),
+                                ));
+                            }
+                            eprintln!("[handle-claim] 3D handle card asset fetch skipped: {err}");
                         }
-                        eprintln!("[handle-claim] 3D handle card asset fetch skipped: {err}");
                     }
                 }
             }
@@ -835,6 +853,33 @@ impl HandleMarketProvider for WalletHandleMarketProvider {
                 ipt_outpoint,
             };
             save_claimed_handle_record(&self.services, &summary, &issued);
+            if let Some(ref ipt_info) = server_ipt {
+                let ik_lower = summary.identity_key.trim().to_ascii_lowercase();
+                for base in ["handcash.brc169.claimedHandle.v1", "handcash.brc100.claimedHandle"] {
+                    let key = format!(
+                        "{base}:wallet:{}:{}:{}",
+                        summary.chain, summary.account_index, ik_lower
+                    );
+                    if let Some(mut existing) = self
+                        .services
+                        .durable
+                        .get(&key)
+                        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                    {
+                        existing["ipt"] = json!(ipt_info);
+                        if let Ok(raw) = serde_json::to_string(&existing) {
+                            let _ = self.services.durable.set(&key, &raw, false);
+                        }
+                    }
+                }
+                brc100_native::record_claimed_handle_ipt_activity(
+                    &self.services,
+                    &summary,
+                    &issued.handle,
+                    ipt_info,
+                    WALLET_ORIGIN,
+                );
+            }
             Ok(issued)
         })
     }
@@ -1564,7 +1609,7 @@ mod tests {
     }
 
     #[test]
-    fn identity_panel_renders_buy_handle_and_pending_recovery_ui() {
+    fn identity_panel_omits_buy_handle_and_renders_pending_recovery_ui() {
         use crate::machines::ToastNotice;
         use dioxus::prelude::*;
 
@@ -1608,9 +1653,9 @@ mod tests {
         dom.rebuild_in_place();
         let html = dioxus_ssr::render(&dom);
 
-        assert!(html.contains("data-aeon-part=\"buy-handle\""));
-        assert!(html.contains("Buy a handle"));
-        assert!(html.contains("Buy handle"));
+        assert!(!html.contains("data-aeon-part=\"buy-handle\""));
+        assert!(!html.contains("Buy a handle"));
+        assert!(!html.contains("Buy handle"));
         assert!(html.contains("data-aeon-part=\"pending-handle-purchases\""));
         assert!(html.contains("$nova"));
         assert!(html.contains("Resume issuance"));

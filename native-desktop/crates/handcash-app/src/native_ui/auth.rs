@@ -217,6 +217,17 @@ pub fn project_auth(
                     .scope("auth-shell")
                     .state(state_attr)
                     .children(|b, auth_shell| {
+                        // Payment-mesh backdrop & scrim matching `ui/auth.rs` / `AuthMeshBackground.tsx`
+                        b.div(auth_shell)
+                            .class("auth-shell-mesh")
+                            .attr("aria-hidden", "true")
+                            .attr("data-aeon-part", "backdrop")
+                            .inline_style("position:absolute;inset:0;pointer-events:none;z-index:0;background:radial-gradient(ellipse 68% 58% at 18% 24%, rgba(56,251,148,0.16) 0%, rgba(56,251,148,0.03) 48%, transparent 74%),radial-gradient(ellipse 62% 54% at 84% 76%, rgba(56,251,148,0.14) 0%, rgba(16,185,129,0.04) 46%, transparent 72%),radial-gradient(ellipse 46% 40% at 52% 48%, rgba(56,251,148,0.06) 0%, transparent 70%);");
+                        b.div(auth_shell)
+                            .class("auth-shell-scrim")
+                            .attr("aria-hidden", "true")
+                            .attr("data-aeon-part", "scrim")
+                            .inline_style("position:absolute;inset:0;pointer-events:none;z-index:1;");
                         b.div(auth_shell)
                             .class("auth-shell-content")
                             .inline_style("display:flex;flex-direction:column;gap:14px;width:384px;max-width:100%;min-width:0;box-sizing:border-box;")
@@ -296,12 +307,13 @@ fn project_entry(
 
     let sign_in_id = b
         .button(content)
-        .class("btn btn-ghost")
+        .class("btn btn-link")
+        .inline_style("background:transparent;border:none;box-shadow:none;padding:6px 8px;color:var(--hc-text-muted,rgba(245,245,247,0.78));font-size:13px;font-weight:500;text-transform:none;letter-spacing:normal;width:auto;align-self:center;cursor:pointer;")
         .clickable()
         .text(if has_vault {
             "Unlock existing wallet"
         } else {
-            "Restore with key slices or phrase"
+            "Log in with key slices or mnemonic"
         })
         .finish();
     actions.on_click(
@@ -312,15 +324,6 @@ fn project_entry(
             AuthFormMode::Shares
         }),
     );
-
-    let migrate_id = b
-        .button(content)
-        .class("btn btn-ghost auth-alt-btn")
-        .attr("data-aeon-part", "migrate")
-        .clickable()
-        .text("Recover an old HandCash wallet")
-        .finish();
-    actions.on_click(migrate_id, TreeAction::SetAuthMode(AuthFormMode::Migration));
 
     b.p(content)
         .class("auth-entry-tagline")

@@ -318,19 +318,32 @@ pub fn write_http_response_with_connection<W: Write>(
 fn reason_phrase(status: u16) -> &'static str {
     match status {
         200 => "OK",
+        201 => "Created",
+        202 => "Accepted",
         204 => "No Content",
         400 => "Bad Request",
         401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        408 => "Request Timeout",
+        409 => "Conflict",
         412 => "Precondition Failed",
         413 => "Payload Too Large",
+        415 => "Unsupported Media Type",
+        422 => "Unprocessable Content",
         429 => "Too Many Requests",
         500 => "Internal Server Error",
+        501 => "Not Implemented",
+        502 => "Bad Gateway",
         503 => "Service Unavailable",
         504 => "Gateway Timeout",
-        _ => "OK",
+        100..=199 => "Informational",
+        200..=299 => "OK",
+        300..=399 => "Redirection",
+        400..=499 => "Client Error",
+        500..=599 => "Server Error",
+        _ => "Unknown",
     }
 }
 
@@ -406,5 +419,19 @@ mod tests {
             .chain(std::io::repeat(b'T'));
         let err2 = read_http_request(stream2, 1024).unwrap_err();
         assert!(matches!(err2, ParseError::BadRequest(ref m) if m.contains("chunk trailer line too large")), "{err2:?}");
+    }
+
+    #[test]
+    fn reason_phrase_never_maps_unknown_error_status_to_ok() {
+        assert_eq!(reason_phrase(201), "Created");
+        assert_eq!(reason_phrase(409), "Conflict");
+        assert_eq!(reason_phrase(422), "Unprocessable Content");
+        assert_eq!(reason_phrase(502), "Bad Gateway");
+        assert_eq!(reason_phrase(499), "Client Error");
+        assert_eq!(reason_phrase(599), "Server Error");
+        assert_eq!(reason_phrase(302), "Redirection");
+        assert_eq!(reason_phrase(999), "Unknown");
+        assert_ne!(reason_phrase(418), "OK");
+        assert_ne!(reason_phrase(502), "OK");
     }
 }

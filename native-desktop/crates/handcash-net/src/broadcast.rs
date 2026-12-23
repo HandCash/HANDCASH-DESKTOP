@@ -370,7 +370,15 @@ impl Broadcaster {
             .await
             .ok()?;
         let code = resp.status().as_u16();
-        let body = resp.text().await.unwrap_or_default();
+        let body = match resp.text().await {
+            Ok(body) => body,
+            Err(_) => {
+                if code == 429 || code >= 500 {
+                    self.limiter.note_rate_limited("api.bitails.io", None).await;
+                }
+                return None;
+            }
+        };
         if let Some(verdict) = classify_bitails_post(code, &body) {
             self.limiter.note_success("api.bitails.io").await;
             return Some(verdict);
@@ -427,24 +435,59 @@ fn body_means_already_known(body: &str) -> bool {
 /// `{"error": {"code": -25, "message": "missing-inputs"}}` in the JSON body.
 /// Only responses with no error (or `error.code == -27` / already-in-mempool) count as accepted.
 pub fn classify_bitails_post(code: u16, body: &str) -> Option<BroadcastVerdict> {
-    if let Ok(json) = serde_json::from_str::<serde_json::Value>(body) {
-        if let Some(err) = json.get("error").filter(|v| !v.is_null()) {
-            let err_code = err.get("code").and_then(|v| v.as_i64());
-            let err_msg = err
-                .get("message")
-                .and_then(|v| v.as_str())
-                .or_else(|| err.as_str())
-                .unwrap_or("");
-            if err_code == Some(-27) || body_means_already_known(err_msg) {
-                return Some(BroadcastVerdict::Accepted {
-                    provider: "bitails".into(),
-                    status_code: code,
-                });
-            }
-            return None;
-        }
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return None;
     }
-    if (200..300).contains(&code) || body_means_already_known(body) {
+    let Ok(json) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+        // Never treat unreadable, empty, or malformed JSON (e.g. truncated HTTP 201
+        // rejection payload) as broadcast success.
+        return if !trimmed.starts_with('{')
+            && !trimmed.starts_with('[')
+            && body_means_already_known(trimmed)
+        {
+            Some(BroadcastVerdict::Accepted {
+                provider: "bitails".into(),
+                status_code: code,
+            })
+        } else {
+            None
+        };
+    };
+    let obj = json.as_object()?;
+    if let Some(err) = obj.get("error").filter(|v| !v.is_null()) {
+        let err_code = err.get("code").and_then(|v| v.as_i64());
+        let err_msg = err
+            .get("message")
+            .and_then(|v| v.as_str())
+            .or_else(|| err.as_str())
+            .unwrap_or("");
+        if err_code == Some(-27) || body_means_already_known(err_msg) {
+            return Some(BroadcastVerdict::Accepted {
+                provider: "bitails".into(),
+                status_code: code,
+            });
+        }
+        return None;
+    }
+    if (200..300).contains(&code) {
+        let has_txid = obj
+            .get("txid")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| !s.trim().is_empty());
+        if has_txid {
+            return Some(BroadcastVerdict::Accepted {
+                provider: "bitails".into(),
+                status_code: code,
+            });
+        }
+        return None;
+    }
+    if obj
+        .get("message")
+        .and_then(|v| v.as_str())
+        .is_some_and(body_means_already_known)
+    {
         return Some(BroadcastVerdict::Accepted {
             provider: "bitails".into(),
             status_code: code,
@@ -1009,6 +1052,22 @@ mod tests {
             ),
             None
         );
+        assert_eq!(classify_bitails_post(201, ""), None);
+        assert_eq!(classify_bitails_post(201, "   "), None);
+        assert_eq!(classify_bitails_post(201, r#"{"error":{"code":-25,"message":"missing"#), None);
+        assert_eq!(classify_bitails_post(201, r#"{"error":{"code":-25,"message":"already known"#), None);
+        assert_eq!(classify_bitails_post(201, "<html>502 Bad Gateway</html>"), None);
+        assert_eq!(classify_bitails_post(201, r#"{}"#), None);
+        assert_eq!(classify_bitails_post(201, r#"{"status":"rejected"}"#), None);
+        assert_eq!(classify_bitails_post(201, r#"{"txid":""}"#), None);
+        assert!(matches!(
+            classify_bitails_post(201, r#"{"txid":"abcd","error":null}"#),
+            Some(BroadcastVerdict::Accepted { provider, status_code: 201 }) if provider == "bitails"
+        ));
+        assert!(matches!(
+            classify_bitails_post(400, "txn-already-in-mempool"),
+            Some(BroadcastVerdict::Accepted { provider, status_code: 400 }) if provider == "bitails"
+        ));
     }
 
     #[test]

@@ -350,9 +350,15 @@ impl Brc100Bridge {
     }
 
     /// Update the active internal account context for BRC-185 Section 6 epoch invalidation.
-    /// Any change immediately retires all live HTTP epoch bindings with `cause: account-changed`.
+    /// Any change immediately retires all live HTTP epoch bindings with `cause: account-changed`
+    /// and clears the spend deduplication ledger so prior-account spends never replay or hang.
     pub fn set_account_context(&self, context: Option<String>) {
-        self.brc185.set_account_context(context);
+        if self.brc185.set_account_context(context) {
+            self.spend_ledger.clear(bridge_error_reply(
+                "WALLET_BRIDGE_PENDING: the active account changed while a spend was in progress — it may have completed on the previous account; reconcile before retrying",
+                "",
+            ));
+        }
     }
 
     /// Rotate persisted BRC-185 continuity keys (e.g. on wallet reset) and retire active bindings.
@@ -824,7 +830,11 @@ impl Brc100Bridge {
             }
         }
         {
+            *self.bound_endpoints.lock().unwrap() = BoundEndpoints::default();
+        }
+        {
             let mut dp = self.device_peer.lock().unwrap();
+            dp.active_leases = 0;
             if let Some(peer) = dp.listener.take() {
                 self.stop_device_peer_locked(peer);
             }
@@ -1681,7 +1691,13 @@ impl Brc100Bridge {
                 (Some(o), None) => Some(o.to_string()),
                 (None, None) => None,
             };
-            let key = spend_request_key(combined_caller.as_deref(), &req.path, &body_str);
+            let account_ctx = self.brc185.current_account_context();
+            let key = spend_request_key(
+                account_ctx.as_deref(),
+                combined_caller.as_deref(),
+                &req.path,
+                &body_str,
+            );
             match self.spend_ledger.begin(key, request_id) {
                 SpendBegin::Replay(reply) => {
                     self.log.append(
@@ -2886,6 +2902,45 @@ mod tests {
         assert_eq!(*cancelled.lock().unwrap(), vec!["WALLET_BRIDGE_PROMPT_TIMEOUT".to_string()]);
 
         bridge.stop();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn stop_clears_bound_endpoints_and_active_leases_and_account_switch_clears_spend_ledger() {
+        let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("hc-brc100-stop-reset-{stamp}"));
+        let log = HostLog::open(dir.join("logs"));
+        let bridge = Brc100Bridge::new(dir.clone(), log);
+        bridge.set_device_peer_port(0);
+        bridge.start_with_ports(0, 0, 0, false);
+        assert!(bridge.probe_loopback_http());
+
+        let _lease = bridge.acquire_device_peer_lease();
+        assert!(bridge.is_device_peer_online());
+        assert_eq!(bridge.device_peer.lock().unwrap().active_leases, 1);
+
+        // Seed spend ledger on account 1, then verify switch to account 2 clears it
+        // without affecting same-account no-op calls.
+        bridge.set_account_context(Some("acct-1".into()));
+        let k1 = spend_request_key(Some("acct-1"), Some("https://app.test"), "/createAction", "{}");
+        assert!(matches!(bridge.spend_ledger.begin(k1.clone(), 101), SpendBegin::Dispatch));
+        bridge.set_account_context(Some("acct-1".into()));
+        assert!(matches!(bridge.spend_ledger.begin(k1.clone(), 102), SpendBegin::Join { .. }));
+        bridge.set_account_context(Some("acct-2".into()));
+        assert!(matches!(bridge.spend_ledger.begin(k1, 103), SpendBegin::Dispatch));
+
+        bridge.stop();
+        assert!(!bridge.probe_loopback_http());
+        let ep = bridge.bound_endpoints.lock().unwrap();
+        assert_eq!(ep.http_port, 0);
+        assert_eq!(ep.https_port, 0);
+        assert!(!ep.http_has_ipv6);
+        assert!(!ep.https_has_ipv6);
+        drop(ep);
+        assert_eq!(bridge.device_peer.lock().unwrap().active_leases, 0);
+        assert!(!bridge.is_device_peer_online());
+        drop(_lease);
+
         let _ = std::fs::remove_dir_all(dir);
     }
 }

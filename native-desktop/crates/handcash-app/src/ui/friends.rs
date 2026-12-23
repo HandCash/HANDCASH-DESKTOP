@@ -139,7 +139,7 @@ pub fn FriendsPanel(
                         class: "wallet-nav-chrome-btn",
                         aria_label: "Open messages",
                         title: "Messages",
-                        onclick: move |_| nav_child.set(Some(NavChild::Messages(None))),
+                        onclick: move |_| { crate::sound::click(); nav_child.set(Some(NavChild::Messages(None))) },
                         MessagesIcon { size: 16 }
                     }
                     }
@@ -148,7 +148,7 @@ pub fn FriendsPanel(
                         class: "wallet-nav-chrome-btn",
                         aria_label: "Add friend",
                         title: "Add friend",
-                        onclick: move |_| nav_child.set(Some(NavChild::AddFriend)),
+                        onclick: move |_| { crate::sound::click(); nav_child.set(Some(NavChild::AddFriend)) },
                         PersonAddIcon { size: 16 }
                     }
                     CollectionViewToggle { view }
@@ -164,7 +164,7 @@ pub fn FriendsPanel(
                         button::Root {
                             variant: button::ButtonVariant::Solid,
                             class: "btn btn-primary",
-                            onclick: move |_| nav_child.set(Some(NavChild::AddFriend)),
+                            onclick: move |_| { crate::sound::click(); nav_child.set(Some(NavChild::AddFriend)) },
                             button::Label { "Add friend" }
                         }
                     }),
@@ -188,7 +188,7 @@ pub fn FriendsPanel(
                                             button {
                                                 r#type: "button",
                                                 class: "collection-grid-main",
-                                                onclick: move |_| nav_child.set(Some(NavChild::FriendDetails(fid.clone()))),
+                                                onclick: move |_| { crate::sound::click(); nav_child.set(Some(NavChild::FriendDetails(fid.clone()))) },
                                                 PeerAvatar {
                                                     label: friend.label.clone(),
                                                     class: "friend-avatar friend-avatar-lg",
@@ -224,7 +224,7 @@ pub fn FriendsPanel(
                                             button {
                                                 r#type: "button",
                                                 class: "friend-row-main",
-                                                onclick: move |_| nav_child.set(Some(NavChild::FriendDetails(fid.clone()))),
+                                                onclick: move |_| { crate::sound::click(); nav_child.set(Some(NavChild::FriendDetails(fid.clone()))) },
                                                 PeerAvatar {
                                                     label: friend.label.clone(),
                                                     image_url: img_url,
@@ -277,7 +277,12 @@ pub fn add_verified_friend(
             return Err("Enable network access to verify this $handle's BRC-169 identity certificate.".into());
         }
         let verified = crate::brc100_native::resolve_and_verify_cloud_handle(services, trimmed)?;
-        services.add_friend(&verified.identity_key, Some(&verified.display))
+        services.add_verified_handle_friend(
+            &verified.identity_key,
+            &verified.handle,
+            &verified.display,
+            verified.messagebox.as_deref(),
+        )
     } else {
         services.add_friend(trimmed, custom_label)
     };
@@ -713,7 +718,7 @@ pub fn FriendDetailsPanel(
                         button::Root {
                             variant: button::ButtonVariant::Ghost,
                             class: "btn btn-ghost",
-                            onclick: move |_| {
+                            onclick: move |_| { crate::sound::click();
                                 let next_lbl = edit_label.read().clone();
                                 match svc_save.update_friend_label(&fid_save, &next_lbl) {
                                     Ok(updated) => {
@@ -764,7 +769,7 @@ pub fn FriendDetailsPanel(
                     button {
                         r#type: "button",
                         class: "friend-copy-action",
-                        onclick: move |_| {
+                        onclick: move |_| { crate::sound::click();
                             if let Some(path) = crate::platform::pick_file(
                                 Some("HandCash Identity Card (.json)"),
                                 &["json"],
@@ -834,7 +839,7 @@ pub fn FriendDetailsPanel(
                 button::Root {
                     variant: button::ButtonVariant::Solid,
                     class: "btn btn-primary",
-                    onclick: move |_| {
+                    onclick: move |_| { crate::sound::click();
                         dock_spec.set(None);
                         nav_child.set(Some(NavChild::Messages(Some(fid_msg.clone()))));
                     },
@@ -1131,7 +1136,7 @@ pub fn MessagesPanel(
                                 button::Root {
                                     variant: button::ButtonVariant::Solid,
                                     class: "btn btn-primary",
-                                    onclick: move |_| nav_child.set(Some(NavChild::AddFriend)),
+                                    onclick: move |_| { crate::sound::click(); nav_child.set(Some(NavChild::AddFriend)) },
                                     button::Label { "Add friend" }
                                 }
                             }),

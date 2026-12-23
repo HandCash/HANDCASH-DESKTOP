@@ -1534,7 +1534,7 @@ pub fn PaymentFiltersPanel(mut filters: Signal<PaymentFilters>, origins: Vec<Str
                             r#type: "button",
                             class: if cur.kind == opt { "payment-filter-option is-active" } else { "payment-filter-option" },
                             aria_pressed: cur.kind == opt,
-                            onclick: move |_| {
+                            onclick: move |_| { crate::sound::click();
                                 let mut next = filters.read().clone();
                                 next.kind = opt;
                                 filters.set(next);
@@ -1558,7 +1558,7 @@ pub fn PaymentFiltersPanel(mut filters: Signal<PaymentFilters>, origins: Vec<Str
                             r#type: "button",
                             class: if cur.status == opt { "payment-filter-option is-active" } else { "payment-filter-option" },
                             aria_pressed: cur.status == opt,
-                            onclick: move |_| {
+                            onclick: move |_| { crate::sound::click();
                                 let mut next = filters.read().clone();
                                 next.status = opt;
                                 filters.set(next);
@@ -1577,7 +1577,7 @@ pub fn PaymentFiltersPanel(mut filters: Signal<PaymentFilters>, origins: Vec<Str
                             r#type: "button",
                             class: if cur.origin.is_none() { "payment-filter-option is-active" } else { "payment-filter-option" },
                             aria_pressed: cur.origin.is_none(),
-                            onclick: move |_| {
+                            onclick: move |_| { crate::sound::click();
                                 let mut next = filters.read().clone();
                                 next.origin = None;
                                 filters.set(next);
@@ -1596,7 +1596,7 @@ pub fn PaymentFiltersPanel(mut filters: Signal<PaymentFilters>, origins: Vec<Str
                                         r#type: "button",
                                         class: if active { "payment-filter-option is-active" } else { "payment-filter-option" },
                                         aria_pressed: active,
-                                        onclick: move |_| {
+                                        onclick: move |_| { crate::sound::click();
                                             let mut next = filters.read().clone();
                                             next.origin = Some(orig_click.clone());
                                             filters.set(next);
@@ -1623,7 +1623,7 @@ pub fn PaymentFiltersPanel(mut filters: Signal<PaymentFilters>, origins: Vec<Str
                             r#type: "button",
                             class: if cur.time == opt { "payment-filter-option is-active" } else { "payment-filter-option" },
                             aria_pressed: cur.time == opt,
-                            onclick: move |_| {
+                            onclick: move |_| { crate::sound::click();
                                 let mut next = filters.read().clone();
                                 next.time = opt;
                                 filters.set(next);
@@ -1710,7 +1710,7 @@ pub fn ActivityFeed(
                         button::Root {
                             variant: button::ButtonVariant::Ghost,
                             class: "btn btn-ghost",
-                            onclick: move |_| filters.set(PaymentFilters::default()),
+                            onclick: move |_| { crate::sound::click(); filters.set(PaymentFilters::default()) },
                             button::Label { "Clear filters" }
                         }
                     }),
@@ -1761,7 +1761,7 @@ pub fn ActivityFeed(
                                 button {
                                     r#type: "button",
                                     class: if failed || lc_state == "invalidated" { "history-row history-row-btn is-failed" } else { "history-row history-row-btn" },
-                                    onclick: move |_| {
+                                    onclick: move |_| { crate::sound::click();
                                         nav_child.set(Some(NavChild::PaymentDetails(aid.clone())));
                                     },
                                     HistoryIconCluster { row: row_clone, meta: row_meta, own_profile: own_prof }
@@ -1810,7 +1810,7 @@ pub fn ActivityFeed(
                         button {
                             r#type: "button",
                             class: "history-view-all",
-                            onclick: move |_| {
+                            onclick: move |_| { crate::sound::click();
                                 nav_section.set(NavSection::Activity);
                                 nav_child.set(None);
                             },
@@ -1822,7 +1822,7 @@ pub fn ActivityFeed(
                         button {
                             r#type: "button",
                             class: "history-view-all",
-                            onclick: move |_| {
+                            onclick: move |_| { crate::sound::click();
                                 local_ui.write().visible_limit = cur_visible_limit.saturating_add(30);
                             },
                             "Show more activity ({hidden_loaded_count} more)"
@@ -1835,7 +1835,7 @@ pub fn ActivityFeed(
                                 r#type: "button",
                                 class: "history-view-all",
                                 disabled: is_loading_more,
-                                onclick: move |_| {
+                                onclick: move |_| { crate::sound::click();
                                     if matches!(load_more_chart.state(), handcash_machines::async_action::AsyncActionState::Busy) { return; }
                                     local_ui.write().visible_limit = cur_visible_limit.saturating_add(30);
                                     load_more_chart.send(handcash_machines::async_action::AsyncActionEvent::Start { action: "load-more".into() });
@@ -1885,7 +1885,7 @@ pub fn ActivityFeed(
                                 "Filters".into()
                             },
                             "data-active": if is_filters_open || active_filter_count > 0 { Some("true") } else { None },
-                            onclick: move |_| {
+                            onclick: move |_| { crate::sound::click();
                                 if let Some(mut ext) = filters_open_ext {
                                     let next = !*ext.read();
                                     ext.set(next);
@@ -1909,7 +1909,7 @@ pub fn ActivityFeed(
                             "btn btn-ghost payment-filter-toggle"
                         },
                         aria_expanded: is_filters_open,
-                        onclick: move |_| {
+                        onclick: move |_| { crate::sound::click();
                             if let Some(mut ext) = filters_open_ext {
                                 let next = !*ext.read();
                                 ext.set(next);
@@ -2184,7 +2184,7 @@ pub fn PaymentDetailsPanel(
                                 r#type: "button",
                                 class: "payment-details-woc",
                                 "data-aeon-part": "open-tx-item",
-                                onclick: move |_| nav_sig.set(Some(target.clone())),
+                                onclick: move |_| { crate::sound::click(); nav_sig.set(Some(target.clone())) },
                                 CollectablesIcon { size: 14 }
                                 span { if is_token { "View asset" } else { "View item" } }
                             }
@@ -2197,7 +2197,7 @@ pub fn PaymentDetailsPanel(
                                     button {
                                         r#type: "button",
                                         class: "payment-details-woc",
-                                        onclick: move |_| {
+                                        onclick: move |_| { crate::sound::click();
                                             let res = if let Some(ref svc) = svc_open {
                                                 crate::ui::app_browser::open_url_with_preference(
                                                     svc,
@@ -2267,7 +2267,7 @@ pub fn PaymentDetailsPanel(
                                         variant: button::ButtonVariant::Solid,
                                         class: "btn btn-primary",
                                         disabled: action_busy,
-                                        onclick: move |_| {
+                                        onclick: move |_| { crate::sound::click();
                                             if matches!(action_chart.state(), handcash_machines::async_action::AsyncActionState::Busy) { return; }
                                             action_chart.send(handcash_machines::async_action::AsyncActionEvent::Start { action: "rebroadcast".into() });
                                             let svc = svc_retry.clone();
@@ -2333,7 +2333,7 @@ pub fn PaymentDetailsPanel(
                                         button::Root {
                                             variant: button::ButtonVariant::Ghost,
                                             class: "btn btn-ghost",
-                                            onclick: move |_| {
+                                            onclick: move |_| { crate::sound::click();
                                                 let res = if let Some(ref svc) = svc_conflict {
                                                     crate::ui::app_browser::open_url_with_preference(
                                                         svc,
@@ -2368,7 +2368,7 @@ pub fn PaymentDetailsPanel(
                                                 variant: button::ButtonVariant::Ghost,
                                                 class: "btn btn-ghost",
                                                 disabled: action_busy,
-                                                onclick: move |_| {
+                                                onclick: move |_| { crate::sound::click();
                                                     if matches!(action_chart.state(), handcash_machines::async_action::AsyncActionState::Busy) { return; }
                                                     action_chart.send(handcash_machines::async_action::AsyncActionEvent::Start { action: "clear".into() });
                                                     let svc = svc_clear.clone();
@@ -2490,7 +2490,7 @@ pub fn PaymentDetailsPanel(
                                 button {
                                     r#type: "button",
                                     class: "payment-tx-id is-link",
-                                    onclick: move |_| nav_sig.set(Some(target.clone())),
+                                    onclick: move |_| { crate::sound::click(); nav_sig.set(Some(target.clone())) },
                                     "{sym}"
                                 }
                             } else {
@@ -2539,7 +2539,7 @@ pub fn PaymentDetailsPanel(
                                 button {
                                     r#type: "button",
                                     class: "payment-tx-id is-link",
-                                    onclick: move |_| nav_sig.set(Some(target.clone())),
+                                    onclick: move |_| { crate::sound::click(); nav_sig.set(Some(target.clone())) },
                                     "{name}"
                                 }
                             } else {
@@ -2710,7 +2710,7 @@ pub fn PaymentDetailsPanel(
                             button {
                                 r#type: "button",
                                 class: "payment-tx-id is-link",
-                                onclick: move |_| nav_sig.set(Some(target.clone())),
+                                onclick: move |_| { crate::sound::click(); nav_sig.set(Some(target.clone())) },
                                 "{lbl}"
                             }
                         }
@@ -2734,7 +2734,7 @@ pub fn PaymentDetailsPanel(
                                         button {
                                             r#type: "button",
                                             class: "payment-tx-id is-link",
-                                            onclick: move |_| nav_sig.set(Some(NavChild::FriendDetails(friend.id.clone()))),
+                                            onclick: move |_| { crate::sound::click(); nav_sig.set(Some(NavChild::FriendDetails(friend.id.clone()))) },
                                             "{friend.label}"
                                         }
                                         if !friend.identity_key.trim().is_empty() {
@@ -2772,7 +2772,7 @@ pub fn PaymentDetailsPanel(
                                             button {
                                                 r#type: "button",
                                                 class: "payment-tx-id is-link",
-                                                onclick: move |_| nav_sig.set(Some(NavChild::AppDetails(orig_nav.clone()))),
+                                                onclick: move |_| { crate::sound::click(); nav_sig.set(Some(NavChild::AppDetails(orig_nav.clone()))) },
                                                 "{origin}"
                                             }
                                         } else {
@@ -2884,7 +2884,7 @@ pub fn PaymentDetailsPanel(
                                                     button {
                                                         r#type: "button",
                                                         class: "history-title is-link",
-                                                        onclick: move |_| nav_sig.set(Some(target.clone())),
+                                                        onclick: move |_| { crate::sound::click(); nav_sig.set(Some(target.clone())) },
                                                         "{name}"
                                                     }
                                                 } else {
@@ -2983,7 +2983,7 @@ pub fn WalletJobRow(
                 r#type: "button",
                 class: "history-row history-row-btn",
                 aria_label: "{aria_label}",
-                onclick: move |_| {
+                onclick: move |_| { crate::sound::click();
                     if let Some(cb) = on_open {
                         cb.call(());
                     }
@@ -3071,7 +3071,7 @@ pub fn PendingPhraseImportRow(
                 r#type: "button",
                 class: "history-row history-row-btn",
                 aria_label: "Review paused collectable import, {detail}",
-                onclick: move |_| {
+                onclick: move |_| { crate::sound::click();
                     if let Some(cb) = on_open {
                         cb.call(());
                     }
@@ -3266,7 +3266,7 @@ pub fn SigninApprovalRowItem(
                 class: "history-row history-row-btn",
                 aria_expanded: is_open,
                 aria_label: "{row.title}, {row.detail}",
-                onclick: move |_| expanded.set(!is_open),
+                onclick: move |_| { crate::sound::click(); expanded.set(!is_open) },
                 div { class: "history-icon-wrap",
                     div { class: "history-icon",
                         span { class: "history-item-thumb-icon", aria_hidden: true,
@@ -3328,7 +3328,7 @@ pub fn SigninApprovalRowItem(
                                     r#type: "button",
                                     class: "btn btn-primary",
                                     tabindex: "-1",
-                                    onclick: move |_| {
+                                    onclick: move |_| { crate::sound::click();
                                         if let Some(cb) = on_approve {
                                             cb.call(key_approve.clone());
                                         }
@@ -3340,7 +3340,7 @@ pub fn SigninApprovalRowItem(
                                 r#type: "button",
                                 class: "btn btn-ghost",
                                 tabindex: "-1",
-                                onclick: move |_| {
+                                onclick: move |_| { crate::sound::click();
                                     if let Some(cb) = on_refuse {
                                         cb.call(key_refuse.clone());
                                     }
@@ -3402,7 +3402,7 @@ pub fn SwapActivityRow(
             button {
                 r#type: "button",
                 class: "history-row history-row-btn",
-                onclick: move |_| {
+                onclick: move |_| { crate::sound::click();
                     if let Some(cb) = on_open {
                         cb.call(id_click.clone());
                     }
@@ -4398,5 +4398,21 @@ mod activity_subcomponent_tests {
         let grouped = group_bnt_mint_rows(vec![&fee, &mint, &issue, &unrelated], &meta);
         let ids: Vec<&str> = grouped.iter().map(|r| r.activity_id.as_str()).collect();
         assert_eq!(ids, vec!["mint-1", "other-1"]);
+
+        let ipt_mint = mk("ipt-mint-1", "in", 0, "Minted $alice identity key", None, base + 1_000);
+        let ipt_issue = mk("ipt-issue-1", "out", -250, "Issue $alice identity key (IPT)", Some("handcash"), base);
+        let mut ipt_meta = std::collections::HashMap::new();
+        ipt_meta.insert(
+            "ipt-mint-1".to_string(),
+            ActivityDisplayMeta {
+                is_item: true,
+                item_name: Some("$alice identity key".into()),
+                method: Some("mint-collectable".into()),
+                ..Default::default()
+            },
+        );
+        let ipt_grouped = group_bnt_mint_rows(vec![&ipt_mint, &ipt_issue, &unrelated], &ipt_meta);
+        let ipt_ids: Vec<&str> = ipt_grouped.iter().map(|r| r.activity_id.as_str()).collect();
+        assert_eq!(ipt_ids, vec!["ipt-mint-1", "other-1"]);
     }
 }

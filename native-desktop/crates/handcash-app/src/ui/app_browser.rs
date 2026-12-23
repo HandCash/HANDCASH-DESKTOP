@@ -102,7 +102,7 @@ pub fn AppLaunchMenu(
             class: "btn btn-primary btn-icon connected-app-icon-action",
             aria_label: "Launch {name}",
             title: "Launch {name}",
-            onclick: move |_| {
+            onclick: move |_| { crate::sound::click();
                 if let Some(cb) = on_launch {
                     cb.call((orig.clone(), safe_url.clone()));
                 }
@@ -318,7 +318,7 @@ pub fn AppsSearchBar(
                             button {
                                 r#type: "button",
                                 class: "settings-row",
-                                onclick: move |_| {
+                                onclick: move |_| { crate::sound::click();
                                     if let Some(cb) = on_open_address {
                                         cb.call(host.clone());
                                     }
@@ -382,7 +382,7 @@ pub fn AppBrowserTabSwitcher(
                         r#type: "button",
                         aria_label: "Previous page",
                         disabled: prev_origin.is_none(),
-                        onclick: move |_| {
+                        onclick: move |_| { crate::sound::click();
                             if let Some(o) = prev_origin.clone() { on_select.call(o); }
                         },
                         BackIcon { size: 18 }
@@ -391,7 +391,7 @@ pub fn AppBrowserTabSwitcher(
                         r#type: "button",
                         aria_label: "Next page",
                         disabled: next_origin.is_none(),
-                        onclick: move |_| {
+                        onclick: move |_| { crate::sound::click();
                             if let Some(o) = next_origin.clone() { on_select.call(o); }
                         },
                         BackIcon { size: 18 }
@@ -399,7 +399,7 @@ pub fn AppBrowserTabSwitcher(
                     button::Root {
                         variant: button::ButtonVariant::Ghost,
                         class: "btn btn-ghost",
-                        onclick: move |_| on_done.call(()),
+                        onclick: move |_| { crate::sound::click(); on_done.call(()) },
                         button::Label { "Done" }
                     }
                 }
@@ -419,7 +419,7 @@ pub fn AppBrowserTabSwitcher(
                                     r#type: "button",
                                     class: "app-browser-tab-select app-browser-tab-card-main",
                                     aria_label: "Open {tab.name}",
-                                    onclick: move |_| {
+                                    onclick: move |_| { crate::sound::click();
                                         on_select.call(sel_origin.clone());
                                         if is_active {
                                             on_done.call(());
@@ -453,7 +453,7 @@ pub fn AppBrowserTabSwitcher(
                                     r#type: "button",
                                     class: "app-browser-tab-close",
                                     aria_label: "Close {tab.name} tab",
-                                    onclick: move |_| on_close.call(close_origin.clone()),
+                                    onclick: move |_| { crate::sound::click(); on_close.call(close_origin.clone()) },
                                     CloseIcon { size: 16 }
                                 }
                             }
@@ -557,7 +557,7 @@ pub fn AppBrowserPanel(
                         button::Root {
                             variant: button::ButtonVariant::Ghost,
                             class: "btn btn-ghost",
-                            onclick: move |_| {
+                            onclick: move |_| { crate::sound::click();
                                 if let Some(cb) = on_close { cb.call(close_orig.clone()); }
                             },
                             button::Label { "Close tab" }
@@ -820,7 +820,7 @@ pub fn AppBrowserPanel(
                         aria_label: "Back",
                         title: "Back",
                         disabled: !history.back,
-                        onclick: move |_| {
+                        onclick: move |_| { crate::sound::click();
                             page_chart.send(AppBrowserPageEvent::Back);
                             #[cfg(feature = "aeon-servo")]
                             if let Some(ref host) = servo_back {
@@ -835,7 +835,7 @@ pub fn AppBrowserPanel(
                         aria_label: "Forward",
                         title: "Forward",
                         disabled: !history.forward,
-                        onclick: move |_| {
+                        onclick: move |_| { crate::sound::click();
                             page_chart.send(AppBrowserPageEvent::Forward);
                             #[cfg(feature = "aeon-servo")]
                             if let Some(ref host) = servo_fwd {
@@ -849,7 +849,7 @@ pub fn AppBrowserPanel(
                             r#type: "button",
                             aria_label: "Stop loading",
                             title: "Stop loading",
-                            onclick: move |_| {
+                            onclick: move |_| { crate::sound::click();
                                 page_chart.send(AppBrowserPageEvent::Stop);
                                 #[cfg(feature = "aeon-servo")]
                                 if let Some(ref host) = servo_stop {
@@ -864,7 +864,7 @@ pub fn AppBrowserPanel(
                             aria_label: "Reload",
                             title: "Reload",
                             disabled: display_url.is_empty(),
-                            onclick: move |_| {
+                            onclick: move |_| { crate::sound::click();
                                 page_chart.send(AppBrowserPageEvent::Reload);
                                 #[cfg(feature = "aeon-servo")]
                                 if let Some(ref host) = servo_reload {
@@ -938,7 +938,7 @@ pub fn AppBrowserPanel(
                         "data-aeon-part": "location",
                         "data-aeon-state": location_attr,
                         title: "{display_url}",
-                        onclick: move |_| page_chart.send(AppBrowserPageEvent::SetEditingAddress(true)),
+                        onclick: move |_| { crate::sound::click(); page_chart.send(AppBrowserPageEvent::SetEditingAddress(true)) },
                         strong {
                             if location_kind == AppBrowserLocation::App {
                                 LockIcon { size: 11 }
@@ -956,7 +956,7 @@ pub fn AppBrowserPanel(
                         aria_label: "Open in system browser",
                         title: "Open in system browser",
                         disabled: ext_url.is_empty(),
-                        onclick: move |_| {
+                        onclick: move |_| { crate::sound::click();
                             if ext_url.is_empty() {
                                 return;
                             }
@@ -972,7 +972,7 @@ pub fn AppBrowserPanel(
                         r#type: "button",
                         aria_label: "Close {display_name} tab",
                         title: "Close tab",
-                        onclick: move |_| {
+                        onclick: move |_| { crate::sound::click();
                             if let Some(cb) = on_close {
                                 cb.call(close_orig.clone());
                             }
@@ -1089,7 +1089,7 @@ pub fn AppBrowserPanel(
                             button::Root {
                                 variant: button::ButtonVariant::Solid,
                                 class: "btn btn-primary",
-                                onclick: move |_| {
+                                onclick: move |_| { crate::sound::click();
                                     page_chart.send(AppBrowserPageEvent::Retry);
                                     #[cfg(feature = "aeon-servo")]
                                     if let Some(ref host) = servo_retry {
@@ -1101,7 +1101,7 @@ pub fn AppBrowserPanel(
                             button::Root {
                                 variant: button::ButtonVariant::Ghost,
                                 class: "btn btn-ghost",
-                                onclick: move |_| {
+                                onclick: move |_| { crate::sound::click();
                                     if !ext_url_fail.is_empty() {
                                         if let Some(cb) = on_open_external {
                                             cb.call(ext_url_fail.clone());

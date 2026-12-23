@@ -124,9 +124,9 @@ fn render_model_frame(
     let key = (source.hash, yaw_deg, pitch_deg, zoom_pct, is_dragging);
     if let Some(ref scene) = source.scene {
         let (req_w, req_h, ssaa) = if is_dragging {
-            (440, 330, false)
+            (320, 240, false)
         } else {
-            (640, 480, true)
+            (480, 360, true)
         };
         let (w, h, rgba) = crate::handle_card_3d::render_parsed_glb_orbit(
             scene,
@@ -214,6 +214,7 @@ pub fn DeferredModelViewer(
     let cur_pitch = viewer.context().pitch_deg;
     let cur_zoom = viewer.context().zoom_pct;
     let mut drag_state = use_signal(|| Option::<(f64, f64, f64, f64)>::None);
+    let mut last_press_ms = use_signal(|| 0i64);
     let is_remote = src.starts_with("http://") || src.starts_with("https://");
     let is_allowed_remote =
         is_remote && handcash_shell::bridge_protocol::is_allowed_https_or_loopback_url(&src);
@@ -298,16 +299,41 @@ pub fn DeferredModelViewer(
                     div {
                         class: "collectable-model-preview",
                         style: if drag_state.read().is_some() { "cursor:grabbing;user-select:none;" } else { "cursor:grab;user-select:none;" },
-                        onpointerdown: move |e| {
+                        onmousedown: move |e| {
+                            let primary = e
+                                .trigger_button()
+                                .is_none_or(|b| b == dioxus_elements::input_data::MouseButton::Primary);
+                            if !primary {
+                                return;
+                            }
+                            let now = crate::state::now_ms();
+                            let prev = *last_press_ms.read();
+                            if prev > 0 && now.saturating_sub(prev) < 350 {
+                                last_press_ms.set(0);
+                                drag_state.set(None);
+                                viewer.send(ModelViewerEvent::ResetView);
+                                return;
+                            }
+                            last_press_ms.set(now);
                             let c = e.client_coordinates();
                             drag_state.set(Some((c.x, c.y, 0.0, 0.0)));
                         },
-                        onpointermove: move |e| {
+                        onmousemove: move |e| {
+                            if drag_state.read().is_none() {
+                                return;
+                            }
+                            if !e
+                                .held_buttons()
+                                .contains(dioxus_elements::input_data::MouseButton::Primary)
+                            {
+                                drag_state.set(None);
+                                return;
+                            }
                             let mut st = drag_state.write();
                             if let Some((lx, ly, acc_x, acc_y)) = *st {
                                 let c = e.client_coordinates();
-                                let nx = acc_x + (c.x - lx) * 0.72;
-                                let ny = acc_y + (c.y - ly) * 0.55;
+                                let nx = acc_x + (c.x - lx) * 0.9;
+                                let ny = acc_y + (c.y - ly) * 0.7;
                                 let dyaw = nx.trunc() as i32;
                                 let dpitch = ny.trunc() as i32;
                                 *st = Some((c.x, c.y, nx - dyaw as f64, ny - dpitch as f64));
@@ -319,9 +345,8 @@ pub fn DeferredModelViewer(
                                 }
                             }
                         },
-                        onpointerup: move |_| drag_state.set(None),
-                        onpointerleave: move |_| drag_state.set(None),
-                        onpointercancel: move |_| drag_state.set(None),
+                        onmouseup: move |_| drag_state.set(None),
+                        onmouseleave: move |_| drag_state.set(None),
                         onwheel: move |e| {
                             let dy = match e.delta() {
                                 dioxus_elements::geometry::WheelDelta::Pixels(p) => p.y,
@@ -334,6 +359,7 @@ pub fn DeferredModelViewer(
                             }
                         },
                         ondoubleclick: move |_| {
+                            last_press_ms.set(0);
                             drag_state.set(None);
                             viewer.send(ModelViewerEvent::ResetView);
                         },
@@ -341,7 +367,7 @@ pub fn DeferredModelViewer(
                             src: "{png_uri}",
                             alt: "{alt}",
                             draggable: "false",
-                            style: "width:100%;height:100%;max-height:260px;object-fit:contain;border-radius:12px;display:block;pointer-events:none;",
+                            style: "width:100%;height:100%;max-height:148px;object-fit:contain;border-radius:10px;display:block;pointer-events:none;",
                             "aeon-image": {
                                 #[cfg(feature = "aeon")]
                                 { f.shaded_image.clone().map(|img| img.into_attr_value()) }
@@ -351,7 +377,7 @@ pub fn DeferredModelViewer(
                         }
                     }
                     div { class: "collectable-model-hud",
-                        span { class: "collectable-model-hint", "Drag · Scroll · 2× click reset" }
+                        span { class: "collectable-model-hint", "Drag · Scroll · 2× reset" }
                     }
                 } else if let (Some(ref svg_uri), Some(ref summary)) = (f.wireframe_svg_uri.as_ref(), f.wireframe_summary.as_ref()) {
                     div { class: "collectable-model-preview",
@@ -374,7 +400,7 @@ pub fn DeferredModelViewer(
                             button::Root {
                                 variant: button::ButtonVariant::Ghost,
                                 class: "btn btn-ghost",
-                                onclick: move |_| cb.call(open_src.clone()),
+                                onclick: move |_| { crate::sound::click(); cb.call(open_src.clone()) },
                                 button::Label { "Open externally" }
                             }
                         }
@@ -392,14 +418,14 @@ pub fn DeferredModelViewer(
                             button::Root {
                                 variant: button::ButtonVariant::Ghost,
                                 class: "btn btn-ghost",
-                                onclick: move |_| viewer.send(ModelViewerEvent::Retry),
+                                onclick: move |_| { crate::sound::click(); viewer.send(ModelViewerEvent::Retry) },
                                 button::Label { "Try again" }
                             }
                             if let Some(cb) = on_open_external {
                                 button::Root {
                                     variant: button::ButtonVariant::Ghost,
                                     class: "btn btn-ghost",
-                                    onclick: move |_| cb.call(open_src.clone()),
+                                    onclick: move |_| { crate::sound::click(); cb.call(open_src.clone()) },
                                     button::Label { "Open externally" }
                                 }
                             }
@@ -419,14 +445,14 @@ pub fn DeferredModelViewer(
                         button::Root {
                             variant: button::ButtonVariant::Ghost,
                             class: "btn btn-ghost",
-                            onclick: move |_| viewer.send(ModelViewerEvent::Retry),
+                            onclick: move |_| { crate::sound::click(); viewer.send(ModelViewerEvent::Retry) },
                             button::Label { "Try again" }
                         }
                         if let Some(cb) = on_open_external {
                             button::Root {
                                 variant: button::ButtonVariant::Ghost,
                                 class: "btn btn-ghost",
-                                onclick: move |_| cb.call(open_src.clone()),
+                                onclick: move |_| { crate::sound::click(); cb.call(open_src.clone()) },
                                 button::Label { "Open externally" }
                             }
                         }
@@ -504,7 +530,7 @@ pub fn AssetHistoryList(
                                             class: "payment-tx-id is-link",
                                             style: "text-align:left;font-weight:700;",
                                             title: "View transaction",
-                                            onclick: move |_| cb.call(ev_id.clone()),
+                                            onclick: move |_| { crate::sound::click(); cb.call(ev_id.clone()) },
                                             "{ev.title}"
                                         }
                                     }
@@ -520,7 +546,7 @@ pub fn AssetHistoryList(
                                             r#type: "button",
                                             class: "item-history-chip",
                                             title: "Open contact",
-                                            onclick: move |_| {
+                                            onclick: move |_| { crate::sound::click();
                                                 if let Some(cb) = on_open_contact {
                                                     cb.call(contact.clone());
                                                 }
@@ -533,7 +559,7 @@ pub fn AssetHistoryList(
                                             r#type: "button",
                                             class: "item-history-chip",
                                             title: "Open asset",
-                                            onclick: move |_| {
+                                            onclick: move |_| { crate::sound::click();
                                                 if let Some(cb) = on_open_asset {
                                                     cb.call(asset.clone());
                                                 }
@@ -753,7 +779,7 @@ pub fn BntChip(
                     aria_checked: if selected { "true" } else { "false" },
                     "data-state": if selected { "checked" } else { "unchecked" },
                     "data-checked": if selected { Some("") } else { None },
-                    onclick: move |e| {
+                    onclick: move |e| { crate::sound::click();
                         e.stop_propagation();
                         cb.call(!selected);
                     },
@@ -767,7 +793,7 @@ pub fn BntChip(
                 class: "token-chip-main",
                 title: "{title}",
                 aria_label: "{lbl}, {asset.amount_display}, BNT. Open",
-                onclick: move |_| on_open.call(id.clone()),
+                onclick: move |_| { crate::sound::click(); on_open.call(id.clone()) },
                 span { class: "collectable-media collectable-media-sm collectable-media-token token-chip-face",
                     FungibleTokenFace {
                         token_id: asset.asset_id.clone(),
@@ -1027,7 +1053,7 @@ pub fn BntShelf(
                                     variant: button::ButtonVariant::Ghost,
                                     class: "btn btn-ghost",
                                     disabled: is_busy,
-                                    onclick: move |_| {
+                                    onclick: move |_| { crate::sound::click();
                                         action_chart.send(handcash_machines::async_action::AsyncActionEvent::Reset);
                                         if let Some(mut ext) = composing_ext {
                                             ext.set(None);
@@ -1040,7 +1066,7 @@ pub fn BntShelf(
                                     variant: button::ButtonVariant::Ghost,
                                     class: "btn btn-ghost",
                                     disabled: is_busy,
-                                    onclick: move |_| {
+                                    onclick: move |_| { crate::sound::click();
                                         let Some(svc) = svc_burn.clone() else {
                                             action_chart.send(handcash_machines::async_action::AsyncActionEvent::Fail {
                                                 error: "Wallet service unavailable.".to_string(),
@@ -1111,7 +1137,7 @@ pub fn BntShelf(
                                     variant: button::ButtonVariant::Solid,
                                     class: "btn btn-primary",
                                     disabled: is_busy,
-                                    onclick: move |_| {
+                                    onclick: move |_| { crate::sound::click();
                                         let Some(svc) = svc_send.clone() else {
                                             action_chart.send(handcash_machines::async_action::AsyncActionEvent::Fail {
                                                 error: "Wallet service unavailable.".to_string(),
@@ -1530,7 +1556,7 @@ pub fn BntAssetDetailsPanel(
                         button {
                             r#type: "button",
                             class: "btn btn-ghost btn-icon",
-                            onclick: move |_| {
+                            onclick: move |_| { crate::sound::click();
                                 match copy_to_clipboard(&asset_id_copy) {
                                     Ok(()) => toast.set(Some(ToastNotice {
                                         title: "Asset ID copied".into(),
@@ -1597,7 +1623,7 @@ pub fn BntAssetDetailsPanel(
                         r#type: "button",
                         class: "mono collectable-meta-copy",
                         title: "Click to copy asset ID\n{asset_id_meta}",
-                        onclick: move |_| {
+                        onclick: move |_| { crate::sound::click();
                             let _ = copy_to_clipboard(&asset_id_meta);
                             toast.set(Some(ToastNotice {
                                 title: "Asset ID copied".into(),
@@ -1615,7 +1641,7 @@ pub fn BntAssetDetailsPanel(
                         r#type: "button",
                         class: "mono collectable-meta-copy",
                         title: "Click to copy deploy\n{deploy_meta}",
-                        onclick: move |_| {
+                        onclick: move |_| { crate::sound::click();
                             let _ = copy_to_clipboard(&deploy_meta);
                             toast.set(Some(ToastNotice {
                                 title: "Deploy copied".into(),
@@ -1635,7 +1661,7 @@ pub fn BntAssetDetailsPanel(
                         r#type: "button",
                         class: "mono collectable-meta-copy",
                         title: "Click to copy ID tag\n{id_tag_meta}",
-                        onclick: move |_| {
+                        onclick: move |_| { crate::sound::click();
                             let _ = copy_to_clipboard(&id_tag_meta);
                             toast.set(Some(ToastNotice {
                                 title: "ID tag copied".into(),
@@ -1658,7 +1684,7 @@ pub fn BntAssetDetailsPanel(
                                     r#type: "button",
                                     class: "mono collectable-meta-copy",
                                     title: "Click to copy collection\n{col_copy}",
-                                    onclick: move |_| {
+                                    onclick: move |_| { crate::sound::click();
                                         let _ = copy_to_clipboard(&col_copy);
                                         toast.set(Some(ToastNotice {
                                             title: "Collection copied".into(),
@@ -1680,7 +1706,7 @@ pub fn BntAssetDetailsPanel(
                             r#type: "button",
                             class: "mono collectable-meta-copy",
                             title: "Click to copy issuer key\n{iss_k}",
-                            onclick: move |_| {
+                            onclick: move |_| { crate::sound::click();
                                 let _ = copy_to_clipboard(&iss_k);
                                 toast.set(Some(ToastNotice {
                                     title: "Issuer copied".into(),
@@ -2020,7 +2046,7 @@ pub fn SendBntPanel(
                                         spellcheck: false,
                                         value: "{raw_to}",
                                         onfocus: move |_| show_contacts.set(true),
-                                        onclick: move |_| show_contacts.set(true),
+                                        onclick: move |_| { crate::sound::click(); show_contacts.set(true) },
                                         oninput: move |e| {
                                             send_chart.send(AssetSendEvent::Edit {
                                                 to: Some(e.value()),
@@ -2044,7 +2070,7 @@ pub fn SendBntPanel(
                                                         button {
                                                             r#type: "button",
                                                             class: "friend-suggest-item",
-                                                            onclick: move |_| {
+                                                            onclick: move |_| { crate::sound::click();
                                                                 show_contacts.set(false);
                                                                 send_chart.send(AssetSendEvent::Edit {
                                                                     to: Some(target.clone()),
@@ -2072,7 +2098,7 @@ pub fn SendBntPanel(
                                         button {
                                             r#type: "button",
                                             class: "link-btn",
-                                            onclick: move |_| {
+                                            onclick: move |_| { crate::sound::click();
                                                 send_chart.send(AssetSendEvent::Edit {
                                                     to: None,
                                                     quantity: Some(max_display.clone()),
@@ -2580,7 +2606,7 @@ pub fn BurnBntPanel(
                                         button {
                                             r#type: "button",
                                             class: "link-btn",
-                                            onclick: move |_| {
+                                            onclick: move |_| { crate::sound::click();
                                                 burn_chart.send(AssetBurnUiEvent::SetAmount {
                                                     amount: max_display.clone(),
                                                 });
@@ -2664,7 +2690,7 @@ pub fn IptAcceptRequestPanel(
                         variant: button::ButtonVariant::Solid,
                         class: "btn btn-primary",
                         disabled: busy,
-                        onclick: move |_| {
+                        onclick: move |_| { crate::sound::click();
                             let ef_bytes = hex::decode(ef_submit.trim()).unwrap_or_default();
                             let req = IptAcceptRequest {
                                 sender: sender_submit.clone(),
@@ -2734,7 +2760,7 @@ pub fn IptAcceptRequestPanel(
                 button::Root {
                     variant: button::ButtonVariant::Ghost,
                     class: "btn btn-ghost",
-                    onclick: move |_| {
+                    onclick: move |_| { crate::sound::click();
                         ipt_chart.send(IptAcceptRequestEvent::Cancel);
                         if let Some(cb) = on_cancel {
                             cb.call(());
@@ -2848,5 +2874,101 @@ mod tests {
         let unsafe_html = dioxus_ssr::render(&unsafe_dom);
         assert!(unsafe_html.contains("3D preview unavailable"));
         assert!(unsafe_html.contains("https:// or loopback http://"));
+    }
+
+    #[cfg(feature = "aeon")]
+    #[test]
+    fn deferred_model_viewer_drags_and_sizes_compactly_in_aeon_native() {
+        use base64::Engine as _;
+        use dioxus_elements::input_data::MouseButton;
+        let glb = crate::handle_card_3d::build_minimal_card_glb();
+        let data_uri = format!(
+            "data:model/gltf-binary;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(&glb)
+        );
+        let mut session = aeon_native::AeonNativeSession::new_with_props(
+            |(src, alt): (String, String)| {
+                let css = crate::css_scope::scope_html_css(&format!(
+                    "{}\n{}\n{}",
+                    crate::theme::AEON_ELECTRON_CSS,
+                    crate::theme::HANDCASH_CSS,
+                    crate::theme::LAYOUT_COMPACT_CSS
+                ));
+                let ov = crate::theme::build_theme_override_css(
+                    &crate::theme::ResolvedTheme::dark_handcash(),
+                );
+                rsx! {
+                    style { "{css}" }
+                    style { "{ov}" }
+                    div { class: "hc-root", "data-hc": "", "data-aeon-theme": "handcash", "data-aeon-mode": "dark",
+                        div { class: "collectable-details-hero is-model",
+                            div { class: "collectable-model-stage",
+                                DeferredModelViewer { src, alt }
+                            }
+                            div { class: "collectable-details-copy", h3 { "Card" } }
+                        }
+                    }
+                }
+            },
+            (data_uri, "Test Card 3D".to_string()),
+            720.0,
+            480.0,
+        );
+        let find_class = |s: &aeon_native::AeonNativeSession, cls: &str| {
+            s.tree
+                .nodes
+                .iter()
+                .flatten()
+                .find(|n| n.attr("class").is_some_and(|c| c.split_whitespace().any(|t| t == cls)))
+                .map(|n| n.id)
+        };
+        let stage_id = find_class(&session, "collectable-model-stage").expect("stage node");
+        let stage_rect = session.layout.nodes.get(&stage_id).expect("stage layout").abs_rect;
+        assert!(
+            stage_rect.width <= 210.0,
+            "expected compact stage width <= 210px, got {}",
+            stage_rect.width
+        );
+        assert!(
+            stage_rect.height <= 200.0,
+            "expected compact stage height <= 200px, got {}",
+            stage_rect.height
+        );
+        let preview_id = find_class(&session, "collectable-model-preview").expect("preview node");
+        let preview_rect = session.layout.nodes.get(&preview_id).expect("preview layout").abs_rect;
+        let img_src_before = session
+            .tree
+            .nodes
+            .iter()
+            .flatten()
+            .find(|n| n.tag() == Some("img"))
+            .and_then(|n| n.attr("src").map(str::to_owned))
+            .expect("initial img src");
+        let x0 = preview_rect.x + preview_rect.width * 0.35;
+        let y0 = preview_rect.y + preview_rect.height * 0.5;
+        session.dispatch_pointer_down(x0, y0, MouseButton::Primary);
+        let down_style = find_class(&session, "collectable-model-preview")
+            .and_then(|id| session.tree.get(id))
+            .and_then(|n| n.attr("style"))
+            .unwrap_or_default()
+            .to_string();
+        assert!(down_style.contains("cursor:grabbing"), "expected grabbing on mousedown, got {down_style}");
+        session.dispatch_pointer_move(x0 + 42.0, y0 + 18.0);
+        session.dispatch_pointer_up(x0 + 42.0, y0 + 18.0, MouseButton::Primary);
+        let up_style = find_class(&session, "collectable-model-preview")
+            .and_then(|id| session.tree.get(id))
+            .and_then(|n| n.attr("style"))
+            .unwrap_or_default()
+            .to_string();
+        assert!(up_style.contains("cursor:grab;"), "expected grab after mouseup, got {up_style}");
+        let img_src_after = session
+            .tree
+            .nodes
+            .iter()
+            .flatten()
+            .find(|n| n.tag() == Some("img"))
+            .and_then(|n| n.attr("src").map(str::to_owned))
+            .expect("after drag img src");
+        assert_ne!(img_src_before, img_src_after, "expected GLB preview to rotate after mouse drag");
     }
 }

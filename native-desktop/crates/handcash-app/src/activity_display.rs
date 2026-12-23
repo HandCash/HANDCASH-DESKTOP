@@ -1089,14 +1089,18 @@ pub fn signed_amount_label(
     format!("{sign}{}", format_bsv_significant(abs_sats, 4))
 }
 
-/// Time window used to fold companion BNT `Issue <label> (BNT)` and fee `Sent coins`
+/// Time window used to fold companion BNT/IPT `Issue <label> (BNT|IPT)` and fee `Sent coins`
 /// rows into their primary `Minted ...` row in the Activity feed projection.
 const BNT_MINT_GROUP_WINDOW_MS: i64 = 5 * 60 * 1000;
 const BNT_MINT_FEE_MAX_SATS: i64 = 5_000;
 
 fn bnt_issue_label(row: &ActivityRow) -> Option<String> {
     let title = row.title.trim();
-    let inner = title.strip_prefix("Issue ")?.strip_suffix(" (BNT)")?.trim();
+    let rest = title.strip_prefix("Issue ")?;
+    let inner = rest
+        .strip_suffix(" (BNT)")
+        .or_else(|| rest.strip_suffix(" (IPT)"))?
+        .trim();
     if inner.is_empty() {
         None
     } else {
@@ -1136,7 +1140,7 @@ fn is_tiny_wallet_fee_row(row: &ActivityRow, meta: Option<&ActivityDisplayMeta>)
         && activity_row_title(row, meta) == "Sent coins"
 }
 
-/// Group BNT mint companion rows (`Issue <label> (BNT)` and adjacent tiny `Sent coins`
+/// Group BNT/IPT mint companion rows (`Issue <label> (BNT|IPT)` and adjacent tiny `Sent coins`
 /// fee tx) under the primary `Minted ...` row at feed-projection time.
 /// Underlying SQLite records remain untouched for accounting and tx history.
 pub fn group_bnt_mint_rows<'a>(

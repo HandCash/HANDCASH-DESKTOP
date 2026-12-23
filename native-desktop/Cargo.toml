@@ -111,6 +111,7 @@ directories.workspace = true
 flate2.workspace = true
 hex.workspace = true
 if-addrs.workspace = true
+k256.workspace = true
 rand.workspace = true
 reqwest = { workspace = true, features = ["blocking"] }
 ring.workspace = true

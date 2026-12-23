@@ -47,6 +47,7 @@ pub mod servo_browser;
 pub mod shell;
 pub mod solana;
 pub mod solana_bridge;
+pub mod sound;
 pub mod startup;
 pub mod state;
 pub mod storage_registry;

@@ -110,6 +110,9 @@ mod loader {
                 let p = pixel.demultiply();
                 rgba.extend_from_slice(&[p.red(), p.green(), p.blue(), p.alpha()]);
             }
+            if !rgba.chunks_exact(4).any(|px| px[3] > 0) {
+                return None;
+            }
             let has_transparency = rgba_has_transparency(&rgba);
             let pixels = ImagePixels::rgba8(width, height, rgba).ok()?;
             return Some(DecodedArtwork { pixels, has_transparency });
@@ -129,6 +132,9 @@ mod loader {
         let rgba = img.into_rgba8();
         let (w, h) = (rgba.width(), rgba.height());
         let raw = rgba.into_raw();
+        if !raw.chunks_exact(4).any(|px| px[3] > 0) {
+            return None;
+        }
         let has_transparency = rgba_has_transparency(&raw);
         let pixels = ImagePixels::rgba8(w, h, raw).ok()?;
         Some(DecodedArtwork { pixels, has_transparency })

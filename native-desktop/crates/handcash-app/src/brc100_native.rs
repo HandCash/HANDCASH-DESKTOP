@@ -6207,8 +6207,7 @@ fn complete_handcash_import_inner(
 ) -> BridgeReply {
 
     // Decrypt and validate without leaking secret material in any error.
-    let decrypted: Result<crate::legacy_import::StoredLegacySource, ()> = (|| {
-        let peer_pub = BASE64.decode(peer_pub_b64).map_err(|_| ())?;
+    let decrypted: Result<crate::legacy_import::StoredLegacySource, ()> = (|| {        let peer_pub = BASE64.decode(peer_pub_b64).map_err(|_| ())?;
         let iv = BASE64.decode(iv_b64).map_err(|_| ())?;
         let ciphertext = BASE64.decode(ct_b64).map_err(|_| ())?;
         if iv.len() != 12 {
@@ -6473,7 +6472,7 @@ fn import_write_refusal_reply(
 // ---------------------------------------------------------------------------
 
 /// Canonical BRC-169 home handle namespace (`src/wallet/handleDomain.ts`).
-pub use handcash_primitives::PUBLIC_BRC_CLOUD_HOST as HOME_HANDLE_DOMAIN;
+pub use handcash_primitives::HOME_HANDLE_DOMAIN;
 /// BRC-169 §4.5 handle-certificate type (`src/wallet/handleCertificate.ts`).
 pub const BRC169_HANDLE_CERT_TYPE: &str = "XgCFdUfxEcI+3xtDjsIuSAjMl5EwzCUjsQc45ds1lC8=";
 /// Pinned certifier public key for `HOME_HANDLE_DOMAIN`.
@@ -6516,6 +6515,41 @@ pub fn normalize_cloud_handle(raw: &str) -> Result<String, String> {
         return Err("Invalid handle".into());
     }
     Ok(h)
+}
+
+/// Parse a BRC-169 handle input (`$alice`, `@alice`, `@$alice`, `@alice@handcash.io`,
+/// `$alice@domain`, or `alice@domain`) into `(normalized_handle, optional_domain)`.
+pub fn parse_cloud_handle_and_domain(raw: &str) -> Result<(String, Option<String>), String> {
+    let t = raw.trim();
+    let t = t
+        .strip_prefix("@$")
+        .or_else(|| t.strip_prefix('$'))
+        .or_else(|| t.strip_prefix('@'))
+        .unwrap_or(t)
+        .trim();
+    let (handle_part, domain_opt) = match t.split_once('@') {
+        Some((h, d)) => (h.trim(), Some(d.trim().to_ascii_lowercase())),
+        None => (t, None),
+    };
+    let handle = normalize_cloud_handle(handle_part)?;
+    if let Some(domain) = domain_opt {
+        let d_bytes = domain.as_bytes();
+        let is_alnum = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
+        let ok = !d_bytes.is_empty()
+            && !domain.contains('@')
+            && domain.contains('.')
+            && !domain.contains("..")
+            && is_alnum(d_bytes[0])
+            && is_alnum(d_bytes[d_bytes.len() - 1])
+            && d_bytes
+                .iter()
+                .all(|b| is_alnum(*b) || matches!(*b, b'.' | b'-'));
+        if !ok {
+            return Err("Invalid handle domain".into());
+        }
+        return Ok((handle, Some(domain)));
+    }
+    Ok((handle, None))
 }
 
 fn format_fully_qualified_handle(handle: &str, domain: &str) -> String {
@@ -6756,13 +6790,26 @@ pub enum HandleCertificateVerdict {
     Refused(&'static str),
 }
 
-/// Verify a BRC-169 handle certificate against `(handle, domain, identity_key)` and pinned certifier.
+/// Verify a BRC-169 handle certificate against `(handle, domain, identity_key)` and pinned certifier,
+/// optionally accepting a delegated dev server key authorized by a BRC-52 `serverCertificate` signed by `pinned_certifier`.
 pub fn verify_handle_certificate(
     raw: &Value,
     handle: &str,
     domain: &str,
     identity_key: &str,
     pinned_certifier: Option<&str>,
+) -> HandleCertificateVerdict {
+    verify_handle_certificate_with_server_cert(raw, handle, domain, identity_key, pinned_certifier, None)
+}
+
+/// Same as [`verify_handle_certificate`], also checking an optional `server_certificate` carried alongside the response envelope.
+pub fn verify_handle_certificate_with_server_cert(
+    raw: &Value,
+    handle: &str,
+    domain: &str,
+    identity_key: &str,
+    pinned_certifier: Option<&str>,
+    server_certificate: Option<&Value>,
 ) -> HandleCertificateVerdict {
     if raw.is_null() {
         return HandleCertificateVerdict::Refused("missing");
@@ -6813,8 +6860,19 @@ pub fn verify_handle_certificate(
     let Some(pinned) = pinned_certifier else {
         return HandleCertificateVerdict::Refused("unknown-domain");
     };
-    if certifier != pinned.to_ascii_lowercase() {
-        return HandleCertificateVerdict::Refused("wrong-certifier");
+    let pinned_lower = pinned.to_ascii_lowercase();
+    if certifier != pinned_lower {
+        let delegated_cert = server_certificate.or_else(|| obj.get("serverCertificate"));
+        let delegated_ok = delegated_cert.is_some_and(|sc| {
+            handcash_bitcoin::issuer::verify_server_certificate_delegation(
+                sc,
+                &certifier,
+                &pinned_lower,
+            )
+        });
+        if !delegated_ok {
+            return HandleCertificateVerdict::Refused("wrong-certifier");
+        }
     }
     if subject != identity_key.trim().to_ascii_lowercase() {
         return HandleCertificateVerdict::Refused("subject-mismatch");
@@ -6849,6 +6907,88 @@ pub fn verify_handle_certificate(
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ClaimedHandleIpt {
+    pub asset_id: String,
+    pub outpoint: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub txid: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deploy_outpoint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub beacon_outpoint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub issuer_identity_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fee_mode: Option<String>,
+}
+
+/// Parse compact IPT metadata from either a BRC-CLOUD `iptnft` binding or a local
+/// `ipt` record, rejecting mismatched handle/identity bindings and dropping raw EF blobs.
+pub fn parse_claimed_handle_ipt(
+    container: &Value,
+    expected_handle: &str,
+    expected_ik: &str,
+) -> Option<ClaimedHandleIpt> {
+    let exp_handle = expected_handle
+        .trim()
+        .trim_start_matches(['$', '@'])
+        .to_ascii_lowercase();
+    let exp_ik = expected_ik.trim().to_ascii_lowercase();
+    let (obj, is_server_iptnft) = if let Some(v) = container.get("iptnft").filter(|v| v.is_object()) {
+        (v, true)
+    } else if let Some(v) = container.get("ipt").filter(|v| v.is_object()) {
+        (v, false)
+    } else {
+        return None;
+    };
+    if is_server_iptnft {
+        if let Some(profile) = obj.get("profile").and_then(Value::as_str) {
+            if !profile.eq_ignore_ascii_case("iptnft") {
+                return None;
+            }
+        }
+        if let Some(h) = obj.get("handle").and_then(Value::as_str) {
+            let norm = h.trim().trim_start_matches(['$', '@']).to_ascii_lowercase();
+            if !exp_handle.is_empty() && norm != exp_handle {
+                return None;
+            }
+        }
+        if let Some(ik) = obj.get("identityKey").and_then(Value::as_str) {
+            let norm = ik.trim().to_ascii_lowercase();
+            if !exp_ik.is_empty() && norm != exp_ik {
+                return None;
+            }
+        }
+    }
+    let non_empty = |k: &str| {
+        obj.get(k)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+    };
+    let asset_id = non_empty("assetId")?;
+    let outpoint = non_empty("tipOutpoint").or_else(|| non_empty("outpoint"))?;
+    let txid = non_empty("txid").or_else(|| {
+        outpoint
+            .split('_')
+            .next()
+            .filter(|s| is_hex_of_len(s, 64))
+            .map(str::to_ascii_lowercase)
+    });
+    Some(ClaimedHandleIpt {
+        asset_id,
+        outpoint,
+        txid,
+        deploy_outpoint: non_empty("deployOutpoint"),
+        beacon_outpoint: non_empty("beaconOutpoint"),
+        issuer_identity_key: non_empty("issuerIdentityKey").map(|s| s.to_ascii_lowercase()),
+        fee_mode: non_empty("feeMode"),
+    })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ClaimedHandleState {
     pub handle: String,
     pub display: String,
@@ -6856,6 +6996,8 @@ pub struct ClaimedHandleState {
     pub claimed_at: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub certificate: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ipt: Option<ClaimedHandleIpt>,
 }
 
 fn claimed_handle_storage_keys(summary: &crate::state::SessionSummary) -> [String; 2] {
@@ -6866,7 +7008,7 @@ fn claimed_handle_storage_keys(summary: &crate::state::SessionSummary) -> [Strin
     ]
 }
 
-fn resolve_handles_base_url(services: &AppServices) -> String {
+pub(crate) fn resolve_handles_base_url(services: &AppServices) -> String {
     services
         .durable
         .get("handcash.walletConfig.v1")
@@ -6878,7 +7020,7 @@ fn resolve_handles_base_url(services: &AppServices) -> String {
                 .filter(|s| handcash_shell::bridge_protocol::is_allowed_https_or_loopback_url(s))
                 .map(ToString::to_string)
         })
-        .unwrap_or_else(|| crate::health::PUBLIC_BRC_CLOUD_ORIGIN.to_string())
+        .unwrap_or_else(|| handcash_primitives::HANDCASH_SERVICES_PROXY_URL.to_string())
         .trim_end_matches('/')
         .to_string()
 }
@@ -6905,12 +7047,14 @@ pub fn read_claimed_cloud_handle(
             continue;
         };
         let certificate = v.get("certificate").filter(|c| c.is_object()).cloned();
+        let ipt = parse_claimed_handle_ipt(&v, &handle, &identity_key);
         return Some(ClaimedHandleState {
             display: format_fully_qualified_handle(&handle, HOME_HANDLE_DOMAIN),
             handle,
             identity_key,
             claimed_at,
             certificate,
+            ipt,
         });
     }
     None
@@ -6926,6 +7070,74 @@ fn persist_claimed_cloud_handle(
             let _ = services.durable.set(&key, &encoded, false);
         }
     }
+}
+
+/// Record a durable `mint-collectable` Activity entry for a server-minted handle IPT
+/// (`iptnft`) idempotently, skipping if already recorded by asset ID or local mint txid.
+pub(crate) fn record_claimed_handle_ipt_activity(
+    services: &AppServices,
+    summary: &crate::state::SessionSummary,
+    handle: &str,
+    ipt: &ClaimedHandleIpt,
+    origin: &str,
+) {
+    let clean = normalize_handle_name(handle);
+    if clean.is_empty() || ipt.asset_id.trim().is_empty() {
+        return;
+    }
+    let activity_id = format!("handle-ipt:{}", ipt.asset_id);
+    let ipt_txid_low = ipt
+        .txid
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    let existing = services.read_app_activity_rows(summary);
+    let already_recorded = existing.iter().any(|entry| {
+        if entry.get("id").and_then(Value::as_str) == Some(activity_id.as_str()) {
+            return true;
+        }
+        if let Some(ref tx_low) = ipt_txid_low {
+            let row_tx = entry
+                .get("txid")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase());
+            let row_method = entry.get("method").and_then(Value::as_str);
+            if row_tx.as_deref() == Some(tx_low.as_str()) && row_method == Some("mint-collectable") {
+                return true;
+            }
+        }
+        false
+    });
+    if already_recorded {
+        return;
+    }
+    let label = format!("${clean} identity key");
+    let mut payload = json!({
+        "id": activity_id,
+        "kind": "earned",
+        "method": "mint-collectable",
+        "origin": origin,
+        "sats": 0,
+        "status": "complete",
+        "description": format!("Issued {label}"),
+        "at": crate::state::now_ms(),
+        "item": {
+            "name": label,
+            "origin": ipt.asset_id,
+            "outpoint": ipt.outpoint,
+            "tokenId": Value::Null,
+            "isToken": false,
+            "amt": "1",
+            "dec": 0,
+        },
+    });
+    if let Some(ref tx) = ipt_txid_low {
+        payload["txid"] = Value::String(tx.clone());
+    }
+    if let Some(ref issuer_ik) = ipt.issuer_identity_key {
+        payload["from"] = Value::String(issuer_ik.clone());
+    }
+    services.record_app_activity(summary, payload);
 }
 
 /// Verified BRC-169 handle-to-identity resolution result (`HC-S43-01`, `HC-S31-05`).
@@ -6954,7 +7166,14 @@ pub fn resolve_and_verify_cloud_handle_with_base(
     base_url: &str,
     pinned_certifier: &str,
 ) -> Result<VerifiedCloudHandle, String> {
-    let handle = normalize_cloud_handle(raw_handle)?;
+    let (handle, explicit_domain) = parse_cloud_handle_and_domain(raw_handle)?;
+    if let Some(ref domain) = explicit_domain {
+        if domain != HOME_HANDLE_DOMAIN {
+            return Err(format!(
+                "Handle domain @{domain} is not supported yet (no pinned BRC-169 certifier)."
+            ));
+        }
+    }
     if !handcash_shell::bridge_protocol::is_allowed_https_or_loopback_url(base_url) {
         return Err("Handle directory URL must be https:// or loopback http://".into());
     }
@@ -6999,17 +7218,25 @@ pub fn resolve_and_verify_cloud_handle_with_base(
     if resp_handle != handle || !is_compressed_pubkey_hex(&resp_ik) {
         return Err(format!("Handle directory answered with mismatched handle or key for ${handle}."));
     }
+    if let Some(ref domain) = explicit_domain {
+        if resp_domain != *domain {
+            return Err(format!(
+                "Handle directory answered for @{resp_handle}@{resp_domain} instead of @{handle}@{domain}."
+            ));
+        }
+    }
     let pinned = if resp_domain == HOME_HANDLE_DOMAIN {
         Some(pinned_certifier)
     } else {
         None
     };
-    let cert = match verify_handle_certificate(
+    let cert = match verify_handle_certificate_with_server_cert(
         data.get("certificate").unwrap_or(&Value::Null),
         &resp_handle,
         &resp_domain,
         &resp_ik,
         pinned,
+        data.get("serverCertificate"),
     ) {
         HandleCertificateVerdict::Verified(c) => c,
         HandleCertificateVerdict::Refused(reason) => {
@@ -7242,7 +7469,7 @@ fn claim_handle_remote(
     pinned_certifier: &str,
     supplied_challenge: Option<&str>,
     legacy_proof: Option<&str>,
-) -> Result<(String, Value, Option<Value>), CloudClaimFailure> {
+) -> Result<(String, Value, Option<Value>, Option<ClaimedHandleIpt>), CloudClaimFailure> {
     let base = base_url.trim_end_matches('/');
     let client = reqwest::blocking::Client::builder()
         .timeout(std::time::Duration::from_secs(15))
@@ -7374,12 +7601,13 @@ fn claim_handle_remote(
         });
     }
     let cert_raw = data.get("certificate").unwrap_or(&Value::Null);
-    let cert = match verify_handle_certificate(
+    let cert = match verify_handle_certificate_with_server_cert(
         cert_raw,
         &resp_handle,
         &resp_domain,
         &resp_ik,
         if resp_domain == HOME_HANDLE_DOMAIN { Some(pinned_certifier) } else { None },
+        data.get("serverCertificate"),
     ) {
         HandleCertificateVerdict::Verified(c) => c,
         HandleCertificateVerdict::Refused(reason) => {
@@ -7399,7 +7627,8 @@ fn claim_handle_remote(
         .map(ToString::to_string)
         .unwrap_or_else(|| format_fully_qualified_handle(&resp_handle, &resp_domain));
     let wallet_cert = data.get("walletCertificate").filter(|v| !v.is_null()).cloned();
-    Ok((display, cert, wallet_cert))
+    let ipt = parse_claimed_handle_ipt(&data, &resp_handle, &resp_ik);
+    Ok((display, cert, wallet_cert, ipt))
 }
 
 /// Claim a BRC-169 handle on BRC-CLOUD, verify its certificate, and persist it locally.
@@ -7410,7 +7639,20 @@ pub fn claim_cloud_handle(
     body: &Value,
 ) -> BridgeReply {
     let base = resolve_handles_base_url(services);
-    claim_cloud_handle_with_base(services, summary, deriver, body, &base, HOME_HANDLE_CERTIFIER_PUB)
+    let reply = claim_cloud_handle_with_base(services, summary, deriver, body, &base, HOME_HANDLE_CERTIFIER_PUB);
+    if reply.status == 200 && !services.is_network_disabled() {
+        if let Some(claimed) = read_claimed_cloud_handle(services, summary) {
+            let scope = crate::legacy_import::AccountScope::from_summary(summary);
+            let _ = crate::legacy_import::sync_legacy_handcash_profile_via_bsvalias(
+                services,
+                &scope,
+                Some(summary.generation),
+                &claimed.handle,
+                crate::legacy_import::HANDCASH_BSVALIAS_ORIGIN,
+            );
+        }
+    }
+    reply
 }
 
 pub fn claim_cloud_handle_with_base(
@@ -7453,7 +7695,7 @@ pub fn claim_cloud_handle_with_base(
         challenge.as_deref(),
         legacy_proof.as_deref(),
     ) {
-        Ok((display, cert, wallet_cert)) => {
+        Ok((display, cert, wallet_cert, ipt)) => {
             // Never persist if the active account changed mid-claim.
             if !services.current_session_summary().is_some_and(|now| {
                 now.identity_key.eq_ignore_ascii_case(&summary.identity_key)
@@ -7468,8 +7710,12 @@ pub fn claim_cloud_handle_with_base(
                 identity_key: ik.clone(),
                 claimed_at: crate::state::now_ms(),
                 certificate: Some(cert),
+                ipt,
             };
             persist_claimed_cloud_handle(services, summary, &state);
+            if let Some(ref ipt_info) = state.ipt {
+                record_claimed_handle_ipt_activity(services, summary, &state.handle, ipt_info, "handcash");
+            }
             if let Some(wc) = wallet_cert.as_ref() {
                 let _ = sync_held_handle_certificate(services, &ik, Some(wc), pinned_certifier, Some(deriver));
             }
@@ -7534,12 +7780,13 @@ pub fn get_claimed_cloud_handle_verified_with_base(
     if resp_handle != local.handle {
         return json_reply(200, json!(local));
     }
-    let cert = match verify_handle_certificate(
+    let cert = match verify_handle_certificate_with_server_cert(
         data.get("certificate").unwrap_or(&Value::Null),
         &resp_handle,
         &resp_domain,
         &resp_ik,
         if resp_domain == HOME_HANDLE_DOMAIN { Some(pinned_certifier) } else { None },
+        data.get("serverCertificate"),
     ) {
         HandleCertificateVerdict::Verified(c) => c,
         HandleCertificateVerdict::Refused(_) => return json_reply(200, json!(local)),
@@ -7548,15 +7795,20 @@ pub fn get_claimed_cloud_handle_verified_with_base(
         let _ = clear_claimed_cloud_handle(services, summary);
         return json_reply(200, Value::Null);
     }
+    let remote_ipt = parse_claimed_handle_ipt(&data, &resp_handle, &resp_ik);
     let next = ClaimedHandleState {
         handle: local.handle.clone(),
         display: format_fully_qualified_handle(&resp_handle, &resp_domain),
         identity_key: local.identity_key.clone(),
         claimed_at: local.claimed_at,
         certificate: Some(cert),
+        ipt: remote_ipt.or_else(|| local.ipt.clone()),
     };
     if next != local {
         persist_claimed_cloud_handle(services, summary, &next);
+    }
+    if let Some(ref ipt_info) = next.ipt {
+        record_claimed_handle_ipt_activity(services, summary, &next.handle, ipt_info, "handcash");
     }
     if let Some(wc) = data.get("walletCertificate").filter(|v| !v.is_null()) {
         let active_deriver = services
@@ -7570,6 +7822,200 @@ pub fn get_claimed_cloud_handle_verified_with_base(
             Some(wc),
             pinned_certifier,
             active_deriver.as_ref(),
+        );
+    }
+    json_reply(200, json!(next))
+}
+
+/// Upgrade an existing certificate-only claimed handle to a supply-1 IPT NFT
+/// via BRC-CLOUD `POST /v1/handles/upgrade-iptnft`. Keeps the BRC-52 certificate
+/// intact, strips raw EF blobs, and fails closed if the response does not match
+/// the active account or fails certificate verification.
+pub fn upgrade_claimed_handle_iptnft(
+    services: &AppServices,
+    summary: &crate::state::SessionSummary,
+    deriver: &KeyDeriver,
+) -> BridgeReply {
+    let base = resolve_handles_base_url(services);
+    upgrade_claimed_handle_iptnft_with_base(
+        services,
+        summary,
+        deriver,
+        &base,
+        HOME_HANDLE_CERTIFIER_PUB,
+    )
+}
+
+pub fn upgrade_claimed_handle_iptnft_with_base(
+    services: &AppServices,
+    summary: &crate::state::SessionSummary,
+    deriver: &KeyDeriver,
+    base_url: &str,
+    pinned_certifier: &str,
+) -> BridgeReply {
+    let Some(local) = read_claimed_cloud_handle(services, summary) else {
+        return err_reply(404, "handle-not-claimed", "No claimed handle found for this account");
+    };
+    let ik = summary.identity_key.to_ascii_lowercase();
+    if local.identity_key.to_ascii_lowercase() != ik {
+        return err_reply(
+            409,
+            "IDENTITY_MISMATCH",
+            "Active wallet identity key does not match the claimed handle",
+        );
+    }
+    if !handcash_shell::bridge_protocol::is_allowed_https_or_loopback_url(base_url) {
+        return err_reply(
+            400,
+            "invalid-handle-host",
+            "Handle directory URL must be https:// or loopback http://",
+        );
+    }
+    let url = format!(
+        "{}/v1/handles/upgrade-iptnft",
+        base_url.trim_end_matches('/')
+    );
+    let body_str = json!({ "handle": local.handle }).to_string();
+    let signed_headers = match crate::native_services::signed_identity_request_headers(
+        deriver.root_key(),
+        "handle-claim",
+        "POST",
+        &url,
+        "application/json",
+        body_str.as_bytes(),
+        crate::state::now_ms(),
+        "",
+        "",
+        "",
+    ) {
+        Ok(h) => h,
+        Err(e) => {
+            return err_reply(
+                500,
+                "sign-failed",
+                &format!("Could not sign handle IPT upgrade request: {e}"),
+            );
+        }
+    };
+    let client = match reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(15))
+        .build()
+    {
+        Ok(c) => c,
+        Err(e) => return err_reply(502, "http-client", &format!("HTTP client init failed: {e}")),
+    };
+    let mut req = client
+        .post(&url)
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json");
+    for (k, v) in signed_headers {
+        req = req.header(k, v);
+    }
+    let resp = match req.body(body_str).send() {
+        Ok(r) => r,
+        Err(e) => {
+            return err_reply(
+                502,
+                "upgrade-failed",
+                &format!("Handle IPT upgrade failed: {e}"),
+            );
+        }
+    };
+    let status = resp.status().as_u16();
+    let raw = resp.text().unwrap_or_default();
+    if status < 200 || status >= 300 {
+        let failure = parse_brc_cloud_error(status, &raw);
+        return cloud_claim_failure_reply(&failure);
+    }
+    let Ok(data) = serde_json::from_str::<Value>(&raw) else {
+        return err_reply(502, "invalid-response", "Invalid handle IPT upgrade response");
+    };
+    let resp_handle = data
+        .get("handle")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    let resp_domain = data
+        .get("domain")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_else(|| HOME_HANDLE_DOMAIN.to_string());
+    let resp_ik = data
+        .get("identityKey")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    if resp_handle != local.handle || resp_ik != ik {
+        return err_reply(
+            502,
+            "handle-mismatch",
+            "Handle IPT upgrade answered for a different handle or identity key",
+        );
+    }
+    let cert = match verify_handle_certificate_with_server_cert(
+        data.get("certificate").unwrap_or(&Value::Null),
+        &resp_handle,
+        &resp_domain,
+        &resp_ik,
+        if resp_domain == HOME_HANDLE_DOMAIN {
+            Some(pinned_certifier)
+        } else {
+            None
+        },
+        data.get("serverCertificate"),
+    ) {
+        HandleCertificateVerdict::Verified(c) => c,
+        HandleCertificateVerdict::Refused(reason) => {
+            return err_reply(
+                502,
+                "invalid-certificate",
+                &format!("Handle @{resp_handle}@{resp_domain} failed BRC-169 verification ({reason})"),
+            );
+        }
+    };
+    let Some(ipt) = parse_claimed_handle_ipt(&data, &resp_handle, &resp_ik) else {
+        return err_reply(
+            502,
+            "invalid-iptnft",
+            "Handle IPT upgrade response had no valid matching iptnft binding",
+        );
+    };
+    if !services.current_session_summary().is_some_and(|now| {
+        now.identity_key.eq_ignore_ascii_case(&summary.identity_key)
+            && now.account_id == summary.account_id
+            && now.generation == summary.generation
+    }) {
+        return err_reply(
+            409,
+            "SESSION_CHANGED",
+            "Active wallet account changed during handle IPT upgrade",
+        );
+    }
+    let next = ClaimedHandleState {
+        handle: local.handle.clone(),
+        display: data
+            .get("display")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| format_fully_qualified_handle(&resp_handle, &resp_domain)),
+        identity_key: local.identity_key.clone(),
+        claimed_at: local.claimed_at,
+        certificate: Some(cert),
+        ipt: Some(ipt),
+    };
+    persist_claimed_cloud_handle(services, summary, &next);
+    if let Some(ref ipt_info) = next.ipt {
+        record_claimed_handle_ipt_activity(services, summary, &next.handle, ipt_info, "handcash");
+    }
+    if let Some(wc) = data.get("walletCertificate").filter(|v| !v.is_null()) {
+        let _ = sync_held_handle_certificate(
+            services,
+            &local.identity_key,
+            Some(wc),
+            pinned_certifier,
+            Some(deriver),
         );
     }
     json_reply(200, json!(next))
@@ -7890,28 +8336,30 @@ pub fn issue_handle_certificate_with_base(
         None,
         None,
     ) {
-        Ok((display, cert, wallet_cert)) => {
+        Ok((display, cert, wallet_cert, ipt)) => {
             let state = ClaimedHandleState {
                 handle: scope.handle.clone(),
                 display: display.clone(),
                 identity_key: scope.identity_key.clone(),
                 claimed_at: crate::state::now_ms(),
                 certificate: Some(cert.clone()),
+                ipt: ipt.clone(),
             };
             persist_claimed_cloud_handle(services, summary, &state);
             if let Some(wc) = wallet_cert.as_ref() {
                 sync_held_handle_certificate(services, &scope.identity_key, Some(wc), pinned_certifier, Some(deriver));
             }
-            json_reply(
-                200,
-                json!({
-                    "handle": scope.handle,
-                    "domain": HOME_HANDLE_DOMAIN,
-                    "display": display,
-                    "identityKey": scope.identity_key,
-                    "certificate": cert,
-                }),
-            )
+            let mut body = json!({
+                "handle": scope.handle,
+                "domain": HOME_HANDLE_DOMAIN,
+                "display": display,
+                "identityKey": scope.identity_key,
+                "certificate": cert,
+            });
+            if let Some(ref ipt_info) = ipt {
+                body["iptnft"] = json!(ipt_info);
+            }
+            json_reply(200, body)
         }
         Err(err) => map_claim_failure_for_issue(err).to_reply(),
     }
@@ -10301,6 +10749,104 @@ mod brc100_extended_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn complete_handcash_import_ignores_profile_fields_and_keeps_keys_only() {
+        let _guard = lock_pending_permissions_for_test();
+        revoke_pending_handcash_imports(None);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("hc-brc100-import-profile-{nanos}"));
+        let _ = std::fs::create_dir_all(&dir);
+        let svc = Arc::new(AppServices::open_in(dir.clone(), false).unwrap());
+        svc.create_vault("migprof", "password1234", "main").unwrap();
+        let summary = svc.current_session_summary().unwrap();
+
+        let mut headers = HashMap::new();
+        headers.insert("origin".into(), "https://handcash.io".into());
+        let req: Value = serde_json::from_str(
+            &handle_brc100_request(&svc, "POST", "/beginHandCashImport", &headers, "{}").body,
+        )
+        .unwrap();
+        let id = req["id"].as_str().unwrap().to_string();
+        let ik = req["identityKey"].as_str().unwrap().to_string();
+        let chain = req["chain"].as_str().unwrap().to_string();
+        let wallet_pub_b64 = req["publicKey"].as_str().unwrap().to_string();
+        let expires_at = req["expiresAt"].as_i64().unwrap();
+        let wallet_pub = BASE64.decode(&wallet_pub_b64).unwrap();
+
+        let tiny_png: Vec<u8> = vec![
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00,
+            0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+        let avatar_data_url = format!("data:image/png;base64,{}", BASE64.encode(&tiny_png));
+        let xprv1 = "xprv9s21ZrQH143K3QTDL4LXw2F7HEK3wJUD2nW2nRk4stbPy6cq3jPPqjiChkVvvNKmPGJxWUtg6LnF5kejMRNNU3TGtRBeJgk33yuGBxrMPHi";
+        let xprv2 = "xprv9s21ZrQH143K31xYSDQpPDxsXRTUcvj2iNHm5NUtrGiGG5e2DtALGdso3pGz6ssrdK4PFmM8NSpSBHNqPqm55Qn3LqFtT2emdEXVYsCzC2U";
+        let plaintext = json!({
+            "cloud": xprv1,
+            "trustholder": xprv2,
+            "displayName": "Migrated Alice",
+            "avatarDataUrl": avatar_data_url,
+        })
+        .to_string();
+
+        let rng = SystemRandom::new();
+        let sender_priv = EphemeralPrivateKey::generate(&ECDH_P256, &rng).unwrap();
+        let sender_pub_b64 = BASE64.encode(sender_priv.compute_public_key().unwrap().as_ref());
+        let shared = agreement::agree_ephemeral(
+            sender_priv,
+            &UnparsedPublicKey::new(&ECDH_P256, &wallet_pub),
+            |m| m.to_vec(),
+        )
+        .unwrap();
+        let ctx = handcash_import_context(&id, &ik, &chain, &wallet_pub_b64, expires_at);
+        let hk = Hkdf::<Sha256>::new(Some(id.as_bytes()), &shared);
+        let mut aes_key = [0u8; 32];
+        hk.expand(ctx.as_bytes(), &mut aes_key).unwrap();
+        let mut iv = [0u8; 12];
+        rng.fill(&mut iv).unwrap();
+        let ct = Aes256Gcm::new_from_slice(&aes_key)
+            .unwrap()
+            .encrypt(
+                Nonce::from_slice(&iv),
+                Payload { msg: plaintext.as_bytes(), aad: ctx.as_bytes() },
+            )
+            .unwrap();
+        let body = json!({
+            "id": id,
+            "publicKey": sender_pub_b64,
+            "iv": BASE64.encode(iv),
+            "ciphertext": BASE64.encode(&ct),
+        })
+        .to_string();
+
+        let s_worker = Arc::clone(&svc);
+        let h_worker = headers.clone();
+        let worker = std::thread::spawn(move || {
+            super::dispatch_brc100_request(&s_worker, "POST", "/completeHandCashImport", &h_worker, &body)
+        });
+        let pid = loop {
+            if let Some(PendingPermissionModal::Action(v)) = current_pending_permission() {
+                if v.method == "completeHandCashImport" { break v.id; }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        assert!(resolve_pending_permission(pid, true));
+        let ok = worker.join().unwrap();
+        assert_eq!(ok.status, 200, "{}", ok.body);
+
+        assert!(svc.identity_profile_for(&summary.chain, &summary.identity_key).is_none());
+        assert!(read_claimed_cloud_handle(&svc, &summary).is_none());
+
+        revoke_pending_handcash_imports(None);
+        svc.lock();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     fn compact_sig_hex_to_der(sig_hex: &str) -> Vec<u8> {
         let raw = decode_hex(sig_hex).unwrap();
         assert_eq!(raw.len(), 64);
@@ -10821,6 +11367,262 @@ mod brc100_extended_tests {
         let rval: Value = serde_json::from_str(&reserved.body).unwrap();
         assert_eq!(rval["code"], "handle-reserved");
         assert_eq!(rval["reason"], "legacy-mongo");
+
+        server.join().unwrap();
+        svc.lock();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn claimed_handle_iptnft_is_verified_persisted_and_preserved_without_ef_blobs() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("hc-brc100-iptnft-{nanos}"));
+        let _ = std::fs::create_dir_all(&dir);
+        let svc = Arc::new(AppServices::open_in(dir.clone(), false).unwrap());
+        svc.create_vault("iptuser", "password1234", "main").unwrap();
+        let summary = svc.current_session_summary().unwrap();
+        let deriver = svc.session.lock().unwrap().as_ref().unwrap().deriver.clone();
+        let subject_ik = summary.identity_key.to_ascii_lowercase();
+        let certifier_sk = SecretKeyBytes::from_hex(
+            "2641016ccb8e5602f53467fd6a8d91e2c58d44b8f727bd843da3f5f71e79e4c8",
+        )
+        .unwrap();
+        let certifier_pub = certifier_sk.public_key_hex().unwrap().to_ascii_lowercase();
+        let alice_cert =
+            sign_test_handle_cert(&certifier_sk, "alice", HOME_HANDLE_DOMAIN, &subject_ik);
+
+        let txid_1 = "11".repeat(32);
+        let txid_2 = "22".repeat(32);
+        let txid_3 = "33".repeat(32);
+        let deploy_op = format!("{}_0", "aa".repeat(32));
+        let beacon_1 = format!("{}_0", "bb".repeat(32));
+        let beacon_2 = format!("{}_0", "cc".repeat(32));
+        let asset_id = format!("{}_0", "aa".repeat(32));
+        let issuer_ik = format!("02{}", "dd".repeat(32));
+        let binding = |tip_txid: &str, beacon: &str| {
+            json!({
+                "version": 1,
+                "profile": "iptnft",
+                "handle": "alice",
+                "domain": HOME_HANDLE_DOMAIN,
+                "identityKey": subject_ik,
+                "assetId": asset_id,
+                "deployOutpoint": deploy_op,
+                "tipOutpoint": format!("{tip_txid}_0"),
+                "beaconOutpoint": beacon,
+                "issuerIdentityKey": issuer_ik,
+                "feeMode": "sponsored",
+                "deployEfHex": "0011223344",
+                "transferEfHex": "5566778899",
+            })
+        };
+
+        // 1. Unit checks for parse_claimed_handle_ipt guards & EF blob stripping.
+        let valid = parse_claimed_handle_ipt(
+            &json!({ "iptnft": binding(&txid_1, &beacon_1) }),
+            "alice",
+            &subject_ik,
+        )
+        .expect("valid iptnft");
+        assert_eq!(valid.asset_id, asset_id);
+        assert_eq!(valid.outpoint, format!("{txid_1}_0"));
+        assert_eq!(valid.txid.as_deref(), Some(txid_1.as_str()));
+        assert_eq!(valid.beacon_outpoint.as_deref(), Some(beacon_1.as_str()));
+        assert_eq!(valid.fee_mode.as_deref(), Some("sponsored"));
+        assert!(parse_claimed_handle_ipt(
+            &json!({ "iptnft": { "profile": "bntft", "assetId": asset_id, "tipOutpoint": format!("{txid_1}_0") } }),
+            "alice",
+            &subject_ik,
+        )
+        .is_none());
+        assert!(parse_claimed_handle_ipt(
+            &json!({ "iptnft": binding(&txid_1, &beacon_1) }),
+            "bob",
+            &subject_ik,
+        )
+        .is_none());
+        assert!(parse_claimed_handle_ipt(
+            &json!({ "iptnft": binding(&txid_1, &beacon_1) }),
+            "alice",
+            &format!("02{}", "ee".repeat(32)),
+        )
+        .is_none());
+        let local_only = parse_claimed_handle_ipt(
+            &json!({ "ipt": { "assetId": asset_id, "outpoint": format!("{txid_2}_0"), "txid": "" } }),
+            "alice",
+            &subject_ik,
+        )
+        .expect("local ipt");
+        assert_eq!(local_only.txid.as_deref(), Some(txid_2.as_str()));
+
+        // 2. HTTP loop: challenge, claim (with iptnft), resolve #1 (updated iptnft),
+        //    resolve #2 (omits iptnft -> must preserve local), cert-only claim, upgrade-iptnft.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let challenge = "f".repeat(64);
+        let ch_srv = challenge.clone();
+        let ik_srv = subject_ik.clone();
+        let cert_srv = alice_cert.clone();
+        let b1 = binding(&txid_1, &beacon_1);
+        let b2 = binding(&txid_2, &beacon_2);
+        let b3 = binding(&txid_3, &beacon_2);
+        let server = std::thread::spawn(move || {
+            let mut resolve_hits = 0usize;
+            let mut claim_hits = 0usize;
+            for _ in 0..7 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut req_bytes = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let mut expected_total: Option<usize> = None;
+                loop {
+                    let n = stream.read(&mut chunk).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    req_bytes.extend_from_slice(&chunk[..n]);
+                    if expected_total.is_none() {
+                        if let Some(hdr_end) = req_bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let hdr = std::str::from_utf8(&req_bytes[..hdr_end]).unwrap_or("");
+                            let cl = hdr
+                                .lines()
+                                .find_map(|l| {
+                                    let (k, v) = l.split_once(':')?;
+                                    k.trim()
+                                        .eq_ignore_ascii_case("content-length")
+                                        .then(|| v.trim().parse::<usize>().ok())
+                                        .flatten()
+                                })
+                                .unwrap_or(0);
+                            expected_total = Some(hdr_end + 4 + cl);
+                        }
+                    }
+                    if expected_total.is_some_and(|t| req_bytes.len() >= t) {
+                        break;
+                    }
+                }
+                let req = String::from_utf8_lossy(&req_bytes);
+                let first_line = req.lines().next().unwrap_or("");
+                let path = first_line.split_whitespace().nth(1).unwrap_or("");
+                let (status, body) = if path == "/v1/claim/challenge" {
+                    ("200 OK", json!({ "challenge": ch_srv }).to_string())
+                } else if path == "/v1/claim" {
+                    claim_hits += 1;
+                    if claim_hits == 1 {
+                        ("200 OK", json!({
+                            "handle": "alice",
+                            "domain": HOME_HANDLE_DOMAIN,
+                            "identityKey": ik_srv,
+                            "display": format!("@alice@{HOME_HANDLE_DOMAIN}"),
+                            "certificate": cert_srv,
+                            "iptnft": b1,
+                        }).to_string())
+                    } else {
+                        ("200 OK", json!({
+                            "handle": "alice",
+                            "domain": HOME_HANDLE_DOMAIN,
+                            "identityKey": ik_srv,
+                            "display": format!("@alice@{HOME_HANDLE_DOMAIN}"),
+                            "certificate": cert_srv,
+                        }).to_string())
+                    }
+                } else if path.starts_with("/.well-known/metanet-handles/resolve?handle=alice") {
+                    resolve_hits += 1;
+                    if resolve_hits == 1 {
+                        ("200 OK", json!({
+                            "handle": "alice",
+                            "domain": HOME_HANDLE_DOMAIN,
+                            "identityKey": ik_srv,
+                            "certificate": cert_srv,
+                            "iptnft": b2,
+                        }).to_string())
+                    } else {
+                        ("200 OK", json!({
+                            "handle": "alice",
+                            "domain": HOME_HANDLE_DOMAIN,
+                            "identityKey": ik_srv,
+                            "certificate": cert_srv,
+                        }).to_string())
+                    }
+                } else if path == "/v1/handles/upgrade-iptnft" {
+                    assert!(first_line.starts_with("POST "));
+                    assert!(req.to_ascii_lowercase().contains("x-handcash-"));
+                    ("200 OK", json!({
+                        "handle": "alice",
+                        "domain": HOME_HANDLE_DOMAIN,
+                        "identityKey": ik_srv,
+                        "display": format!("@alice@{HOME_HANDLE_DOMAIN}"),
+                        "certificate": cert_srv,
+                        "iptnft": b3,
+                        "upgraded": true,
+                    }).to_string())
+                } else {
+                    ("404 Not Found", "{}".to_string())
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let base = format!("http://{addr}");
+        let claimed = claim_cloud_handle_with_base(&svc, &summary, &deriver, &json!({ "handle": "$Alice" }), &base, &certifier_pub);
+        assert_eq!(claimed.status, 200, "claim: {}", claimed.body);
+        assert!(!claimed.body.contains("deployEfHex") && !claimed.body.contains("transferEfHex"));
+        let persisted_key = claimed_handle_storage_keys(&summary)[0].clone();
+        let persisted_raw = svc.durable.get(&persisted_key).expect("persisted claim");
+        assert!(!persisted_raw.contains("deployEfHex") && !persisted_raw.contains("transferEfHex"));
+        let cards = svc.build_identity_cards(&summary);
+        assert_eq!(cards.len(), 2);
+        assert!(cards[0].ipt_asset_id.is_none());
+        assert_eq!(cards[1].id, "own-handle");
+        assert_eq!(cards[1].ipt_asset_id.as_deref(), Some(asset_id.as_str()));
+        assert_eq!(cards[1].ipt_outpoint.as_deref(), Some(format!("{txid_1}_0").as_str()));
+        let act_after_claim = svc.read_app_activity_rows(&summary);
+        let claim_ipt_rows: Vec<_> = act_after_claim
+            .iter()
+            .filter(|e| e.get("method").and_then(Value::as_str) == Some("mint-collectable"))
+            .collect();
+        assert_eq!(claim_ipt_rows.len(), 1, "claim with iptnft must record 1 mint-collectable Activity row");
+        assert_eq!(claim_ipt_rows[0]["txid"], txid_1);
+        assert_eq!(claim_ipt_rows[0]["item"]["origin"], asset_id);
+
+        let r1 = get_claimed_cloud_handle_verified_with_base(&svc, &summary, &base, &certifier_pub);
+        assert_eq!(r1.status, 200);
+        let r1_val: Value = serde_json::from_str(&r1.body).unwrap();
+        assert_eq!(r1_val["ipt"]["outpoint"], format!("{txid_2}_0"));
+        assert_eq!(r1_val["ipt"]["beaconOutpoint"], beacon_2);
+        let r2 = get_claimed_cloud_handle_verified_with_base(&svc, &summary, &base, &certifier_pub);
+        assert_eq!(r2.status, 200);
+        let r2_val: Value = serde_json::from_str(&r2.body).unwrap();
+        assert_eq!(r2_val["ipt"]["outpoint"], format!("{txid_2}_0"));
+        assert_eq!(
+            svc.read_app_activity_rows(&summary)
+                .iter()
+                .filter(|e| e.get("id").and_then(Value::as_str) == Some(format!("handle-ipt:{asset_id}").as_str()))
+                .count(),
+            1,
+            "resolve must not duplicate handle IPT Activity row"
+        );
+
+        // Re-claim cert-only, then upgrade via POST /v1/handles/upgrade-iptnft
+        let _ = clear_claimed_cloud_handle(&svc, &summary);
+        let c2 = claim_cloud_handle_with_base(&svc, &summary, &deriver, &json!({ "handle": "$Alice" }), &base, &certifier_pub);
+        assert_eq!(c2.status, 200);
+        assert!(svc.build_identity_cards(&summary)[1].ipt_asset_id.is_none());
+        let upgraded = upgrade_claimed_handle_iptnft_with_base(&svc, &summary, &deriver, &base, &certifier_pub);
+        assert_eq!(upgraded.status, 200, "upgrade: {}", upgraded.body);
+        assert!(!upgraded.body.contains("deployEfHex") && !upgraded.body.contains("transferEfHex"));
+        let cards_after = svc.build_identity_cards(&summary);
+        assert_eq!(cards_after[1].ipt_asset_id.as_deref(), Some(asset_id.as_str()));
+        assert_eq!(cards_after[1].ipt_outpoint.as_deref(), Some(format!("{txid_3}_0").as_str()));
 
         server.join().unwrap();
         svc.lock();

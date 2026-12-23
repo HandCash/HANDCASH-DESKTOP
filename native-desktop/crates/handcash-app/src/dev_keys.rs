@@ -425,7 +425,11 @@ pub fn dev_key_wallet_note(status: &DevWalletStatus, host: &str) -> String {
             format!("Stored on {host}. Only your server spends it.")
         }
         DevWalletStatus::Unreachable { error, .. } => {
-            format!("Can’t reach {host}: {error}")
+            if error.to_ascii_lowercase().contains("internal error") {
+                format!("{host} error: {error}")
+            } else {
+                format!("Can’t reach {host}: {error}")
+            }
         }
         DevWalletStatus::Settling {
             funding,
@@ -1514,6 +1518,9 @@ pub async fn remove_dev_key_async(services: &AppServices, n: u32) -> Result<(), 
         if !w.pending_funds.is_empty() || w.pending_recover.is_some() {
             return Err(format!("Finish Key {n}'s pending payment first."));
         }
+        if crate::native_services::resolved_history_base_url(services).is_none() {
+            return Err(format!("Turn on wallet backup to verify Key {n}'s balance before removing it."));
+        }
         let wallet_summary = refresh_dev_wallet_async(services, n).await?;
         if wallet_summary.money > 0 || wallet_summary.items > 0 || wallet_summary.tokens > 0 {
             return Err(format!("Empty Key {n}'s wallet first."));
@@ -1685,6 +1692,12 @@ fn split_url_parts(url: &str) -> Result<(String, String, String), String> {
         pathname.to_string(),
         search.to_string(),
     ))
+}
+
+fn auth_url_for_endpoint(origin: &str, pathname: &str) -> String {
+    let base = origin.trim_end_matches('/');
+    let prefix = pathname.trim_end_matches('/');
+    format!("{base}{prefix}/.well-known/auth")
 }
 
 /// Build exact BRC-104 `SimplifiedFetchTransport` general response payload for verification.
@@ -1934,6 +1947,35 @@ pub fn verify_brc104_response(
     Ok(())
 }
 
+/// Build a BRC-100 `ValidListOutputsArgs` RPC payload for Toolbox `StorageServer`.
+/// `StorageKnex.listOutputs` skips client-side validation and crashes inside
+/// `resolveKnexListTags` if `tags` is omitted on an existing basket (e.g. `default`).
+fn list_outputs_rpc_params(
+    auth_id: Value,
+    basket: &str,
+    limit: u64,
+    offset: u64,
+    include_tags: bool,
+) -> Value {
+    json!([
+        auth_id,
+        {
+            "basket": basket,
+            "tags": [],
+            "tagQueryMode": "any",
+            "limit": limit,
+            "offset": offset,
+            "includeTags": include_tags,
+            "includeLabels": false,
+            "includeCustomInstructions": false,
+            "includeLockingScripts": false,
+            "includeTransactions": false,
+            "seekPermission": true,
+            "knownTxids": [],
+        }
+    ])
+}
+
 struct ToolboxStorageClient {
     http: reqwest::Client,
     endpoint_url: String,
@@ -1993,7 +2035,7 @@ impl ToolboxStorageClient {
         let mut session_nonce_bytes = [0u8; 48];
         rand::rngs::OsRng.fill_bytes(&mut session_nonce_bytes);
         let session_nonce = base64::engine::general_purpose::STANDARD.encode(session_nonce_bytes);
-        let auth_url = format!("{origin}/.well-known/auth");
+        let auth_url = auth_url_for_endpoint(&origin, &pathname);
         let init_req = json!({
             "version": AUTH_VERSION,
             "messageType": "initialRequest",
@@ -2163,6 +2205,16 @@ impl ToolboxStorageClient {
         json!({ "identityKey": self.identity_key })
     }
 
+    fn list_outputs_params(
+        &self,
+        basket: &str,
+        limit: u64,
+        offset: u64,
+        include_tags: bool,
+    ) -> Value {
+        list_outputs_rpc_params(self.auth_id(), basket, limit, offset, include_tags)
+    }
+
     async fn list_all_outputs(&mut self, basket: &str, include_tags: bool) -> Result<Vec<Value>, String> {
         let mut all = Vec::new();
         let mut offset = 0u64;
@@ -2170,20 +2222,7 @@ impl ToolboxStorageClient {
             let res = self
                 .rpc_call(
                     "listOutputs",
-                    json!([
-                        self.auth_id(),
-                        {
-                            "basket": basket,
-                            "limit": PAGE_SIZE,
-                            "offset": offset,
-                            "includeTags": include_tags,
-                            "includeLabels": false,
-                            "includeCustomInstructions": false,
-                            "includeLockingScripts": false,
-                            "includeTransactions": false,
-                            "knownTxids": [],
-                        }
-                    ]),
+                    self.list_outputs_params(basket, PAGE_SIZE, offset, include_tags),
                 )
                 .await?;
             let total = res.get("totalOutputs").and_then(Value::as_u64).unwrap_or(0);
@@ -2206,20 +2245,7 @@ impl ToolboxStorageClient {
         let items_res = self
             .rpc_call(
                 "listOutputs",
-                json!([
-                    self.auth_id(),
-                    {
-                        "basket": ITEM_STORAGE_BASKET,
-                        "limit": 1,
-                        "offset": 0,
-                        "includeTags": false,
-                        "includeLabels": false,
-                        "includeCustomInstructions": false,
-                        "includeLockingScripts": false,
-                        "includeTransactions": false,
-                        "knownTxids": [],
-                    }
-                ]),
+                self.list_outputs_params(ITEM_STORAGE_BASKET, 1, 0, false),
             )
             .await?;
         let token_rows = self.list_all_outputs(TOKEN_BASKET, true).await?;
@@ -2673,6 +2699,20 @@ pub async fn refresh_dev_wallet_async(
             .unwrap_or_else(|e| e.into_inner());
         let entry = cache.entry(slot.clone()).or_default();
         entry.refreshing = true;
+    }
+
+    // Respect the main wallet's backup/storage toggle: when remote storage is off
+    // (or network access is disabled), fall back to cached local state instead of
+    // hitting the remote worker and surfacing an Unreachable error.
+    if crate::native_services::resolved_history_base_url(services).is_none() {
+        let mut cache = services
+            .dev_wallet_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let entry = cache.entry(slot).or_default();
+        entry.refreshing = false;
+        entry.error = None;
+        return Ok(entry.summary.clone().unwrap_or_default());
     }
 
     let result = async {
@@ -4094,6 +4134,29 @@ mod tests {
         assert!(split_url_parts("ftp://storage.example.com/").is_err());
         assert!(split_url_parts("https://storage.example.com\nX=1").is_err());
         assert!(split_url_parts("https:///missing-host").is_err());
+        let (origin, path, _) = split_url_parts("https://handcash.io/services/wallet-storage/").unwrap();
+        assert_eq!(auth_url_for_endpoint(&origin, &path), "https://handcash.io/services/wallet-storage/.well-known/auth");
+        let (root_origin, root_path, _) = split_url_parts("https://handcash-wallet-storage.bcryderman.workers.dev").unwrap();
+        assert_eq!(auth_url_for_endpoint(&root_origin, &root_path), "https://handcash-wallet-storage.bcryderman.workers.dev/.well-known/auth");
+    }
+
+    #[test]
+    fn list_outputs_rpc_params_includes_required_valid_args_defaults() {
+        let params = list_outputs_rpc_params(
+            json!({ "identityKey": "02" }),
+            "default",
+            PAGE_SIZE,
+            0,
+            false,
+        );
+        let args = params.get(1).and_then(Value::as_object).unwrap();
+        assert_eq!(args.get("basket"), Some(&json!("default")));
+        assert_eq!(args.get("tags"), Some(&json!([])));
+        assert_eq!(args.get("tagQueryMode"), Some(&json!("any")));
+        assert_eq!(args.get("seekPermission"), Some(&json!(true)));
+        assert_eq!(args.get("includeTags"), Some(&json!(false)));
+        assert_eq!(args.get("limit"), Some(&json!(PAGE_SIZE)));
+        assert_eq!(args.get("offset"), Some(&json!(0)));
     }
 
     #[test]

@@ -92,7 +92,8 @@ fn export_brc38_json_inner(
 
         let mut tx_stmt = conn.prepare(
             "SELECT txid, status, is_outgoing, satoshis, description,
-                    block_height, merkle_root, raw_blob_hash, beef_blob_hash, bump_blob_hash, created_at_ms
+                    block_height, merkle_root, raw_blob_hash, beef_blob_hash, bump_blob_hash, created_at_ms,
+                    EXISTS (SELECT 1 FROM utxos u WHERE u.txid = transactions.txid) AS has_utxo
              FROM transactions
              ORDER BY created_at_ms ASC, txid ASC",
         )?;
@@ -108,6 +109,7 @@ fn export_brc38_json_inner(
             Option<String>,
             Option<String>,
             i64,
+            i64,
         )> = tx_stmt
             .query_map([], |r| {
                 Ok((
@@ -122,6 +124,7 @@ fn export_brc38_json_inner(
                     r.get(8)?,
                     r.get(9)?,
                     r.get(10)?,
+                    r.get(11)?,
                 ))
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -133,34 +136,50 @@ fn export_brc38_json_inner(
         let mut next_proven_id = 1i64;
 
         for (
-            idx,
-            (
-                txid,
-                status,
-                is_outgoing,
-                satoshis,
-                description,
-                block_height,
-                merkle_root,
-                raw_hash,
-                beef_hash,
-                bump_hash,
-                created_at_ms,
-            ),
-        ) in tx_rows.into_iter().enumerate()
+            txid,
+            status,
+            is_outgoing,
+            satoshis,
+            description,
+            block_height,
+            merkle_root,
+            raw_hash,
+            beef_hash,
+            bump_hash,
+            created_at_ms,
+            has_utxo,
+        ) in tx_rows
         {
-            let tx_row_id = (idx + 1) as i64;
+            // Skip external ancestor/cache rows that own no wallet UTXOs; they can
+            // account for tens of megabytes of rawTx/inputBEEF bloat in BRC-39 backups.
+            if status == "cached" && has_utxo == 0 {
+                continue;
+            }
+            let tx_row_id = (transactions.len() + 1) as i64;
             tx_row_id_by_txid.insert(txid.clone(), tx_row_id);
             if matches!(status.as_str(), "abandoned" | "proven_rejected" | "draft") {
                 non_spending_txids.insert(txid.clone());
             }
+            let is_non_spending = matches!(
+                status.as_str(),
+                "abandoned" | "proven_rejected" | "draft" | "cached"
+            );
             let raw_b64 = load_blob_b64(raw_hash);
-            let beef_b64 = load_blob_b64(beef_hash);
             let bump_b64 = load_blob_b64(bump_hash);
+            let has_bump = bump_b64.is_some();
+            let is_proven = status == "mined"
+                || has_bump
+                || (block_height.is_some() && merkle_root.is_some());
+            let need_input_beef = !is_non_spending && !(is_proven && has_bump);
+            let beef_b64 = if need_input_beef {
+                load_blob_b64(beef_hash)
+            } else {
+                None
+            };
             let created_iso = iso8601_utc_from_ms(created_at_ms);
 
             let mut proven_id_opt = None;
-            if status == "mined" || bump_b64.is_some() || (block_height.is_some() && merkle_root.is_some()) {
+            if is_proven {
                 let pid = next_proven_id;
                 next_proven_id += 1;
                 proven_id_opt = Some(pid);
@@ -202,8 +221,11 @@ fn export_brc38_json_inner(
             if let Some(pid) = proven_id_opt {
                 t_obj.insert("provenTxId".into(), Value::from(pid));
             }
-            if let Some(rb) = raw_b64 {
-                t_obj.insert("rawTx".into(), Value::from(rb));
+            // Do not duplicate rawTx on transactions[] when provenTxs[] already carries it.
+            if proven_id_opt.is_none() {
+                if let Some(rb) = raw_b64 {
+                    t_obj.insert("rawTx".into(), Value::from(rb));
+                }
             }
             if let Some(bf) = beef_b64 {
                 t_obj.insert("inputBEEF".into(), Value::from(bf));
@@ -448,7 +470,8 @@ pub fn export_brc38_delta_json(
 
         let mut tx_stmt = conn.prepare(
             "SELECT txid, status, is_outgoing, satoshis, description,
-                    block_height, merkle_root, raw_blob_hash, beef_blob_hash, bump_blob_hash, created_at_ms
+                    block_height, merkle_root, raw_blob_hash, beef_blob_hash, bump_blob_hash, created_at_ms,
+                    EXISTS (SELECT 1 FROM utxos u WHERE u.txid = transactions.txid) AS has_utxo
              FROM transactions
              WHERE status NOT IN ('draft', 'signed', 'queued', 'abandoned', 'proven_rejected')
                AND updated_at_ms > ?1 AND created_at_ms <= ?2
@@ -466,6 +489,7 @@ pub fn export_brc38_delta_json(
             Option<String>,
             Option<String>,
             i64,
+            i64,
         )> = tx_stmt
             .query_map(rusqlite::params![since_ms, until_ms], |r| {
                 Ok((
@@ -480,6 +504,7 @@ pub fn export_brc38_delta_json(
                     r.get(8)?,
                     r.get(9)?,
                     r.get(10)?,
+                    r.get(11)?,
                 ))
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -490,30 +515,38 @@ pub fn export_brc38_delta_json(
         let mut next_proven_id = 1i64;
 
         for (
-            idx,
-            (
-                txid,
-                status,
-                is_outgoing,
-                satoshis,
-                description,
-                block_height,
-                merkle_root,
-                raw_hash,
-                beef_hash,
-                bump_hash,
-                created_at_ms,
-            ),
-        ) in tx_rows.into_iter().enumerate()
+            txid,
+            status,
+            is_outgoing,
+            satoshis,
+            description,
+            block_height,
+            merkle_root,
+            raw_hash,
+            beef_hash,
+            bump_hash,
+            created_at_ms,
+            has_utxo,
+        ) in tx_rows
         {
-            let tx_row_id = (idx + 1) as i64;
+            if status == "cached" && has_utxo == 0 {
+                continue;
+            }
+            let tx_row_id = (transactions.len() + 1) as i64;
             tx_row_id_by_txid.insert(txid.clone(), tx_row_id);
             let raw_b64 = load_blob_b64(raw_hash);
-            let beef_b64 = load_blob_b64(beef_hash);
             let bump_b64 = load_blob_b64(bump_hash);
+            let has_bump = bump_b64.is_some();
+            let is_proven = status == "mined" || block_height.is_some() || has_bump;
+            let need_input_beef = status != "cached" && !(is_proven && has_bump);
+            let beef_b64 = if need_input_beef {
+                load_blob_b64(beef_hash)
+            } else {
+                None
+            };
 
             let mut proven_id_opt = None;
-            if status == "mined" || block_height.is_some() || bump_b64.is_some() {
+            if is_proven {
                 let pid = next_proven_id;
                 next_proven_id += 1;
                 proven_id_opt = Some(pid);
@@ -550,8 +583,10 @@ pub fn export_brc38_delta_json(
             if let Some(pid) = proven_id_opt {
                 t_obj.insert("provenTxId".into(), Value::from(pid));
             }
-            if let Some(rb) = raw_b64 {
-                t_obj.insert("rawTx".into(), Value::from(rb));
+            if proven_id_opt.is_none() {
+                if let Some(rb) = raw_b64 {
+                    t_obj.insert("rawTx".into(), Value::from(rb));
+                }
             }
             if let Some(bf) = beef_b64 {
                 t_obj.insert("inputBEEF".into(), Value::from(bf));

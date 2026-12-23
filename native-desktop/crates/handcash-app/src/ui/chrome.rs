@@ -359,7 +359,7 @@ pub fn WalletActionBarFooter(
                                 title: "{title_text}",
                                 aria_label: "{action.label}",
                                 onmouseenter: move |_| hovered_idx.set(Some(idx)),
-                                onclick: move |_| {
+                                onclick: move |_| { crate::sound::click();
                                     if let Some(mut trig) = trigger {
                                         let next_seq = trig.peek().seq.wrapping_add(1);
                                         trig.set(DockTrigger {
@@ -434,7 +434,7 @@ pub fn WalletActionBarInline(
                             disabled: action.disabled,
                             title: "{title_text}",
                             aria_label: "{action.label}",
-                            onclick: move |_| on_action.call(aid),
+                            onclick: move |_| { crate::sound::click(); on_action.call(aid) },
                             {render_action_icon(action.icon)}
                             span { "{action.label}" }
                         }
@@ -461,7 +461,7 @@ pub fn FiatCurrencyMenu(
             class: "wallet-nav-actions-pill wallet-hero-metric fiat-currency-menu",
             "data-aeon-scope": "fiat-currency",
             "data-aeon-state": if open { "open" } else { "closed" },
-            onclick: move |e| {
+            onclick: move |e| { crate::sound::click();
                 e.stop_propagation();
             },
             onkeydown: move |e: KeyboardEvent| {
@@ -478,7 +478,7 @@ pub fn FiatCurrencyMenu(
                 aria_controls: "fiat-currency-dropdown",
                 title: "Choose display currency",
                 aria_label: "{amount_label} {current.iso()} · Choose display currency",
-                onclick: move |_| {
+                onclick: move |_| { crate::sound::click();
                     let prev = *open_menu.read();
                     let next = if prev == Some("fiat") { None } else { Some("fiat") };
                     open_menu.set(next);
@@ -517,7 +517,7 @@ pub fn FiatCurrencyMenu(
                                                 aria_selected: selected,
                                                 "data-aeon-state": if selected { "selected" } else { "idle" },
                                                 class: if selected { "wallet-account-option is-selected" } else { "wallet-account-option" },
-                                                onclick: move |_| {
+                                                onclick: move |_| { crate::sound::click();
                                                     fiat_code.set(opt);
                                                     svc_save.save_fiat_currency(opt);
                                                     if svc_save.current_fx_rates().rate_for(opt).is_none() {
@@ -584,7 +584,7 @@ pub fn FiatCurrencyPanel(
                                     class: "fiat-currency-option",
                                     aria_selected: if selected { "true" } else { "false" },
                                     "data-aeon-state": if selected { "selected" } else { "idle" },
-                                    onclick: move |_| {
+                                    onclick: move |_| { crate::sound::click();
                                         fiat_code.set(opt);
                                         if let Some(ref svc) = svc_opt {
                                             svc.save_fiat_currency(opt);
@@ -702,7 +702,7 @@ pub fn WalletAccountMenu(
             class: "wallet-account-menu",
                 "data-aeon-scope": "wallet-account-menu",
                 "data-aeon-state": "{state_attr}",
-                onclick: move |e| {
+                onclick: move |e| { crate::sound::click();
                     e.stop_propagation();
                 },
                 onkeydown: move |e: KeyboardEvent| {
@@ -722,7 +722,7 @@ pub fn WalletAccountMenu(
                         aria_haspopup: "dialog",
                         disabled: is_busy,
                         title: "Switch wallet",
-                        onclick: move |_| {
+                        onclick: move |_| { crate::sound::click();
                             let prev = *open_menu.read();
                             if prev == Some("account") {
                                 menu_chart.send(WalletAccountMenuEvent::Close);
@@ -822,7 +822,7 @@ pub fn WalletAccountMenu(
                                                     "data-aeon-state": if selected { "selected" } else { "idle" },
                                                     class: if selected { "wallet-account-option is-selected" } else { "wallet-account-option" },
                                                     disabled: is_busy,
-                                                    onclick: move |_| {
+                                                    onclick: move |_| { crate::sound::click();
                                                         if selected {
                                                             menu_chart.send(WalletAccountMenuEvent::Close);
                                                             open_menu.set(None);
@@ -899,7 +899,7 @@ pub fn WalletAccountMenu(
                                                         disabled: is_busy,
                                                         title: "{edit_label}",
                                                         aria_label: "{edit_label}",
-                                                        onclick: move |_| {
+                                                        onclick: move |_| { crate::sound::click();
                                                             if !selected {
                                                                 if let Ok(next_profile) = svc_edit.switch_vault_account(idx) {
                                                                     let next_snap = svc_edit.read_snapshot();
@@ -940,7 +940,7 @@ pub fn WalletAccountMenu(
                             r#type: "button",
                             class: "wallet-account-create",
                             disabled: is_busy,
-                            onclick: move |_| {
+                            onclick: move |_| { crate::sound::click();
                                 if matches!(menu_chart.state(), WalletAccountMenuState::Closed) {
                                     menu_chart.send(WalletAccountMenuEvent::Toggle);
                                 }
@@ -1071,9 +1071,7 @@ pub fn TickerCoinSelector(
 ) -> Element {
     let open = *open_menu.read() == Some("coin");
     let services = try_use_context::<Arc<AppServices>>();
-    let solana_enabled = services
-        .as_ref()
-        .is_some_and(|svc| crate::solana::is_enabled(svc));
+    let solana_enabled = true;
     let visible_coins = crate::solana::visible_market_coins(solana_enabled);
     let raw_current = *active_coin.read();
     let current = if raw_current == MarketCoin::Sol && !solana_enabled {
@@ -1115,7 +1113,7 @@ pub fn TickerCoinSelector(
                 aria_expanded: open,
                 aria_label: "{trigger_aria}",
                 title: "Choose coin",
-                onclick: move |_| {
+                onclick: move |_| { crate::sound::click();
                     let next = if *open_menu.read() == Some("coin") { None } else { Some("coin") };
                     open_menu.set(next);
                 },
@@ -1180,7 +1178,7 @@ pub fn TickerCoinSelector(
                                                 } else {
                                                     "wallet-account-option ticker-coin-row"
                                                 },
-                                                onclick: move |_| {
+                                                onclick: move |_| { crate::sound::click();
                                                     active_coin.set(coin);
                                                     open_menu.set(None);
                                                 },

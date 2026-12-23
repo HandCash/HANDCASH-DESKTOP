@@ -1068,10 +1068,11 @@ impl Brc185State {
 
     /// Update the active internal account context. Any change immediately invalidates
     /// all live epoch bindings with `cause: account-changed` (BRC-185 Section 6).
-    pub fn set_account_context(&self, next: Option<String>) {
+    /// Returns `true` when the active account context changed.
+    pub fn set_account_context(&self, next: Option<String>) -> bool {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if guard.current_account_context == next {
-            return;
+            return false;
         }
         guard.current_account_context = next;
         guard.live_binding_order.clear();
@@ -1079,6 +1080,15 @@ impl Brc185State {
         for ep in live_epochs {
             retire_epoch(&mut guard, ep, Some("account-changed".to_string()));
         }
+        true
+    }
+
+    pub fn current_account_context(&self) -> Option<String> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .current_account_context
+            .clone()
     }
 
     /// Invalidate all in-memory bindings on listener stop/restart while keeping persisted continuity.

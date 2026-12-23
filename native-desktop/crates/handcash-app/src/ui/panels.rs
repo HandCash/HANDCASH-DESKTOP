@@ -19,7 +19,7 @@ use crate::state::{
 };
 use crate::theme::AppearancePreference;
 use crate::ui::auth::{KeySliceList, PasswordField};
-use crate::ui::primitives::ProfileIdenticon;
+use crate::ui::primitives::{ProfileAvatar, ProfileIdenticon};
 use aeon_dioxus::{use_aeon_machine, use_aeon_machine_with, AeonMachineHandle};
 use aeon_ui::{button, list_row};
 use base64::Engine as _;
@@ -170,7 +170,7 @@ pub fn LabsPanel() -> Element {
                                     "data-aeon-part": "lab-switch",
                                     "data-aeon-state": if enabled { "on" } else { "off" },
                                     "data-selected": if enabled { Some("") } else { None },
-                                    onclick: move |_| {
+                                    onclick: move |_| { crate::sound::click();
                                         svc_lab.set_lab_enabled(feature, !enabled);
                                         let next = *rev.read() + 1;
                                         rev.set(next);
@@ -178,7 +178,7 @@ pub fn LabsPanel() -> Element {
                                     if enabled { "On" } else { "Off" }
                                 }
                             }
-                            if feature == LabFeature::Solana && enabled {
+                            if feature == LabFeature::Solana {
                                 crate::ui::solana::SolanaRpcSetting {}
                             }
                         }
@@ -230,7 +230,7 @@ pub fn HistoryBackupUrlField(
                         aria_label: "Custom history host",
                         class: "settings-icon-toggle-btn",
                         "data-selected": if is_custom { Some("") } else { None },
-                        onclick: move |_| {
+                        onclick: move |_| { crate::sound::click();
                             let next = !*custom_host.read();
                             custom_host.set(next);
                             if !next {
@@ -264,7 +264,7 @@ pub fn HistoryBackupUrlField(
                     button::Root {
                         variant: button::ButtonVariant::Solid,
                         class: "btn btn-primary",
-                        onclick: move |_| {
+                        onclick: move |_| { crate::sound::click();
                             let next = draft.read().trim().to_string();
                             if let Some(cb) = on_saved {
                                 cb.call(next);
@@ -275,7 +275,7 @@ pub fn HistoryBackupUrlField(
                     button::Root {
                         variant: button::ButtonVariant::Ghost,
                         class: "btn btn-ghost",
-                        onclick: move |_| {
+                        onclick: move |_| { crate::sound::click();
                             custom_host.set(false);
                             draft.set(default_host.to_string());
                             if let Some(cb) = on_saved {
@@ -403,7 +403,7 @@ pub fn LogViewerPanel(mut toast: Signal<Option<ToastNotice>>) -> Element {
                             variant: button::ButtonVariant::Ghost,
                             class: "btn btn-ghost",
                             "data-aeon-part": "refresh-logs",
-                            onclick: move |_| {
+                            onclick: move |_| { crate::sound::click();
                                 let next = *log_rev.read() + 1;
                                 log_rev.set(next);
                             },
@@ -430,7 +430,7 @@ pub fn LogViewerPanel(mut toast: Signal<Option<ToastNotice>>) -> Element {
                             variant: button::ButtonVariant::Ghost,
                             class: "btn btn-ghost",
                             "data-aeon-part": "open-logs",
-                            onclick: move |_| {
+                            onclick: move |_| { crate::sound::click();
                                 let _ = svc_open.host_log.open_logs();
                             },
                             button::Label { "Open folder" }
@@ -519,7 +519,7 @@ pub fn ChartAppView(
                 button::Root {
                     variant: button::ButtonVariant::Ghost,
                     class: "btn btn-ghost",
-                    onclick: move |_| on_back.call(()),
+                    onclick: move |_| { crate::sound::click(); on_back.call(()) },
                     button::Label { "Close" }
                 }
             }
@@ -539,7 +539,7 @@ pub fn ChartAppView(
                                         key: "{ev}-{target}",
                                         variant: button::ButtonVariant::Solid,
                                         class: "btn btn-primary",
-                                        onclick: move |_| on_transition.call(tgt.clone()),
+                                        onclick: move |_| { crate::sound::click(); on_transition.call(tgt.clone()) },
                                         button::Label { "{ev} → {target}" }
                                     }
                                 }
@@ -561,9 +561,7 @@ pub fn ReceivePanel(
     mut toast: Signal<Option<ToastNotice>>,
 ) -> Element {
     let services = try_use_context::<Arc<AppServices>>();
-    let solana_enabled = services
-        .as_ref()
-        .is_some_and(|svc| crate::solana::is_enabled(svc));
+    let solana_enabled = true;
     let peerpay_available = matches!(
         crate::machines::classify_recipient(&format!("peerpay:{}", profile.identity_key)),
         Some(crate::machines::RecipientKind::PeerPay { .. })
@@ -704,7 +702,7 @@ pub fn ReceivePanel(
                                 class: "receive-mode-opt",
                                 "data-active": if effective_mode == "peerpay" { Some("") } else { None },
                                 aria_pressed: effective_mode == "peerpay",
-                                onclick: move |_| receive_state.write().0 = "peerpay",
+                                onclick: move |_| { crate::sound::click(); receive_state.write().0 = "peerpay" },
                                 "PeerPay"
                             }
                             button {
@@ -712,7 +710,7 @@ pub fn ReceivePanel(
                                 class: "receive-mode-opt",
                                 "data-active": if effective_mode == "address" { Some("") } else { None },
                                 aria_pressed: effective_mode == "address",
-                                onclick: move |_| receive_state.write().0 = "address",
+                                onclick: move |_| { crate::sound::click(); receive_state.write().0 = "address" },
                                 "Address"
                             }
                         }
@@ -835,7 +833,14 @@ pub fn IdentityCards(
             for c in cards {
                 {
                     let ik_copy = c.identity_key.clone();
-                    let kind_label = if c.kind == "key" { "KEY" } else { "BRC-169" };
+                    let has_ipt = c.ipt_asset_id.is_some();
+                    let kind_label = if c.kind == "key" {
+                        "KEY"
+                    } else if has_ipt {
+                        "IPT · BRC-169"
+                    } else {
+                        "BRC-169"
+                    };
                     let own_str = if c.own { "true" } else { "false" };
                     let card_title = format!("Copy identity key\n{}", c.identity_key);
                     rsx! {
@@ -847,7 +852,7 @@ pub fn IdentityCards(
                             "data-aeon-state": "{c.kind}",
                             "data-own": "{own_str}",
                             title: "{card_title}",
-                            onclick: move |_| {
+                            onclick: move |_| { crate::sound::click();
                                 if copy_to_clipboard(&ik_copy).is_ok() {
                                     toast.set(Some(ToastNotice {
                                         title: "Copied wallet key".into(),
@@ -893,81 +898,121 @@ pub fn IdentityCards(
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
-struct BuyHandleUiState {
-    input: String,
-    busy: bool,
-    status: Option<String>,
-    error: Option<String>,
-    preview_glb: Option<Vec<u8>>,
-    preview_uri: Option<String>,
+/// Avatar for a public-identity row: decodes `data:image/*` / HTTPS URLs into
+/// `aeon-image` pixels on the Aeon renderer, falling back to `ProfileIdenticon`.
+#[component]
+fn PublicIdentityAvatar(
+    image_url: Option<String>,
+    profile_id: String,
+    #[props(default = 40)] size: u32,
+) -> Element {
+    let image = image_url.filter(|u| !u.trim().is_empty());
     #[cfg(feature = "aeon")]
-    preview_rgba: Option<(u32, u32, Vec<u8>)>,
-    preview_yaw_deg: f32,
-    preview_pitch_deg: f32,
-    preview_zoom: f32,
-    preview_drag_last_xy: Option<(f64, f64)>,
-    preview_gen: u64,
-}
-
-fn render_handle_card_preview_buffers(
-    glb: &[u8],
-    yaw_deg: f32,
-    pitch_deg: f32,
-    zoom: f32,
-) -> (Option<String>, Option<(u32, u32, Vec<u8>)>) {
-    match crate::handle_card_3d::render_glb_to_rgba_orbit(glb, 320, 200, yaw_deg, pitch_deg, zoom) {
-        Ok((w, h, rgba)) => {
-            let uri = crate::handle_card_3d::encode_rgba_png(w, h, &rgba).ok().map(|png| {
-                use base64::Engine as _;
-                format!(
-                    "data:image/png;base64,{}",
-                    base64::engine::general_purpose::STANDARD.encode(png)
-                )
-            });
-            (uri, Some((w, h, rgba)))
+    let aeon_pixels = crate::ui::artwork::use_avatar_pixels(image.clone(), size.max(96));
+    #[cfg(feature = "aeon")]
+    let has_ready_image = image.is_some() && aeon_pixels.is_some();
+    #[cfg(not(feature = "aeon"))]
+    let has_ready_image = image.is_some();
+    let state = if has_ready_image { "image" } else { "identicon" };
+    let size_str = size.to_string();
+    rsx! {
+        span {
+            class: "public-identity-avatar",
+            "data-aeon-part": "avatar",
+            "data-aeon-state": "{state}",
+            "aria-hidden": "true",
+            if has_ready_image {
+                if let Some(src) = image {
+                    {
+                        #[cfg(feature = "aeon")]
+                        {
+                            rsx! {
+                                img {
+                                    class: "public-identity-avatar-img",
+                                    src: "{src}",
+                                    "aeon-image": aeon_pixels,
+                                    alt: "",
+                                    width: "{size_str}",
+                                    height: "{size_str}",
+                                }
+                            }
+                        }
+                        #[cfg(not(feature = "aeon"))]
+                        {
+                            rsx! {
+                                img {
+                                    class: "public-identity-avatar-img",
+                                    src: "{src}",
+                                    alt: "",
+                                    width: "{size_str}",
+                                    height: "{size_str}",
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                ProfileIdenticon { id: profile_id, size }
+            }
         }
-        Err(_) => (None, None),
     }
 }
 
-impl Default for BuyHandleUiState {
-    fn default() -> Self {
-        let fallback_glb = crate::handle_card_3d::build_minimal_card_glb();
-        let (preview_uri, _preview_rgba) = render_handle_card_preview_buffers(
-            &fallback_glb,
-            crate::handle_card_3d::DEFAULT_ORBIT_YAW_DEG,
-            crate::handle_card_3d::DEFAULT_ORBIT_PITCH_DEG,
-            crate::handle_card_3d::DEFAULT_ORBIT_ZOOM,
-        );
-        Self {
-            input: String::new(),
-            busy: false,
-            status: None,
-            error: None,
-            preview_glb: Some(fallback_glb),
-            preview_uri,
-            #[cfg(feature = "aeon")]
-            preview_rgba: _preview_rgba,
-            preview_yaw_deg: crate::handle_card_3d::DEFAULT_ORBIT_YAW_DEG,
-            preview_pitch_deg: crate::handle_card_3d::DEFAULT_ORBIT_PITCH_DEG,
-            preview_zoom: crate::handle_card_3d::DEFAULT_ORBIT_ZOOM,
-            preview_drag_last_xy: None,
-            preview_gen: 0,
+/// Predecoded image preview for the Add/Edit profile image picker.
+#[component]
+fn ProfileImagePreview(src: String) -> Element {
+    #[cfg(feature = "aeon")]
+    let aeon_pixels = crate::ui::artwork::use_avatar_pixels(Some(src.clone()), 160);
+    #[cfg(feature = "aeon")]
+    let has_ready_image = aeon_pixels.is_some();
+    #[cfg(not(feature = "aeon"))]
+    let has_ready_image = true;
+    if has_ready_image {
+        #[cfg(feature = "aeon")]
+        {
+            return rsx! {
+                img {
+                    src: "{src}",
+                    "aeon-image": aeon_pixels,
+                    alt: "",
+                    width: "80",
+                    height: "80",
+                    style: "width: 80px; height: 80px; display: block; object-fit: cover; border-radius: inherit;",
+                }
+            };
         }
+        #[cfg(not(feature = "aeon"))]
+        {
+            return rsx! {
+                img {
+                    src: "{src}",
+                    alt: "",
+                    width: "80",
+                    height: "80",
+                    style: "width: 80px; height: 80px; display: block; object-fit: cover; border-radius: inherit;",
+                }
+            };
+        }
+    }
+    rsx! {
+        span { "aria-hidden": "true", "…" }
     }
 }
 
 /// 1:1 port of `src/components/IdentityPanel.tsx`, `src/components/IdentityCards.tsx`,
-/// and `src/components/PublicIdentitiesPanel.tsx`, plus pure-Rust Handle Market buy UI.
+/// and `src/components/PublicIdentitiesPanel.tsx`.
 #[component]
 pub fn IdentityPanel(profile: SessionSummary, mut toast: Signal<Option<ToastNotice>>) -> Element {
     let services = use_context::<Arc<AppServices>>();
     let mut rev = use_signal(|| 0u64);
-    let mut buy_ui = use_signal(BuyHandleUiState::default);
+    let mut resume_busy = use_signal(|| false);
+    let mut resume_status = use_signal(|| Option::<String>::None);
+    let mut resume_error = use_signal(|| Option::<String>::None);
     let _ = *rev.read();
 
     let details = services.load_identity_details(&profile);
+    let current_prof = services
+        .account_profile_for(&profile.chain, profile.account_index, &profile.identity_key);
     let cards = services.build_identity_cards(&profile);
     let qr_src = crate::scan_login::render_qr_svg_data_uri(&profile.identity_key);
     let qr_pixels = crate::scan_login::render_qr_image_attr(&profile.identity_key, 112);
@@ -977,12 +1022,6 @@ pub fn IdentityPanel(profile: SessionSummary, mut toast: Signal<Option<ToastNoti
     let pending_purchases =
         crate::handle_market_native::list_pending_handle_purchases(&services, &profile);
     let bap_profile_id = details.bap_profile_id.clone();
-    let buy_state = buy_ui.read().clone();
-    let normalized_input =
-        handcash_engine::handle_market::normalize_handle_name(&buy_state.input);
-    let can_buy = !buy_state.busy
-        && normalized_input.len() >= handcash_engine::handle_market::HANDLE_MARKET_MIN_LENGTH
-        && handcash_engine::handle_market::is_valid_handle(&normalized_input);
     let has_resumable_paid = pending_purchases
         .iter()
         .any(|p| p.state == handcash_engine::handle_market::HandlePurchaseState::Paid);
@@ -997,7 +1036,7 @@ pub fn IdentityPanel(profile: SessionSummary, mut toast: Signal<Option<ToastNoti
             div { class: "nav-section-scroll-body",
                 IdentityCards { cards, toast }
 
-                section { class: "identity-card", aria_label: "Wallet identity",
+                section { class: "identity-card identity-overview", aria_label: "Wallet identity",
                     div { class: "identity-hero",
                         div { class: "identity-qr",
                             div { class: "identity-qr-frame",
@@ -1011,6 +1050,21 @@ pub fn IdentityPanel(profile: SessionSummary, mut toast: Signal<Option<ToastNoti
                         }
                         div {
                             class: "identity-meta",
+                            if let Some(ref prof) = current_prof {
+                                div { class: "identity-profile-row",
+                                    ProfileAvatar {
+                                        label: prof.name.clone(),
+                                        image_url: prof.image_data_url.clone(),
+                                        identity_key: Some(prof.identity_key.clone()),
+                                    }
+                                    div { class: "identity-profile-text",
+                                        strong { class: "identity-profile-name", "{prof.name}" }
+                                        if !prof.description.trim().is_empty() {
+                                            span { class: "identity-profile-bio", "{prof.description}" }
+                                        }
+                                    }
+                                }
+                            }
                             ul { class: "identity-list",
                                 li { class: "identity-field",
                                     span { class: "identity-field-label", "Network" }
@@ -1043,7 +1097,7 @@ pub fn IdentityPanel(profile: SessionSummary, mut toast: Signal<Option<ToastNoti
                                         button::Root {
                                             variant: button::ButtonVariant::Ghost,
                                             class: "btn btn-ghost identity-claim-btn",
-                                            onclick: move |_| {
+                                            onclick: move |_| { crate::sound::click();
                                                 let claim_url = crate::handle_market_native::claim_handle_url();
                                                 let res = if let Some(ref svc) = svc_claim {
                                                     crate::ui::app_browser::open_url_with_preference(
@@ -1075,132 +1129,6 @@ pub fn IdentityPanel(profile: SessionSummary, mut toast: Signal<Option<ToastNoti
                             "People pay your wallet key. Your profile ID is the public name they check: a copycat can borrow your name and picture, never this ID."
                         } else {
                             "People pay your wallet key, and your profile is signed by it: a copycat can borrow your name and picture, never this key."
-                        }
-                    }
-                }
-
-                if !has_claimed_handle {
-                    section {
-                        class: "identity-card identity-buy-handle",
-                        "data-aeon-part": "buy-handle",
-                        aria_label: "Buy a handle",
-                        h3 { "Buy a handle" }
-                        p { class: "identity-note",
-                            "The GLB model and image are embedded on-chain in your minted handle IPT NFT."
-                        }
-                        div {
-                            class: "identity-buy-handle-row",
-                            style: "display:flex;flex-direction:row;align-items:center;gap:8px;width:100%;",
-                            input {
-                                class: "input",
-                                r#type: "text",
-                                placeholder: "$yourhandle",
-                                aria_label: "Handle to buy",
-                                value: "{buy_state.input}",
-                                disabled: buy_state.busy,
-                                oninput: {
-                                    let ik_preview = profile.identity_key.clone();
-                                    move |e| {
-                                        let val = e.value();
-                                        let next_gen = {
-                                            let mut st = buy_ui.write();
-                                            st.input = val.clone();
-                                            st.error = None;
-                                            st.preview_gen = st.preview_gen.wrapping_add(1);
-                                            st.preview_gen
-                                        };
-                                        let norm = handcash_engine::handle_market::normalize_handle_name(&val);
-                                        if !norm.is_empty() {
-                                            let ik_task = ik_preview.clone();
-                                            spawn(async move {
-                                                let client = reqwest::Client::builder()
-                                                    .timeout(std::time::Duration::from_secs(8))
-                                                    .build()
-                                                    .unwrap_or_else(|_| reqwest::Client::new());
-                                                let base = crate::health::PUBLIC_BRC_CLOUD_ORIGIN;
-                                                if let Ok(glb) = crate::handle_card_3d::fetch_handle_card_glb(&client, base, &norm, &ik_task).await {
-                                                    let mut st = buy_ui.write();
-                                                    if st.preview_gen == next_gen {
-                                                        let yaw = st.preview_yaw_deg;
-                                                        let pitch = st.preview_pitch_deg;
-                                                        let zoom = st.preview_zoom;
-                                                        let (uri, _rgba) = render_handle_card_preview_buffers(&glb, yaw, pitch, zoom);
-                                                        st.preview_uri = uri;
-                                                        #[cfg(feature = "aeon")]
-                                                        { st.preview_rgba = _rgba; }
-                                                        st.preview_glb = Some(glb);
-                                                    }
-                                                }
-                                            });
-                                        }
-                                    }
-                                },
-                            }
-                            button::Root {
-                                variant: button::ButtonVariant::Solid,
-                                class: "btn btn-primary identity-buy-handle-btn",
-                                disabled: !can_buy,
-                                onclick: {
-                                    let svc_buy = Arc::clone(&services);
-                                    move |_| {
-                                        let raw = buy_ui.read().input.clone();
-                                        {
-                                            let mut st = buy_ui.write();
-                                            st.busy = true;
-                                            st.error = None;
-                                            st.status = Some("Checking availability and quote…".into());
-                                        }
-                                        let svc_task = Arc::clone(&svc_buy);
-                                        spawn(async move {
-                                            match crate::handle_market_native::buy_handle_for_active_account(
-                                                svc_task,
-                                                &raw,
-                                            )
-                                            .await
-                                            {
-                                                Ok(res) => {
-                                                    let mut st = buy_ui.write();
-                                                    st.busy = false;
-                                                    st.input.clear();
-                                                    st.status = Some(format!(
-                                                        "Issued ${} (tx {}…)",
-                                                        res.handle,
-                                                        &res.txid[..res.txid.len().min(10)]
-                                                    ));
-                                                    st.error = None;
-                                                    let next_rev = *rev.read() + 1;
-                                                    rev.set(next_rev);
-                                                    toast.set(Some(ToastNotice {
-                                                        title: "Handle purchased".into(),
-                                                        body: Some(format!("${}", res.handle)),
-                                                        tone: "success",
-                                                    }));
-                                                }
-                                                Err(err) => {
-                                                    let mut st = buy_ui.write();
-                                                    st.busy = false;
-                                                    st.status = None;
-                                                    st.error = Some(err.message.clone());
-                                                    let next_rev = *rev.read() + 1;
-                                                    rev.set(next_rev);
-                                                }
-                                            }
-                                        });
-                                    }
-                                },
-                                button::Label {
-                                    if buy_state.busy { "Buying…" } else { "Buy handle" }
-                                }
-                            }
-                        }
-                        if !normalized_input.is_empty() && normalized_input.len() < handcash_engine::handle_market::HANDLE_MARKET_MIN_LENGTH {
-                            p { class: "identity-note", "Handles must be at least 3 characters." }
-                        }
-                        if let Some(ref status_msg) = buy_state.status {
-                            p { class: "identity-note", "{status_msg}" }
-                        }
-                        if let Some(ref err_msg) = buy_state.error {
-                            p { class: "identity-note", role: "alert", "{err_msg}" }
                         }
                     }
                 }
@@ -1242,16 +1170,13 @@ pub fn IdentityPanel(profile: SessionSummary, mut toast: Signal<Option<ToastNoti
                             button::Root {
                                 variant: button::ButtonVariant::Ghost,
                                 class: "btn btn-ghost identity-resume-purchase-btn",
-                                disabled: buy_state.busy,
+                                disabled: *resume_busy.read(),
                                 onclick: {
                                     let svc_resume = Arc::clone(&services);
                                     move |_| {
-                                        {
-                                            let mut st = buy_ui.write();
-                                            st.busy = true;
-                                            st.error = None;
-                                            st.status = Some("Resuming handle issuance…".into());
-                                        }
+                                        resume_busy.set(true);
+                                        resume_error.set(None);
+                                        resume_status.set(Some("Resuming handle issuance…".into()));
                                         let svc_task = Arc::clone(&svc_resume);
                                         spawn(async move {
                                             let outcomes =
@@ -1259,17 +1184,16 @@ pub fn IdentityPanel(profile: SessionSummary, mut toast: Signal<Option<ToastNoti
                                                     svc_task,
                                                 )
                                                 .await;
-                                            let mut st = buy_ui.write();
-                                            st.busy = false;
+                                            resume_busy.set(false);
                                             let issued_count = outcomes.iter().filter(|o| o.result.is_ok()).count();
                                             if issued_count > 0 {
-                                                st.status = Some(format!("Finished {issued_count} handle purchase(s)."));
-                                                st.error = None;
+                                                resume_status.set(Some(format!("Finished {issued_count} handle purchase(s).")));
+                                                resume_error.set(None);
                                             } else if let Some(first_err) = outcomes.iter().find_map(|o| o.result.as_ref().err()) {
-                                                st.status = None;
-                                                st.error = Some(first_err.message.clone());
+                                                resume_status.set(None);
+                                                resume_error.set(Some(first_err.message.clone()));
                                             } else {
-                                                st.status = Some("The handles market is not open yet." .into());
+                                                resume_status.set(Some("The handles market is not open yet.".into()));
                                             }
                                             let next_rev = *rev.read() + 1;
                                             rev.set(next_rev);
@@ -1278,6 +1202,12 @@ pub fn IdentityPanel(profile: SessionSummary, mut toast: Signal<Option<ToastNoti
                                 },
                                 button::Label { "Resume issuance" }
                             }
+                        }
+                        if let Some(ref status_msg) = *resume_status.read() {
+                            p { class: "identity-note", "{status_msg}" }
+                        }
+                        if let Some(ref err_msg) = *resume_error.read() {
+                            p { class: "identity-note", role: "alert", "{err_msg}" }
                         }
                     }
                 }
@@ -1340,13 +1270,19 @@ pub fn PublicIdentitiesPanel(
     let prof_import = profile.clone();
     let prof_save = profile.clone();
 
+    let section_title = if view.rows.len() <= 1 {
+        "Public identity"
+    } else {
+        "Public identities"
+    };
+
     rsx! {
         section {
             class: "identity-card identity-compose",
             "data-aeon-scope": "public-identities",
             "data-aeon-state": "{pub_state_attr}",
-            aria_label: "Public identities",
-            onclick: move |_| {
+            aria_label: "{section_title}",
+            onclick: move |_| { crate::sound::click();
                 if *more_open.read() {
                     more_open.set(false);
                 }
@@ -1368,13 +1304,13 @@ pub fn PublicIdentitiesPanel(
                                 more_open.set(false);
                             }
                         },
-                        h3 { class: "identity-compose-title", "Public identities" }
+                        h3 { class: "identity-compose-title", "{section_title}" }
                         button {
                             r#type: "button",
                             class: "btn btn-ghost public-identity-more",
                             aria_label: "Identity backup and import",
                             aria_expanded: *more_open.read(),
-                            onclick: move |e| {
+                            onclick: move |e| { crate::sound::click();
                                 e.stop_propagation();
                                 let next = !*more_open.read();
                                 more_open.set(next);
@@ -1392,7 +1328,7 @@ pub fn PublicIdentitiesPanel(
                                     r#type: "button",
                                     class: "wallet-account-option",
                                     role: "menuitem",
-                                    onclick: move |_| {
+                                    onclick: move |_| { crate::sound::click();
                                         more_open.set(false);
                                         match svc_export.export_public_identities_backup_json(&prof_export) {
                                             Ok(json_str) => {
@@ -1420,7 +1356,7 @@ pub fn PublicIdentitiesPanel(
                                     r#type: "button",
                                     class: "wallet-account-option",
                                     role: "menuitem",
-                                    onclick: move |_| {
+                                    onclick: move |_| { crate::sound::click();
                                         more_open.set(false);
                                         if let Some(path) = crate::platform::pick_file(
                                             Some("JSON"),
@@ -1450,7 +1386,7 @@ pub fn PublicIdentitiesPanel(
                                     r#type: "button",
                                     class: "wallet-account-option",
                                     role: "menuitem",
-                                    onclick: move |_| {
+                                    onclick: move |_| { crate::sound::click();
                                         more_open.set(false);
                                         status_err.set(None);
                                         import_key_input.set(String::new());
@@ -1462,7 +1398,7 @@ pub fn PublicIdentitiesPanel(
                                     r#type: "button",
                                     class: "wallet-account-option",
                                     role: "menuitem",
-                                    onclick: move |_| {
+                                    onclick: move |_| { crate::sound::click();
                                         more_open.set(false);
                                         let next_signs = !signs;
                                         match svc_toggle_sign.set_signs_issuance(&prof_toggle, next_signs) {
@@ -1492,7 +1428,7 @@ pub fn PublicIdentitiesPanel(
                                             r#type: "button",
                                             class: "wallet-account-option",
                                             role: "menuitem",
-                                            onclick: move |_| {
+                                            onclick: move |_| { crate::sound::click();
                                                 more_open.set(false);
                                                 let svc = Arc::clone(&svc_sync);
                                                 spawn(async move {
@@ -1570,18 +1506,10 @@ pub fn PublicIdentitiesPanel(
                                         "data-aeon-part": "record",
                                         "data-aeon-state": "{rec_state}",
                                         "data-menu-open": if row_menu_open { Some("true") } else { None },
-                                        span { class: "public-identity-avatar", "aria-hidden": "true",
-                                            if let Some(ref src) = img_avatar {
-                                                img {
-                                                    class: "public-identity-avatar-img",
-                                                    src: "{src}",
-                                                    alt: "",
-                                                    width: "40",
-                                                    height: "40",
-                                                }
-                                            } else {
-                                                ProfileIdenticon { id: profile_id.clone(), size: 40 }
-                                            }
+                                        PublicIdentityAvatar {
+                                            image_url: img_avatar,
+                                            profile_id: profile_id.clone(),
+                                            size: 40,
                                         }
                                         div { class: "public-identity-main",
                                             strong { class: "public-identity-name", "{display_name}" }
@@ -1628,7 +1556,7 @@ pub fn PublicIdentitiesPanel(
                                             button::Root {
                                                 variant: if own { button::ButtonVariant::Ghost } else { button::ButtonVariant::Solid },
                                                 class: if own { "btn btn-ghost" } else { "btn btn-primary" },
-                                                onclick: move |_| {
+                                                onclick: move |_| { crate::sound::click();
                                                     status_err.set(None);
                                                     more_open.set(false);
                                                     row_menu_key.set(None);
@@ -1649,7 +1577,7 @@ pub fn PublicIdentitiesPanel(
                                                 r#type: "button",
                                                 class: "btn btn-ghost public-identity-more",
                                                 aria_label: "{more_aria}",
-                                                onclick: move |e| {
+                                                onclick: move |e| { crate::sound::click();
                                                     e.stop_propagation();
                                                     more_open.set(false);
                                                     let cur = row_menu_key.read().clone();
@@ -1677,7 +1605,7 @@ pub fn PublicIdentitiesPanel(
                                                             r#type: "button",
                                                             class: "wallet-account-option",
                                                             role: "menuitem",
-                                                            onclick: move |_| {
+                                                            onclick: move |_| { crate::sound::click();
                                                                 row_menu_key.set(None);
                                                                 if let Err(e) = svc_row_iss.select_public_identity_issuer(&prof_row_iss, &ik_issuer) {
                                                                     status_err.set(Some(e));
@@ -1694,7 +1622,7 @@ pub fn PublicIdentitiesPanel(
                                                             r#type: "button",
                                                             class: "wallet-account-option",
                                                             role: "menuitem",
-                                                            onclick: move |_| {
+                                                            onclick: move |_| { crate::sound::click();
                                                                 row_menu_key.set(None);
                                                                 if let Err(e) = svc_row_pres.present_public_identity(&prof_row_pres, &ik_present) {
                                                                     status_err.set(Some(e));
@@ -1716,7 +1644,7 @@ pub fn PublicIdentitiesPanel(
                                                             r#type: "button",
                                                             class: "wallet-account-option",
                                                             role: "menuitem",
-                                                            onclick: move |_| {
+                                                            onclick: move |_| { crate::sound::click();
                                                                 row_menu_key.set(None);
                                                                 match svc_row_card.export_identity_card_json(&prof_row_card, &ik_card) {
                                                                     Ok(card_json) => {
@@ -1745,7 +1673,7 @@ pub fn PublicIdentitiesPanel(
                                                         r#type: "button",
                                                         class: "wallet-account-option",
                                                         role: "menuitem",
-                                                        onclick: move |_| {
+                                                        onclick: move |_| { crate::sound::click();
                                                             row_menu_key.set(None);
                                                             if copy_to_clipboard(&ik_copy).is_ok() {
                                                                 toast.set(Some(ToastNotice {
@@ -1762,7 +1690,7 @@ pub fn PublicIdentitiesPanel(
                                                             r#type: "button",
                                                             class: "wallet-account-option",
                                                             role: "menuitem",
-                                                            onclick: move |_| {
+                                                            onclick: move |_| { crate::sound::click();
                                                                 row_menu_key.set(None);
                                                                 match svc_row_rm.remove_imported_public_identity(&prof_row_rm, &ik_remove) {
                                                                     Ok(()) => {
@@ -1806,7 +1734,7 @@ pub fn PublicIdentitiesPanel(
                             variant: button::ButtonVariant::Solid,
                             class: "btn btn-primary",
                             disabled: import_key_input.read().trim().is_empty(),
-                            onclick: move |_| {
+                            onclick: move |_| { crate::sound::click();
                                 status_err.set(None);
                                 let raw = import_key_input.read().clone();
                                 match svc_import_key.import_issuer_private_key(&prof_import, &raw) {
@@ -1829,7 +1757,7 @@ pub fn PublicIdentitiesPanel(
                         button::Root {
                             variant: button::ButtonVariant::Ghost,
                             class: "btn btn-ghost",
-                            onclick: move |_| {
+                            onclick: move |_| { crate::sound::click();
                                 import_key_input.set(String::new());
                                 status_err.set(None);
                                 pub_chart.send(PublicIdentitiesEvent::Close);
@@ -1869,7 +1797,7 @@ pub fn PublicIdentitiesPanel(
                                         "data-aeon-part": "image",
                                         "data-aeon-state": if cur_img.is_some() { "set" } else { "empty" },
                                         aria_label: if cur_img.is_some() { "Change image" } else { "Choose image" },
-                                        onclick: move |_| {
+                                        onclick: move |_| { crate::sound::click();
                                             if let Some(path) = crate::platform::pick_file(
                                                 Some("Image (PNG / JPEG / WebP)"),
                                                 &["png", "jpg", "jpeg", "webp"],
@@ -1903,13 +1831,7 @@ pub fn PublicIdentitiesPanel(
                                             }
                                         },
                                         if let Some(ref src) = cur_img {
-                                            img {
-                                                src: "{src}",
-                                                alt: "",
-                                                width: "88",
-                                                height: "88",
-                                                style: "width: 88px; height: 88px; display: block; object-fit: cover; border-radius: 12px;",
-                                            }
+                                            ProfileImagePreview { src: src.clone() }
                                         } else {
                                             span { "aria-hidden": "true", "+" }
                                         }
@@ -1921,7 +1843,7 @@ pub fn PublicIdentitiesPanel(
                                         button::Root {
                                             variant: button::ButtonVariant::Ghost,
                                             class: "btn btn-ghost public-identity-image-clear",
-                                            onclick: move |_| pub_chart.send(PublicIdentitiesEvent::ClearImage),
+                                            onclick: move |_| { crate::sound::click(); pub_chart.send(PublicIdentitiesEvent::ClearImage) },
                                             button::Label { "Remove" }
                                         }
                                     }
@@ -1960,7 +1882,7 @@ pub fn PublicIdentitiesPanel(
                                     variant: button::ButtonVariant::Solid,
                                     class: "btn btn-primary",
                                     disabled: name_empty || saving,
-                                    onclick: move |_| {
+                                    onclick: move |_| { crate::sound::click();
                                         status_err.set(None);
                                         let snap_ctx = pub_chart.context();
                                         let tik = snap_ctx.identity_key.unwrap_or_default();
@@ -1994,7 +1916,7 @@ pub fn PublicIdentitiesPanel(
                                     variant: button::ButtonVariant::Ghost,
                                     class: "btn btn-ghost",
                                     disabled: saving,
-                                    onclick: move |_| {
+                                    onclick: move |_| { crate::sound::click();
                                         status_err.set(None);
                                         pub_chart.send(PublicIdentitiesEvent::Close);
                                     },
@@ -2086,7 +2008,7 @@ fn history_status(services: &AppServices) -> SettingRowStatus {
     let Some(last_uploaded) = prefs.last_uploaded_at else {
         return if confirmed {
             SettingRowStatus {
-                text: format!("File only · not uploaded to {host}"),
+                text: format!("Saved locally · not uploaded to {host}"),
                 tone: "muted",
             }
         } else {
@@ -2168,11 +2090,77 @@ fn unlock_status(services: &AppServices) -> SettingRowStatus {
     }
 }
 
+fn vault_rotation_status(services: &AppServices) -> SettingRowStatus {
+    use handcash_machines::vault_migration::VaultRotationPhase;
+    if let Some(j) = crate::vault_rotation::read_vault_migration_journal(services).filter(|j| {
+        j.state.phase != VaultRotationPhase::Idle && !j.state.is_terminal()
+    }) {
+        return if j.state.is_paused() {
+            SettingRowStatus {
+                text: format!("{} · paused", j.state.phase.label()),
+                tone: "warn",
+            }
+        } else {
+            SettingRowStatus {
+                text: j.state.phase.label().to_string(),
+                tone: "ok",
+            }
+        };
+    }
+    let now_u64 = crate::state::now_ms().max(0) as u64;
+    let pending_count = crate::vault_rotation::try_list_pending_incoming_transfers(services, now_u64)
+        .map(|v| v.len())
+        .unwrap_or(0);
+    if pending_count > 0 {
+        let noun = if pending_count == 1 {
+            "transfer"
+        } else {
+            "transfers"
+        };
+        return SettingRowStatus {
+            text: format!("{pending_count} pending {noun}"),
+            tone: "warn",
+        };
+    }
+    let active_retired = services
+        .current_session_summary()
+        .is_some_and(|s| crate::vault_rotation::is_vault_retired(services, &s.identity_key));
+    if active_retired {
+        return SettingRowStatus {
+            text: "Read-only (retired)".into(),
+            tone: "warn",
+        };
+    }
+    if !services.is_keys_backup_confirmed() {
+        return SettingRowStatus {
+            text: "Backup required".into(),
+            tone: "warn",
+        };
+    }
+    let retired = crate::vault_rotation::list_retired_vault_keys(services);
+    if !retired.is_empty() {
+        let noun = if retired.len() == 1 {
+            "vault"
+        } else {
+            "vaults"
+        };
+        return SettingRowStatus {
+            text: format!("{} retired {noun}", retired.len()),
+            tone: "muted",
+        };
+    }
+    SettingRowStatus {
+        text: "Ready".into(),
+        tone: "ok",
+    }
+}
+
 fn status_for_setting(services: &AppServices, sub: SettingSubpage) -> Option<SettingRowStatus> {
     match sub {
         SettingSubpage::Backup => Some(keys_status(services)),
         SettingSubpage::HistoryBackup => Some(history_status(services)),
         SettingSubpage::DeviceHandoff => Some(device_handoff_status(services)),
+        SettingSubpage::VaultRotation => Some(vault_rotation_status(services)),
         SettingSubpage::Unlock => Some(unlock_status(services)),
         _ => None,
     }
@@ -2317,7 +2305,7 @@ pub fn SettingsPanel(
                             label: "Back this up on another device",
                             description: "Each device keeps a full copy",
                             icon: setting_icon(SettingSubpage::HandCashRecovery),
-                            onclick: move |_| open(SettingSubpage::HandCashRecovery),
+                            onclick: move |_| { crate::sound::click(); open(SettingSubpage::HandCashRecovery) },
                         }
                     }
                 }
@@ -2340,7 +2328,7 @@ pub fn SettingsPanel(
                                         status_tone,
                                         tone: setting_tone(sub),
                                         icon: setting_icon(sub),
-                                        onclick: move |_| open(sub),
+                                        onclick: move |_| { crate::sound::click(); open(sub) },
                                     }
                                 }
                             }
@@ -2492,6 +2480,9 @@ pub fn SettingsPanel(
                                                         SettingsPreferencePath::Sound(next),
                                                     ));
                                                     svc_sfx.set_sfx_enabled(next);
+                                                    if next {
+                                                        crate::sound::play_force(crate::sound::WalletSound::Receive);
+                                                    }
                                                 },
                                                 if sfx_now { "On" } else { "Off" }
                                             }
@@ -2603,7 +2594,7 @@ pub fn SettingsPanel(
                                                 variant: button::ButtonVariant::Solid,
                                                 class: "btn btn-primary settings-action-btn",
                                                 disabled: btn_disabled,
-                                                onclick: move |_| {
+                                                onclick: move |_| { crate::sound::click();
                                                     let svc_bg = Arc::clone(&svc_upd);
                                                     spawn(async move {
                                                         let res = tokio::task::spawn_blocking(move || {
@@ -2659,7 +2650,7 @@ pub fn SettingsPanel(
                             label: "Apps",
                             description: CHART_APPS_DESCRIPTION,
                             icon: setting_icon(SettingSubpage::ChartApps),
-                            onclick: move |_| open(SettingSubpage::ChartApps),
+                            onclick: move |_| { crate::sound::click(); open(SettingSubpage::ChartApps) },
                         }
                     }
                 }
@@ -2675,7 +2666,7 @@ pub fn SettingsPanel(
                             status: if alerting { Some(health_desc.clone()) } else { None },
                             status_tone: "warn",
                             icon: setting_icon(SettingSubpage::WalletHealth),
-                            onclick: move |_| open(SettingSubpage::WalletHealth),
+                            onclick: move |_| { crate::sound::click(); open(SettingSubpage::WalletHealth) },
                             trailing_end: if alerting {
                                 Some(rsx! { WalletHealthAlertBadge { tone: health_alert.as_str() } })
                             } else {
@@ -2686,13 +2677,13 @@ pub fn SettingsPanel(
                             label: "Recover from transaction",
                             description: "Claim a token or item by its txid",
                             icon: setting_icon(SettingSubpage::RecoverTx),
-                            onclick: move |_| open(SettingSubpage::RecoverTx),
+                            onclick: move |_| { crate::sound::click(); open(SettingSubpage::RecoverTx) },
                         }
                         SettingsNavRow {
                             label: "Session logs",
                             description: "View, copy, and upload",
                             icon: setting_icon(SettingSubpage::Logs),
-                            onclick: move |_| open(SettingSubpage::Logs),
+                            onclick: move |_| { crate::sound::click(); open(SettingSubpage::Logs) },
                         }
                         if crate::platform::IS_DESKTOP {
                             crate::ui::primitives::SettingsControlRow {
@@ -2703,7 +2694,7 @@ pub fn SettingsPanel(
                                     button::Root {
                                         variant: button::ButtonVariant::Solid,
                                         class: "btn btn-primary settings-action-btn",
-                                        onclick: move |_| {
+                                        onclick: move |_| { crate::sound::click();
                                             spawn(async move {
                                                 let _ = tokio::task::spawn_blocking(
                                                     crate::native_media_auth::capture_screenshot_to_clipboard,
@@ -2734,7 +2725,7 @@ pub fn SettingsPanel(
                             label: "Labs",
                             description: "Experimental features, off by default",
                             icon: setting_icon(SettingSubpage::Labs),
-                            onclick: move |_| open(SettingSubpage::Labs),
+                            onclick: move |_| { crate::sound::click(); open(SettingSubpage::Labs) },
                         }
                     }
                 }
@@ -2747,7 +2738,7 @@ pub fn SettingsPanel(
                             label: "HandCash",
                             description: if crate::platform::IS_MOBILE { "Mobile wallet" } else { "Desktop wallet" },
                             icon: setting_icon(SettingSubpage::About),
-                            onclick: move |_| open(SettingSubpage::About),
+                            onclick: move |_| { crate::sound::click(); open(SettingSubpage::About) },
                         }
                     }
                 }
@@ -2807,7 +2798,7 @@ pub fn SettingsFiatDropdown(
                 aria_expanded: is_open,
                 aria_haspopup: "listbox",
                 aria_label: "Currency: {current.iso()}",
-                onclick: move |_| {
+                onclick: move |_| { crate::sound::click();
                     let next_open = !is_open;
                     if let Some(mut m) = shared_menu {
                         m.0.set(if next_open {
@@ -2855,7 +2846,7 @@ pub fn SettingsFiatDropdown(
                                             role: "option",
                                             aria_selected: selected,
                                             class: if selected { "wallet-account-option is-selected" } else { "wallet-account-option" },
-                                            onclick: move |_| {
+                                            onclick: move |_| { crate::sound::click();
                                                 fiat_code.set(opt);
                                                 svc.save_fiat_currency(opt);
                                                 if svc.current_fx_rates().rate_for(opt).is_none() {
@@ -2999,7 +2990,7 @@ pub fn SettingsNavRow(
                 class: "settings-nav-row",
                 "data-aeon-scope": "listRow",
                 "data-aeon-part": "root",
-                onclick: move |evt| onclick.call(evt),
+                onclick: move |evt| { crate::sound::click(); onclick.call(evt) },
                 span {
                     "aria-hidden": "true",
                     "data-aeon-scope": "listRow",
@@ -3106,7 +3097,7 @@ fn WalletHealthPanel(
                         variant: button::ButtonVariant::Solid,
                         class: "btn btn-primary settings-action-btn",
                         disabled: is_checking,
-                        onclick: move |_| spawn_health_refresh(&svc_btn, Some(checking)),
+                        onclick: move |_| { crate::sound::click(); spawn_health_refresh(&svc_btn, Some(checking)) },
                         button::Label { if is_checking { "Checking…" } else { "Refresh" } }
                     }
                 }
@@ -3170,7 +3161,7 @@ fn WalletHealthPanel(
                                     disabled: cur_heal_state == "running",
                                     "data-aeon-part": "heal-action",
                                     "data-aeon-state": "{cur_heal_state}",
-                                    onclick: move |_| {
+                                    onclick: move |_| { crate::sound::click();
                                         if *heal_state.peek() == "running" {
                                             return;
                                         }
@@ -3297,7 +3288,7 @@ pub(crate) fn WalletBackupPanel(
                     role: "tab",
                     aria_selected: if cur_kind == "split" { "true" } else { "false" },
                     class: if cur_kind == "split" { "btn btn-primary" } else { "btn btn-ghost" },
-                    onclick: move |_| {
+                    onclick: move |_| { crate::sound::click();
                         revealed.set(false);
                         reauth_verified.set(false);
                         gate_pw.set(String::new());
@@ -3314,7 +3305,7 @@ pub(crate) fn WalletBackupPanel(
                     aria_selected: if cur_kind == "phrase" { "true" } else { "false" },
                     class: if cur_kind == "phrase" { "btn btn-primary" } else { "btn btn-ghost" },
                     disabled: !has_phrase,
-                    onclick: move |_| {
+                    onclick: move |_| { crate::sound::click();
                         revealed.set(false);
                         reauth_verified.set(false);
                         gate_pw.set(String::new());
@@ -3330,7 +3321,7 @@ pub(crate) fn WalletBackupPanel(
                     role: "tab",
                     aria_selected: if cur_kind == "key" { "true" } else { "false" },
                     class: if cur_kind == "key" { "btn btn-primary" } else { "btn btn-ghost" },
-                    onclick: move |_| {
+                    onclick: move |_| { crate::sound::click();
                         revealed.set(false);
                         reauth_verified.set(false);
                         gate_pw.set(String::new());
@@ -3459,7 +3450,7 @@ pub(crate) fn WalletBackupPanel(
                                     variant: button::ButtonVariant::Solid,
                                     class: "btn btn-primary",
                                     disabled: !split_ready,
-                                    onclick: move |_| {
+                                    onclick: move |_| { crate::sound::click();
                                         svc_confirm_split.mark_keys_backup_confirmed("split");
                                         revealed.set(false);
                                         toast.set(Some(ToastNotice {
@@ -3474,7 +3465,7 @@ pub(crate) fn WalletBackupPanel(
                                 button::Root {
                                     variant: button::ButtonVariant::Ghost,
                                     class: "btn btn-ghost",
-                                    onclick: move |_| {
+                                    onclick: move |_| { crate::sound::click();
                                         revealed.set(false);
                                     },
                                     button::Label { "Hide" }
@@ -3509,7 +3500,7 @@ pub(crate) fn WalletBackupPanel(
                                 button::Root {
                                     variant: button::ButtonVariant::Ghost,
                                     class: "btn btn-ghost",
-                                    onclick: move |_| {
+                                    onclick: move |_| { crate::sound::click();
                                         if crate::state::copy_secret_to_clipboard(&p_copy).is_ok() {
                                             copied.set(true);
                                             toast.set(Some(ToastNotice {
@@ -3525,7 +3516,7 @@ pub(crate) fn WalletBackupPanel(
                                     variant: button::ButtonVariant::Solid,
                                     class: "btn btn-primary",
                                     disabled: !can_confirm,
-                                    onclick: move |_| {
+                                    onclick: move |_| { crate::sound::click();
                                         svc_confirm_phrase.mark_keys_backup_confirmed("phrase");
                                         revealed.set(false);
                                         toast.set(Some(ToastNotice {
@@ -3540,7 +3531,7 @@ pub(crate) fn WalletBackupPanel(
                                 button::Root {
                                     variant: button::ButtonVariant::Ghost,
                                     class: "btn btn-ghost",
-                                    onclick: move |_| {
+                                    onclick: move |_| { crate::sound::click();
                                         revealed.set(false);
                                         copied.set(false);
                                     },
@@ -3563,7 +3554,7 @@ pub(crate) fn WalletBackupPanel(
                                 button::Root {
                                     variant: button::ButtonVariant::Ghost,
                                     class: "btn btn-ghost",
-                                    onclick: move |_| {
+                                    onclick: move |_| { crate::sound::click();
                                         if crate::state::copy_secret_to_clipboard(&rk_copy).is_ok() {
                                             copied.set(true);
                                             toast.set(Some(ToastNotice {
@@ -3579,7 +3570,7 @@ pub(crate) fn WalletBackupPanel(
                                     variant: button::ButtonVariant::Solid,
                                     class: "btn btn-primary",
                                     disabled: !can_confirm,
-                                    onclick: move |_| {
+                                    onclick: move |_| { crate::sound::click();
                                         svc_confirm_key.mark_keys_backup_confirmed("key");
                                         revealed.set(false);
                                         toast.set(Some(ToastNotice {
@@ -3594,7 +3585,7 @@ pub(crate) fn WalletBackupPanel(
                                 button::Root {
                                     variant: button::ButtonVariant::Ghost,
                                     class: "btn btn-ghost",
-                                    onclick: move |_| {
+                                    onclick: move |_| { crate::sound::click();
                                         revealed.set(false);
                                         copied.set(false);
                                     },
@@ -3681,7 +3672,7 @@ fn UnlockSettingsPanel(mut toast: Signal<Option<ToastNotice>>) -> Element {
                             button::Root {
                                 variant: button::ButtonVariant::Ghost,
                                 class: "btn btn-ghost",
-                                onclick: move |_| {
+                                onclick: move |_| { crate::sound::click();
                                     gate_input.set(String::new());
                                     error_msg.set(None);
                                     mode.set("overview");
@@ -3770,7 +3761,7 @@ fn UnlockSettingsPanel(mut toast: Signal<Option<ToastNotice>>) -> Element {
                         button::Root {
                             variant: button::ButtonVariant::Ghost,
                             class: "btn btn-ghost",
-                            onclick: move |_| {
+                            onclick: move |_| { crate::sound::click();
                                 new_pw.set(String::new());
                                 confirm_pw.set(String::new());
                                 gate_verified_pw.set(None);
@@ -3854,7 +3845,7 @@ fn UnlockSettingsPanel(mut toast: Signal<Option<ToastNotice>>) -> Element {
                         button::Root {
                             variant: button::ButtonVariant::Ghost,
                             class: "btn btn-ghost",
-                            onclick: move |_| {
+                            onclick: move |_| { crate::sound::click();
                                 new_pw.set(String::new());
                                 confirm_pw.set(String::new());
                                 error_msg.set(None);
@@ -3918,7 +3909,7 @@ fn UnlockSettingsPanel(mut toast: Signal<Option<ToastNotice>>) -> Element {
                                     button::Root {
                                         variant: button::ButtonVariant::Ghost,
                                         class: "btn btn-ghost",
-                                        onclick: move |_| {
+                                        onclick: move |_| { crate::sound::click();
                                             error_msg.set(None);
                                             gate_input.set(String::new());
                                             gate_verified_pw.set(None);
@@ -3938,7 +3929,7 @@ fn UnlockSettingsPanel(mut toast: Signal<Option<ToastNotice>>) -> Element {
                                     variant: button::ButtonVariant::Solid,
                                     class: "btn btn-primary",
                                     disabled: !no_lock,
-                                    onclick: move |_| {
+                                    onclick: move |_| { crate::sound::click();
                                         error_msg.set(None);
                                         new_pw.set(String::new());
                                         confirm_pw.set(String::new());
@@ -3992,7 +3983,7 @@ fn AboutHandCashPanel(mut nav_child: Signal<Option<NavChild>>) -> Element {
                         label: "Statecharts",
                         description: "The state machines behind each flow",
                         icon: setting_icon(SettingSubpage::Statecharts),
-                        onclick: move |_| nav_child.set(Some(NavChild::Setting(SettingSubpage::Statecharts))),
+                        onclick: move |_| { crate::sound::click(); nav_child.set(Some(NavChild::Setting(SettingSubpage::Statecharts))) },
                     }
                     }
                 }
@@ -4035,7 +4026,7 @@ pub fn SettingSubpagePanel(
                         button::Root {
                             variant: button::ButtonVariant::Solid,
                             class: "btn btn-primary",
-                            onclick: move |_| {
+                            onclick: move |_| { crate::sound::click();
                                 if let Some(path) = crate::platform::pick_file(
                                     Some("History Backup (.brc39 / .json)"),
                                     &["brc39", "json"],
@@ -4115,7 +4106,11 @@ pub fn SettingSubpagePanel(
             DeviceHandoffPanel { nav_child, toast }
         },
         SettingSubpage::VaultRotation => rsx! {
-            VaultRotationPanel { toast }
+            VaultRotationPanel {
+                profile,
+                nav_child,
+                toast,
+            }
         },
         SettingSubpage::WipeWallet => rsx! {
             WipeWalletPanel {
@@ -4132,92 +4127,565 @@ pub fn SettingSubpagePanel(
     }
 }
 
+fn apply_vault_rotation_event(
+    services: &AppServices,
+    event: handcash_machines::vault_migration::VaultRotationEvent,
+    success_title: &'static str,
+    success_body: Option<&'static str>,
+    error_title: &'static str,
+    mut rev: Signal<u64>,
+    mut toast: Signal<Option<ToastNotice>>,
+) {
+    let Some(mut journal) = crate::vault_rotation::read_vault_migration_journal(services) else {
+        toast.set(Some(ToastNotice {
+            title: error_title.into(),
+            body: Some("No active vault rotation journal was found.".into()),
+            tone: "error",
+        }));
+        return;
+    };
+    match handcash_machines::vault_migration::transition_vault_rotation(&journal.state, event) {
+        Ok(next) => {
+            journal.state = next;
+            match crate::vault_rotation::write_vault_migration_journal(services, &journal) {
+                Ok(()) => {
+                    let next_rev = *rev.read() + 1;
+                    rev.set(next_rev);
+                    toast.set(Some(ToastNotice {
+                        title: success_title.into(),
+                        body: success_body.map(str::to_string),
+                        tone: "info",
+                    }));
+                }
+                Err(err) => toast.set(Some(ToastNotice {
+                    title: "Failed to save rotation state".into(),
+                    body: Some(err),
+                    tone: "error",
+                })),
+            }
+        }
+        Err(err) => toast.set(Some(ToastNotice {
+            title: error_title.into(),
+            body: Some(err),
+            tone: "error",
+        })),
+    }
+}
+
 /// Vault root key rotation status, retired vaults, and pending incoming account transfers.
 #[component]
-fn VaultRotationPanel(mut toast: Signal<Option<ToastNotice>>) -> Element {
+fn VaultRotationPanel(
+    profile: SessionSummary,
+    mut nav_child: Signal<Option<NavChild>>,
+    mut toast: Signal<Option<ToastNotice>>,
+) -> Element {
+    use handcash_machines::vault_migration::{
+        VaultRotationEvent, VaultRotationPauseReason, VaultRotationPhase,
+    };
+
     let services = use_context::<Arc<AppServices>>();
-    let journal = crate::vault_rotation::read_vault_migration_journal(&services);
+    let mut rev = use_signal(|| 0u64);
+    let _ = *rev.read();
+
+    let active_journal = crate::vault_rotation::read_vault_migration_journal(&services)
+        .filter(|j| j.state.phase != VaultRotationPhase::Idle);
     let retired = crate::vault_rotation::list_retired_vault_keys(&services);
-    let now_u64 = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
+    let backup_confirmed = services.is_keys_backup_confirmed();
+    let active_retired = crate::vault_rotation::is_vault_retired(&services, &profile.identity_key);
+    let history_prefs = services.load_history_backup_prefs();
+    let history_cloud = history_prefs.is_cloud_enabled();
+    let local_archive_count = services.list_local_brc39_archive().len();
+    let now_u64 = crate::state::now_ms().max(0) as u64;
+    let pending_transfers =
+        crate::vault_rotation::try_list_pending_incoming_transfers(&services, now_u64);
+
+    let scope_state = match active_journal.as_ref() {
+        Some(j) if j.state.is_paused() => "paused",
+        Some(j) => j.state.phase.as_str(),
+        None if active_retired => "retired",
+        None => "idle",
+    };
+    let (badge_label, badge_tone) = match active_journal.as_ref() {
+        Some(j) if j.state.is_paused() => ("Paused", "warn"),
+        Some(j) if j.state.phase == VaultRotationPhase::Promoted => ("Promoted", "ok"),
+        Some(j) if j.state.phase == VaultRotationPhase::Aborted => ("Aborted", "muted"),
+        Some(j) => (j.state.phase.label(), "ok"),
+        None if active_retired => ("Read-only", "error"),
+        None if !backup_confirmed => ("Backup required", "warn"),
+        None => ("Ready", "ok"),
+    };
+    let is_paused = active_journal.as_ref().is_some_and(|j| j.state.is_paused());
+    let is_terminal = active_journal.as_ref().is_some_and(|j| j.state.is_terminal());
+    let is_pausable = active_journal
+        .as_ref()
+        .is_some_and(|j| j.state.phase.is_pausable());
+    let phase_line = active_journal.as_ref().map(|j| {
+        if let Some(reason) = j.state.pause_reason {
+            format!(
+                "Phase: {} (paused: {}) · {} journaled sweep item(s)",
+                j.state.phase.label(),
+                reason.as_str(),
+                j.items.len()
+            )
+        } else {
+            format!(
+                "Phase: {} · {} journaled sweep item(s)",
+                j.state.phase.label(),
+                j.items.len()
+            )
+        }
+    });
+    let rotation_error = active_journal.as_ref().and_then(|j| j.state.error.clone());
+    let dust_count = active_journal
+        .as_ref()
+        .map(|j| j.uneconomical_outpoints.len())
         .unwrap_or(0);
-    let pending_transfers = crate::vault_rotation::try_list_pending_incoming_transfers(&services, now_u64);
-    let _ = &mut toast;
+
+    let history_detail = if history_cloud {
+        format!("Cloud URL configured · {local_archive_count} local snapshot(s).")
+    } else if local_archive_count > 0 {
+        format!("File-only mode · {local_archive_count} local snapshot(s).")
+    } else {
+        "No local BRC-39 snapshots saved yet.".to_string()
+    };
+    let (history_badge, history_tone) = if history_cloud {
+        ("Configured", "ok")
+    } else if local_archive_count > 0 {
+        ("Local only", "muted")
+    } else {
+        ("Optional", "muted")
+    };
+
+    let retired_title = if retired.is_empty() {
+        "Retired vaults (read-only)".to_string()
+    } else {
+        format!("Retired vaults ({})", retired.len())
+    };
+    let pending_title = match &pending_transfers {
+        Ok(list) if !list.is_empty() => {
+            format!("Pending incoming account transfers ({})", list.len())
+        }
+        _ => "Pending incoming account transfers".to_string(),
+    };
+
+    let svc_pause = Arc::clone(&services);
+    let svc_resume = Arc::clone(&services);
+    let svc_abort = Arc::clone(&services);
 
     rsx! {
-        div { class: "nav-child-panel settings-panel",
-            p { class: "settings-panel-copy",
+        div {
+            class: "nav-section-body settings-scroll",
+            "data-aeon-scope": "vault-rotation",
+            "data-aeon-state": "{scope_state}",
+            p { class: "settings-hint",
                 "Rotate your vault root key with mandatory backup, holding, and chain-confirmation gates. Incoming account transfers never auto-activate and always require explicit approval."
             }
-            h3 { class: "settings-section-title", "Root key rotation" }
-            if let Some(j) = journal {
-                p { class: "settings-panel-copy",
-                    if let Some(reason) = j.state.pause_reason {
-                        "Status: {j.state.phase.label()} (paused: {reason.as_str()}) · {j.items.len()} journaled sweep item(s)"
-                    } else {
-                        "Status: {j.state.phase.label()} · {j.items.len()} journaled sweep item(s)"
-                    }
-                }
-                if let Some(err) = j.state.error.as_deref() {
-                    p { class: "settings-panel-copy", "Note: {err}" }
-                }
-                if !j.uneconomical_outpoints.is_empty() {
-                    p { class: "settings-panel-copy",
-                        "Dust / uneconomical UTXOs left on retired vault: {j.uneconomical_outpoints.len()}"
-                    }
-                }
-            } else {
-                p { class: "settings-panel-copy",
-                    "No vault root key rotation in progress. Sweep execution and wizard promotion run in Rust once your backup and holding checks pass."
-                }
-            }
 
-            h3 { class: "settings-section-title", "Retired vaults (read-only)" }
-            if retired.is_empty() {
-                p { class: "settings-panel-copy", "No retired vaults on this device." }
-            } else {
-                for ik in retired {
-                    {
-                        let short: String = ik.chars().take(16).collect();
-                        rsx! {
-                            p { key: "{ik}", class: "settings-panel-copy",
-                                "{short}… — read-only (cannot spend or sign)"
+            section { class: "settings-group", "data-aeon-part": "rotation-status",
+                h3 { class: "settings-group-title", "Root key rotation" }
+                ul { class: "settings-list",
+                    li {
+                        list_row::Root { "data-aeon-layout": "control",
+                            list_row::Leading {
+                                span {
+                                    class: "settings-row-icon",
+                                    "data-tone": if active_retired { "danger" } else { "default" },
+                                    if is_paused || active_retired {
+                                        WarningIcon { size: 18 }
+                                    } else {
+                                        RefreshIcon { size: 18 }
+                                    }
+                                }
+                            }
+                            list_row::Label { "Rotation status" }
+                            list_row::Description {
+                                if let Some(ref line) = phase_line {
+                                    "{line}"
+                                } else {
+                                    "No rotation in progress. Rotating moves all accounts to a new root key and keeps your previous vault read-only for audit and recovery."
+                                }
+                            }
+                            list_row::Trailing {
+                                span {
+                                    class: "status-pill status-pill-compact",
+                                    "data-tone": badge_tone,
+                                    "{badge_label}"
+                                }
                             }
                         }
                     }
                 }
-            }
 
-            h3 { class: "settings-section-title", "Pending incoming account transfers" }
-            match pending_transfers {
-                Err(err) => rsx! {
-                    p { class: "settings-panel-copy form-error", "{err}" }
-                },
-                Ok(pending) if pending.is_empty() => rsx! {
-                    p { class: "settings-panel-copy", "No pending incoming account transfers." }
-                },
-                Ok(pending) => rsx! {
-                    for offer in pending {
-                        {
-                            let from_short: String = offer.from_identity_key.chars().take(16).collect();
-                            let summary = offer
-                                .asset_summary
-                                .as_deref()
-                                .unwrap_or("No asset summary provided")
-                                .to_string();
-                            rsx! {
-                                div {
-                                    key: "{offer.transfer_id}",
-                                    class: "settings-card",
-                                    p { class: "settings-panel-copy",
-                                        "{offer.account_name} · from {from_short}… ({summary})"
+                if let Some(ref err) = rotation_error {
+                    p {
+                        class: "settings-row-desc",
+                        role: "alert",
+                        "data-tone": "error",
+                        "data-aeon-state": "warn",
+                        style: "margin: 0; padding: 0 8px;",
+                        "Note: {err}"
+                    }
+                }
+
+                if dust_count > 0 {
+                    p {
+                        class: "settings-row-desc",
+                        style: "margin: 0; padding: 0 8px;",
+                        "Dust / uneconomical UTXOs left on retired vault: {dust_count}"
+                    }
+                }
+
+                if active_journal.is_some() && !is_terminal {
+                    div {
+                        "data-aeon-part": "rotation-controls",
+                        style: "display: flex; flex-wrap: wrap; gap: 8px; padding: 4px 8px 0;",
+                        if is_paused {
+                            button::Root {
+                                variant: button::ButtonVariant::Solid,
+                                class: "btn btn-primary settings-action-btn",
+                                onclick: move |_| { crate::sound::click();
+                                    apply_vault_rotation_event(
+                                        &svc_resume,
+                                        VaultRotationEvent::Resume,
+                                        "Vault rotation resumed",
+                                        None,
+                                        "Cannot resume rotation",
+                                        rev,
+                                        toast,
+                                    );
+                                },
+                                button::Label { "Resume rotation" }
+                            }
+                        } else if is_pausable {
+                            button::Root {
+                                variant: button::ButtonVariant::Ghost,
+                                class: "btn btn-ghost settings-action-btn",
+                                onclick: move |_| { crate::sound::click();
+                                    apply_vault_rotation_event(
+                                        &svc_pause,
+                                        VaultRotationEvent::Pause {
+                                            reason: VaultRotationPauseReason::User,
+                                            error: None,
+                                        },
+                                        "Vault rotation paused",
+                                        None,
+                                        "Cannot pause rotation",
+                                        rev,
+                                        toast,
+                                    );
+                                },
+                                button::Label { "Pause" }
+                            }
+                        }
+                        button::Root {
+                            variant: button::ButtonVariant::Ghost,
+                            class: "btn btn-danger settings-action-btn",
+                            onclick: move |_| { crate::sound::click();
+                                apply_vault_rotation_event(
+                                    &svc_abort,
+                                    VaultRotationEvent::Abort {
+                                        reason: Some("Aborted by user".into()),
+                                    },
+                                    "Vault rotation aborted",
+                                    Some("Your existing vault remains active."),
+                                    "Cannot abort rotation",
+                                    rev,
+                                    toast,
+                                );
+                            },
+                            button::Label { "Abort rotation" }
+                        }
+                    }
+                }
+
+                if active_journal.is_none() {
+                    ul { class: "settings-list", "data-aeon-part": "prerequisites",
+                        li {
+                            list_row::Root { "data-aeon-layout": "control",
+                                list_row::Leading {
+                                    span { class: "settings-row-icon", "data-tone": "default",
+                                        EncryptIcon { size: 18 }
+                                    }
+                                }
+                                list_row::Label { "Recovery backup" }
+                                list_row::Description {
+                                    if backup_confirmed {
+                                        "Current recovery backup is confirmed on this device."
+                                    } else {
+                                        "Confirm your recovery phrase or key slices before rotating."
+                                    }
+                                }
+                                list_row::Trailing {
+                                    span {
+                                        class: "status-pill status-pill-compact",
+                                        "data-tone": if backup_confirmed { "ok" } else { "warn" },
+                                        if backup_confirmed { "Confirmed" } else { "Required" }
+                                    }
+                                }
+                            }
+                        }
+                        li {
+                            list_row::Root { "data-aeon-layout": "control",
+                                list_row::Leading {
+                                    span {
+                                        class: "settings-row-icon",
+                                        "data-tone": if active_retired { "danger" } else { "default" },
+                                        LockIcon { size: 18 }
+                                    }
+                                }
+                                list_row::Label { "Active vault" }
+                                list_row::Description {
+                                    if active_retired {
+                                        "This vault is retired (read-only) and cannot sign or spend."
+                                    } else {
+                                        "Active vault can sign and prepare a staged replacement."
+                                    }
+                                }
+                                list_row::Trailing {
+                                    span {
+                                        class: "status-pill status-pill-compact",
+                                        "data-tone": if active_retired { "error" } else { "ok" },
+                                        if active_retired { "Retired" } else { "Writable" }
+                                    }
+                                }
+                            }
+                        }
+                        li {
+                            list_row::Root { "data-aeon-layout": "control",
+                                list_row::Leading {
+                                    span { class: "settings-row-icon", "data-tone": "default",
+                                        DownloadIcon { size: 18 }
+                                    }
+                                }
+                                list_row::Label { "History backup (BRC-39)" }
+                                list_row::Description { "{history_detail}" }
+                                list_row::Trailing {
+                                    span {
+                                        class: "status-pill status-pill-compact",
+                                        "data-tone": history_tone,
+                                        "{history_badge}"
+                                    }
+                                }
+                            }
+                        }
+                        li {
+                            list_row::Root { "data-aeon-layout": "control",
+                                list_row::Leading {
+                                    span { class: "settings-row-icon", "data-tone": "default",
+                                        ActivityIcon { size: 18 }
+                                    }
+                                }
+                                list_row::Label { "Automated sweep wizard" }
+                                list_row::Description {
+                                    "Sweep execution and promotion are gated until holding & confirmation checks run in Rust."
+                                }
+                                list_row::Trailing {
+                                    span {
+                                        class: "status-pill status-pill-compact",
+                                        "data-tone": "muted",
+                                        "Coming soon"
                                     }
                                 }
                             }
                         }
                     }
-                },
+
+                    div {
+                        "data-aeon-part": "rotation-actions",
+                        style: "display: flex; flex-wrap: wrap; gap: 8px; padding: 4px 8px 0;",
+                        if !backup_confirmed {
+                            button::Root {
+                                variant: button::ButtonVariant::Solid,
+                                class: "btn btn-primary settings-action-btn",
+                                onclick: move |_| { crate::sound::click(); nav_child.set(Some(NavChild::Setting(SettingSubpage::Backup))) },
+                                button::Label { "Confirm recovery backup" }
+                            }
+                            button::Root {
+                                variant: button::ButtonVariant::Ghost,
+                                class: "btn btn-ghost settings-action-btn",
+                                onclick: move |_| { crate::sound::click(); nav_child.set(Some(NavChild::Setting(SettingSubpage::WalletHealth))) },
+                                button::Label { "Check wallet health" }
+                            }
+                        } else {
+                            button::Root {
+                                variant: button::ButtonVariant::Solid,
+                                class: "btn btn-primary settings-action-btn",
+                                onclick: move |_| { crate::sound::click(); nav_child.set(Some(NavChild::Setting(SettingSubpage::WalletHealth))) },
+                                button::Label { "Check wallet health" }
+                            }
+                            button::Root {
+                                variant: button::ButtonVariant::Ghost,
+                                class: "btn btn-ghost settings-action-btn",
+                                onclick: move |_| { crate::sound::click(); nav_child.set(Some(NavChild::Setting(SettingSubpage::HistoryBackup))) },
+                                button::Label { "History backup" }
+                            }
+                        }
+                    }
+                }
+            }
+
+            section { class: "settings-group", "data-aeon-part": "retired-vaults",
+                h3 { class: "settings-group-title", "{retired_title}" }
+                if retired.is_empty() {
+                    p { class: "settings-row-desc",
+                        "No retired vaults on this device. Completed rotations keep your previous vault here read-only for audit and recovery — retired vaults are never auto-wiped and cannot spend or sign."
+                    }
+                } else {
+                    ul { class: "settings-list",
+                        for ik in retired.iter() {
+                            {
+                                let short = truncate_mid(ik, 8);
+                                rsx! {
+                                    li { key: "{ik}",
+                                        list_row::Root { "data-aeon-layout": "control",
+                                            list_row::Leading {
+                                                span { class: "settings-row-icon", "data-tone": "default",
+                                                    LockIcon { size: 18 }
+                                                }
+                                            }
+                                            list_row::Label {
+                                                span { class: "mono", "{short}" }
+                                            }
+                                            list_row::Description {
+                                                "Kept for audit · cannot spend or sign"
+                                            }
+                                            list_row::Trailing {
+                                                span {
+                                                    class: "status-pill status-pill-compact",
+                                                    "data-tone": "muted",
+                                                    "Read-only"
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            section { class: "settings-group", "data-aeon-part": "pending-transfers",
+                h3 { class: "settings-group-title", "{pending_title}" }
+                match pending_transfers {
+                    Err(err) => rsx! {
+                        p {
+                            class: "settings-row-desc",
+                            role: "alert",
+                            "data-tone": "error",
+                            "data-aeon-state": "warn",
+                            "{err}"
+                        }
+                    },
+                    Ok(pending) if pending.is_empty() => rsx! {
+                        p { class: "settings-row-desc",
+                            "No pending incoming transfers. Account transfers sent by another identity wait here for your explicit Accept or Decline decision and never auto-activate."
+                        }
+                    },
+                    Ok(pending) => rsx! {
+                        ul { class: "settings-list",
+                            for offer in pending {
+                                {
+                                    let offer_key = offer.transfer_id.clone();
+                                    let tid_accept = offer.transfer_id.clone();
+                                    let tid_decline = offer.transfer_id.clone();
+                                    let from_short = truncate_mid(&offer.from_identity_key, 8);
+                                    let summary = offer
+                                        .asset_summary
+                                        .as_deref()
+                                        .unwrap_or("No asset summary provided")
+                                        .to_string();
+                                    let account_name = offer.account_name.clone();
+                                    let svc_accept = Arc::clone(&services);
+                                    let svc_decline = Arc::clone(&services);
+                                    rsx! {
+                                        li { key: "{offer_key}",
+                                            list_row::Root { "data-aeon-layout": "control",
+                                                list_row::Leading {
+                                                    span { class: "settings-row-icon", "data-tone": "default",
+                                                        DevicesIcon { size: 18 }
+                                                    }
+                                                }
+                                                list_row::Label { "{account_name}" }
+                                                list_row::Description {
+                                                    "From {from_short} · {summary}"
+                                                }
+                                                list_row::Trailing {
+                                                    div {
+                                                        style: "display: flex; align-items: center; gap: 6px; flex-shrink: 0;",
+                                                        button::Root {
+                                                            variant: button::ButtonVariant::Solid,
+                                                            class: "btn btn-primary settings-action-btn",
+                                                            onclick: move |_| { crate::sound::click();
+                                                                match crate::vault_rotation::decide_incoming_transfer(
+                                                                    &svc_accept,
+                                                                    &tid_accept,
+                                                                    true,
+                                                                    true,
+                                                                    None,
+                                                                ) {
+                                                                    Ok(updated) => {
+                                                                        let next_rev = *rev.read() + 1;
+                                                                        rev.set(next_rev);
+                                                                        toast.set(Some(ToastNotice {
+                                                                            title: format!("Accepted {}", updated.account_name),
+                                                                            body: Some("Approved for import. It will not activate automatically until import completes.".into()),
+                                                                            tone: "success",
+                                                                        }));
+                                                                    }
+                                                                    Err(err) => toast.set(Some(ToastNotice {
+                                                                        title: "Transfer decision failed".into(),
+                                                                        body: Some(err),
+                                                                        tone: "error",
+                                                                    })),
+                                                                }
+                                                            },
+                                                            button::Label { "Accept" }
+                                                        }
+                                                        button::Root {
+                                                            variant: button::ButtonVariant::Ghost,
+                                                            class: "btn btn-ghost settings-action-btn",
+                                                            onclick: move |_| { crate::sound::click();
+                                                                match crate::vault_rotation::decide_incoming_transfer(
+                                                                    &svc_decline,
+                                                                    &tid_decline,
+                                                                    false,
+                                                                    true,
+                                                                    None,
+                                                                ) {
+                                                                    Ok(updated) => {
+                                                                        let next_rev = *rev.read() + 1;
+                                                                        rev.set(next_rev);
+                                                                        toast.set(Some(ToastNotice {
+                                                                            title: format!("Declined {}", updated.account_name),
+                                                                            body: None,
+                                                                            tone: "info",
+                                                                        }));
+                                                                    }
+                                                                    Err(err) => toast.set(Some(ToastNotice {
+                                                                        title: "Transfer decision failed".into(),
+                                                                        body: Some(err),
+                                                                        tone: "error",
+                                                                    })),
+                                                                }
+                                                            },
+                                                            button::Label { "Decline" }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            SettingsFeatureAbout {
+                tags: &["BRC-39", "BRC-249"],
+                copy: "Vault rotation stages a replacement root key and keeps the retired vault read-only for audit and recovery. Incoming account transfers stay behind explicit approval.",
             }
         }
     }
@@ -4268,7 +4736,7 @@ fn RecoverTxPanel(
                     variant: button::ButtonVariant::Solid,
                     class: "btn btn-primary",
                     disabled: *busy.read() || *claiming.read() || txid.read().trim().is_empty(),
-                    onclick: move |_| {
+                    onclick: move |_| { crate::sound::click();
                         let svc = Arc::clone(&svc_scan);
                         let raw = txid.read().clone();
                         busy.set(true);
@@ -4320,7 +4788,7 @@ fn RecoverTxPanel(
                                 variant: button::ButtonVariant::Solid,
                                 class: "btn btn-primary",
                                 disabled: *claiming.read(),
-                                onclick: move |_| {
+                                onclick: move |_| { crate::sound::click();
                                     let svc = Arc::clone(&svc_claim);
                                     let raw_tx = scan_txid.clone();
                                     claiming.set(true);
@@ -4379,6 +4847,24 @@ fn HistoryBackupPanel(
     let active_endpoint = cur_prefs.effective_base_url().to_string();
     let cloud_enabled = cur_prefs.is_cloud_enabled();
     let using_handcash_cloud = active_endpoint == crate::state::SUGGESTED_HISTORY_BACKUP_BASE_URL;
+    let (cloud_badge_label, cloud_badge_tone) = if !cloud_enabled {
+        ("File-only".to_string(), "muted")
+    } else if cur_prefs
+        .last_error
+        .as_deref()
+        .is_some_and(|e| !e.trim().is_empty())
+    {
+        ("Upload failing".to_string(), "warn")
+    } else if let Some(last_uploaded) = cur_prefs.last_uploaded_at {
+        let age = crate::state::now_ms().saturating_sub(last_uploaded).max(0);
+        if age > HISTORY_STALE_MS {
+            (format!("Stale · {}", format_ago_ms(age)), "warn")
+        } else {
+            (format!("Synced · {}", format_ago_ms(age)), "ok")
+        }
+    } else {
+        ("Not uploaded".to_string(), "warn")
+    };
     let confirmed = services.is_history_backup_confirmed();
     let local_snapshots = services.list_local_brc39_archive();
     let id_prefix: String = profile.identity_key.chars().take(10).collect();
@@ -4406,273 +4892,374 @@ fn HistoryBackupPanel(
                 "History backup saves your payment notes, contacts, and 1Sat item provenance in an encrypted BRC-39 bundle derived from your root key. Refreshing from the chain alone will not restore P2P notes."
             }
 
-            section { class: "settings-group", "data-aeon-part": "history-actions",
-                h3 { class: "settings-group-title", "Encrypted backup (.brc39)" }
-                div { class: "actions", style: "display: flex; gap: 8px; flex-wrap: wrap;",
-                    button::Root {
-                        variant: button::ButtonVariant::Solid,
-                        class: "btn btn-primary",
-                        onclick: move |_| {
-                            match svc_download.create_brc39_backup_bytes() {
-                                Ok(bytes) => {
-                                    if let Some(path) = crate::platform::save_file(
-                                        &default_filename,
-                                        Some("BRC-39 History Backup"),
-                                        &["brc39"],
-                                    ) {
-                                        match std::fs::write(&path, &bytes) {
-                                            Ok(()) => {
-                                                svc_download.mark_history_backup_confirmed();
-                                                let next = *rev.read() + 1;
-                                                rev.set(next);
-                                                toast.set(Some(ToastNotice {
-                                                    title: "History backup saved".into(),
-                                                    body: Some(path.display().to_string()),
-                                                    tone: "success",
-                                                }));
-                                            }
-                                            Err(e) => toast.set(Some(ToastNotice {
-                                                title: "Save failed".into(),
-                                                body: Some(e.to_string()),
-                                                tone: "error",
-                                            })),
-                                        }
-                                    } else {
-                                        let next = *rev.read() + 1;
-                                        rev.set(next);
-                                    }
+            section { class: "settings-group", "data-aeon-part": "history-host",
+                h3 { class: "settings-group-title", "Cloud sync" }
+                div { class: "history-host-card",
+                    div { class: "history-host-head",
+                        div { class: "history-host-meta",
+                            span { class: "history-host-label", "Active endpoint" }
+                            span { class: "history-host-endpoint mono",
+                                if cloud_enabled {
+                                    "{active_endpoint}"
+                                } else {
+                                    "Cloud requests off (local files only)"
                                 }
-                                Err(e) => toast.set(Some(ToastNotice {
-                                    title: "Export failed".into(),
-                                    body: Some(e),
-                                    tone: "error",
-                                })),
                             }
-                        },
-                        DownloadIcon { size: 16 }
-                        button::Label { "Download a backup" }
-                    }
-                    button::Root {
-                        variant: button::ButtonVariant::Ghost,
-                        class: "btn btn-ghost",
-                        disabled: is_cloud_busy,
-                        onclick: move |_| {
-                            if busy_restore.swap(true, std::sync::atomic::Ordering::SeqCst) {
-                                return;
-                            }
-                            let next = *rev.read() + 1;
-                            rev.set(next);
-                            let svc = Arc::clone(&svc_cloud_restore);
-                            let busy = Arc::clone(&busy_restore);
-                            spawn(async move {
-                                let svc_bg = Arc::clone(&svc);
-                                let res = svc
-                                    .engine
-                                    .runtime_handle()
-                                    .spawn(async move {
-                                        let bytes = crate::native_services::download_brc39_cloud(&svc_bg).await?;
-                                        svc_bg.restore_brc39_backup_bytes_async(&bytes, None).await
-                                    })
-                                    .await
-                                    .unwrap_or_else(|e| Err(format!("Cloud restore task failed: {e}")));
-                                match res {
-                                    Ok(msg) => {
-                                        snapshot.set(svc.read_snapshot());
-                                        toast.set(Some(ToastNotice {
-                                            title: "Cloud history merged".into(),
-                                            body: Some(msg),
-                                            tone: "success",
-                                        }));
-                                    }
-                                    Err(e) => toast.set(Some(ToastNotice {
-                                        title: "Cloud restore failed".into(),
-                                        body: Some(e),
-                                        tone: "error",
-                                    })),
-                                }
-                                busy.store(false, std::sync::atomic::Ordering::SeqCst);
-                                let next = *rev.read() + 1;
-                                rev.set(next);
-                            });
-                        },
-                        button::Label {
-                            if is_cloud_busy { "Syncing…" } else { "Restore from cloud" }
+                        }
+                        span {
+                            class: "history-host-badge",
+                            "data-tone": cloud_badge_tone,
+                            "{cloud_badge_label}"
                         }
                     }
-                    button::Root {
-                        variant: button::ButtonVariant::Ghost,
-                        class: "btn btn-ghost",
-                        disabled: is_cloud_busy,
-                        onclick: move |_| {
-                            if busy_upload.swap(true, std::sync::atomic::Ordering::SeqCst) {
-                                return;
-                            }
-                            let next = *rev.read() + 1;
-                            rev.set(next);
-                            let svc = Arc::clone(&svc_cloud_upload);
-                            let busy = Arc::clone(&busy_upload);
-                            spawn(async move {
-                                let svc_bg = Arc::clone(&svc);
-                                let res = svc
-                                    .engine
-                                    .runtime_handle()
-                                    .spawn(async move {
-                                        let bytes = svc_bg.create_brc39_backup_bytes()?;
-                                        crate::native_services::upload_brc39_cloud(&svc_bg, &bytes, true, false).await
-                                    })
-                                    .await
-                                    .unwrap_or_else(|e| Err(format!("Cloud upload task failed: {e}")));
-                                match res {
-                                    Ok(msg) => {
-                                        svc.mark_history_backup_confirmed();
-                                        toast.set(Some(ToastNotice {
-                                            title: "Cloud backup uploaded".into(),
-                                            body: Some(msg),
-                                            tone: "success",
-                                        }));
-                                    }
-                                    Err(e) => toast.set(Some(ToastNotice {
-                                        title: "Cloud upload failed".into(),
-                                        body: Some(e),
-                                        tone: "error",
-                                    })),
-                                }
-                                busy.store(false, std::sync::atomic::Ordering::SeqCst);
-                                let next = *rev.read() + 1;
-                                rev.set(next);
-                            });
-                        },
-                        button::Label { "Upload to cloud" }
-                    }
-                    button::Root {
-                        variant: button::ButtonVariant::Ghost,
-                        class: "btn btn-ghost",
-                        onclick: move |_| {
-                            if let Some(path) = crate::platform::pick_file(
-                                Some("History Backup (.brc39 / .json)"),
-                                &["brc39", "json"],
-                            ) {
-                                match std::fs::read(&path)
-                                    .map_err(|e| e.to_string())
-                                    .and_then(|bytes| svc_import.restore_brc39_backup_bytes(&bytes, None))
-                                {
-                                    Ok(msg) => {
-                                        snapshot.set(svc_import.read_snapshot());
-                                        let next = *rev.read() + 1;
-                                        rev.set(next);
-                                        toast.set(Some(ToastNotice {
-                                            title: "History merged".into(),
-                                            body: Some(msg),
-                                            tone: "success",
-                                        }));
-                                    }
-                                    Err(e) => toast.set(Some(ToastNotice {
-                                        title: "Restore failed".into(),
-                                        body: Some(e),
-                                        tone: "error",
-                                    })),
-                                }
-                            }
-                        },
-                        button::Label { "Import a backup" }
-                    }
-                    if !confirmed {
+                    div { class: "history-host-row",
+                        input {
+                            class: "field-input mono history-host-input",
+                            placeholder: "https://your-brc39-host.example/history",
+                            value: "{url_input}",
+                            oninput: move |e| url_input.set(e.value()),
+                        }
                         button::Root {
                             variant: button::ButtonVariant::Ghost,
-                            class: "btn btn-ghost",
-                            onclick: move |_| {
-                                svc_confirm.mark_history_backup_confirmed();
-                                let next = *rev.read() + 1;
-                                rev.set(next);
+                            class: "btn btn-ghost history-host-save",
+                            onclick: move |_| { crate::sound::click();
+                                let mut next_p = svc_save_url.load_history_backup_prefs();
+                                next_p.base_url = url_input.read().trim().trim_end_matches('/').to_string();
+                                next_p.service_identity_key = None;
+                                svc_save_url.save_history_backup_prefs(&next_p);
+                                let saved = svc_save_url.load_history_backup_prefs();
+                                url_input.set(saved.base_url.clone());
+                                prefs.set(saved);
                                 toast.set(Some(ToastNotice {
-                                    title: "History backup confirmed".into(),
+                                    title: "History host updated".into(),
                                     body: None,
                                     tone: "success",
                                 }));
-                                nav_child.set(None);
                             },
-                            button::Label { "History backup saved" }
+                            button::Label { "Save URL" }
+                        }
+                    }
+                    if !using_handcash_cloud || cloud_enabled {
+                        div { class: "history-host-presets",
+                            if !using_handcash_cloud {
+                                button::Root {
+                                    variant: button::ButtonVariant::Ghost,
+                                    class: "btn btn-ghost history-preset-btn",
+                                    onclick: move |_| { crate::sound::click();
+                                        let mut next_p = svc_handcash_url.load_history_backup_prefs();
+                                        next_p.base_url = crate::state::SUGGESTED_HISTORY_BACKUP_BASE_URL.to_string();
+                                        next_p.service_identity_key = Some(crate::service_directory::HANDCASH_SERVICE_ROOT_KEY.to_string());
+                                        svc_handcash_url.save_history_backup_prefs(&next_p);
+                                        let saved = svc_handcash_url.load_history_backup_prefs();
+                                        url_input.set(saved.base_url.clone());
+                                        prefs.set(saved);
+                                        toast.set(Some(ToastNotice {
+                                            title: "HandCash cloud backup enabled".into(),
+                                            body: None,
+                                            tone: "success",
+                                        }));
+                                    },
+                                    button::Label { "Use HandCash cloud" }
+                                }
+                            }
+                            if cloud_enabled {
+                                button::Root {
+                                    variant: button::ButtonVariant::Ghost,
+                                    class: "btn btn-ghost history-preset-btn",
+                                    onclick: move |_| { crate::sound::click();
+                                        let mut next_p = svc_clear_url.load_history_backup_prefs();
+                                        next_p.base_url = String::new();
+                                        next_p.service_identity_key = None;
+                                        svc_clear_url.save_history_backup_prefs(&next_p);
+                                        let saved = svc_clear_url.load_history_backup_prefs();
+                                        url_input.set(saved.base_url.clone());
+                                        prefs.set(saved);
+                                        toast.set(Some(ToastNotice {
+                                            title: "Switched to file-only backup".into(),
+                                            body: Some("Cloud history requests are now disabled.".into()),
+                                            tone: "info",
+                                        }));
+                                    },
+                                    button::Label { "Switch to file-only" }
+                                }
+                            }
+                        }
+                    }
+                }
+                ul { class: "settings-list",
+                    li {
+                        list_row::Root { "data-aeon-layout": "control",
+                            list_row::Leading {
+                                span { class: "settings-row-icon", "data-tone": "default",
+                                    crate::icons::CloudUploadIcon { size: 18 }
+                                }
+                            }
+                            list_row::Label { "Upload to cloud" }
+                            list_row::Description {
+                                if cloud_enabled {
+                                    "Encrypt and upload this account's history."
+                                } else {
+                                    "Enable a cloud endpoint above to upload."
+                                }
+                            }
+                            list_row::Trailing {
+                                button::Root {
+                                    variant: button::ButtonVariant::Ghost,
+                                    class: "btn btn-ghost settings-action-btn",
+                                    disabled: is_cloud_busy || !cloud_enabled,
+                                    onclick: move |_| { crate::sound::click();
+                                        if busy_upload.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                                            return;
+                                        }
+                                        let next = *rev.read() + 1;
+                                        rev.set(next);
+                                        let svc = Arc::clone(&svc_cloud_upload);
+                                        let busy = Arc::clone(&busy_upload);
+                                        spawn(async move {
+                                            let svc_bg = Arc::clone(&svc);
+                                            let res = svc
+                                                .engine
+                                                .runtime_handle()
+                                                .spawn(async move {
+                                                    let bytes = svc_bg.create_brc39_backup_bytes_async().await?;
+                                                    crate::native_services::upload_brc39_cloud(&svc_bg, &bytes, true, false).await
+                                                })
+                                                .await
+                                                .unwrap_or_else(|e| Err(format!("Cloud upload task failed: {e}")));
+                                            match res {
+                                                Ok(msg) => {
+                                                    svc.mark_history_backup_confirmed();
+                                                    svc.host_log.append("info", "history-backup", &msg);
+                                                    prefs.set(svc.load_history_backup_prefs());
+                                                    toast.set(Some(ToastNotice {
+                                                        title: "Cloud backup uploaded".into(),
+                                                        body: Some(msg),
+                                                        tone: "success",
+                                                    }));
+                                                }
+                                                Err(e) => {
+                                                    svc.host_log.append("warn", "history-backup", &format!("Cloud upload failed: {e}"));
+                                                    toast.set(Some(ToastNotice {
+                                                        title: "Cloud upload failed".into(),
+                                                        body: Some(e),
+                                                        tone: "error",
+                                                    }));
+                                                }
+                                            }
+                                            busy.store(false, std::sync::atomic::Ordering::SeqCst);
+                                            let next = *rev.read() + 1;
+                                            rev.set(next);
+                                        });
+                                    },
+                                    button::Label {
+                                        if is_cloud_busy { "Syncing…" } else { "Upload" }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    li {
+                        list_row::Root { "data-aeon-layout": "control",
+                            list_row::Leading {
+                                span { class: "settings-row-icon", "data-tone": "default",
+                                    RefreshIcon { size: 18 }
+                                }
+                            }
+                            list_row::Label { "Restore from cloud" }
+                            list_row::Description {
+                                if cloud_enabled {
+                                    "Merge cloud history without dropping local records."
+                                } else {
+                                    "Enable a cloud endpoint above to restore."
+                                }
+                            }
+                            list_row::Trailing {
+                                button::Root {
+                                    variant: button::ButtonVariant::Ghost,
+                                    class: "btn btn-ghost settings-action-btn",
+                                    disabled: is_cloud_busy || !cloud_enabled,
+                                    onclick: move |_| { crate::sound::click();
+                                        if busy_restore.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                                            return;
+                                        }
+                                        let next = *rev.read() + 1;
+                                        rev.set(next);
+                                        let svc = Arc::clone(&svc_cloud_restore);
+                                        let busy = Arc::clone(&busy_restore);
+                                        spawn(async move {
+                                            let svc_bg = Arc::clone(&svc);
+                                            let res = svc
+                                                .engine
+                                                .runtime_handle()
+                                                .spawn(async move {
+                                                    let bytes = crate::native_services::download_brc39_cloud(&svc_bg).await?;
+                                                    svc_bg.restore_brc39_backup_bytes_async(&bytes, None).await
+                                                })
+                                                .await
+                                                .unwrap_or_else(|e| Err(format!("Cloud restore task failed: {e}")));
+                                            match res {
+                                                Ok(msg) => {
+                                                    snapshot.set(svc.read_snapshot());
+                                                    toast.set(Some(ToastNotice {
+                                                        title: "Cloud history merged".into(),
+                                                        body: Some(msg),
+                                                        tone: "success",
+                                                    }));
+                                                }
+                                                Err(e) => toast.set(Some(ToastNotice {
+                                                    title: "Cloud restore failed".into(),
+                                                    body: Some(e),
+                                                    tone: "error",
+                                                })),
+                                            }
+                                            busy.store(false, std::sync::atomic::Ordering::SeqCst);
+                                            let next = *rev.read() + 1;
+                                            rev.set(next);
+                                        });
+                                    },
+                                    button::Label {
+                                        if is_cloud_busy { "Syncing…" } else { "Restore" }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
             }
 
-            section { class: "settings-group", "data-aeon-part": "history-host",
-                h3 { class: "settings-group-title", "Cloud history host" }
-                p { class: "settings-row-desc",
-                    if cloud_enabled {
-                        "Active endpoint: {active_endpoint}"
-                    } else {
-                        "Active endpoint: File-only (cloud backup off)"
-                    }
-                }
-                div { style: "display: flex; gap: 8px; margin-top: 8px; align-items: center; flex-wrap: wrap;",
-                    input {
-                        class: "mono",
-                        style: "flex: 1; min-width: 200px;",
-                        placeholder: "https://your-brc39-host.example/history",
-                        value: "{url_input}",
-                        oninput: move |e| url_input.set(e.value()),
-                    }
-                    button::Root {
-                        variant: button::ButtonVariant::Ghost,
-                        class: "btn btn-ghost",
-                        onclick: move |_| {
-                            let mut next_p = svc_save_url.load_history_backup_prefs();
-                            next_p.base_url = url_input.read().trim().trim_end_matches('/').to_string();
-                            next_p.service_identity_key = None;
-                            svc_save_url.save_history_backup_prefs(&next_p);
-                            let saved = svc_save_url.load_history_backup_prefs();
-                            url_input.set(saved.base_url.clone());
-                            prefs.set(saved);
-                            toast.set(Some(ToastNotice {
-                                title: "History host updated".into(),
-                                body: None,
-                                tone: "success",
-                            }));
-                        },
-                        button::Label { "Save URL" }
-                    }
-                    if !using_handcash_cloud {
-                        button::Root {
-                            variant: button::ButtonVariant::Ghost,
-                            class: "btn btn-ghost",
-                            onclick: move |_| {
-                                let mut next_p = svc_handcash_url.load_history_backup_prefs();
-                                next_p.base_url = crate::state::SUGGESTED_HISTORY_BACKUP_BASE_URL.to_string();
-                                next_p.service_identity_key = Some(crate::service_directory::HANDCASH_SERVICE_ROOT_KEY.to_string());
-                                svc_handcash_url.save_history_backup_prefs(&next_p);
-                                let saved = svc_handcash_url.load_history_backup_prefs();
-                                url_input.set(saved.base_url.clone());
-                                prefs.set(saved);
-                                toast.set(Some(ToastNotice {
-                                    title: "HandCash cloud backup enabled".into(),
-                                    body: None,
-                                    tone: "success",
-                                }));
-                            },
-                            button::Label { "Use HandCash cloud" }
+            section { class: "settings-group", "data-aeon-part": "history-actions",
+                h3 { class: "settings-group-title", "Encrypted backup (.brc39)" }
+                ul { class: "settings-list",
+                    li {
+                        list_row::Root { "data-aeon-layout": "control",
+                            list_row::Leading {
+                                span { class: "settings-row-icon", "data-tone": "default",
+                                    DownloadIcon { size: 18 }
+                                }
+                            }
+                            list_row::Label { "Download backup" }
+                            list_row::Description { "Save an encrypted .brc39 bundle to this device." }
+                            list_row::Trailing {
+                                button::Root {
+                                    variant: button::ButtonVariant::Solid,
+                                    class: "btn btn-primary settings-action-btn",
+                                    onclick: move |_| { crate::sound::click();
+                                        match svc_download.create_brc39_backup_bytes() {
+                                            Ok(bytes) => {
+                                                if let Some(path) = crate::platform::save_file(
+                                                    &default_filename,
+                                                    Some("BRC-39 History Backup"),
+                                                    &["brc39"],
+                                                ) {
+                                                    match std::fs::write(&path, &bytes) {
+                                                        Ok(()) => {
+                                                            svc_download.mark_history_backup_confirmed();
+                                                            let next = *rev.read() + 1;
+                                                            rev.set(next);
+                                                            toast.set(Some(ToastNotice {
+                                                                title: "History backup saved".into(),
+                                                                body: Some(path.display().to_string()),
+                                                                tone: "success",
+                                                            }));
+                                                        }
+                                                        Err(e) => toast.set(Some(ToastNotice {
+                                                            title: "Save failed".into(),
+                                                            body: Some(e.to_string()),
+                                                            tone: "error",
+                                                        })),
+                                                    }
+                                                } else {
+                                                    let next = *rev.read() + 1;
+                                                    rev.set(next);
+                                                }
+                                            }
+                                            Err(e) => toast.set(Some(ToastNotice {
+                                                title: "Export failed".into(),
+                                                body: Some(e),
+                                                tone: "error",
+                                            })),
+                                        }
+                                    },
+                                    DownloadIcon { size: 15 }
+                                    button::Label { "Download" }
+                                }
+                            }
                         }
                     }
-                    if cloud_enabled {
-                        button::Root {
-                            variant: button::ButtonVariant::Ghost,
-                            class: "btn btn-ghost",
-                            onclick: move |_| {
-                                let mut next_p = svc_clear_url.load_history_backup_prefs();
-                                next_p.base_url = String::new();
-                                next_p.service_identity_key = None;
-                                svc_clear_url.save_history_backup_prefs(&next_p);
-                                let saved = svc_clear_url.load_history_backup_prefs();
-                                url_input.set(saved.base_url.clone());
-                                prefs.set(saved);
-                                toast.set(Some(ToastNotice {
-                                    title: "Switched to file-only backup".into(),
-                                    body: Some("Cloud history requests are now disabled.".into()),
-                                    tone: "info",
-                                }));
-                            },
-                            button::Label { "File-only (no cloud backup)" }
+                    li {
+                        list_row::Root { "data-aeon-layout": "control",
+                            list_row::Leading {
+                                span { class: "settings-row-icon", "data-tone": "default",
+                                    FileIcon { size: 18 }
+                                }
+                            }
+                            list_row::Label { "Import backup" }
+                            list_row::Description { "Merge a .brc39 or .json file into this account." }
+                            list_row::Trailing {
+                                button::Root {
+                                    variant: button::ButtonVariant::Ghost,
+                                    class: "btn btn-ghost settings-action-btn",
+                                    onclick: move |_| { crate::sound::click();
+                                        if let Some(path) = crate::platform::pick_file(
+                                            Some("History Backup (.brc39 / .json)"),
+                                            &["brc39", "json"],
+                                        ) {
+                                            match std::fs::read(&path)
+                                                .map_err(|e| e.to_string())
+                                                .and_then(|bytes| svc_import.restore_brc39_backup_bytes(&bytes, None))
+                                            {
+                                                Ok(msg) => {
+                                                    snapshot.set(svc_import.read_snapshot());
+                                                    let next = *rev.read() + 1;
+                                                    rev.set(next);
+                                                    toast.set(Some(ToastNotice {
+                                                        title: "History merged".into(),
+                                                        body: Some(msg),
+                                                        tone: "success",
+                                                    }));
+                                                }
+                                                Err(e) => toast.set(Some(ToastNotice {
+                                                    title: "Restore failed".into(),
+                                                    body: Some(e),
+                                                    tone: "error",
+                                                })),
+                                            }
+                                        }
+                                    },
+                                    button::Label { "Import" }
+                                }
+                            }
+                        }
+                    }
+                    if !confirmed {
+                        li {
+                            list_row::Root { "data-aeon-layout": "control",
+                                list_row::Leading {
+                                    span { class: "settings-row-icon", "data-tone": "default",
+                                        CheckIcon { size: 18 }
+                                    }
+                                }
+                                list_row::Label { "Already backed up?" }
+                                list_row::Description { "Confirm you saved a copy to clear the reminder." }
+                                list_row::Trailing {
+                                    button::Root {
+                                        variant: button::ButtonVariant::Ghost,
+                                        class: "btn btn-ghost settings-action-btn",
+                                        onclick: move |_| { crate::sound::click();
+                                            svc_confirm.mark_history_backup_confirmed();
+                                            let next = *rev.read() + 1;
+                                            rev.set(next);
+                                            toast.set(Some(ToastNotice {
+                                                title: "History backup confirmed".into(),
+                                                body: None,
+                                                tone: "success",
+                                            }));
+                                            nav_child.set(None);
+                                        },
+                                        button::Label { "Mark saved" }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -4695,13 +5282,18 @@ fn HistoryBackupPanel(
                                 rsx! {
                                     li { key: "{sid}",
                                         list_row::Root { "data-aeon-layout": "control",
+                                            list_row::Leading {
+                                                span { class: "settings-row-icon", "data-tone": "default",
+                                                    FileIcon { size: 18 }
+                                                }
+                                            }
                                             list_row::Label { "{sid}" }
                                             list_row::Description { "{bytes_len} bytes · write-once archive" }
                                             list_row::Trailing {
                                                 button::Root {
                                                     variant: button::ButtonVariant::Ghost,
                                                     class: "btn btn-ghost settings-action-btn",
-                                                    onclick: move |_| {
+                                                    onclick: move |_| { crate::sound::click();
                                                         match svc_rest.restore_local_brc39_snapshot(&sid_restore, None) {
                                                             Ok(msg) => {
                                                                 snapshot.set(svc_rest.read_snapshot());
@@ -4998,9 +5590,10 @@ fn WipeWalletPanel(
                 }
             }
 
-            label { class: "field", style: "display: flex; flex-direction: row; align-items: center; gap: 8px;",
+            label { class: "field settings-check-row",
                 input {
                     r#type: "checkbox",
+                    class: "settings-checkbox",
                     checked: recovery_acked,
                     onchange: move |e| {
                         error_msg.set(None);
@@ -5070,7 +5663,7 @@ fn HandCashRecoveryPanel(
                 button::Root {
                     variant: button::ButtonVariant::Solid,
                     class: "btn btn-primary",
-                    onclick: move |_| nav_child.set(Some(NavChild::Setting(SettingSubpage::DeviceHandoff))),
+                    onclick: move |_| { crate::sound::click(); nav_child.set(Some(NavChild::Setting(SettingSubpage::DeviceHandoff))) },
                     DevicesIcon { size: 16 }
                     button::Label { "Back this up on another device" }
                 }
@@ -5118,7 +5711,7 @@ fn HandCashRecoveryPanel(
                                             button::Root {
                                                 variant: button::ButtonVariant::Ghost,
                                                 class: "btn btn-ghost settings-action-btn",
-                                                onclick: move |_| {
+                                                onclick: move |_| { crate::sound::click();
                                                     svc_rm.remove_peer_device(&pid_rm);
                                                     let next = *rev.read() + 1;
                                                     rev.set(next);
@@ -5140,7 +5733,7 @@ fn HandCashRecoveryPanel(
                         label: "Back up a different wallet",
                         description: "Pair or hand off over local network or QR",
                         icon: setting_icon(SettingSubpage::DeviceHandoff),
-                        onclick: move |_| nav_child.set(Some(NavChild::Setting(SettingSubpage::DeviceHandoff))),
+                        onclick: move |_| { crate::sound::click(); nav_child.set(Some(NavChild::Setting(SettingSubpage::DeviceHandoff))) },
                     }
                 }
             }
@@ -5152,21 +5745,21 @@ fn HandCashRecoveryPanel(
                         label: "3 key slices, any 2 restore it (Recommended)",
                         description: if split_saved { "Saved" } else { "Not saved" },
                         icon: setting_icon(SettingSubpage::Backup),
-                        onclick: move |_| nav_child.set(Some(NavChild::Setting(SettingSubpage::Backup))),
+                        onclick: move |_| { crate::sound::click(); nav_child.set(Some(NavChild::Setting(SettingSubpage::Backup))) },
                     }
                     if profile.has_mnemonic {
                         SettingsNavRow {
                             label: "24-word recovery phrase",
                             description: if phrase_saved { "Saved" } else { "Not saved" },
                             icon: setting_icon(SettingSubpage::Backup),
-                            onclick: move |_| nav_child.set(Some(NavChild::Setting(SettingSubpage::Backup))),
+                            onclick: move |_| { crate::sound::click(); nav_child.set(Some(NavChild::Setting(SettingSubpage::Backup))) },
                         }
                     }
                     SettingsNavRow {
                         label: "Emergency key",
                         description: if key_saved { "Saved" } else { "Not saved" },
                         icon: setting_icon(SettingSubpage::Backup),
-                        onclick: move |_| nav_child.set(Some(NavChild::Setting(SettingSubpage::Backup))),
+                        onclick: move |_| { crate::sound::click(); nav_child.set(Some(NavChild::Setting(SettingSubpage::Backup))) },
                     }
                 }
             }
@@ -5220,7 +5813,7 @@ fn DeviceHandoffPanel(
                     button::Root {
                         variant: button::ButtonVariant::Solid,
                         class: "btn btn-primary",
-                        onclick: move |_| {
+                        onclick: move |_| { crate::sound::click();
                             if let Ok(mut slot) = peer_lease_show.lock() {
                                 if slot.is_none() {
                                     *slot = Some(svc_show_qr.brc100.acquire_device_peer_lease());
@@ -5254,7 +5847,7 @@ fn DeviceHandoffPanel(
                                     button::Root {
                                         variant: button::ButtonVariant::Ghost,
                                         class: "btn btn-ghost",
-                                        onclick: move |_| {
+                                        onclick: move |_| { crate::sound::click();
                                             if crate::state::copy_secret_to_clipboard(&copy_json).is_ok() {
                                                 toast.set(Some(ToastNotice {
                                                     title: "Pairing code copied".into(),
@@ -5269,7 +5862,7 @@ fn DeviceHandoffPanel(
                                     button::Root {
                                         variant: button::ButtonVariant::Ghost,
                                         class: "btn btn-ghost",
-                                        onclick: move |_| {
+                                        onclick: move |_| { crate::sound::click();
                                             if let Ok(mut slot) = peer_lease_hide.lock() {
                                                 *slot = None;
                                             }
@@ -5298,7 +5891,7 @@ fn DeviceHandoffPanel(
                         variant: button::ButtonVariant::Solid,
                         class: "btn btn-primary",
                         disabled: paste_code.read().trim().is_empty(),
-                        onclick: move |_| {
+                        onclick: move |_| { crate::sound::click();
                             let raw = paste_code.read().clone();
                             match svc_link.link_peer_from_json(&raw) {
                                 Ok(row) => {
@@ -5343,7 +5936,7 @@ fn DeviceHandoffPanel(
                                                 button::Root {
                                                     variant: button::ButtonVariant::Ghost,
                                                     class: "btn btn-ghost settings-action-btn",
-                                                    onclick: move |_| {
+                                                    onclick: move |_| { crate::sound::click();
                                                         svc_rm.remove_peer_device(&pid_rm);
                                                         let next = *rev.read() + 1;
                                                         rev.set(next);
@@ -5367,13 +5960,13 @@ fn DeviceHandoffPanel(
                         label: "Key slices",
                         description: "Save 2-of-3 BRC-140 recovery slices",
                         icon: setting_icon(SettingSubpage::Backup),
-                        onclick: move |_| nav_child.set(Some(NavChild::Setting(SettingSubpage::Backup))),
+                        onclick: move |_| { crate::sound::click(); nav_child.set(Some(NavChild::Setting(SettingSubpage::Backup))) },
                     }
                     SettingsNavRow {
                         label: "History backup",
                         description: "Download or restore an encrypted .brc39 bundle",
                         icon: setting_icon(SettingSubpage::HistoryBackup),
-                        onclick: move |_| nav_child.set(Some(NavChild::Setting(SettingSubpage::HistoryBackup))),
+                        onclick: move |_| { crate::sound::click(); nav_child.set(Some(NavChild::Setting(SettingSubpage::HistoryBackup))) },
                     }
                 }
             }
@@ -5468,7 +6061,7 @@ pub fn ChartAppsPanel(
                             variant: button::ButtonVariant::Solid,
                             class: "btn btn-primary",
                             disabled: !verified,
-                            onclick: move |_| {
+                            onclick: move |_| { crate::sound::click();
                                 active_state.set(initial.clone());
                                 chart_apps.send(ChartAppsEvent::Run);
                             },
@@ -5477,7 +6070,7 @@ pub fn ChartAppsPanel(
                         button::Root {
                             variant: button::ButtonVariant::Ghost,
                             class: "btn btn-ghost",
-                            onclick: move |_| chart_apps.reset(ChartAppsInput::default()),
+                            onclick: move |_| { crate::sound::click(); chart_apps.reset(ChartAppsInput::default()) },
                             button::Label { "Back to apps" }
                         }
                     }
@@ -5534,7 +6127,7 @@ pub fn ChartAppsPanel(
                         button::Root {
                             variant: button::ButtonVariant::Ghost,
                             class: "btn btn-ghost",
-                            onclick: move |_| {
+                            onclick: move |_| { crate::sound::click();
                                 chart_apps.reset(ChartAppsInput {
                                     app_id: Some(app_id_review.clone()),
                                     verified: app_verified,
@@ -5545,7 +6138,7 @@ pub fn ChartAppsPanel(
                         button::Root {
                             variant: button::ButtonVariant::Ghost,
                             class: "btn btn-ghost",
-                            onclick: move |_| chart_apps.reset(ChartAppsInput::default()),
+                            onclick: move |_| { crate::sound::click(); chart_apps.reset(ChartAppsInput::default()) },
                             button::Label { "Close" }
                         }
                     }
@@ -5565,7 +6158,7 @@ pub fn ChartAppsPanel(
                                         key: "{evt_label}",
                                         variant: button::ButtonVariant::Solid,
                                         class: "btn btn-primary",
-                                        onclick: move |_| {
+                                        onclick: move |_| { crate::sound::click();
                                             active_state.set(next_target.clone());
                                             if let Some(ref eff) = effect_opt {
                                                 if let Some(method) = eff
@@ -5678,7 +6271,7 @@ pub fn ChartAppsPanel(
                                                     button::Root {
                                                         variant: button::ButtonVariant::Ghost,
                                                         class: "btn btn-ghost settings-action-btn",
-                                                        onclick: move |_| {
+                                                        onclick: move |_| { crate::sound::click();
                                                             chart_apps.send(ChartAppsEvent::Open {
                                                                 app_id: app_id_review.clone(),
                                                                 verified: app_verified,
@@ -5689,7 +6282,7 @@ pub fn ChartAppsPanel(
                                                     button::Root {
                                                         variant: button::ButtonVariant::Solid,
                                                         class: "btn btn-primary settings-action-btn",
-                                                        onclick: move |_| {
+                                                        onclick: move |_| { crate::sound::click();
                                                             active_state.set(initial.clone());
                                                             chart_apps.send(ChartAppsEvent::Open {
                                                                 app_id: app_id_open.clone(),

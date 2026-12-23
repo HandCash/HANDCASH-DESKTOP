@@ -1,6 +1,6 @@
 # Custody and Sync
 
-Current behaviour at `rust` (`9230b967`, `v1.3.728`). Source of truth: `src/wallet/layers.ts`.
+Current behaviour on `master` (pure-Rust desktop; legacy TS `src/wallet/layers.ts` retired in `task-1797821509688`).
 
 ## Wallet layers (never conflate)
 
@@ -57,6 +57,6 @@ Recipes the seed cannot regenerate are stored outside `localState` in durable st
 
 ## Related docs
 
-- SSoT source: [`src/wallet/layers.ts`](../../src/wallet/layers.ts)
+- Rust layer crates: `native-desktop/crates/{handcash-primitives,handcash-storage,handcash-engine,handcash-app}`
 - Specs: [`docs/specs/brc100-and-identity.md`](./brc100-and-identity.md), [`docs/specs/security-and-licensing.md`](./security-and-licensing.md)
 - Ledger: [`docs/ledgers/security-remediation.md`](../ledgers/security-remediation.md)

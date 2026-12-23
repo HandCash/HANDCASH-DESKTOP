@@ -72,6 +72,7 @@ jobs:
       - name: Build macOS installers
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          HANDCASH_RELEASE_SIGNING_PUBLIC_KEY_HEX: ${{ secrets.HANDCASH_RELEASE_SIGNING_PUBLIC_KEY_HEX }}
           CSC_LINK: ${{ secrets.CSC_LINK }}
           CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
           APPLE_ID: ${{ secrets.APPLE_ID }}

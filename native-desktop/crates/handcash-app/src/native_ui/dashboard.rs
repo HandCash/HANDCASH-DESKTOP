@@ -116,14 +116,9 @@ pub fn project_dashboard(
         .fx
         .format_sats(vm.snap.balance.displayed_sats, vm.fiat_code)
         .unwrap_or_else(|| "—".to_string());
-    let solana_enabled = vm.services.lab_enabled(LabFeature::Solana);
-    let sol_lamports = if solana_enabled {
-        crate::solana::read_cached_store(vm.services, vm.profile)
-            .map(|s| s.lamports_u64())
-            .unwrap_or(0)
-    } else {
-        0
-    };
+    let sol_lamports = crate::solana::read_cached_store(vm.services, vm.profile)
+        .map(|s| s.lamports_u64())
+        .unwrap_or(0);
     let mut held_other_coins: Vec<(MarketCoin, u64)> = [
         MarketCoin::Ltc,
         MarketCoin::Bch,
@@ -137,7 +132,7 @@ pub fn project_dashboard(
         (u > 0).then_some((c, u))
     })
     .collect();
-    if solana_enabled && sol_lamports > 0 {
+    if sol_lamports > 0 {
         held_other_coins.push((MarketCoin::Sol, sol_lamports));
     }
     let portfolio_fiat_label = if held_other_coins.is_empty() {
@@ -612,18 +607,11 @@ fn project_child(
             }
             NavChild::TickerCoins => {
                 b.h2(panel).inline_style("margin:0;font-size:16px;").text("Coins");
-                let solana_enabled = vm.services.lab_enabled(LabFeature::Solana);
-                let sol_lamports = if solana_enabled {
-                    crate::solana::read_cached_store(vm.services, vm.profile)
-                        .map(|s| s.lamports_u64())
-                        .unwrap_or(0)
-                } else {
-                    0
-                };
+                let sol_lamports = crate::solana::read_cached_store(vm.services, vm.profile)
+                    .map(|s| s.lamports_u64())
+                    .unwrap_or(0);
                 let mut coins: Vec<MarketCoin> = MarketCoin::ALL.to_vec();
-                if solana_enabled {
-                    coins.push(MarketCoin::Sol);
-                }
+                coins.push(MarketCoin::Sol);
                 for coin in coins {
                     let units = if coin == MarketCoin::Bsv {
                         vm.snap.balance.displayed_sats
@@ -1068,27 +1056,52 @@ fn project_section(
                 b.ul(panel)
                     .scope("app-launcher")
                     .state("idle")
-                    .inline_style("display:grid;grid-template-columns:repeat(auto-fill, 72px);gap:6px;padding:12px;margin:0;list-style:none;width:100%;min-width:0;box-sizing:border-box;")
+                    .inline_style("display:grid;grid-template-columns:repeat(auto-fill, 72px);gap:10px;padding:12px;margin:0;list-style:none;width:100%;min-width:0;align-items:start;justify-content:start;box-sizing:border-box;")
                     .children(|b, ul| {
                         for app in apps.iter().take(25) {
-                            let label = if app.name.is_empty() {
-                                app.origin.as_str()
+                            let label = if app.name.trim().is_empty() {
+                                app.origin
+                                    .trim_start_matches("https://")
+                                    .trim_start_matches("http://")
+                                    .trim_end_matches('/')
                             } else {
-                                app.name.as_str()
+                                app.name.trim()
                             };
+                            let seed = crate::app_identity_auth::parse_app_principal_key(&app.origin)
+                                .unwrap_or_else(|| {
+                                    app.origin
+                                        .trim()
+                                        .trim_start_matches("https://")
+                                        .trim_start_matches("http://")
+                                        .trim_end_matches('/')
+                                        .to_string()
+                                });
+                            let fp = crate::ui::primitives::profile_fingerprint(&seed);
+                            let (plate, ink) = crate::ui::primitives::identicon_colors(fp.hue);
+                            let initial = label
+                                .chars()
+                                .next()
+                                .map(|c| c.to_uppercase().collect::<String>())
+                                .unwrap_or_else(|| "A".to_string());
                             b.li(ul)
                                 .attr("data-aeon-part", "cell")
                                 .state("idle")
-                                .inline_style("width:72px;height:72px;aspect-ratio:1 / 1;min-width:0;box-sizing:border-box;")
+                                .inline_style("width:72px;min-width:0;box-sizing:border-box;")
                                 .children(|b, cell| {
                                     let tile_btn = b.button(cell)
                                         .attr("data-aeon-part", "tile")
                                         .attr("data-kind", "peer")
                                         .attr("aria-label", label)
-                                        .inline_style("width:100%;height:100%;min-width:72px;min-height:72px;aspect-ratio:1 / 1;display:flex;align-items:center;justify-content:center;padding:6px;box-sizing:border-box;")
+                                        .inline_style("width:72px;height:72px;display:flex;align-items:center;justify-content:center;padding:0;box-sizing:border-box;background:transparent;border:0;border-radius:10px;")
                                         .clickable()
                                         .children(|b, tile| {
-                                            project_text_overflow(b, tile, "app-launcher-tile-label", label, 8);
+                                            b.div(tile)
+                                                .class("app-launcher-icon-frame")
+                                                .attr("aria-hidden", "true")
+                                                .inline_style(format!(
+                                                    "width:52px;height:52px;flex:0 0 52px;border-radius:12px;display:flex;align-items:center;justify-content:center;background:{plate};color:{ink};font-size:20px;font-weight:700;overflow:hidden;"
+                                                ))
+                                                .text(initial);
                                         })
                                         .finish();
                                     actions.on_click(
@@ -1175,6 +1188,7 @@ fn project_section(
                 vm.profile.account_index,
                 &vm.profile.identity_key,
             );
+            let identity_cards = vm.services.build_identity_cards(vm.profile);
             let pending_purchases = crate::handle_market_native::list_pending_handle_purchases(
                 vm.services,
                 vm.profile,
@@ -1188,6 +1202,98 @@ fn project_section(
                 "Bitcoin SV Testnet"
             };
             b.h2(panel).inline_style("margin:0;font-size:16px;").text("Identity");
+            b.div(panel)
+                .class("id-deck")
+                .attr("data-aeon-scope", "identity-cards")
+                .attr("aria-label", "Identity cards")
+                .inline_style("display:flex;gap:12px;flex-wrap:wrap;margin:10px 0;")
+                .children(|b, deck| {
+                    for card in identity_cards {
+                        let has_ipt = card.ipt_asset_id.is_some();
+                        let kind_label = if card.kind == "key" {
+                            "KEY"
+                        } else if has_ipt {
+                            "IPT · BRC-169"
+                        } else {
+                            "BRC-169"
+                        };
+                        let own_str = if card.own { "true" } else { "false" };
+                        let card_border = if card.kind == "handle" {
+                            "1px solid rgba(87,255,151,0.45)"
+                        } else {
+                            "1px solid rgba(255,255,255,0.14)"
+                        };
+                        let card_bg = if card.kind == "handle" {
+                            "rgba(6,36,20,0.82)"
+                        } else {
+                            "rgba(16,20,24,0.72)"
+                        };
+                        let card_id = b
+                            .button(deck)
+                            .class("id-card")
+                            .attr("data-aeon-part", "card")
+                            .attr("data-aeon-state", card.kind)
+                            .attr("data-own", own_str)
+                            .clickable()
+                            .inline_style(format!(
+                                "display:flex;flex-direction:column;justify-content:space-between;gap:10px;min-width:220px;flex:1 1 220px;max-width:320px;padding:14px;border-radius:14px;border:{card_border};background:{card_bg};text-align:left;"
+                            ))
+                            .children(|b, c| {
+                                b.div(c)
+                                    .class("id-card-top")
+                                    .inline_style("display:flex;justify-content:space-between;align-items:center;gap:8px;width:100%;")
+                                    .children(|b, top| {
+                                        b.span(top)
+                                            .class("id-card-title")
+                                            .inline_style("font-size:15px;font-weight:700;")
+                                            .text(card.title.clone());
+                                        b.span(top)
+                                            .class("id-card-kind")
+                                            .inline_style("font-size:11px;opacity:0.75;letter-spacing:0.06em;")
+                                            .text(kind_label);
+                                    });
+                                b.div(c)
+                                    .class("id-card-number mono")
+                                    .inline_style("font-size:11px;opacity:0.78;letter-spacing:0.04em;")
+                                    .text(card.groups.join(" "));
+                                if let Some(ref asset_id) = card.ipt_asset_id {
+                                    let chars: Vec<char> = asset_id.chars().collect();
+                                    let short_id = if chars.len() > 16 {
+                                        let head: String = chars[..8].iter().collect();
+                                        let tail: String = chars[chars.len() - 6..].iter().collect();
+                                        format!("{head}…{tail}")
+                                    } else {
+                                        asset_id.clone()
+                                    };
+                                    b.div(c)
+                                        .class("id-card-ipt-meta mono")
+                                        .attr("data-aeon-part", "ipt-id")
+                                        .inline_style("font-size:10px;opacity:0.78;color:#57ff97;")
+                                        .text(format!("IPT {short_id}"));
+                                }
+                                b.div(c)
+                                    .class("id-card-bottom")
+                                    .inline_style("display:flex;justify-content:space-between;align-items:center;gap:8px;width:100%;")
+                                    .children(|b, bot| {
+                                        b.span(bot)
+                                            .class("id-card-holder")
+                                            .inline_style("font-size:11px;opacity:0.7;letter-spacing:0.08em;")
+                                            .text(card.holder.clone());
+                                        if has_ipt {
+                                            b.span(bot)
+                                                .class("id-card-mark id-card-mark-ipt")
+                                                .inline_style("font-size:11px;font-weight:600;color:#57ff97;")
+                                                .text("IPT");
+                                        }
+                                    });
+                            })
+                            .finish();
+                        actions.on_click(
+                            card_id,
+                            TreeAction::DevKeyCopyPubkey(card.identity_key),
+                        );
+                    }
+                });
             b.p(panel).text(format!("Handle: {handle_display}"));
             b.p(panel).text(format!("Network: {network_label}"));
             b.p(panel).text(format!("Identity key: {}", vm.profile.identity_key));
@@ -1210,124 +1316,6 @@ fn project_section(
                             .text("Open Handle Market")
                             .finish();
                         actions.on_click(market_btn, TreeAction::OpenHandleMarket);
-                    });
-                b.div(panel)
-                    .class("panel")
-                    .attr("data-aeon-part", "buy-handle")
-                    .inline_style("display:flex;flex-direction:column;gap:8px;margin-top:12px;padding:12px;")
-                    .children(|b, card| {
-                        b.h3(card).inline_style("margin:0;font-size:14px;").text("Buy a handle");
-                        b.p(card)
-                            .class("muted")
-                            .text("Preview your live 3D handle card below before confirming. The GLB model and image are embedded on-chain in your minted handle IPT NFT.");
-                        let preview_clean = handcash_engine::handle_market::normalize_handle_name(&vm.identity_handle.input);
-                        let preview_label = if preview_clean.is_empty() {
-                            "$yourhandle".to_string()
-                        } else {
-                            format!("${preview_clean}")
-                        };
-                        b.div(card)
-                            .attr("data-aeon-part", "handle-card-3d-preview")
-                            .inline_style("display:flex;flex-direction:column;gap:6px;padding:10px;border-radius:12px;border:1px solid rgba(87,255,151,0.22);background:rgba(4,24,14,0.65);")
-                            .children(|b, box_3d| {
-                                b.div(box_3d)
-                                    .inline_style("display:flex;justify-content:space-between;align-items:center;gap:8px;")
-                                    .children(|b, hdr| {
-                                        let title = if vm.identity_handle.preview_loading {
-                                            format!("3D handle card · {preview_label} (updating…)")
-                                        } else {
-                                            format!("3D handle card · {preview_label}")
-                                        };
-                                        b.span(hdr).inline_style("font-size:12px;font-weight:600;").text(title);
-                                    });
-                                let cursor = if vm.identity_handle.preview_dragging {
-                                    "grabbing"
-                                } else {
-                                    "grab"
-                                };
-                                let stage_id = b
-                                    .div(box_3d)
-                                    .class("handle-card-preview-stage")
-                                    .attr("data-aeon-part", "handle-card-3d-stage")
-                                    .inline_style(format!(
-                                        "display:flex;justify-content:center;align-items:center;border-radius:10px;overflow:hidden;cursor:{cursor};user-select:none;"
-                                    ))
-                                    .children(|b, stage| {
-                                        if let Some(ref img) = vm.identity_handle.preview_image {
-                                            let img_id = b
-                                                .img(stage)
-                                                .class("handle-card-preview-img")
-                                                .attr("alt", format!("{preview_label} 3D identity key card"))
-                                                .inline_style("width:320px;height:200px;border-radius:10px;display:block;pointer-events:auto;")
-                                                .image(img.clone())
-                                                .finish();
-                                            actions.on_orbit(img_id);
-                                        }
-                                    })
-                                    .finish();
-                                actions.on_orbit(stage_id);
-                                let moved = (vm.identity_handle.preview_yaw_deg
-                                    - crate::handle_card_3d::DEFAULT_ORBIT_YAW_DEG)
-                                    .abs()
-                                    > 0.5
-                                    || (vm.identity_handle.preview_pitch_deg
-                                        - crate::handle_card_3d::DEFAULT_ORBIT_PITCH_DEG)
-                                        .abs()
-                                        > 0.5
-                                    || (vm.identity_handle.preview_zoom
-                                        - crate::handle_card_3d::DEFAULT_ORBIT_ZOOM)
-                                        .abs()
-                                        > 0.02;
-                                b.div(box_3d)
-                                    .inline_style("display:flex;gap:8px;justify-content:space-between;align-items:center;padding:0 2px;")
-                                    .children(|b, hud| {
-                                        b.span(hud)
-                                            .class("collectable-model-hint")
-                                            .inline_style("font-size:11px;opacity:0.78;")
-                                            .text("Drag to orbit · Scroll to zoom · 2× click reset");
-                                        if moved {
-                                            let reset_id = b
-                                                .button(hud)
-                                                .class("btn btn-ghost collectable-model-reset")
-                                                .clickable()
-                                                .inline_style("padding:2px 8px;font-size:11px;min-height:22px;")
-                                                .text("Reset")
-                                                .finish();
-                                            actions.on_click(reset_id, TreeAction::ResetHandleCardPreview);
-                                        }
-                                    });
-                            });
-                        b.div(card)
-                            .inline_style("display:flex;gap:8px;align-items:center;")
-                            .children(|b, row| {
-                                let input_id = b
-                                    .input(row)
-                                    .class("input")
-                                    .attr("placeholder", "$yourhandle")
-                                    .input_value(vm.identity_handle.input.clone())
-                                    .finish();
-                                actions.on_input(input_id, InputField::BuyHandle);
-                                actions.on_submit(input_id, TreeAction::BuyHandleSubmit);
-                                let buy_label = if vm.identity_handle.busy {
-                                    "Buying…"
-                                } else {
-                                    "Buy handle"
-                                };
-                                let mut buy_btn = b.button(row).class("btn btn-primary");
-                                if !vm.identity_handle.busy {
-                                    buy_btn = buy_btn.clickable();
-                                }
-                                let buy_id = buy_btn.text(buy_label).finish();
-                                if !vm.identity_handle.busy {
-                                    actions.on_click(buy_id, TreeAction::BuyHandleSubmit);
-                                }
-                            });
-                        if let Some(ref st) = vm.identity_handle.status {
-                            b.p(card).class("muted").text(st.clone());
-                        }
-                        if let Some(ref err) = vm.identity_handle.error {
-                            b.p(card).class("error").text(err.clone());
-                        }
                     });
             }
             if !pending_purchases.is_empty() {

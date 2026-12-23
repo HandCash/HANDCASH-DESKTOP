@@ -200,7 +200,7 @@ pub fn project_brand_header(
     builder
         .div(parent)
         .class("brand-lockup")
-        .inline_style("display:flex;align-items:center;gap:10px;")
+        .inline_style("display:flex;align-items:center;justify-content:center;align-self:center;width:100%;gap:10px;")
         .children(|b, lockup| {
             if let Some(img) = logo {
                 b.img(lockup)

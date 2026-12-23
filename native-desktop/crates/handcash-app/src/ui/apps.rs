@@ -9,7 +9,7 @@
 
 use crate::browser_tabs::BrowserTabsStore;
 use crate::icons::{
-    AppsIcon, CheckIcon, CodeIcon, CopyIcon, EyeIcon, EyeOffIcon, FileIcon, GlobeIcon, KeyIcon,
+    CheckIcon, CodeIcon, CopyIcon, EyeIcon, EyeOffIcon, FileIcon, GlobeIcon, KeyIcon,
     LaunchIcon, SettingsIcon, ViewGridIcon,
 };
 use crate::machines::{CollectionView, NavChild, ToastNotice};
@@ -72,6 +72,24 @@ pub(crate) fn app_favicon_url(origin: &str) -> Option<String> {
     None
 }
 
+/// Canonical identity seed for a connected app: uses its cryptographic app key when
+/// `origin` is an `app:<pubkey>` principal, otherwise the normalized origin host.
+fn app_identity_id(origin: &str) -> String {
+    if let Some(key) = crate::app_identity_auth::parse_app_principal_key(origin) {
+        return key;
+    }
+    let trimmed = origin
+        .trim()
+        .trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .trim_end_matches('/');
+    if !trimmed.is_empty() {
+        trimmed.to_string()
+    } else {
+        origin.trim().to_string()
+    }
+}
+
 /// 1:1 port of `src/components/AppAvatar.tsx`.
 #[component]
 pub fn AppAvatar(
@@ -80,14 +98,15 @@ pub fn AppAvatar(
     #[props(default = "md")] size: &'static str,
     #[props(default = false)] embedded: bool,
 ) -> Element {
-    let icon_size = match size {
-        "lg" => 28,
-        "sm" => 18,
-        "xs" => 8,
-        _ => 22,
+    let identicon_size = match size {
+        "lg" => 64,
+        "sm" => 36,
+        "xs" => 16,
+        _ => 48,
     };
     let icon_url = app_favicon_url(&origin);
     let initials = app_initials(&origin);
+    let identity_id = app_identity_id(&origin);
     let avatar_class = if embedded {
         format!("app-avatar app-avatar-{size} app-avatar-embedded")
     } else {
@@ -112,12 +131,9 @@ pub fn AppAvatar(
                 "data-aeon-state": cur_state,
                 "data-icon-transparent": if has_transparency { Some("true") } else { None },
                 title: "{name}",
-                if cur_state == "loading" {
-                    crate::ui::primitives::SkeletonAvatar { size: size.to_string() }
-                }
-                if cur_state != "fallback" {
+                if cur_state == "ready" {
                     img {
-                        class: if cur_state == "ready" { "app-avatar-img is-ready" } else { "app-avatar-img" },
+                        class: "app-avatar-img is-ready",
                         src: "{src_attr}",
                         "aeon-image": pixels,
                         alt: "",
@@ -126,7 +142,10 @@ pub fn AppAvatar(
                     span {
                         class: "app-avatar-fallback",
                         aria_label: "{initials}",
-                        AppsIcon { size: icon_size }
+                        crate::ui::primitives::ProfileIdenticon {
+                            id: identity_id.clone(),
+                            size: identicon_size,
+                        }
                     }
                 }
             }
@@ -144,8 +163,15 @@ pub fn AppAvatar(
                 "data-aeon-part": "avatar",
                 "data-aeon-state": cur_state,
                 title: "{name}",
-                if cur_state == "loading" {
-                    crate::ui::primitives::SkeletonAvatar { size: size.to_string() }
+                if cur_state != "ready" {
+                    span {
+                        class: "app-avatar-fallback",
+                        aria_label: "{initials}",
+                        crate::ui::primitives::ProfileIdenticon {
+                            id: identity_id.clone(),
+                            size: identicon_size,
+                        }
+                    }
                 }
                 if cur_state != "fallback" {
                     img {
@@ -154,12 +180,6 @@ pub fn AppAvatar(
                         alt: "",
                         onload: move |_| state.set("ready"),
                         onerror: move |_| state.set("fallback"),
-                    }
-                } else {
-                    span {
-                        class: "app-avatar-fallback",
-                        aria_label: "{initials}",
-                        AppsIcon { size: icon_size }
                     }
                 }
             }
@@ -442,7 +462,7 @@ pub fn ConnectedAppsPanel(
                         ),
                         title: "Open web pages",
                         disabled: open_tab_count == 0,
-                        onclick: move |_| {
+                        onclick: move |_| { crate::sound::click();
                             if let Some(mut bt) = browser_tabs {
                                 bt.write().set_tab_switcher_open(true);
                             }
@@ -455,7 +475,7 @@ pub fn ConnectedAppsPanel(
                         class: "wallet-nav-chrome-btn",
                         aria_label: "Developer keys",
                         title: "Developer keys",
-                        onclick: move |_| nav_child.set(Some(NavChild::DevKeys)),
+                        onclick: move |_| { crate::sound::click(); nav_child.set(Some(NavChild::DevKeys)) },
                         CodeIcon { size: 16 }
                     }
                     CollectionViewToggle { view }
@@ -474,7 +494,7 @@ pub fn ConnectedAppsPanel(
                                 button {
                                     r#type: "button",
                                     class: "settings-row",
-                                    onclick: move |_| {
+                                    onclick: move |_| { crate::sound::click();
                                         query.set(String::new());
                                         if let Some(mut bt) = browser_tabs {
                                             bt.write().open_tab(
@@ -532,6 +552,9 @@ pub fn ConnectedAppsPanel(
                                         LauncherTileKind::PeerApp(a) => Some(a.origin.clone()),
                                         LauncherTileKind::NativeNotes => None,
                                     };
+                                    let peer_principal_key = peer_origin
+                                        .as_deref()
+                                        .and_then(crate::app_identity_auth::parse_app_principal_key);
                                     let icon_el = match &tile.kind {
                                         LauncherTileKind::PeerApp(a) => rsx! {
                                             AppAvatar { origin: a.origin.clone(), name: tlabel.clone(), size: "md" }
@@ -566,24 +589,28 @@ pub fn ConnectedAppsPanel(
                                                 aria_label: "{aria_lbl}",
                                                 aria_expanded: is_open,
                                                 title: "{tlabel}",
-                                                onclick: move |_| {
+                                                onclick: move |_| { crate::sound::click();
                                                     launcher.send(AppLauncherEvent::Tap { id: tid.clone() });
                                                     if is_open {
                                                         open_launcher_tile(&tkind, nav_child);
                                                     }
                                                 },
-                                                {icon_el}
+                                                span { class: "app-launcher-icon-frame",
+                                                    {icon_el}
+                                                }
                                             }
                                             if is_open {
                                                 div {
                                                     "data-aeon-part": "panel",
-                                                    onclick: move |_| {
+                                                    onclick: move |_| { crate::sound::click();
                                                         if has_dock {
                                                             launcher.send(AppLauncherEvent::Dismiss);
                                                             open_launcher_tile(&tkind_panel, nav_child);
                                                         }
                                                     },
-                                                    {icon_el_panel}
+                                                    span { class: "app-launcher-icon-frame",
+                                                        {icon_el_panel}
+                                                    }
                                                     div { "data-aeon-part": "body",
                                                         span { "data-aeon-part": "label",
                                                             crate::ui::primitives::TextOverflowCarousel {
@@ -593,7 +620,14 @@ pub fn ConnectedAppsPanel(
                                                             }
                                                         }
                                                         if has_dock {
-                                                            span { "data-aeon-part": "subtitle", "{tsub}" }
+                                                            if let Some(ref principal_key) = peer_principal_key {
+                                                                crate::ui::primitives::ProfileFingerprint {
+                                                                    id: principal_key.clone(),
+                                                                    class: Some("app-launcher-identity-pill".to_string()),
+                                                                }
+                                                            } else {
+                                                                span { "data-aeon-part": "subtitle", "{tsub}" }
+                                                            }
                                                         } else {
                                                             div { "data-aeon-part": "actions",
                                                                 if let Some(orig) = peer_origin {
@@ -602,7 +636,7 @@ pub fn ConnectedAppsPanel(
                                                                         class: "btn btn-ghost",
                                                                         aria_label: format!("Manage {tlabel}"),
                                                                         title: "Manage",
-                                                                        onclick: move |_| {
+                                                                        onclick: move |_| { crate::sound::click();
                                                                             nav_child.set(Some(NavChild::AppDetails(orig.clone())));
                                                                         },
                                                                         SettingsIcon { size: 16 }
@@ -614,7 +648,7 @@ pub fn ConnectedAppsPanel(
                                                                     class: "btn btn-ghost",
                                                                     aria_label: format!("Open {tlabel}"),
                                                                     title: "Open",
-                                                                    onclick: move |_| {
+                                                                    onclick: move |_| { crate::sound::click();
                                                                         open_launcher_tile(&tkind_open, nav_child);
                                                                     },
                                                                     LaunchIcon { size: 16 }
@@ -647,7 +681,7 @@ pub fn ConnectedAppsPanel(
                                         button {
                                             r#type: "button",
                                             class: "connected-app-main",
-                                            onclick: move |_| nav_child.set(Some(NavChild::Notes)),
+                                            onclick: move |_| { crate::sound::click(); nav_child.set(Some(NavChild::Notes)) },
                                             span { class: "app-launcher-glyph", "aria-hidden": "true",
                                                 FileIcon { size: 20 }
                                             }
@@ -676,7 +710,7 @@ pub fn ConnectedAppsPanel(
                                                 button {
                                                     r#type: "button",
                                                     class: "connected-app-main",
-                                                    onclick: move |_| nav_child.set(Some(NavChild::AppDetails(orig.clone()))),
+                                                    onclick: move |_| { crate::sound::click(); nav_child.set(Some(NavChild::AppDetails(orig.clone()))) },
                                                     AppAvatar { origin: app.origin.clone(), name: title.clone(), size: "sm" }
                                                     span { class: "connected-app-body",
                                                         strong { class: "connected-app-name", "{title}" }
@@ -700,7 +734,7 @@ pub fn ConnectedAppsPanel(
                                                     class: "btn btn-ghost btn-icon connected-app-icon-action",
                                                     aria_label: format!("Manage {title}"),
                                                     title: format!("Manage {title}"),
-                                                    onclick: move |_| nav_child.set(Some(NavChild::AppDetails(orig_manage.clone()))),
+                                                    onclick: move |_| { crate::sound::click(); nav_child.set(Some(NavChild::AppDetails(orig_manage.clone()))) },
                                                     SettingsIcon { size: 17 }
                                                 }
                                                 crate::ui::app_browser::AppLaunchMenu {
@@ -1133,7 +1167,7 @@ pub fn NotesPanel(mut toast: Signal<Option<ToastNotice>>) -> Element {
                                 class: "btn btn-ghost",
                                 "data-aeon-part": "delete",
                                 disabled: busy,
-                                onclick: move |_| on_action.call("delete-note"),
+                                onclick: move |_| { crate::sound::click(); on_action.call("delete-note") },
                                 button::Label {
                                     {delete_label}
                                 }
@@ -1143,7 +1177,7 @@ pub fn NotesPanel(mut toast: Signal<Option<ToastNotice>>) -> Element {
                                 class: "btn btn-primary",
                                 "data-aeon-part": "done",
                                 disabled: busy,
-                                onclick: move |_| on_action.call("save-note"),
+                                onclick: move |_| { crate::sound::click(); on_action.call("save-note") },
                                 button::Label { "{done_label}" }
                             }
                         }
@@ -1160,7 +1194,7 @@ pub fn NotesPanel(mut toast: Signal<Option<ToastNotice>>) -> Element {
                                 variant: button::ButtonVariant::Solid,
                                 class: "btn btn-primary btn-compact",
                                 "data-aeon-part": "new",
-                                onclick: move |_| on_action.call("new-note"),
+                                onclick: move |_| { crate::sound::click(); on_action.call("new-note") },
                                 button::Label { "New note" }
                             }
                         })
@@ -1178,7 +1212,7 @@ pub fn NotesPanel(mut toast: Signal<Option<ToastNotice>>) -> Element {
                             variant: button::ButtonVariant::Solid,
                             class: "btn btn-primary btn-compact",
                             "data-aeon-part": "new",
-                            onclick: move |_| on_action.call("new-note"),
+                            onclick: move |_| { crate::sound::click(); on_action.call("new-note") },
                             button::Label { "New note" }
                         }
                     }
@@ -1196,7 +1230,7 @@ pub fn NotesPanel(mut toast: Signal<Option<ToastNotice>>) -> Element {
                                         class: "settings-nav-row",
                                         "data-aeon-scope": "listRow",
                                         "data-aeon-part": "root",
-                                        onclick: move |_| notes_chart.send(NotesEvent::Open { id: nid.clone() }),
+                                        onclick: move |_| { crate::sound::click(); notes_chart.send(NotesEvent::Open { id: nid.clone() }) },
                                         span {
                                             "aria-hidden": "true",
                                             "data-aeon-scope": "listRow",
@@ -1263,6 +1297,172 @@ fn mark_dev_key_copied(mut draft: Signal<DevKeysUiDraft>, target: String) {
     });
 }
 
+fn execute_dev_key_pending_action(
+    mut draft: Signal<DevKeysUiDraft>,
+    action_chart: aeon_dioxus::AeonMachineHandle<AsyncActionMachine>,
+    svc_go: Arc<AppServices>,
+    mut toast: Signal<Option<ToastNotice>>,
+) {
+    let pending = draft.write().pending_action.take();
+    let Some(pending) = pending else {
+        action_chart.send(AsyncActionEvent::Cancel);
+        return;
+    };
+    action_chart.send(AsyncActionEvent::Confirm);
+    match pending {
+        DevKeysPendingAction::CopyConfig(n) => {
+            match crate::dev_keys::export_dev_key_config(&svc_go, n) {
+                Ok(env_cfg) => {
+                    if crate::state::copy_secret_to_clipboard(&env_cfg).is_ok() {
+                        action_chart.send(AsyncActionEvent::Succeed);
+                        mark_dev_key_copied(draft, format!("env:{n}"));
+                        toast.set(Some(ToastNotice {
+                            title: format!("Key {n} .env copied"),
+                            body: None,
+                            tone: "success",
+                        }));
+                    } else {
+                        let err = "Could not copy the .env config.".to_string();
+                        action_chart.send(AsyncActionEvent::Fail { error: err.clone() });
+                        toast.set(Some(ToastNotice {
+                            title: "Developer key".into(),
+                            body: Some(err),
+                            tone: "error",
+                        }));
+                    }
+                }
+                Err(err) => {
+                    action_chart.send(AsyncActionEvent::Fail { error: err.clone() });
+                    toast.set(Some(ToastNotice {
+                        title: "Developer key".into(),
+                        body: Some(err),
+                        tone: "error",
+                    }));
+                }
+            }
+        }
+        DevKeysPendingAction::CopyPrivateKey(n) => {
+            match crate::dev_keys::export_dev_key_private_key(&svc_go, n) {
+                Ok(raw_sk) => {
+                    if crate::state::copy_secret_to_clipboard(&raw_sk).is_ok() {
+                        action_chart.send(AsyncActionEvent::Succeed);
+                        mark_dev_key_copied(draft, format!("priv:{n}"));
+                        toast.set(Some(ToastNotice {
+                            title: format!("Key {n} private key copied"),
+                            body: None,
+                            tone: "success",
+                        }));
+                    } else {
+                        let err = "Could not copy the private key.".to_string();
+                        action_chart.send(AsyncActionEvent::Fail { error: err.clone() });
+                        toast.set(Some(ToastNotice {
+                            title: "Developer key".into(),
+                            body: Some(err),
+                            tone: "error",
+                        }));
+                    }
+                }
+                Err(err) => {
+                    action_chart.send(AsyncActionEvent::Fail { error: err.clone() });
+                    toast.set(Some(ToastNotice {
+                        title: "Developer key".into(),
+                        body: Some(err),
+                        tone: "error",
+                    }));
+                }
+            }
+        }
+        DevKeysPendingAction::RevokeCert(n) => {
+            match crate::dev_keys::revoke_dev_key_certificate(&svc_go, n) {
+                Ok(()) => {
+                    action_chart.send(AsyncActionEvent::Succeed);
+                    bump_dev_keys_rev(draft);
+                    toast.set(Some(ToastNotice {
+                        title: format!("Key {n} certificate revoked"),
+                        body: None,
+                        tone: "success",
+                    }));
+                }
+                Err(err) => {
+                    action_chart.send(AsyncActionEvent::Fail { error: err.clone() });
+                    toast.set(Some(ToastNotice {
+                        title: "Developer key".into(),
+                        body: Some(err),
+                        tone: "error",
+                    }));
+                }
+            }
+        }
+        DevKeysPendingAction::Recover(n) => {
+            spawn(async move {
+                match crate::dev_keys::recover_dev_wallet_async(&svc_go, n).await {
+                    Ok((_, satoshis)) => {
+                        action_chart.send(AsyncActionEvent::Succeed);
+                        bump_dev_keys_rev(draft);
+                        toast.set(Some(ToastNotice {
+                            title: format!("Recovered {satoshis} sats"),
+                            body: None,
+                            tone: "success",
+                        }));
+                    }
+                    Err(err) => {
+                        action_chart.send(AsyncActionEvent::Fail { error: err.clone() });
+                        toast.set(Some(ToastNotice {
+                            title: "Developer key".into(),
+                            body: Some(err),
+                            tone: "error",
+                        }));
+                    }
+                }
+            });
+        }
+        DevKeysPendingAction::Remove(n) => {
+            spawn(async move {
+                match crate::dev_keys::remove_dev_key_async(&svc_go, n).await {
+                    Ok(()) => {
+                        action_chart.send(AsyncActionEvent::Succeed);
+                        bump_dev_keys_rev(draft);
+                        toast.set(Some(ToastNotice {
+                            title: "Developer key removed".into(),
+                            body: None,
+                            tone: "success",
+                        }));
+                    }
+                    Err(err) => {
+                        action_chart.send(AsyncActionEvent::Fail { error: err.clone() });
+                        toast.set(Some(ToastNotice {
+                            title: "Developer key".into(),
+                            body: Some(err),
+                            tone: "error",
+                        }));
+                    }
+                }
+            });
+        }
+        DevKeysPendingAction::RemoveLegacyStub(id) => {
+            match crate::dev_keys::remove_legacy_stub_dev_key(&svc_go, &id) {
+                Ok(()) => {
+                    action_chart.send(AsyncActionEvent::Succeed);
+                    bump_dev_keys_rev(draft);
+                    toast.set(Some(ToastNotice {
+                        title: "Developer key removed".into(),
+                        body: None,
+                        tone: "success",
+                    }));
+                }
+                Err(err) => {
+                    action_chart.send(AsyncActionEvent::Fail { error: err.clone() });
+                    toast.set(Some(ToastNotice {
+                        title: "Developer key".into(),
+                        body: Some(err),
+                        tone: "error",
+                    }));
+                }
+            }
+        }
+    }
+}
+
 /// 1:1 port of `src/components/DevKeysPanel.tsx`.
 #[component]
 pub fn DevKeysPanel(mut toast: Signal<Option<ToastNotice>>) -> Element {
@@ -1270,6 +1470,91 @@ pub fn DevKeysPanel(mut toast: Signal<Option<ToastNotice>>) -> Element {
     let dev_keys_chart = use_aeon_machine::<DevKeysPanelMachine>();
     let action_chart = use_aeon_machine::<AsyncActionMachine>();
     let mut draft = use_signal(DevKeysUiDraft::default);
+    let local_approval = try_use_context::<crate::ui::permissions::LocalApprovalSlot>();
+    let mut active_approval_id = use_signal(|| Option::<u64>::None);
+    let svc_dec = Arc::clone(&services);
+
+    use_effect(move || {
+        let Some(mut slot) = local_approval else {
+            return;
+        };
+        let ctx = action_chart.context();
+        let st: &'static str = match action_chart.state() {
+        AsyncActionState::Idle => "idle",
+        AsyncActionState::Confirming => "confirming",
+        AsyncActionState::Busy => "busy",
+        AsyncActionState::Failure => "failure",
+    };
+        let current_id = *active_approval_id.peek();
+        if let Some(c) = ctx.confirm {
+            let id = match current_id {
+                Some(existing) => {
+                    let same = slot.request.peek().as_ref().is_some_and(|r| {
+                        r.id == existing && r.title == c.title && r.body == c.body
+                    });
+                    if same {
+                        existing
+                    } else {
+                        let n = crate::ui::permissions::next_local_approval_id();
+                        active_approval_id.set(Some(n));
+                        n
+                    }
+                }
+                None => {
+                    let n = crate::ui::permissions::next_local_approval_id();
+                    active_approval_id.set(Some(n));
+                    n
+                }
+            };
+            let req = crate::ui::permissions::LocalApprovalRequest {
+                id,
+                eyebrow: "Developer keys".to_string(),
+                title: c.title,
+                body: c.body,
+                confirm_label: c.confirm_label,
+                cancel_label: c.cancel_label.unwrap_or_else(|| "Cancel".to_string()),
+                danger: c.danger,
+                state_attr: st,
+            };
+            if slot.request.peek().as_ref() != Some(&req) {
+                slot.request.set(Some(req));
+            }
+        } else if let Some(id) = current_id {
+            active_approval_id.set(None);
+            if slot.request.peek().as_ref().is_some_and(|r| r.id == id) {
+                slot.request.set(None);
+            }
+        }
+    });
+    use_effect(move || {
+        let Some(mut slot) = local_approval else {
+            return;
+        };
+        let Some((dec_id, approved)) = *slot.decision.read() else {
+            return;
+        };
+        if *active_approval_id.peek() != Some(dec_id) {
+            return;
+        }
+        slot.decision.set(None);
+        active_approval_id.set(None);
+        if slot.request.peek().as_ref().is_some_and(|r| r.id == dec_id) {
+            slot.request.set(None);
+        }
+        if approved {
+            execute_dev_key_pending_action(draft, action_chart, Arc::clone(&svc_dec), toast);
+        } else {
+            draft.write().pending_action = None;
+            action_chart.send(AsyncActionEvent::Cancel);
+        }
+    });
+    use_drop(move || {
+        if let (Some(mut slot), Some(id)) = (local_approval, *active_approval_id.peek()) {
+            if slot.request.peek().as_ref().is_some_and(|r| r.id == id) {
+                slot.request.set(None);
+            }
+        }
+    });
 
     let svc_init = Arc::clone(&services);
     use_hook(move || {
@@ -1289,7 +1574,12 @@ pub fn DevKeysPanel(mut toast: Signal<Option<ToastNotice>>) -> Element {
 
     let _rev = draft.read().rev;
     let dev_keys_state = dev_keys_chart.state_attr();
-    let action_state = action_chart.state_attr();
+    let action_state: &'static str = match action_chart.state() {
+        AsyncActionState::Idle => "idle",
+        AsyncActionState::Confirming => "confirming",
+        AsyncActionState::Busy => "busy",
+        AsyncActionState::Failure => "failure",
+    };
     let action_ctx = action_chart.context();
     let busy = matches!(action_chart.state(), AsyncActionState::Busy);
     let fund_key = if dev_keys_chart.state() == DevKeysPanelState::Funding {
@@ -1592,7 +1882,7 @@ pub fn DevKeysPanel(mut toast: Signal<Option<ToastNotice>>) -> Element {
                                                                     r#type: "button",
                                                                     "data-aeon-part": "credential-btn",
                                                                     "data-aeon-state": if pub_copied { "copied" } else { "idle" },
-                                                                    onclick: move |_| {
+                                                                    onclick: move |_| { crate::sound::click();
                                                                         if copy_to_clipboard(&pk_copy).is_ok() {
                                                                             mark_dev_key_copied(draft, pub_tgt.clone());
                                                                             toast.set(Some(ToastNotice {
@@ -1631,7 +1921,7 @@ pub fn DevKeysPanel(mut toast: Signal<Option<ToastNotice>>) -> Element {
                                                                         r#type: "button",
                                                                         "data-aeon-part": "credential-btn",
                                                                         aria_pressed: showing_secret,
-                                                                        onclick: move |_| {
+                                                                        onclick: move |_| { crate::sound::click();
                                                                             dev_keys_chart.send(DevKeysPanelEvent::ToggleReveal { n });
                                                                         },
                                                                         if showing_secret { EyeOffIcon { size: 13 } } else { EyeIcon { size: 13 } }
@@ -1642,7 +1932,7 @@ pub fn DevKeysPanel(mut toast: Signal<Option<ToastNotice>>) -> Element {
                                                                         "data-aeon-part": "credential-btn",
                                                                         "data-aeon-state": if priv_copied { "copied" } else { "idle" },
                                                                         disabled: busy,
-                                                                        onclick: move |_| {
+                                                                        onclick: move |_| { crate::sound::click();
                                                                             if is_active_sign {
                                                                                 draft.write().pending_action = Some(DevKeysPendingAction::CopyPrivateKey(n));
                                                                                 action_chart.send(AsyncActionEvent::Request {
@@ -1725,7 +2015,7 @@ pub fn DevKeysPanel(mut toast: Signal<Option<ToastNotice>>) -> Element {
                                                             r#type: "button",
                                                             "data-aeon-part": "cert-toggle",
                                                             aria_expanded: is_inspecting_cert,
-                                                            onclick: move |_| {
+                                                            onclick: move |_| { crate::sound::click();
                                                                 dev_keys_chart.send(DevKeysPanelEvent::InspectCert { n });
                                                             },
                                                             {if is_inspecting_cert { "Hide details" } else { "Certificate details" }}
@@ -1750,7 +2040,7 @@ pub fn DevKeysPanel(mut toast: Signal<Option<ToastNotice>>) -> Element {
                                                                         r#type: "button",
                                                                         "data-aeon-part": "cert-copy",
                                                                         title: "{serial_full}",
-                                                                        onclick: move |_| {
+                                                                        onclick: move |_| { crate::sound::click();
                                                                             if copy_to_clipboard(&serial_full).is_ok() {
                                                                                 toast.set(Some(ToastNotice {
                                                                                     title: "Certificate serial copied".into(),
@@ -1770,7 +2060,7 @@ pub fn DevKeysPanel(mut toast: Signal<Option<ToastNotice>>) -> Element {
                                                                         r#type: "button",
                                                                         "data-aeon-part": "cert-copy",
                                                                         title: "{certifier_full}",
-                                                                        onclick: move |_| {
+                                                                        onclick: move |_| { crate::sound::click();
                                                                             if copy_to_clipboard(&certifier_full).is_ok() {
                                                                                 toast.set(Some(ToastNotice {
                                                                                     title: "Certifier key copied".into(),
@@ -1810,7 +2100,7 @@ pub fn DevKeysPanel(mut toast: Signal<Option<ToastNotice>>) -> Element {
                                                         r#type: "button",
                                                         class: "permission-chip",
                                                         "data-aeon-state": if fund_sats == sats { "selected" } else { "idle" },
-                                                        onclick: move |_| draft.write().amount = sats.to_string(),
+                                                        onclick: move |_| { crate::sound::click(); draft.write().amount = sats.to_string() },
                                                         "{sats} sats"
                                                     }
                                                 }
@@ -1820,7 +2110,7 @@ pub fn DevKeysPanel(mut toast: Signal<Option<ToastNotice>>) -> Element {
                                                     variant: button::ButtonVariant::Ghost,
                                                     class: "btn btn-ghost",
                                                     disabled: busy,
-                                                    onclick: move |_| {
+                                                    onclick: move |_| { crate::sound::click();
                                                         draft.write().amount.clear();
                                                         dev_keys_chart.send(DevKeysPanelEvent::Cancel);
                                                     },
@@ -1830,7 +2120,7 @@ pub fn DevKeysPanel(mut toast: Signal<Option<ToastNotice>>) -> Element {
                                                     variant: button::ButtonVariant::Solid,
                                                     class: "btn btn-primary",
                                                     disabled: fund_sats == 0 || busy,
-                                                    onclick: move |_| {
+                                                    onclick: move |_| { crate::sound::click();
                                                         if fund_sats == 0 || busy {
                                                             return;
                                                         }
@@ -1876,7 +2166,7 @@ pub fn DevKeysPanel(mut toast: Signal<Option<ToastNotice>>) -> Element {
                                                         button::Root {
                                                             variant: button::ButtonVariant::Ghost,
                                                             class: "btn btn-ghost",
-                                                            onclick: move |_| {
+                                                            onclick: move |_| { crate::sound::click();
                                                                 if copy_to_clipboard(&pk_copy).is_ok() {
                                                                     toast.set(Some(ToastNotice {
                                                                         title: "Copied public key".into(),
@@ -1891,7 +2181,7 @@ pub fn DevKeysPanel(mut toast: Signal<Option<ToastNotice>>) -> Element {
                                                             variant: button::ButtonVariant::Ghost,
                                                             class: "btn btn-ghost",
                                                             disabled: busy,
-                                                            onclick: move |_| {
+                                                            onclick: move |_| { crate::sound::click();
                                                                 draft.write().pending_action = Some(DevKeysPendingAction::RemoveLegacyStub(stub_id.clone()));
                                                                 action_chart.send(AsyncActionEvent::Request {
                                                                     action: "remove".into(),
@@ -1914,7 +2204,7 @@ pub fn DevKeysPanel(mut toast: Signal<Option<ToastNotice>>) -> Element {
                                                         variant: button::ButtonVariant::Solid,
                                                         class: "btn btn-primary",
                                                         disabled: pk_opt.is_none() || busy,
-                                                        onclick: move |_| {
+                                                        onclick: move |_| { crate::sound::click();
                                                             draft.write().amount.clear();
                                                             dev_keys_chart.send(DevKeysPanelEvent::Fund { n });
                                                         },
@@ -1926,7 +2216,7 @@ pub fn DevKeysPanel(mut toast: Signal<Option<ToastNotice>>) -> Element {
                                                     class: if wallet_opt.is_some() { "btn" } else { "btn btn-primary" },
                                                     "data-aeon-state": if env_copied { "copied" } else { "idle" },
                                                     disabled: pk_opt.is_none() || busy,
-                                                    onclick: move |_| {
+                                                    onclick: move |_| { crate::sound::click();
                                                         if is_active_sign {
                                                             draft.write().pending_action = Some(DevKeysPendingAction::CopyConfig(n));
                                                             action_chart.send(AsyncActionEvent::Request {
@@ -1976,7 +2266,7 @@ pub fn DevKeysPanel(mut toast: Signal<Option<ToastNotice>>) -> Element {
                                                         class: "btn btn-danger",
                                                         "data-aeon-part": "revoke",
                                                         disabled: busy,
-                                                        onclick: move |_| {
+                                                        onclick: move |_| { crate::sound::click();
                                                             draft.write().pending_action = Some(DevKeysPendingAction::RevokeCert(n));
                                                             action_chart.send(AsyncActionEvent::Request {
                                                                 action: "revoke".into(),
@@ -1997,7 +2287,7 @@ pub fn DevKeysPanel(mut toast: Signal<Option<ToastNotice>>) -> Element {
                                                         variant: button::ButtonVariant::Ghost,
                                                         class: "btn btn-ghost",
                                                         disabled: pk_opt.is_none() || busy,
-                                                        onclick: move |_| {
+                                                        onclick: move |_| { crate::sound::click();
                                                             draft.write().pending_action = Some(DevKeysPendingAction::Recover(n));
                                                             action_chart.send(AsyncActionEvent::Request {
                                                                 action: "recover".into(),
@@ -2018,7 +2308,7 @@ pub fn DevKeysPanel(mut toast: Signal<Option<ToastNotice>>) -> Element {
                                                         variant: button::ButtonVariant::Ghost,
                                                         class: "btn btn-ghost",
                                                         disabled: pk_opt.is_none() || busy || w.refreshing,
-                                                        onclick: move |_| {
+                                                        onclick: move |_| { crate::sound::click();
                                                             action_chart.send(AsyncActionEvent::Start { action: "refresh".into() });
                                                             let svc_go = Arc::clone(&svc_ref);
                                                             spawn(async move {
@@ -2035,7 +2325,7 @@ pub fn DevKeysPanel(mut toast: Signal<Option<ToastNotice>>) -> Element {
                                                         variant: button::ButtonVariant::Ghost,
                                                         class: "btn btn-danger",
                                                         disabled: busy,
-                                                        onclick: move |_| {
+                                                        onclick: move |_| { crate::sound::click();
                                                             draft.write().pending_action = Some(DevKeysPendingAction::Remove(n));
                                                             action_chart.send(AsyncActionEvent::Request {
                                                                 action: "remove".into(),
@@ -2061,196 +2351,24 @@ pub fn DevKeysPanel(mut toast: Signal<Option<ToastNotice>>) -> Element {
                 }
             }
 
-            crate::ui::permissions::ActionPermissionDialog {
-                pending: confirm_modal.map(|c| crate::ui_helpers::PendingPromptView {
-                    id: 0,
-                    kind: "action".to_string(),
-                    origin: "handcash".to_string(),
-                    app_name: "Developer keys".to_string(),
-                    method: "devKeyAction".to_string(),
-                    title: c.title,
-                    summary: c.body,
-                    details: vec![],
-                    grant_duration: String::new(),
-                    amount_primary: None,
-                    amount_secondary: None,
-                    amount_label: None,
-                    amount_note: None,
-                    item_outpoint: None,
-                    token_id: None,
-                    item_name: None,
-                    item_image_url: None,
-                    preview_kind: None,
-                    monthly_cap: None,
-                    signing_required: false,
-                }),
-                on_deny: move |_| {
-                    draft.write().pending_action = None;
-                    action_chart.send(AsyncActionEvent::Cancel);
-                    true
-                },
-                on_allow: move |_| {
-                    let pending = draft.write().pending_action.take();
-                    let Some(pending) = pending else {
+            if local_approval.is_none() {
+                crate::ui::primitives::AsyncActionPrompt {
+                    confirm: confirm_modal.map(|c| crate::ui::primitives::AsyncConfirmSpec {
+                        title: c.title,
+                        body: c.body,
+                        confirm_label: c.confirm_label,
+                        cancel_label: c.cancel_label,
+                        danger: c.danger,
+                    }),
+                    state_attr: action_state,
+                    on_cancel: move |_| {
+                        draft.write().pending_action = None;
                         action_chart.send(AsyncActionEvent::Cancel);
-                        return true;
-                    };
-                    action_chart.send(AsyncActionEvent::Confirm);
-                    let svc_go = Arc::clone(&svc_confirm);
-                    match pending {
-                        DevKeysPendingAction::CopyConfig(n) => {
-                            match crate::dev_keys::export_dev_key_config(&svc_go, n) {
-                                Ok(env_cfg) => {
-                                    if crate::state::copy_secret_to_clipboard(&env_cfg).is_ok() {
-                                        action_chart.send(AsyncActionEvent::Succeed);
-                                        mark_dev_key_copied(draft, format!("env:{n}"));
-                                        toast.set(Some(ToastNotice {
-                                            title: format!("Key {n} .env copied"),
-                                            body: None,
-                                            tone: "success",
-                                        }));
-                                    } else {
-                                        let err = "Could not copy the .env config.".to_string();
-                                        action_chart.send(AsyncActionEvent::Fail { error: err.clone() });
-                                        toast.set(Some(ToastNotice {
-                                            title: "Developer key".into(),
-                                            body: Some(err),
-                                            tone: "error",
-                                        }));
-                                    }
-                                }
-                                Err(err) => {
-                                    action_chart.send(AsyncActionEvent::Fail { error: err.clone() });
-                                    toast.set(Some(ToastNotice {
-                                        title: "Developer key".into(),
-                                        body: Some(err),
-                                        tone: "error",
-                                    }));
-                                }
-                            }
-                        }
-                        DevKeysPendingAction::CopyPrivateKey(n) => {
-                            match crate::dev_keys::export_dev_key_private_key(&svc_go, n) {
-                                Ok(raw_sk) => {
-                                    if crate::state::copy_secret_to_clipboard(&raw_sk).is_ok() {
-                                        action_chart.send(AsyncActionEvent::Succeed);
-                                        mark_dev_key_copied(draft, format!("priv:{n}"));
-                                        toast.set(Some(ToastNotice {
-                                            title: format!("Key {n} private key copied"),
-                                            body: None,
-                                            tone: "success",
-                                        }));
-                                    } else {
-                                        let err = "Could not copy the private key.".to_string();
-                                        action_chart.send(AsyncActionEvent::Fail { error: err.clone() });
-                                        toast.set(Some(ToastNotice {
-                                            title: "Developer key".into(),
-                                            body: Some(err),
-                                            tone: "error",
-                                        }));
-                                    }
-                                }
-                                Err(err) => {
-                                    action_chart.send(AsyncActionEvent::Fail { error: err.clone() });
-                                    toast.set(Some(ToastNotice {
-                                        title: "Developer key".into(),
-                                        body: Some(err),
-                                        tone: "error",
-                                    }));
-                                }
-                            }
-                        }
-                                    DevKeysPendingAction::RevokeCert(n) => {
-                                        match crate::dev_keys::revoke_dev_key_certificate(&svc_go, n) {
-                                            Ok(()) => {
-                                                action_chart.send(AsyncActionEvent::Succeed);
-                                                bump_dev_keys_rev(draft);
-                                                toast.set(Some(ToastNotice {
-                                                    title: format!("Key {n} certificate revoked"),
-                                                    body: None,
-                                                    tone: "success",
-                                                }));
-                                            }
-                                            Err(err) => {
-                                                action_chart.send(AsyncActionEvent::Fail { error: err.clone() });
-                                                toast.set(Some(ToastNotice {
-                                                    title: "Developer key".into(),
-                                                    body: Some(err),
-                                                    tone: "error",
-                                                }));
-                                            }
-                                        }
-                                    }
-                                    DevKeysPendingAction::Recover(n) => {
-                                        spawn(async move {
-                                            match crate::dev_keys::recover_dev_wallet_async(&svc_go, n).await {
-                                                Ok((_, satoshis)) => {
-                                                    action_chart.send(AsyncActionEvent::Succeed);
-                                                    bump_dev_keys_rev(draft);
-                                                    toast.set(Some(ToastNotice {
-                                                        title: format!("Recovered {satoshis} sats"),
-                                                        body: None,
-                                                        tone: "success",
-                                                    }));
-                                                }
-                                                Err(err) => {
-                                                    action_chart.send(AsyncActionEvent::Fail { error: err.clone() });
-                                                    toast.set(Some(ToastNotice {
-                                                        title: "Developer key".into(),
-                                                        body: Some(err),
-                                                        tone: "error",
-                                                    }));
-                                                }
-                                            }
-                                        });
-                                    }
-                                    DevKeysPendingAction::Remove(n) => {
-                                        spawn(async move {
-                                            match crate::dev_keys::remove_dev_key_async(&svc_go, n).await {
-                                                Ok(()) => {
-                                                    action_chart.send(AsyncActionEvent::Succeed);
-                                                    bump_dev_keys_rev(draft);
-                                                    toast.set(Some(ToastNotice {
-                                                        title: "Developer key removed".into(),
-                                                        body: None,
-                                                        tone: "success",
-                                                    }));
-                                                }
-                                                Err(err) => {
-                                                    action_chart.send(AsyncActionEvent::Fail { error: err.clone() });
-                                                    toast.set(Some(ToastNotice {
-                                                        title: "Developer key".into(),
-                                                        body: Some(err),
-                                                        tone: "error",
-                                                    }));
-                                                }
-                                            }
-                                        });
-                                    }
-                                    DevKeysPendingAction::RemoveLegacyStub(id) => {
-                                        match crate::dev_keys::remove_legacy_stub_dev_key(&svc_go, &id) {
-                                            Ok(()) => {
-                                                action_chart.send(AsyncActionEvent::Succeed);
-                                                bump_dev_keys_rev(draft);
-                                                toast.set(Some(ToastNotice {
-                                                    title: "Developer key removed".into(),
-                                                    body: None,
-                                                    tone: "success",
-                                                }));
-                                            }
-                                            Err(err) => {
-                                                action_chart.send(AsyncActionEvent::Fail { error: err.clone() });
-                                                toast.set(Some(ToastNotice {
-                                                    title: "Developer key".into(),
-                                                    body: Some(err),
-                                                    tone: "error",
-                                                }));
-                                            }
-                                        }
-                                    }
-                    }
-                    true
-                },
+                    },
+                    on_confirm: move |_| {
+                        execute_dev_key_pending_action(draft, action_chart, Arc::clone(&svc_confirm), toast);
+                    },
+                }
             }
         }
     }

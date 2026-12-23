@@ -99,14 +99,20 @@ pub fn known_wallet_storage_identity_key_for_url(url: &str) -> Option<&'static s
     }
 }
 
-/// Known HandCash backup origins (canonical default + production domain).
+/// Known HandCash backup origins (proxy, canonical workers.dev, and staged production domain).
 pub const KNOWN_HANDCASH_BACKUP_ORIGINS: &[&str] = &[
+    handcash_primitives::HANDCASH_SERVICES_PROXY_URL,
     crate::health::PUBLIC_BRC_CLOUD_ORIGIN,
     "https://brc-cloud.handcash.io",
 ];
 
+/// Default customizable services overlay URL (maps HandCash identity keys to service endpoints).
+pub const DEFAULT_SERVICES_OVERLAY_URL: &str = handcash_primitives::HANDCASH_SERVICES_PROXY_URL;
+
 const STORAGE_KEY: &str = "handcash.serviceDirectory.v1";
 const REACHABILITY_STORAGE_KEY: &str = "handcash.reachabilityManifests.v1";
+const SERVICES_OVERLAY_URL_STORAGE_KEY: &str = "handcash.servicesOverlayUrl.v1";
+const SERVICES_OVERLAY_CACHE_STORAGE_KEY: &str = "handcash.servicesOverlayCache.v1";
 const DIRECTORY_PATH: &str = "/.well-known/handcash-service.json";
 const REACHABILITY_DOMAIN: &str = "bsv-reachability-v1";
 const REACHABILITY_READER_VERSION: i64 = 1;
@@ -1154,11 +1160,118 @@ pub fn resolve_service_endpoint_with_providers(
     }
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ServicesOverlayCache {
+    overlay_url: String,
+    fetched_at: i64,
+    endpoints: BTreeMap<String, Vec<String>>,
+}
+
+/// Build the canonical cache key for an `(identity_key, service_type)` pair
+/// in [`store_services_overlay_entries`].
+pub fn overlay_cache_key(identity_key: &str, service_type: &str) -> String {
+    format!(
+        "{}:{}",
+        identity_key.trim().to_ascii_lowercase(),
+        service_type.trim()
+    )
+}
+
+/// Return the currently configured HTTPS services overlay URL, defaulting to
+/// [`DEFAULT_SERVICES_OVERLAY_URL`] (`https://handcash.io/services`).
+pub fn configured_services_overlay_url(services: &AppServices) -> String {
+    services
+        .durable
+        .get(SERVICES_OVERLAY_URL_STORAGE_KEY)
+        .and_then(|raw| normalize_https_service_base_url(&raw))
+        .unwrap_or_else(|| DEFAULT_SERVICES_OVERLAY_URL.to_string())
+}
+
+/// Persist a custom HTTPS services overlay URL, or clear it (`None` / empty)
+/// to revert to [`DEFAULT_SERVICES_OVERLAY_URL`].
+pub fn set_services_overlay_url(
+    services: &AppServices,
+    raw_url: Option<&str>,
+) -> Result<String, &'static str> {
+    let trimmed = raw_url.map(str::trim).unwrap_or("");
+    if trimmed.is_empty() {
+        let _ = services.durable.remove(SERVICES_OVERLAY_URL_STORAGE_KEY);
+        return Ok(DEFAULT_SERVICES_OVERLAY_URL.to_string());
+    }
+    let norm = normalize_https_service_base_url(trimmed).ok_or("invalid-url")?;
+    let _ = services.durable.set(SERVICES_OVERLAY_URL_STORAGE_KEY, &norm, false);
+    Ok(norm)
+}
+
+/// Persist normalized HTTPS endpoint mappings fetched from a services overlay,
+/// keyed by `"{identity_key}:{service_type}"`.
+pub fn store_services_overlay_entries(
+    services: &AppServices,
+    overlay_url: &str,
+    entries: BTreeMap<String, Vec<String>>,
+    fetched_at: i64,
+) -> Result<(), &'static str> {
+    let norm_overlay = normalize_https_service_base_url(overlay_url).ok_or("invalid-url")?;
+    let mut endpoints = BTreeMap::new();
+    for (key, urls) in entries {
+        let norm_key = match key.split_once(':') {
+            Some((id, svc)) => overlay_cache_key(id, svc),
+            None => key.trim().to_string(),
+        };
+        let cleaned = dedupe_https(urls.iter().map(String::as_str), false);
+        if !cleaned.is_empty() && !norm_key.is_empty() {
+            endpoints.insert(norm_key, cleaned);
+        }
+    }
+    let cache = ServicesOverlayCache {
+        overlay_url: norm_overlay,
+        fetched_at,
+        endpoints,
+    };
+    let json = serde_json::to_string(&cache).map_err(|_| "serialize-error")?;
+    let _ = services.durable.set(SERVICES_OVERLAY_CACHE_STORAGE_KEY, &json, false);
+    Ok(())
+}
+
+/// Pluggable [`ServiceEndpointProvider`] backed by the customizable
+/// `handcash.io/services` overlay cache.
+pub struct ServicesOverlayProvider<'a> {
+    services: &'a AppServices,
+}
+
+impl<'a> ServicesOverlayProvider<'a> {
+    pub fn new(services: &'a AppServices) -> Self {
+        Self { services }
+    }
+}
+
+impl ServiceEndpointProvider for ServicesOverlayProvider<'_> {
+    fn name(&self) -> &str {
+        "handcash-services-overlay"
+    }
+
+    fn resolve(&self, query: &ServiceEndpointQuery) -> Option<Vec<String>> {
+        let raw = self.services.durable.get(SERVICES_OVERLAY_CACHE_STORAGE_KEY)?;
+        let cache: ServicesOverlayCache = serde_json::from_str(&raw).ok()?;
+        let active_overlay = configured_services_overlay_url(self.services);
+        if !cache.overlay_url.eq_ignore_ascii_case(&active_overlay) {
+            return None;
+        }
+        let key = overlay_cache_key(&query.identity_key, &query.service_type);
+        let urls = cache.endpoints.get(&key)?;
+        let cleaned = dedupe_https(urls.iter().map(String::as_str), false);
+        (!cleaned.is_empty()).then_some(cleaned)
+    }
+}
+
 pub fn resolve_service_endpoint(
     services: &AppServices,
     query: &ServiceEndpointQuery,
 ) -> ResolvedServiceEndpoint {
-    resolve_service_endpoint_with_providers(services, query, &[])
+    let overlay = ServicesOverlayProvider::new(services);
+    let providers: [&dyn ServiceEndpointProvider; 1] = [&overlay];
+    resolve_service_endpoint_with_providers(services, query, &providers)
 }
 
 /// Resolve a developer-key wallet storage target from its persisted identity key
@@ -1449,6 +1562,71 @@ mod tests {
             None,
         )
         .is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn services_overlay_provider_resolves_customizable_overlay_and_ignores_stale_urls() {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("hc-overlay-{nanos}"));
+        let svc = AppServices::open_in(dir.clone(), false).unwrap();
+
+        assert_eq!(configured_services_overlay_url(&svc), DEFAULT_SERVICES_OVERLAY_URL);
+        assert!(set_services_overlay_url(&svc, Some("http://insecure.example")).is_err());
+
+        let mut entries = BTreeMap::new();
+        entries.insert(
+            overlay_cache_key(
+                HANDCASH_WALLET_STORAGE_IDENTITY_KEY_MAIN,
+                HANDCASH_WALLET_STORAGE_SERVICE_ID_MAIN,
+            ),
+            vec![
+                "http://insecure.example".into(),
+                "https://storage.handcash.io".into(),
+            ],
+        );
+        store_services_overlay_entries(&svc, DEFAULT_SERVICES_OVERLAY_URL, entries, 1_760_000_000_000)
+            .unwrap();
+
+        // Wired into resolve_service_endpoint automatically, overriding workers.dev bootstrap
+        let resolved = resolve_wallet_storage_endpoint(
+            &svc,
+            Some(HANDCASH_WALLET_STORAGE_IDENTITY_KEY_MAIN),
+            None,
+            "main",
+        );
+        assert_eq!(resolved.source, ServiceEndpointSource::Provider);
+        assert_eq!(resolved.url, "https://storage.handcash.io");
+        assert_eq!(resolved.candidates, vec!["https://storage.handcash.io".to_string()]);
+
+        // Switching overlay URL prevents stale entries from the previous overlay being returned
+        assert_eq!(
+            set_services_overlay_url(&svc, Some("https://custom-overlay.example/services")).unwrap(),
+            "https://custom-overlay.example/services"
+        );
+        let fallback = resolve_wallet_storage_endpoint(
+            &svc,
+            Some(HANDCASH_WALLET_STORAGE_IDENTITY_KEY_MAIN),
+            None,
+            "main",
+        );
+        assert_eq!(fallback.source, ServiceEndpointSource::Bootstrap);
+        assert_eq!(fallback.url, BOOTSTRAP_WALLET_STORAGE_URL_MAIN);
+
+        // Clearing restores default overlay and its matching cached entry
+        assert_eq!(
+            set_services_overlay_url(&svc, None).unwrap(),
+            DEFAULT_SERVICES_OVERLAY_URL
+        );
+        let restored = resolve_wallet_storage_endpoint(
+            &svc,
+            Some(HANDCASH_WALLET_STORAGE_IDENTITY_KEY_MAIN),
+            None,
+            "main",
+        );
+        assert_eq!(restored.source, ServiceEndpointSource::Provider);
+        assert_eq!(restored.url, "https://storage.handcash.io");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

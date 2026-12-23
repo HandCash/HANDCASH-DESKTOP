@@ -1,13 +1,13 @@
-//! Verified release updates with Ed25519 manifest signatures, SHA-256 checksums,
-//! atomic in-place binary replacement, and relaunch — while keeping wallet data isolated.
+//! Verified release updates with secp256k1 (BRC-100 identity-derived) manifest signatures,
+//! SHA-256 checksums, atomic in-place binary replacement, and relaunch — while keeping wallet data isolated.
 //!
 //! Security (HC-S10-02): every release update MUST carry a pinned GitHub release URL,
-//! a valid Ed25519 signature over `handcash-release-manifest.json`, and a matching
+//! a valid secp256k1 ECDSA signature over `handcash-release-manifest.json`, and a matching
 //! SHA-256 checksum for the downloaded platform archive before staging, replacing,
 //! or revealing it.
 use crate::durable::DurableStore;
 use base64::Engine as _;
-use ring::signature::{UnparsedPublicKey, ED25519};
+use k256::ecdsa::{signature::Verifier, Signature, VerifyingKey};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
@@ -29,15 +29,21 @@ pub const RELEASE_MANIFEST_ASSET: &str = "handcash-release-manifest.json";
 pub const RELEASE_MANIFEST_SIG_ASSET: &str = "handcash-release-manifest.json.sig";
 pub const MANIFEST_SIGNING_DOMAIN: &[u8] = b"handcash-release-manifest-v1\n";
 
-/// Pinned Ed25519 release-signing public key (32 bytes, hex).
-/// Provisioned with a nothing-up-my-sleeve digest (no known private key) so unsigned or
-/// unprovisioned builds fail closed until replaced with the offline release-signing public key
+/// Pinned secp256k1 compressed release-signing public key (33 bytes, 66-char hex).
+/// Derived from the HandCash identity key under BRC-100 so release signing is identity-linked,
+/// isolated, and revocable. Provisioned with a nothing-up-my-sleeve placeholder so unsigned or
+/// unprovisioned builds fail closed until replaced with the real derived public key
 /// (either directly or via `HANDCASH_RELEASE_SIGNING_PUBLIC_KEY_HEX` at release build time).
 pub const DEFAULT_RELEASE_SIGNING_PUBLIC_KEY_HEX: &str =
-    "6c9f4d8e2b71a035e4c8192f6b0d5a47f2e3819c4b5d6e7a8091a2b3c4d5e6f7";
+    "026c9f4d8e2b71a035e4c8192f6b0d5a47f2e3819c4b5d6e7a8091a2b3c4d5e6f7";
 
-/// Returns the active default Ed25519 release-signing public key hex (compile-time override if
-/// provisioned in CI via `HANDCASH_RELEASE_SIGNING_PUBLIC_KEY_HEX`, else fail-closed NUMS key).
+const SECP256K1_GENERATOR_EVEN: &str =
+    "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
+const SECP256K1_GENERATOR_ODD: &str =
+    "0379be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
+
+/// Returns the active default secp256k1 release-signing public key hex (compile-time override if
+/// provisioned in CI via `HANDCASH_RELEASE_SIGNING_PUBLIC_KEY_HEX`, else fail-closed placeholder).
 pub fn active_default_signing_public_key_hex() -> &'static str {
     match option_env!("HANDCASH_RELEASE_SIGNING_PUBLIC_KEY_HEX") {
         Some(k) if !k.trim().is_empty() => k.trim(),
@@ -105,7 +111,7 @@ pub struct ReleaseUpdater {
     fetch_bytes: FetchBytes,
     open_artifact: OpenArtifact,
     relaunch_fn: Relaunch,
-    signing_public_key: Mutex<[u8; 32]>,
+    signing_public_key: Mutex<[u8; 33]>,
     download_dir: PathBuf,
     staging_dir: PathBuf,
     os: String,
@@ -228,15 +234,31 @@ fn parse_hex_32(hex_str: &str, label: &str) -> Result<[u8; 32], String> {
     Ok(arr)
 }
 
-fn parse_signing_public_key(hex_str: &str) -> Result<[u8; 32], String> {
-    let key = parse_hex_32(hex_str, "release signing public key")?;
-    if key == [0u8; 32] {
-        return Err("Release signing public key must not be zero".into());
+fn parse_signing_public_key(hex_str: &str) -> Result<[u8; 33], String> {
+    let trimmed = hex_str.trim();
+    if trimmed.len() != 66 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("Invalid release signing public key (expected 33-byte compressed secp256k1 hex)".into());
     }
-    Ok(key)
+    let lower = trimmed.to_ascii_lowercase();
+    if lower == SECP256K1_GENERATOR_EVEN || lower == SECP256K1_GENERATOR_ODD {
+        return Err("Release signing public key must not be the secp256k1 generator point".into());
+    }
+    let bytes = hex::decode(&lower).map_err(|_| "Invalid release signing public key".to_string())?;
+    let arr: [u8; 33] = bytes
+        .try_into()
+        .map_err(|_| "Invalid release signing public key".to_string())?;
+    if arr[0] != 0x02 && arr[0] != 0x03 {
+        return Err("Invalid release signing public key prefix (expected 02 or 03)".into());
+    }
+    if is_placeholder_signing_key_hex(&lower) {
+        return Ok(arr);
+    }
+    VerifyingKey::from_sec1_bytes(&arr)
+        .map_err(|_| "Invalid secp256k1 release signing public key".to_string())?;
+    Ok(arr)
 }
 
-/// Domain-separated message signed by the HandCash release Ed25519 signing key.
+/// Domain-separated message signed by the HandCash BRC-100 derived secp256k1 signing key.
 pub fn manifest_signing_message(manifest_bytes: &[u8]) -> Vec<u8> {
     let mut msg = Vec::with_capacity(MANIFEST_SIGNING_DOMAIN.len() + manifest_bytes.len());
     msg.extend_from_slice(MANIFEST_SIGNING_DOMAIN);
@@ -244,12 +266,15 @@ pub fn manifest_signing_message(manifest_bytes: &[u8]) -> Vec<u8> {
     msg
 }
 
-/// Decode a 64-byte Ed25519 signature from raw bytes, 128-char hex, or base64 text.
-pub fn decode_ed25519_signature(raw: &[u8]) -> Result<[u8; 64], String> {
+/// Decode a secp256k1 ECDSA signature from raw 64-byte compact/DER bytes, hex, or base64 text.
+pub fn decode_secp256k1_signature(raw: &[u8]) -> Result<Signature, String> {
     if raw.len() == 64 {
-        let mut out = [0u8; 64];
-        out.copy_from_slice(raw);
-        return Ok(out);
+        if let Ok(sig) = Signature::from_slice(raw) {
+            return Ok(sig);
+        }
+    }
+    if let Ok(sig) = Signature::from_der(raw) {
+        return Ok(sig);
     }
     let text = std::str::from_utf8(raw)
         .map_err(|_| "Malformed release manifest signature".to_string())?
@@ -257,45 +282,52 @@ pub fn decode_ed25519_signature(raw: &[u8]) -> Result<[u8; 64], String> {
     if text.is_empty() {
         return Err("Missing release manifest signature".into());
     }
-    if text.len() == 128 && text.bytes().all(|b| b.is_ascii_hexdigit()) {
-        let decoded = hex::decode(text).map_err(|_| "Malformed release manifest signature".to_string())?;
-        return decoded
-            .try_into()
-            .map_err(|_| "Malformed release manifest signature".to_string());
+    let decoded = if text.len() % 2 == 0 && text.bytes().all(|b| b.is_ascii_hexdigit()) {
+        hex::decode(text).map_err(|_| "Malformed release manifest signature".to_string())?
+    } else {
+        base64::engine::general_purpose::STANDARD
+            .decode(text)
+            .map_err(|_| "Malformed release manifest signature".to_string())?
+    };
+    if decoded.len() == 64 {
+        Signature::from_slice(&decoded)
+            .map_err(|_| "Invalid release manifest signature".to_string())
+    } else {
+        Signature::from_der(&decoded)
+            .map_err(|_| "Invalid release manifest signature".to_string())
     }
-    let decoded = base64::engine::general_purpose::STANDARD
-        .decode(text)
-        .map_err(|_| "Malformed release manifest signature".to_string())?;
-    decoded
-        .try_into()
-        .map_err(|_| "Invalid release manifest signature length".to_string())
 }
 
-/// Verify an Ed25519 signature over `MANIFEST_SIGNING_DOMAIN || manifest_bytes`.
+/// Verify a secp256k1 ECDSA signature over `MANIFEST_SIGNING_DOMAIN || manifest_bytes`.
 pub fn verify_manifest_signature(
     manifest_bytes: &[u8],
     raw_sig: &[u8],
-    public_key: &[u8; 32],
+    public_key: &[u8; 33],
 ) -> Result<(), String> {
-    if *public_key == [0u8; 32] {
+    if *public_key == [0u8; 33] {
         return Err("Release signing public key is unconfigured".into());
+    }
+    let pub_hex = hex::encode(public_key);
+    if is_placeholder_signing_key_hex(&pub_hex) {
+        return Err("Release signing public key is unconfigured placeholder".into());
     }
     if manifest_bytes.is_empty() {
         return Err("Empty release manifest".into());
     }
-    let sig = decode_ed25519_signature(raw_sig)?;
+    let sig = decode_secp256k1_signature(raw_sig)?;
+    let vk = VerifyingKey::from_sec1_bytes(public_key)
+        .map_err(|_| "Invalid secp256k1 release signing public key".to_string())?;
     let msg = manifest_signing_message(manifest_bytes);
-    UnparsedPublicKey::new(&ED25519, public_key)
-        .verify(&msg, &sig)
+    vk.verify(&msg, &sig)
         .map_err(|_| "Release manifest signature verification failed".to_string())
 }
 
-/// Verify the manifest Ed25519 signature first, then validate tag/version binding and
+/// Verify the manifest secp256k1 signature first, then validate tag/version binding and
 /// return the expected lowercase 64-hex SHA-256 checksum for `expected_asset_name`.
 pub fn verify_signed_manifest(
     manifest_bytes: &[u8],
     raw_sig: &[u8],
-    public_key: &[u8; 32],
+    public_key: &[u8; 33],
     expected_tag: &str,
     expected_version: &str,
     expected_asset_name: &str,
@@ -985,7 +1017,7 @@ impl ReleaseUpdater {
             .filter(|m| m == "manual" || m == "none")
             .unwrap_or("default".into());
         let signing_public_key = parse_signing_public_key(active_default_signing_public_key_hex())
-            .expect("pinned release signing public key must be valid 32-byte hex");
+            .expect("pinned release signing public key must be valid 33-byte compressed secp256k1 hex");
         let download_dir = store.dir().join("verified-updates");
         let staging_dir = store.dir().join("update-ready");
         let os = match platform {
@@ -1053,7 +1085,7 @@ impl ReleaseUpdater {
         })
     }
 
-    /// Configure a pinned 32-byte Ed25519 release-signing public key (hex).
+    /// Configure a pinned 33-byte compressed secp256k1 release-signing public key (hex).
     pub fn set_signing_public_key(&self, key_hex: &str) -> Result<(), String> {
         let key = parse_signing_public_key(key_hex)?;
         *self.signing_public_key.lock().unwrap_or_else(|e| e.into_inner()) = key;
@@ -2191,25 +2223,25 @@ fn git_log_subjects(dir: &Path, range: &str, max: usize) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ring::rand::SystemRandom;
-    use ring::signature::{Ed25519KeyPair, KeyPair};
+    use k256::ecdsa::{signature::Signer, Signature, SigningKey};
     use std::collections::HashMap;
 
-    fn test_keypair() -> (Ed25519KeyPair, [u8; 32], String) {
-        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
-        let kp = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
-        let pub_bytes: [u8; 32] = kp.public_key().as_ref().try_into().unwrap();
+    fn test_keypair() -> (SigningKey, [u8; 33], String) {
+        let kp = SigningKey::random(&mut rand::rngs::OsRng);
+        let pub_encoded = kp.verifying_key().to_encoded_point(true);
+        let pub_bytes: [u8; 33] = pub_encoded.as_bytes().try_into().unwrap();
         let pub_hex = hex::encode(pub_bytes);
         (kp, pub_bytes, pub_hex)
     }
 
-    fn sign_manifest(kp: &Ed25519KeyPair, manifest_bytes: &[u8]) -> Vec<u8> {
+    fn sign_manifest(kp: &SigningKey, manifest_bytes: &[u8]) -> Vec<u8> {
         let msg = manifest_signing_message(manifest_bytes);
-        kp.sign(&msg).as_ref().to_vec()
+        let sig: Signature = kp.sign(&msg);
+        sig.to_bytes().to_vec()
     }
 
     fn signed_release_bundle(
-        kp: &Ed25519KeyPair,
+        kp: &SigningKey,
         ver: &str,
         os: &str,
         arch: &str,

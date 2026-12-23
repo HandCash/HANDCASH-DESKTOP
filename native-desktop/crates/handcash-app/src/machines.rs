@@ -1172,7 +1172,13 @@ impl RecipientKind {
             Self::PeerPay { identity_key } | Self::IdentityKey(identity_key) => {
                 crate::state::truncate_mid(identity_key, 10)
             }
-            Self::Handle(h) => format!("${h}"),
+            Self::Handle(h) => {
+                if h.contains('@') {
+                    format!("@{h}")
+                } else {
+                    format!("${h}")
+                }
+            }
         }
     }
 
@@ -1181,12 +1187,19 @@ impl RecipientKind {
             Self::P2pkhAddress(a) => a.clone(),
             Self::PeerPay { identity_key } => format!("peerpay:{identity_key}"),
             Self::IdentityKey(k) => k.clone(),
-            Self::Handle(h) => format!("${h}"),
+            Self::Handle(h) => {
+                if h.contains('@') {
+                    format!("@{h}")
+                } else {
+                    format!("${h}")
+                }
+            }
         }
     }
 }
 
-/// Classify a send recipient input (P2PKH address, `peerpay:` URI, 66-hex compressed pubkey, or `$handle`).
+/// Classify a send recipient input (P2PKH address, `peerpay:` URI, 66-hex compressed pubkey,
+/// `$handle`, or BRC-169 `@handle` / `@handle@domain` / `$handle@domain`).
 pub fn classify_recipient(raw: &str) -> Option<RecipientKind> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -1204,17 +1217,49 @@ pub fn classify_recipient(raw: &str) -> Option<RecipientKind> {
     if is_compressed_pubkey_hex(trimmed) {
         return Some(RecipientKind::IdentityKey(trimmed.to_ascii_lowercase()));
     }
-    if let Some(handle) = trimmed.strip_prefix('$') {
-        let clean = handle.trim();
-        if clean.len() >= 2
-            && clean.len() <= 32
-            && clean
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.')
-        {
-            return Some(RecipientKind::Handle(clean.to_ascii_lowercase()));
+    if let Some(rest) = trimmed
+        .strip_prefix("@$")
+        .or_else(|| trimmed.strip_prefix('$'))
+        .or_else(|| trimmed.strip_prefix('@'))
+    {
+        let clean = rest.trim();
+        let (handle_part, domain_opt) = match clean.split_once('@') {
+            Some((h, d)) => (h.trim(), Some(d.trim().to_ascii_lowercase())),
+            None => (clean, None),
+        };
+        let h_lower = handle_part.to_ascii_lowercase();
+        let h_bytes = h_lower.as_bytes();
+        let is_alnum = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
+        let handle_ok = !h_bytes.is_empty()
+            && h_bytes.len() <= 64
+            && is_alnum(h_bytes[0])
+            && is_alnum(h_bytes[h_bytes.len() - 1])
+            && h_bytes
+                .iter()
+                .all(|b| is_alnum(*b) || matches!(*b, b'.' | b'_' | b'-'));
+        if !handle_ok {
+            return None;
         }
-        return None;
+        if let Some(domain) = domain_opt {
+            let d_bytes = domain.as_bytes();
+            let domain_ok = !d_bytes.is_empty()
+                && !domain.contains('@')
+                && domain.contains('.')
+                && !domain.contains("..")
+                && is_alnum(d_bytes[0])
+                && is_alnum(d_bytes[d_bytes.len() - 1])
+                && d_bytes
+                    .iter()
+                    .all(|b| is_alnum(*b) || matches!(*b, b'.' | b'-'));
+            if !domain_ok {
+                return None;
+            }
+            if domain == handcash_primitives::HOME_HANDLE_DOMAIN {
+                return Some(RecipientKind::Handle(h_lower));
+            }
+            return Some(RecipientKind::Handle(format!("{h_lower}@{domain}")));
+        }
+        return Some(RecipientKind::Handle(h_lower));
     }
     if handcash_primitives::keys::decode_p2pkh_address(trimmed).is_ok() {
         return Some(RecipientKind::P2pkhAddress(trimmed.to_string()));

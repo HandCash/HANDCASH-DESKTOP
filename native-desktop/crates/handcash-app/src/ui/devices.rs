@@ -62,7 +62,7 @@ pub fn QrScanner(
                 button::Root {
                     variant: button::ButtonVariant::Ghost,
                     class: "btn btn-ghost",
-                    onclick: move |_| {
+                    onclick: move |_| { crate::sound::click();
                         match crate::native_media_auth::scan_qr_from_file_or_clipboard() {
                             Ok(decoded) => {
                                 scanner.send(QrScannerEvent::Scanned);
@@ -92,7 +92,7 @@ pub fn QrScanner(
                     variant: button::ButtonVariant::Solid,
                     class: "btn btn-primary",
                     disabled: !can_submit,
-                    onclick: move |_| {
+                    onclick: move |_| { crate::sound::click();
                         if !submit_val.is_empty() {
                             scanner.send(QrScannerEvent::Scanned);
                             on_scan.call(submit_val.clone());
@@ -105,7 +105,7 @@ pub fn QrScanner(
                     button::Root {
                         variant: button::ButtonVariant::Ghost,
                         class: "btn btn-ghost",
-                        onclick: move |_| on_cancel.call(()),
+                        onclick: move |_| { crate::sound::click(); on_cancel.call(()) },
                         button::Label { "Cancel" }
                     }
                 }
@@ -223,14 +223,14 @@ pub fn PairDevicePanel() -> Element {
                 button::Root {
                     variant: button::ButtonVariant::Solid,
                     class: "btn btn-primary",
-                    onclick: move |_| backup.send(DeviceBackupEvent::Scan),
+                    onclick: move |_| { crate::sound::click(); backup.send(DeviceBackupEvent::Scan) },
                     ScanQrIcon { size: 16 }
                     button::Label { "Add device" }
                 }
                 button::Root {
                     variant: button::ButtonVariant::Ghost,
                     class: "btn btn-ghost",
-                    onclick: move |_| backup.send(DeviceBackupEvent::ToggleMyCode),
+                    onclick: move |_| { crate::sound::click(); backup.send(DeviceBackupEvent::ToggleMyCode) },
                     button::Label { if backup_ctx.show_my_code { "Hide my code" } else { "Show my code" } }
                 }
             }
@@ -330,7 +330,7 @@ pub fn GoogleLoginPanel(
                 button::Root {
                     variant: button::ButtonVariant::Solid,
                     class: "btn btn-primary",
-                    onclick: move |_| {
+                    onclick: move |_| { crate::sound::click();
                         match crate::native_media_auth::launch_google_oauth_recovery() {
                             Ok(handle) => {
                                 let code = handle.session.comparison_code.clone();
@@ -353,7 +353,7 @@ pub fn GoogleLoginPanel(
                 button::Root {
                     variant: button::ButtonVariant::Ghost,
                     class: "btn btn-ghost",
-                    onclick: move |_| on_cancel.call(()),
+                    onclick: move |_| { crate::sound::click(); on_cancel.call(()) },
                     button::Label { "Back" }
                 }
             }

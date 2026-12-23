@@ -121,7 +121,7 @@ pub fn SendPanel(
     mut toast: Signal<Option<ToastNotice>>,
 ) -> Element {
     let services = use_context::<Arc<AppServices>>();
-    let solana_enabled = crate::solana::is_enabled(&services);
+    let solana_enabled = true;
     let send_chart = use_aeon_machine::<SendMachine>();
     let mut solana_asset = use_signal(move || {
         if accepted_coins == AcceptedCoins::All && solana_enabled && initial_coin == MarketCoin::Sol {
@@ -219,7 +219,7 @@ pub fn SendPanel(
     };
     let recipient_error_msg = if is_bsv {
         bsv_network_error.unwrap_or_else(|| {
-            "Not a valid BSV address, peerpay: URI, $handle, or wallet key.".to_string()
+            "Not a valid BSV address, peerpay: URI, $handle, @handle, or wallet key.".to_string()
         })
     } else {
         validated_other_addr
@@ -732,7 +732,7 @@ pub fn SendPanel(
                                                     show_contacts.set(true);
                                                 }
                                             },
-                                            onclick: move |_| {
+                                            onclick: move |_| { crate::sound::click();
                                                 if is_bsv {
                                                     show_contacts.set(true);
                                                 }
@@ -774,7 +774,7 @@ pub fn SendPanel(
                                                             button {
                                                                 r#type: "button",
                                                                 class: "friend-suggest-item",
-                                                                onclick: move |_| {
+                                                                onclick: move |_| { crate::sound::click();
                                                                     show_contacts.set(false);
                                                                     send_chart.send(SendEvent::Edit(SendEdit {
                                                                         to: Some(target.clone()),
@@ -855,7 +855,7 @@ pub fn SendPanel(
                                                 class: "send-currency-opt",
                                                 "data-active": if current_unit == SendUnit::Fiat { Some("") } else { None },
                                                 aria_pressed: current_unit == SendUnit::Fiat,
-                                                onclick: move |_| {
+                                                onclick: move |_| { crate::sound::click();
                                                     if current_unit != SendUnit::Fiat {
                                                         let cur_val = send_chart.peek_snapshot().context.amount;
                                                         let u_opt = ui_draft.peek().5.or_else(|| parse_amount_to_units(&cur_val, coin, current_unit, fiat_code, &fx_to_fiat));
@@ -878,7 +878,7 @@ pub fn SendPanel(
                                                 class: "send-currency-opt",
                                                 "data-active": if current_unit == SendUnit::Bsv { Some("") } else { None },
                                                 aria_pressed: current_unit == SendUnit::Bsv,
-                                                onclick: move |_| {
+                                                onclick: move |_| { crate::sound::click();
                                                     if current_unit != SendUnit::Bsv {
                                                         let cur_val = send_chart.peek_snapshot().context.amount;
                                                         let u_opt = ui_draft.peek().5.or_else(|| parse_amount_to_units(&cur_val, coin, current_unit, fiat_code, &fx_to_coin));
@@ -902,7 +902,7 @@ pub fn SendPanel(
                                                     class: "send-currency-opt",
                                                     "data-active": if current_unit == SendUnit::Sats { Some("") } else { None },
                                                     aria_pressed: current_unit == SendUnit::Sats,
-                                                    onclick: move |_| {
+                                                    onclick: move |_| { crate::sound::click();
                                                         if current_unit != SendUnit::Sats {
                                                             let cur_val = send_chart.peek_snapshot().context.amount;
                                                             let u_opt = ui_draft.peek().5.or_else(|| parse_amount_to_units(&cur_val, coin, current_unit, fiat_code, &fx_to_sats));

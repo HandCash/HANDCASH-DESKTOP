@@ -62,6 +62,7 @@ jobs:
         working-directory: native-desktop
         env:
           CARGO_TARGET_DIR: ${{ github.workspace }}/native-desktop/target
+          HANDCASH_RELEASE_SIGNING_PUBLIC_KEY_HEX: ${{ secrets.HANDCASH_RELEASE_SIGNING_PUBLIC_KEY_HEX }}
         run: |
           cargo build --release -p handcash-app --no-default-features --features aeon,servo --bin handcash-aeon
           cargo build --release -p handcash-webview --bin handcash-webview

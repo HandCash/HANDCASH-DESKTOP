@@ -381,6 +381,14 @@ impl AccountStore {
         )?;
         schema::configure_writer(&writer)?;
         schema::migrate(&writer)?;
+        let _ = writer.execute(
+            "DELETE FROM proof_requests
+             WHERE lower(txid) IN (
+                 SELECT lower(txid) FROM transactions
+                 WHERE lower(status) IN ('mined', 'invalidated', 'proven_rejected', 'rejected', 'abandoned')
+             )",
+            [],
+        );
 
         #[cfg(unix)]
         {
@@ -2211,16 +2219,17 @@ impl AccountStore {
             return Ok(false);
         }
         self.with_writer(|conn| {
-            let already_mined: bool = conn
+            let is_terminal_or_proven: bool = conn
                 .query_row(
-                    "SELECT (status = 'mined' OR (bump_blob_hash IS NOT NULL AND bump_blob_hash != ''))
+                    "SELECT (lower(status) IN ('mined', 'invalidated', 'proven_rejected', 'rejected', 'abandoned')
+                             OR (bump_blob_hash IS NOT NULL AND bump_blob_hash != ''))
                      FROM transactions WHERE lower(txid) = ?1",
                     [&key],
                     |r| Ok(r.get::<_, i64>(0)? != 0),
                 )
                 .optional()?
                 .unwrap_or(false);
-            if already_mined {
+            if is_terminal_or_proven {
                 return Ok(false);
             }
             let inserted = conn.execute(
@@ -2789,7 +2798,23 @@ impl AccountStore {
         })
     }
 
-    /// List proof requests due for polling (Lane 2 proof monitor).
+    /// Delete stale `proof_requests` rows belonging to terminal transactions
+    /// (`mined`, `invalidated`, `proven_rejected`, `rejected`, `abandoned`).
+    pub fn prune_terminal_proof_requests(&self) -> Result<usize, StorageError> {
+        self.with_writer(|conn| {
+            let deleted = conn.execute(
+                "DELETE FROM proof_requests
+                 WHERE lower(txid) IN (
+                     SELECT lower(txid) FROM transactions
+                     WHERE lower(status) IN ('mined', 'invalidated', 'proven_rejected', 'rejected', 'abandoned')
+                 )",
+                [],
+            )?;
+            Ok(deleted)
+        })
+    }
+
+    /// List proof requests due for polling (Lane 2 proof monitor), excluding terminal transactions.
     pub fn list_due_proof_requests(
         &self,
         now_ms: i64,
@@ -2798,10 +2823,13 @@ impl AccountStore {
         let cap = limit.clamp(1, 50) as i64;
         self.with_reader(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT txid, state, attempts, next_retry_at_ms
-                 FROM proof_requests
-                 WHERE state != 'completed' AND next_retry_at_ms <= ?1
-                 ORDER BY next_retry_at_ms ASC LIMIT ?2",
+                "SELECT p.txid, p.state, p.attempts, p.next_retry_at_ms
+                 FROM proof_requests p
+                 LEFT JOIN transactions t ON lower(t.txid) = lower(p.txid)
+                 WHERE p.state != 'completed'
+                   AND p.next_retry_at_ms <= ?1
+                   AND COALESCE(lower(t.status), '') NOT IN ('mined', 'invalidated', 'proven_rejected', 'rejected', 'abandoned')
+                 ORDER BY p.next_retry_at_ms ASC LIMIT ?2",
             )?;
             let mut out = Vec::new();
             for row in stmt.query_map(params![now_ms, cap], |r| {
@@ -3616,6 +3644,84 @@ impl AccountStore {
                 }
             }
             Ok(out)
+        })
+    }
+
+    /// List unconfirmed outgoing/signed transactions due for an Arcade landing check.
+    ///
+    /// Respects broadcast outbox backoff (`status = 'queued' AND next_retry_at_ms > now_ms`)
+    /// so Lane 2 never bypasses retry backoff or hammers fallback miners, and throttles old
+    /// raw-only rows (no BEEF and no queued outbox row) to `raw_only_interval_ms` so legacy
+    /// un-broadcastable transactions never starve real unconfirmed transactions.
+    pub fn list_due_unconfirmed_landing_txids(
+        &self,
+        now_ms: i64,
+        raw_only_interval_ms: i64,
+        limit: usize,
+    ) -> Result<Vec<String>, StorageError> {
+        let cap = limit.clamp(1, 50) as i64;
+        let stale_cutoff_ms = now_ms.saturating_sub(raw_only_interval_ms.max(0));
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT t.txid
+                 FROM transactions t
+                 LEFT JOIN outbox o ON o.id = 'broadcast:' || lower(t.txid)
+                 WHERE t.status IN ('signed', 'queued', 'accepted', 'broadcast', 'reorg_orphaned')
+                   AND NOT (COALESCE(o.status, '') = 'queued' AND COALESCE(o.next_retry_at_ms, 0) > ?1)
+                   AND NOT (
+                       (t.beef_blob_hash IS NULL OR t.beef_blob_hash = '')
+                       AND COALESCE(o.status, '') != 'queued'
+                       AND t.created_at_ms <= ?2
+                       AND t.updated_at_ms > ?2
+                   )
+                 ORDER BY t.updated_at_ms ASC, t.created_at_ms ASC LIMIT ?3",
+            )?;
+            let mut out = Vec::new();
+            for r in stmt.query_map(params![now_ms, stale_cutoff_ms, cap], |r| r.get::<_, String>(0))? {
+                out.push(r?);
+            }
+            Ok(out)
+        })
+    }
+
+    /// Check whether any input outpoint (`<txid>.<vout>`) of `subject_txid` is already marked
+    /// spent by a *different* confirmed (`mined` with block height) transaction in local SQLite.
+    /// Returns `Some((outpoint, mined_competing_txid))` on a proven local conflict.
+    pub fn find_mined_input_conflict(
+        &self,
+        subject_txid: &str,
+        outpoints: &[String],
+    ) -> Result<Option<(String, String)>, StorageError> {
+        if outpoints.is_empty() {
+            return Ok(None);
+        }
+        let subject = subject_txid.trim().to_ascii_lowercase();
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT u.spent_by_txid
+                 FROM utxos u
+                 JOIN transactions t ON lower(t.txid) = lower(u.spent_by_txid)
+                 WHERE lower(u.outpoint) = ?1
+                   AND u.state IN ('spent', 'double_spent')
+                   AND u.spent_by_txid IS NOT NULL
+                   AND lower(u.spent_by_txid) != ?2
+                   AND lower(t.status) = 'mined'
+                   AND t.block_height IS NOT NULL
+                 LIMIT 1",
+            )?;
+            for op in outpoints {
+                let op_norm = op.trim().to_ascii_lowercase();
+                if op_norm.is_empty() {
+                    continue;
+                }
+                if let Some(competing) = stmt
+                    .query_row(params![op_norm, subject], |r| r.get::<_, String>(0))
+                    .optional()?
+                {
+                    return Ok(Some((op_norm, competing.to_ascii_lowercase())));
+                }
+            }
+            Ok(None)
         })
     }
 
@@ -5604,5 +5710,101 @@ mod tests {
             let _ = std::fs::remove_file(format!("{}-wal", p.display()));
             let _ = std::fs::remove_file(format!("{}-shm", p.display()));
         }
+    }
+
+    #[test]
+    fn terminal_proof_requests_due_landing_backoff_and_mined_conflict_work() {
+        let path = temp_db("legacy-retry-stop");
+        let store = AccountStore::open(&path, 2).unwrap();
+        let tx_abandoned = "aa".repeat(32);
+        let tx_rejected = "bb".repeat(32);
+        let tx_backed_off = "cc".repeat(32);
+        let tx_raw_old = "dd".repeat(32);
+        let tx_raw_new = "ee".repeat(32);
+        let tx_fresh = "ff".repeat(32);
+        let parent_tx = "12".repeat(32);
+        let mined_winner = "34".repeat(32);
+        let now = 10_000_000i64;
+        let interval = 30 * 60_000i64;
+
+        store
+            .with_writer(|conn| {
+                for (txid, st, beef, cr, up) in [
+                    (&tx_abandoned, "abandoned", None, 1_000i64, 1_000i64),
+                    (&tx_rejected, "proven_rejected", None, 1_000, 1_000),
+                    (&tx_backed_off, "queued", Some("beefhash"), 1_000, 1_000),
+                    (&tx_raw_old, "signed", None, now - interval - 5_000, now - 1_000),
+                    (&tx_raw_new, "signed", None, now - 60_000, now - 1_000),
+                    (&tx_fresh, "accepted", Some("beefhash2"), now - 60_000, now - 2_000),
+                ] {
+                    conn.execute(
+                        "INSERT INTO transactions (txid, status, is_outgoing, satoshis, fee_sats, description, beef_blob_hash, created_at_ms, updated_at_ms)
+                         VALUES (?1, ?2, 1, -100, 10, '', ?3, ?4, ?5)",
+                        params![txid, st, beef, cr, up],
+                    )?;
+                }
+                // Terminal proof requests (simulating pre-fix DB rows).
+                for txid in [&tx_abandoned, &tx_rejected, &tx_fresh] {
+                    conn.execute(
+                        "INSERT INTO proof_requests (txid, state, attempts, next_retry_at_ms, notified, updated_at_ms)
+                         VALUES (?1, 'pending', 50, 0, 0, 1000)",
+                        [txid],
+                    )?;
+                }
+                // Backed-off broadcast outbox row.
+                conn.execute(
+                    "INSERT INTO outbox (id, kind, txid, payload_blob_hash, attempts, next_retry_at_ms, status, created_at_ms, updated_at_ms)
+                     VALUES (?1, 'broadcast', ?2, 'beefhash', 5, ?3, 'queued', 1000, 1000)",
+                    params![format!("broadcast:{tx_backed_off}"), tx_backed_off, now + 60_000],
+                )?;
+                // Mined competing spender of parent_tx.0.
+                conn.execute(
+                    "INSERT INTO transactions (txid, status, is_outgoing, satoshis, fee_sats, description, block_height, created_at_ms, updated_at_ms)
+                     VALUES (?1, 'mined', 1, -100, 10, 'winner', 961905, 1000, 1000)",
+                    [&mined_winner],
+                )?;
+                conn.execute(
+                    "INSERT INTO utxos (outpoint, txid, vout, satoshis, basket, state, is_change, spent_by_txid, created_at_ms, updated_at_ms)
+                     VALUES (?1, ?2, 0, 1000, 'default', 'spent', 0, ?3, 1000, 1000)",
+                    params![format!("{parent_tx}.0"), parent_tx, mined_winner],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        // 1. enqueue_proof_request and list_due_proof_requests skip terminal rows; prune cleans them.
+        assert!(!store.enqueue_proof_request(&tx_abandoned, now).unwrap());
+        assert!(!store.enqueue_proof_request(&tx_rejected, now).unwrap());
+        let due_proofs: Vec<String> = store
+            .list_due_proof_requests(now, 10)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.txid)
+            .collect();
+        assert_eq!(due_proofs, vec![tx_fresh.clone()]);
+        assert_eq!(store.prune_terminal_proof_requests().unwrap(), 2);
+
+        // 2. list_due_unconfirmed_landing_txids skips backed-off outbox rows and throttles old raw-only rows.
+        let due_landing = store.list_due_unconfirmed_landing_txids(now, interval, 10).unwrap();
+        assert_eq!(due_landing, vec![tx_fresh.clone(), tx_raw_new.clone()]);
+
+        // Once backoff expires and raw-only interval elapses, both become due again.
+        let due_later = store
+            .list_due_unconfirmed_landing_txids(now + interval + 1_000, interval, 10)
+            .unwrap();
+        assert!(due_later.contains(&tx_backed_off));
+        assert!(due_later.contains(&tx_raw_old));
+
+        // 3. find_mined_input_conflict detects conflict for another tx, ignores the mined tx itself.
+        let op = format!("{parent_tx}.0");
+        assert_eq!(
+            store.find_mined_input_conflict(&tx_raw_old, &[op.clone()]).unwrap(),
+            Some((op.clone(), mined_winner.clone()))
+        );
+        assert_eq!(store.find_mined_input_conflict(&mined_winner, &[op]).unwrap(), None);
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
     }
 }

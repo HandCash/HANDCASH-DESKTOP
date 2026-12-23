@@ -12,7 +12,6 @@
 
 use serde::{Deserialize, Serialize};
 use std::future::Future;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use tokio::sync::{watch, Mutex};
 
@@ -28,9 +27,8 @@ pub enum Lane {
 #[derive(Clone)]
 pub struct WorkScheduler {
     spend_lock: Arc<Mutex<()>>,
-    spend_waiting: Arc<AtomicUsize>,
-    spend_tx: Arc<watch::Sender<bool>>,
-    spend_rx: watch::Receiver<bool>,
+    spend_tx: Arc<watch::Sender<usize>>,
+    spend_rx: watch::Receiver<usize>,
 }
 
 impl Default for WorkScheduler {
@@ -40,32 +38,30 @@ impl Default for WorkScheduler {
 }
 
 struct SpendWaitGuard<'a> {
-    spend_waiting: &'a AtomicUsize,
-    spend_tx: &'a watch::Sender<bool>,
+    spend_tx: &'a watch::Sender<usize>,
 }
 
 impl Drop for SpendWaitGuard<'_> {
     fn drop(&mut self) {
-        let remaining = self.spend_waiting.fetch_sub(1, Ordering::AcqRel).saturating_sub(1);
-        if remaining == 0 {
-            let _ = self.spend_tx.send(false);
-        }
+        self.spend_tx.send_if_modified(|n| {
+            *n = n.saturating_sub(1);
+            *n == 0
+        });
     }
 }
 
 impl WorkScheduler {
     pub fn new() -> Self {
-        let (tx, rx) = watch::channel(false);
+        let (tx, rx) = watch::channel(0usize);
         Self {
             spend_lock: Arc::new(Mutex::new(())),
-            spend_waiting: Arc::new(AtomicUsize::new(0)),
             spend_tx: Arc::new(tx),
             spend_rx: rx,
         }
     }
 
     pub fn is_spend_active(&self) -> bool {
-        *self.spend_rx.borrow() || self.spend_waiting.load(Ordering::Acquire) > 0
+        *self.spend_rx.borrow() > 0
     }
 
     /// Lane 0: Execute a spend exclusively while signaling background lanes to pause.
@@ -75,10 +71,12 @@ impl WorkScheduler {
         F: FnOnce() -> Fut,
         Fut: Future<Output = T>,
     {
-        self.spend_waiting.fetch_add(1, Ordering::AcqRel);
-        let _ = self.spend_tx.send(true);
+        self.spend_tx.send_if_modified(|n| {
+            let was_idle = *n == 0;
+            *n += 1;
+            was_idle
+        });
         let _wait_guard = SpendWaitGuard {
-            spend_waiting: &self.spend_waiting,
             spend_tx: &self.spend_tx,
         };
         let _guard = self.spend_lock.lock().await;
@@ -99,7 +97,7 @@ impl WorkScheduler {
     /// Wait until Lane 0 (`Spend`) is idle before proceeding with Lane 2/3 work.
     pub async fn wait_until_spend_idle(&self) {
         let mut rx = self.spend_rx.clone();
-        while *rx.borrow() {
+        while *rx.borrow_and_update() > 0 {
             if rx.changed().await.is_err() {
                 break;
             }
@@ -133,7 +131,7 @@ impl WorkScheduler {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
 
     #[tokio::test]
@@ -198,5 +196,50 @@ mod tests {
         // Lane 2 must immediately proceed without deadlocking.
         let ran = sched.run_chain_sync(|| async { true }).await;
         assert!(ran);
+    }
+
+    #[tokio::test]
+    async fn overlapping_spends_never_publish_stale_idle_flag() {
+        let sched = WorkScheduler::new();
+        let active_spends = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let sync_ran_during_spend = Arc::new(AtomicBool::new(false));
+
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let s = sched.clone();
+            let active = Arc::clone(&active_spends);
+            handles.push(tokio::spawn(async move {
+                for _ in 0..10 {
+                    s.run_spend(|| async {
+                        active.fetch_add(1, Ordering::SeqCst);
+                        tokio::task::yield_now().await;
+                        active.fetch_sub(1, Ordering::SeqCst);
+                    })
+                    .await;
+                }
+            }));
+        }
+
+        let s2 = sched.clone();
+        let active2 = Arc::clone(&active_spends);
+        let flag = Arc::clone(&sync_ran_during_spend);
+        let sync_handle = tokio::spawn(async move {
+            for _ in 0..20 {
+                s2.run_chain_sync(|| async {
+                    if active2.load(Ordering::SeqCst) > 0 {
+                        flag.store(true, Ordering::SeqCst);
+                    }
+                })
+                .await;
+                tokio::task::yield_now().await;
+            }
+        });
+
+        for h in handles {
+            h.await.unwrap();
+        }
+        sync_handle.await.unwrap();
+        assert!(!sched.is_spend_active());
+        assert!(!sync_ran_during_spend.load(Ordering::SeqCst));
     }
 }

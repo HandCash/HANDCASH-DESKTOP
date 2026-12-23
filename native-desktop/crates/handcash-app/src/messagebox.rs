@@ -157,9 +157,9 @@ pub fn default_messagebox_base(services: &AppServices) -> String {
     }
 }
 
-/// True when `base_url` is a known HandCash BRC-CLOUD origin (`brc-cloud.bcryderman.workers.dev`
-/// or `brc-cloud.handcash.io`), which accepts `X-BRC103-*` and `HandCash-request-v1` (`X-HandCash-*`)
-/// headers (`src/wallet/messageTransport.ts:messageboxHostAllowsAuthrite`).
+/// True when `base_url` is a known HandCash BRC-CLOUD origin (`https://handcash.io/services`,
+/// `brc-cloud.bcryderman.workers.dev`, or `brc-cloud.handcash.io`), which accepts `X-BRC103-*` and
+/// `HandCash-request-v1` (`X-HandCash-*`) headers (`src/wallet/messageTransport.ts:messageboxHostAllowsAuthrite`).
 pub fn messagebox_host_allows_authrite(base_url: &str) -> bool {
     let trimmed = base_url.trim();
     if trimmed.starts_with('/') && !trimmed.starts_with("//") {
@@ -169,11 +169,16 @@ pub fn messagebox_host_allows_authrite(base_url: &str) -> bool {
     else {
         return false;
     };
+    let is_handcash_proxy = url
+        .host_str()
+        .is_some_and(|h| h.eq_ignore_ascii_case("handcash.io"))
+        && (url.path() == "/services" || url.path().starts_with("/services/"));
     url.scheme() == "https"
-        && url.host_str().is_some_and(|h| {
-            h.eq_ignore_ascii_case(handcash_primitives::PUBLIC_BRC_CLOUD_HOST)
-                || h.eq_ignore_ascii_case("brc-cloud.handcash.io")
-        })
+        && (is_handcash_proxy
+            || url.host_str().is_some_and(|h| {
+                h.eq_ignore_ascii_case(handcash_primitives::PUBLIC_BRC_CLOUD_HOST)
+                    || h.eq_ignore_ascii_case("brc-cloud.handcash.io")
+            }))
 }
 
 /// Build exact `X-BRC33-*` and `X-BRC103-*` auth headers matching `src/wallet/messageboxAuth.ts`.
@@ -2236,6 +2241,7 @@ pub async fn ingest_same_vault_brc29_notice_by_txid(
         if let Ok(bal) = services.engine.read_balance(&summary.account_id, summary.generation).await {
             services.persist_last_trusted_balance(&summary, bal.displayed_sats);
         }
+        services.mark_history_backup_dirty();
         services.bump_patch();
     }
     Ok(ingested)
@@ -2397,6 +2403,7 @@ impl AppServices {
             {
                 self.persist_last_trusted_balance(&summary, bal.displayed_sats);
             }
+            self.mark_history_backup_dirty();
             self.bump_patch();
             parts.push(format!("{funding_imported} BSV output(s) (+{funding_sats} sats)"));
         }
@@ -2604,6 +2611,29 @@ pub fn build_peerpay_wire_body(
     serde_json::to_string(&Value::Object(obj)).ok()
 }
 
+/// Encrypt a standard `@bsv/message-box-client` `{"encryptedMessage": "<base64>"}` envelope
+/// (BRC-2 protocol `[1, "messagebox"]`, keyID `"1"`, counterparty = recipient identity key).
+pub fn encrypt_peerpay_encrypted_message(
+    deriver: &handcash_primitives::keys::KeyDeriver,
+    recipient_ik: &str,
+    plaintext: &str,
+) -> Option<String> {
+    let ct = deriver
+        .encrypt(
+            (1, "messagebox"),
+            "1",
+            handcash_primitives::keys::Counterparty::PublicKeyHex(recipient_ik.to_string()),
+            plaintext.as_bytes(),
+        )
+        .ok()?;
+    Some(
+        json!({
+            "encryptedMessage": base64::engine::general_purpose::STANDARD.encode(ct),
+        })
+        .to_string(),
+    )
+}
+
 /// Decrypt a standard `@bsv/message-box-client` `{"encryptedMessage": "<base64>"}` envelope
 /// (BRC-2 protocol `[1, "messagebox"]`, keyID `"1"`, counterparty = sender identity key).
 pub fn decrypt_peerpay_encrypted_message(
@@ -2710,9 +2740,129 @@ pub fn parse_inbound_peerpay_payment(raw: &str) -> Option<InboundBrc29Payment> {
     })
 }
 
-/// Seal and deliver a BRC-29 payment notice to the recipient's BRC-33 `inbox`.
-/// Retries without inline BEEF if the peer's box returns HTTP 413.
-/// Also best-effort posts a standard PeerPay JSON notice to `payment_inbox` when inline BEEF fits (#69).
+const DEFAULT_LS_MESSAGEBOX_LOOKUP_URL: &str = "https://messagebox.babbage.systems/lookup";
+const BRC29_NOTICE_CHANNELS_KEY_PREFIX: &str = "brc29_notice_channels";
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NoticeChannelDelivery {
+    #[serde(default)]
+    inbox: bool,
+    #[serde(default)]
+    payment_inbox: bool,
+}
+
+fn notice_channels_storage_key(chain: &str, own_ik: &str) -> String {
+    format!(
+        "{BRC29_NOTICE_CHANNELS_KEY_PREFIX}:{}:{}",
+        chain.trim().to_ascii_lowercase(),
+        own_ik.trim().to_ascii_lowercase()
+    )
+}
+
+fn load_notice_channel(
+    services: &AppServices,
+    chain: &str,
+    own_ik: &str,
+    txid: &str,
+) -> NoticeChannelDelivery {
+    let key = notice_channels_storage_key(chain, own_ik);
+    let needle = txid.trim().to_ascii_lowercase();
+    services
+        .durable
+        .get(&key)
+        .and_then(|raw| serde_json::from_str::<HashMap<String, NoticeChannelDelivery>>(&raw).ok())
+        .and_then(|map| map.get(&needle).cloned())
+        .unwrap_or_default()
+}
+
+fn save_notice_channel(
+    services: &AppServices,
+    chain: &str,
+    own_ik: &str,
+    txid: &str,
+    state: &NoticeChannelDelivery,
+) {
+    let key = notice_channels_storage_key(chain, own_ik);
+    let needle = txid.trim().to_ascii_lowercase();
+    let mut map: HashMap<String, NoticeChannelDelivery> = services
+        .durable
+        .get(&key)
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default();
+    map.insert(needle, state.clone());
+    if let Ok(raw) = serde_json::to_string(&map) {
+        let _ = services.durable.set(&key, &raw, false);
+    }
+}
+
+/// Extract a validated HTTPS/loopback message box host URL from an `ls_messagebox` lookup response.
+pub fn parse_ls_messagebox_host(body: &Value) -> Option<String> {
+    let candidate = |v: &Value| {
+        v.as_str()
+            .map(str::trim)
+            .filter(|s| handcash_shell::bridge_protocol::is_allowed_https_or_loopback_url(s))
+            .map(ToString::to_string)
+    };
+    for field in ["host", "messagebox", "url"] {
+        if let Some(u) = body.get(field).and_then(candidate) {
+            return Some(u);
+        }
+    }
+    if let Some(outputs) = body.get("outputs").and_then(Value::as_array) {
+        for item in outputs {
+            for field in ["host", "messagebox", "url"] {
+                if let Some(u) = item.get(field).and_then(candidate) {
+                    return Some(u);
+                }
+            }
+        }
+    }
+    None
+}
+
+async fn resolve_peer_messagebox_base(
+    services: &AppServices,
+    client: &reqwest::Client,
+    notice: &StoredPeerBrc29Notice,
+    fallback: &str,
+) -> String {
+    if notice
+        .messagebox
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| handcash_shell::bridge_protocol::is_allowed_https_or_loopback_url(s))
+    {
+        return normalize_peer_messagebox_base(notice.messagebox.as_deref(), fallback);
+    }
+    if !services.is_network_disabled() {
+        let payload = json!({
+            "service": "ls_messagebox",
+            "query": { "identityKey": notice.recipient_identity_key },
+        });
+        if let Ok(resp) = client
+            .post(DEFAULT_LS_MESSAGEBOX_LOOKUP_URL)
+            .timeout(Duration::from_secs(4))
+            .json(&payload)
+            .send()
+            .await
+        {
+            if resp.status().is_success() {
+                if let Ok(body) = resp.json::<Value>().await {
+                    if let Some(host) = parse_ls_messagebox_host(&body) {
+                        return normalize_peer_messagebox_base(Some(&host), fallback);
+                    }
+                }
+            }
+        }
+    }
+    fallback.to_string()
+}
+
+/// Seal and deliver a BRC-29 payment notice to the recipient's BRC-33 `inbox`
+/// and (independently, encrypted) to standard PeerPay `payment_inbox` (#69).
+/// Retries `inbox` without inline BEEF if the peer's box returns HTTP 413.
+/// Tracks both channels separately so neither gates the other and failures are logged and retried.
 pub async fn deliver_brc29_payment_notice(
     services: &AppServices,
     sender_root: &SecretKeyBytes,
@@ -2724,78 +2874,127 @@ pub async fn deliver_brc29_payment_notice(
     if services.is_network_disabled() {
         return false;
     }
-    let fallback = default_messagebox_base(services);
-    let base_url = normalize_peer_messagebox_base(notice.messagebox.as_deref(), &fallback);
     let Ok(client) = reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
         .build()
     else {
         return false;
     };
-    let wire = build_brc29_payment_wire_body(notice, atomic_beef);
-    let Ok(sealed) = seal_peer_message(
-        sender_root,
-        &notice.recipient_identity_key,
-        &wire,
-        &iso_utc_from_ms(now_ms()),
-    ) else {
-        return false;
-    };
-    let mut code = send_message_status(
-        &client,
-        &base_url,
-        sender_root,
-        &notice.recipient_identity_key,
-        "inbox",
-        &sealed,
-    )
-    .await;
-    if code == Some(413) && atomic_beef.is_some() {
-        let lean_wire = build_brc29_payment_wire_body(notice, None);
-        if let Ok(lean_sealed) = seal_peer_message(
+    let fallback = default_messagebox_base(services);
+    let base_url = resolve_peer_messagebox_base(services, &client, notice, &fallback).await;
+    let host = handcash_shell::bridge_protocol::parse_strict_https_or_loopback_url(&base_url)
+        .and_then(|u| u.host_str().map(ToString::to_string))
+        .unwrap_or_else(|| "unknown".into());
+
+    let mut ch = load_notice_channel(services, chain, own_ik, &notice.txid);
+
+    // 1. HandCash BRC-33 `inbox` channel.
+    if !ch.inbox {
+        let wire = build_brc29_payment_wire_body(notice, atomic_beef);
+        if let Ok(sealed) = seal_peer_message(
             sender_root,
             &notice.recipient_identity_key,
-            &lean_wire,
+            &wire,
             &iso_utc_from_ms(now_ms()),
         ) {
-            code = send_message_status(
+            let mut code = send_message_status(
                 &client,
                 &base_url,
                 sender_root,
                 &notice.recipient_identity_key,
                 "inbox",
-                &lean_sealed,
+                &sealed,
             )
             .await;
+            if code == Some(413) && atomic_beef.is_some() {
+                let lean_wire = build_brc29_payment_wire_body(notice, None);
+                if let Ok(lean_sealed) = seal_peer_message(
+                    sender_root,
+                    &notice.recipient_identity_key,
+                    &lean_wire,
+                    &iso_utc_from_ms(now_ms()),
+                ) {
+                    code = send_message_status(
+                        &client,
+                        &base_url,
+                        sender_root,
+                        &notice.recipient_identity_key,
+                        "inbox",
+                        &lean_sealed,
+                    )
+                    .await;
+                }
+            }
+            if code.is_some_and(|c| (200..300).contains(&c)) {
+                ch.inbox = true;
+                save_notice_channel(services, chain, own_ik, &notice.txid, &ch);
+            } else {
+                let detail = code
+                    .map(|c| format!("HTTP {c}"))
+                    .unwrap_or_else(|| "network/DNS error".into());
+                services.host_log.append(
+                    "warn",
+                    "brc29-notice",
+                    &format!("payment notice delivery failed ({detail}) via {host}"),
+                );
+            }
+        } else {
+            services.host_log.append(
+                "warn",
+                "brc29-notice",
+                &format!("payment notice sealing failed for inbox via {host}"),
+            );
         }
     }
-    if code.is_some_and(|c| (200..300).contains(&c)) {
-        // Best-effort interop: also post a standard PeerPay notice to `payment_inbox` when inline BEEF fits.
-        if let Some(peerpay_body) = build_peerpay_wire_body(notice, atomic_beef) {
-            let _ = send_message_status(
-                &client,
-                &base_url,
-                sender_root,
-                &notice.recipient_identity_key,
-                "payment_inbox",
-                &peerpay_body,
-            )
-            .await;
+
+    // 2. Standard PeerPay `payment_inbox` channel (independent of `inbox`, encrypted).
+    let peerpay_body = build_peerpay_wire_body(notice, atomic_beef);
+    let peerpay_needed = peerpay_body.is_some();
+    if peerpay_needed && !ch.payment_inbox {
+        let deriver = handcash_primitives::keys::KeyDeriver::new(sender_root.clone());
+        match encrypt_peerpay_encrypted_message(
+            &deriver,
+            &notice.recipient_identity_key,
+            peerpay_body.as_deref().unwrap_or_default(),
+        ) {
+            Some(sealed_peerpay) => {
+                let pp_code = send_message_status(
+                    &client,
+                    &base_url,
+                    sender_root,
+                    &notice.recipient_identity_key,
+                    "payment_inbox",
+                    &sealed_peerpay,
+                )
+                .await;
+                if pp_code.is_some_and(|c| (200..300).contains(&c)) {
+                    ch.payment_inbox = true;
+                    save_notice_channel(services, chain, own_ik, &notice.txid, &ch);
+                } else {
+                    let detail = pp_code
+                        .map(|c| format!("HTTP {c}"))
+                        .unwrap_or_else(|| "network/DNS error".into());
+                    services.host_log.append(
+                        "warn",
+                        "brc29-notice",
+                        &format!("PeerPay payment_inbox delivery failed ({detail}) via {host}"),
+                    );
+                }
+            }
+            None => {
+                services.host_log.append(
+                    "warn",
+                    "brc29-notice",
+                    &format!("PeerPay payment_inbox encryption failed via {host}"),
+                );
+            }
         }
+    }
+
+    if ch.inbox && (!peerpay_needed || ch.payment_inbox) {
         mark_brc29_payment_notice_status(services, chain, own_ik, &notice.txid, "delivered");
         return true;
     }
-    let host = handcash_shell::bridge_protocol::parse_strict_https_or_loopback_url(&base_url)
-        .and_then(|u| u.host_str().map(ToString::to_string))
-        .unwrap_or_else(|| "unknown".into());
-    let detail = code
-        .map(|c| format!("HTTP {c}"))
-        .unwrap_or_else(|| "network/DNS error".into());
-    services.host_log.append(
-        "warn",
-        "brc29-notice",
-        &format!("payment notice delivery failed ({detail}) via {host}"),
-    );
     false
 }
 
@@ -5297,9 +5496,14 @@ mod tests {
 
     #[test]
     fn messagebox_url_validation_and_authrite_host_check_enforce_strict_rules() {
+        assert!(messagebox_host_allows_authrite("https://handcash.io/services/v1/messagebox"));
         assert!(messagebox_host_allows_authrite("https://brc-cloud.bcryderman.workers.dev/v1/messagebox"));
         assert!(messagebox_host_allows_authrite("https://brc-cloud.handcash.io/v1/messagebox"));
         assert!(messagebox_host_allows_authrite("/v1/messagebox"));
+        assert!(!messagebox_host_allows_authrite("https://handcash.io/other/v1/messagebox"));
+        assert!(!messagebox_host_allows_authrite("https://handcash.io/services2/v1/messagebox"));
+        assert!(!messagebox_host_allows_authrite("http://handcash.io/services/v1/messagebox"));
+        assert!(!messagebox_host_allows_authrite("https://user@handcash.io/services/v1/messagebox"));
         assert!(!messagebox_host_allows_authrite("https://evil.example/v1/messagebox"));
         assert!(!messagebox_host_allows_authrite("http://brc-cloud.bcryderman.workers.dev/v1/messagebox"));
         assert!(!messagebox_host_allows_authrite("http://brc-cloud.handcash.io/v1/messagebox"));
@@ -5750,5 +5954,29 @@ mod tests {
         assert_eq!(parsed.derivation_suffix, "std-sfx");
         assert_eq!(parsed.satoshis, Some(2500));
         assert_eq!(parsed.memo.as_deref(), Some("thanks"));
+    }
+
+    #[test]
+    fn peerpay_encrypt_helper_and_ls_messagebox_host_parser() {
+        let sender_sk = SecretKeyBytes::from_hex(&"c3".repeat(32)).unwrap();
+        let sender_pk = sender_sk.public_key_hex().unwrap();
+        let recip_sk = SecretKeyBytes::from_hex(&"d4".repeat(32)).unwrap();
+        let recip_pk = recip_sk.public_key_hex().unwrap();
+        let sender_deriver = handcash_primitives::keys::KeyDeriver::new(sender_sk);
+        let recip_deriver = handcash_primitives::keys::KeyDeriver::new(recip_sk);
+        let envelope = encrypt_peerpay_encrypted_message(&sender_deriver, &recip_pk, r#"{"ok":true}"#)
+            .expect("encrypt peerpay envelope");
+        let decrypted = decrypt_peerpay_encrypted_message(&recip_deriver, &sender_pk, &envelope)
+            .expect("decrypt peerpay envelope");
+        assert_eq!(decrypted, r#"{"ok":true}"#);
+
+        assert_eq!(
+            parse_ls_messagebox_host(&json!({ "outputs": [{ "host": "https://mb.example.com" }] })),
+            Some("https://mb.example.com".into())
+        );
+        assert_eq!(
+            parse_ls_messagebox_host(&json!({ "host": "http://insecure.example.com" })),
+            None
+        );
     }
 }

@@ -46,6 +46,9 @@ use std::sync::Arc;
 #[component]
 pub fn HandCashApp() -> Element {
     let services = use_context::<Arc<AppServices>>();
+    use_hook(|| {
+        crate::sound::set_sfx_enabled_global(services.sfx_enabled());
+    });
     let mut os_theme = use_signal(read_resolved_theme);
     let appearance = use_signal(|| services.load_appearance());
     let existing_vault = use_hook(|| services.load_vault_record());
@@ -121,6 +124,14 @@ pub fn HandCashApp() -> Element {
             let gen = toast_gen.get().wrapping_add(1);
             toast_gen.set(gen);
             if let Some(notice) = current {
+                let title_lower = notice.title.to_ascii_lowercase();
+                let is_copy_toast =
+                    title_lower.starts_with("copied") || title_lower.ends_with("copied");
+                if notice.tone == "error" {
+                    crate::sound::play(crate::sound::WalletSound::Error);
+                } else if notice.tone == "success" && !is_copy_toast {
+                    crate::sound::play(crate::sound::WalletSound::Success);
+                }
                 let dur = std::time::Duration::from_millis(notice.duration_ms());
                 let gen_ref = std::rc::Rc::clone(&toast_gen);
                 let rt = svc_toast.engine.runtime_handle().clone();
@@ -336,7 +347,7 @@ pub fn HandCashApp() -> Element {
                                 "data-tone": status_view.tone.as_str(),
                                 title: "{status_view.detail}",
                                 disabled: is_refreshing,
-                                onclick: move |_| {
+                                onclick: move |_| { crate::sound::click();
                                     wallet_status.send(WalletStatusEvent::Refresh);
                                     if !wallet_status.peek_snapshot().context.refreshing {
                                         return;
@@ -480,7 +491,7 @@ pub fn HandCashApp() -> Element {
                                     class: "titlebar-action-btn",
                                     aria_label: "Scan QR code",
                                     title: "Scan QR code",
-                                    onclick: move |_| {
+                                    onclick: move |_| { crate::sound::click();
                                         nav_child.set(Some(NavChild::Scan));
                                     },
                                     ScanQrIcon { size: 18 }
@@ -490,7 +501,7 @@ pub fn HandCashApp() -> Element {
                                     class: "titlebar-action-btn",
                                     aria_label: "Lock wallet",
                                     title: "Lock wallet",
-                                    onclick: move |_| {
+                                    onclick: move |_| { crate::sound::click();
                                         svc_lock.lock();
                                         snapshot.set(svc_lock.read_snapshot());
                                         toast.set(None);

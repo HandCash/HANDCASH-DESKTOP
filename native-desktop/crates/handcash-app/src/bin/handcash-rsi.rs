@@ -3441,8 +3441,7 @@ fn eval_onboarding_shot(
                 "create-error" => OnboardingRsiSeed {
                     mode: Some(AuthFormMode::Create),
                     handle: Some("alice".into()),
-                    password: Some("short".into()),
-                    error: Some("Password must be at least 10 characters and include a letter and a number.".into()),
+                    error: Some("Wallet creation failed — please try again.".into()),
                     force_locked: true,
                     ..Default::default()
                 },

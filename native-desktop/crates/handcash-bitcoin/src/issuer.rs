@@ -15,7 +15,7 @@ use handcash_primitives::keys::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// Bitcom MAP protocol prefix (`1PuQa7K62MiKCtssSLKy1kh56WWU7MtUR5`).
 const MAP_PREFIX: &[u8] = b"1PuQa7K62MiKCtssSLKy1kh56WWU7MtUR5";
@@ -32,6 +32,170 @@ const OP_RETURN: u8 = 0x6a;
 /// Pinned HandCash certifier public key (`HANDLE_CERTIFIERS[HOME_HANDLE_DOMAIN]`).
 pub const HANDCASH_VERIFIED_ISSUERS_CERTIFIER: &str =
     "03e89e3d48736fb60577fb7f19f5d7e78317cb5dad64ba5148bf4bff9938b409e1";
+
+/// Unfunded BRC-52 revocation outpoint (`DEV_SERVER_NULL_OUTPOINT`).
+pub const DEV_SERVER_NULL_OUTPOINT: &str =
+    "0000000000000000000000000000000000000000000000000000000000000000.0";
+
+/// BRC-52 developer server certificate type label (`SHA-256("HandCash developer server")`).
+pub const DEV_SERVER_CERT_TYPE_LABEL: &[u8] = b"HandCash developer server";
+
+/// SHA-256("HandCash developer server") as base64 BRC-52 certificate type id.
+pub fn dev_server_cert_type() -> String {
+    base64::engine::general_purpose::STANDARD.encode(sha256(DEV_SERVER_CERT_TYPE_LABEL))
+}
+
+/// BRC-52 authorization certificate issued by a root identity key for a derived server dev key.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DevServerCertificate {
+    #[serde(rename = "type")]
+    pub cert_type: String,
+    pub serial_number: String,
+    pub subject: String,
+    pub certifier: String,
+    pub revocation_outpoint: String,
+    pub fields: BTreeMap<String, String>,
+    pub keyring: BTreeMap<String, String>,
+    pub signature: String,
+}
+
+/// Build the exact BRC-52 `Certificate.toBinary(false)` preimage.
+pub fn build_brc52_cert_preimage(
+    type_bytes: &[u8],
+    serial_bytes: &[u8],
+    subject_bytes: &[u8],
+    certifier_bytes: &[u8],
+    rev_txid: &[u8],
+    rev_vout: usize,
+    fields: &BTreeMap<String, String>,
+) -> Vec<u8> {
+    let mut preimage = Vec::with_capacity(256);
+    preimage.extend_from_slice(type_bytes);
+    preimage.extend_from_slice(serial_bytes);
+    preimage.extend_from_slice(subject_bytes);
+    preimage.extend_from_slice(certifier_bytes);
+    preimage.extend_from_slice(rev_txid);
+    write_cert_varint(&mut preimage, rev_vout);
+    write_cert_varint(&mut preimage, fields.len());
+    for (fname, fval) in fields {
+        write_cert_varint(&mut preimage, fname.len());
+        preimage.extend_from_slice(fname.as_bytes());
+        write_cert_varint(&mut preimage, fval.len());
+        preimage.extend_from_slice(fval.as_bytes());
+    }
+    preimage
+}
+
+/// Verify a BRC-52 developer server certificate signature and decrypt its `anyone` keyring fields.
+pub fn verify_dev_server_certificate(cert: &DevServerCertificate) -> Option<BTreeMap<String, String>> {
+    let type_bytes = base64::engine::general_purpose::STANDARD.decode(&cert.cert_type).ok()?;
+    let serial_bytes = base64::engine::general_purpose::STANDARD.decode(&cert.serial_number).ok()?;
+    let subject_bytes = decode_hex(&cert.subject).ok()?;
+    let certifier_bytes = decode_hex(&cert.certifier).ok()?;
+    if type_bytes.len() != 32
+        || serial_bytes.len() != 32
+        || subject_bytes.len() != 33
+        || certifier_bytes.len() != 33
+    {
+        return None;
+    }
+    let (rev_txid_hex, rev_vout_str) = cert.revocation_outpoint.split_once('.')?;
+    let rev_txid = decode_hex(rev_txid_hex).ok()?;
+    let rev_vout: usize = rev_vout_str.parse().ok()?;
+    if rev_txid.len() != 32 {
+        return None;
+    }
+    let sig_der = decode_hex(&cert.signature).ok()?;
+    let preimage = build_brc52_cert_preimage(
+        &type_bytes,
+        &serial_bytes,
+        &subject_bytes,
+        &certifier_bytes,
+        &rev_txid,
+        rev_vout,
+        &cert.fields,
+    );
+    let anyone = KeyDeriver::new(anyone_private_key());
+    let ok = anyone
+        .verify_signature(
+            (2, "certificate signature"),
+            &format!("{} {}", cert.cert_type, cert.serial_number),
+            Counterparty::PublicKeyHex(cert.certifier.clone()),
+            false,
+            Some(&preimage),
+            None,
+            &sig_der,
+        )
+        .ok()?;
+    if !ok {
+        return None;
+    }
+    let mut plain = BTreeMap::new();
+    for (fname, enc_key_b64) in &cert.keyring {
+        let enc_field_b64 = cert.fields.get(fname)?;
+        let enc_key = base64::engine::general_purpose::STANDARD.decode(enc_key_b64).ok()?;
+        let enc_field = base64::engine::general_purpose::STANDARD.decode(enc_field_b64).ok()?;
+        let rev_key = anyone
+            .decrypt(
+                (2, "certificate field encryption"),
+                &format!("{} {fname}", cert.serial_number),
+                Counterparty::PublicKeyHex(cert.certifier.clone()),
+                &enc_key,
+            )
+            .ok()?;
+        if rev_key.len() != 32 {
+            return None;
+        }
+        let mut sym = [0u8; 32];
+        sym.copy_from_slice(&rev_key);
+        let decrypted = decrypt_brc2(&sym, &enc_field).ok()?;
+        plain.insert(fname.clone(), String::from_utf8(decrypted).ok()?);
+    }
+    Some(plain)
+}
+
+/// Verify that `raw_server_cert` is a valid BRC-52 `"HandCash developer server"` certificate
+/// signed by `pinned_root` authorizing `presented_certifier` with role `"server-wallet"`.
+pub fn verify_server_certificate_delegation(
+    raw_server_cert: &Value,
+    presented_certifier: &str,
+    pinned_root: &str,
+) -> bool {
+    let Some(expected_root) = normalize_issuer_identity_key(pinned_root) else {
+        return false;
+    };
+    let Some(expected_subject) = normalize_issuer_identity_key(presented_certifier) else {
+        return false;
+    };
+    let Ok(cert) = serde_json::from_value::<DevServerCertificate>(raw_server_cert.clone()) else {
+        return false;
+    };
+    if cert.cert_type != dev_server_cert_type() {
+        return false;
+    }
+    let Some(cert_certifier) = normalize_issuer_identity_key(&cert.certifier) else {
+        return false;
+    };
+    let Some(cert_subject) = normalize_issuer_identity_key(&cert.subject) else {
+        return false;
+    };
+    if cert_certifier != expected_root || cert_subject != expected_subject {
+        return false;
+    }
+    if cert.fields.is_empty() || cert.keyring.len() != cert.fields.len() {
+        return false;
+    }
+    let normalized = DevServerCertificate {
+        certifier: cert_certifier,
+        subject: cert_subject,
+        ..cert
+    };
+    let Some(plain) = verify_dev_server_certificate(&normalized) else {
+        return false;
+    };
+    plain.get("role").map(String::as_str) == Some("server-wallet")
+}
 
 /// Lowercase compressed 33-byte secp256k1 public key on the curve, or `None`.
 pub fn normalize_issuer_identity_key(value: &str) -> Option<String> {
@@ -1104,8 +1268,17 @@ pub struct VerifiedIssuerEntry {
 }
 
 /// Verify a persisted `handcash.verifiedIssuers.v1` value against the pinned HandCash certifier
+/// (or a server dev key delegated by a valid BRC-52 `serverCertificate` signed by that root)
 /// using exact JS `verifiedIssuersMessage` field order (`v`, `updatedAt`, `entries`) (`HC-S04-05`).
 pub fn verify_verified_issuer_list(raw: &Value) -> Option<Vec<VerifiedIssuerEntry>> {
+    verify_verified_issuer_list_with_root(raw, HANDCASH_VERIFIED_ISSUERS_CERTIFIER)
+}
+
+/// Same as [`verify_verified_issuer_list`] against an explicit pinned root identity key.
+pub fn verify_verified_issuer_list_with_root(
+    raw: &Value,
+    pinned_root: &str,
+) -> Option<Vec<VerifiedIssuerEntry>> {
     #[derive(Serialize)]
     struct CanonicalVerifiedEntry<'a> {
         #[serde(rename = "bapId")]
@@ -1128,9 +1301,16 @@ pub fn verify_verified_issuer_list(raw: &Value) -> Option<Vec<VerifiedIssuerEntr
     if updated_at.trim().is_empty() {
         return None;
     }
+    let root = normalize_issuer_identity_key(pinned_root)?;
     let certifier = list.get("certifier")?.as_str()?.trim().to_ascii_lowercase();
-    if certifier != HANDCASH_VERIFIED_ISSUERS_CERTIFIER {
-        return None;
+    if certifier != root {
+        let delegated = raw
+            .get("serverCertificate")
+            .or_else(|| list.get("serverCertificate"))
+            .is_some_and(|sc| verify_server_certificate_delegation(sc, &certifier, &root));
+        if !delegated {
+            return None;
+        }
     }
     let sig_hex = list.get("signature")?.as_str()?.trim();
     let sig_bytes = decode_hex(sig_hex).ok()?;
@@ -1453,5 +1633,148 @@ mod tests {
 
         // Spoofed/unproven BEEF never yields an attested proven issuer (`HC-S04-02`).
         assert!(extract_proven_issuer_from_beef(b"not-beef", &format!("{}.0", "11".repeat(32)), None).is_none());
+    }
+
+    fn sign_test_server_cert(
+        root_sk: &SecretKeyBytes,
+        subject_pub: &str,
+        cert_type: &str,
+        role: &str,
+    ) -> Value {
+        let certifier_pub = root_sk.public_key_hex().unwrap().to_ascii_lowercase();
+        let subject_lower = subject_pub.to_ascii_lowercase();
+        let type_bytes = base64::engine::general_purpose::STANDARD.decode(cert_type).unwrap();
+        let serial_bytes = [7u8; 32];
+        let serial_b64 = base64::engine::general_purpose::STANDARD.encode(serial_bytes);
+        let subject_bytes = decode_hex(&subject_lower).unwrap();
+        let certifier_bytes = decode_hex(&certifier_pub).unwrap();
+        let rev_txid = [0u8; 32];
+        let kd = KeyDeriver::new(root_sk.clone());
+        let mut fields = BTreeMap::new();
+        let mut keyring = BTreeMap::new();
+        for (fname, fval) in [
+            ("role", role),
+            ("keyN", "1"),
+            ("issuedAt", "2026-12-22T00:00:00.000Z"),
+        ] {
+            let sym = [3u8; 32];
+            let enc_field = encrypt_brc2(&sym, fval.as_bytes()).unwrap();
+            let enc_key = kd
+                .encrypt(
+                    (2, "certificate field encryption"),
+                    &format!("{serial_b64} {fname}"),
+                    Counterparty::Anyone,
+                    &sym,
+                )
+                .unwrap();
+            fields.insert(
+                fname.to_string(),
+                base64::engine::general_purpose::STANDARD.encode(enc_field),
+            );
+            keyring.insert(
+                fname.to_string(),
+                base64::engine::general_purpose::STANDARD.encode(enc_key),
+            );
+        }
+        let preimage = build_brc52_cert_preimage(
+            &type_bytes,
+            &serial_bytes,
+            &subject_bytes,
+            &certifier_bytes,
+            &rev_txid,
+            0,
+            &fields,
+        );
+        let sig_der = kd
+            .create_signature(
+                (2, "certificate signature"),
+                &format!("{cert_type} {serial_b64}"),
+                Counterparty::Anyone,
+                Some(&preimage),
+                None,
+            )
+            .unwrap();
+        serde_json::json!({
+            "type": cert_type,
+            "serialNumber": serial_b64,
+            "subject": subject_lower,
+            "certifier": certifier_pub,
+            "revocationOutpoint": DEV_SERVER_NULL_OUTPOINT,
+            "fields": fields,
+            "keyring": keyring,
+            "signature": encode_hex(&sig_der),
+        })
+    }
+
+    #[test]
+    fn server_certificate_delegation_validates_chain_and_fails_closed() {
+        let root_sk = SecretKeyBytes::from_hex(&"11".repeat(32)).unwrap();
+        let root_pub = root_sk.public_key_hex().unwrap().to_ascii_lowercase();
+        let dev_sk = SecretKeyBytes::from_hex(&"22".repeat(32)).unwrap();
+        let dev_pub = dev_sk.public_key_hex().unwrap().to_ascii_lowercase();
+        let other_sk = SecretKeyBytes::from_hex(&"33".repeat(32)).unwrap();
+        let other_pub = other_sk.public_key_hex().unwrap().to_ascii_lowercase();
+        let valid_type = dev_server_cert_type();
+
+        let valid_cert = sign_test_server_cert(&root_sk, &dev_pub, &valid_type, "server-wallet");
+        assert!(verify_server_certificate_delegation(&valid_cert, &dev_pub, &root_pub));
+        // Wrong subject
+        assert!(!verify_server_certificate_delegation(&valid_cert, &other_pub, &root_pub));
+        // Wrong root
+        assert!(!verify_server_certificate_delegation(&valid_cert, &dev_pub, &other_pub));
+        // Self-signed by dev key instead of pinned root
+        let self_signed = sign_test_server_cert(&dev_sk, &dev_pub, &valid_type, "server-wallet");
+        assert!(!verify_server_certificate_delegation(&self_signed, &dev_pub, &root_pub));
+        // Wrong BRC-52 certificate type
+        let wrong_type = sign_test_server_cert(
+            &root_sk,
+            &dev_pub,
+            "XgCFdUfxEcI+3xtDjsIuSAjMl5EwzCUjsQc45ds1lC8=",
+            "server-wallet",
+        );
+        assert!(!verify_server_certificate_delegation(&wrong_type, &dev_pub, &root_pub));
+        // Wrong role
+        let wrong_role = sign_test_server_cert(&root_sk, &dev_pub, &valid_type, "read-only");
+        assert!(!verify_server_certificate_delegation(&wrong_role, &dev_pub, &root_pub));
+        // Missing keyring entry
+        let mut missing_keyring = valid_cert.clone();
+        missing_keyring["keyring"].as_object_mut().unwrap().remove("role");
+        assert!(!verify_server_certificate_delegation(&missing_keyring, &dev_pub, &root_pub));
+        // Tampered signature
+        let mut tampered_sig = valid_cert.clone();
+        tampered_sig["signature"] = serde_json::json!("3044022000");
+        assert!(!verify_server_certificate_delegation(&tampered_sig, &dev_pub, &root_pub));
+
+        // Verified issuers list signed by delegated dev key
+        let msg = "{\"v\":1,\"updatedAt\":\"2026-12-22T00:00:00.000Z\",\"entries\":[]}";
+        let dev_kd = KeyDeriver::new(dev_sk.clone());
+        let list_sig = dev_kd
+            .create_signature(
+                (2, "handcash verified issuers"),
+                "1",
+                Counterparty::Anyone,
+                Some(msg.as_bytes()),
+                None,
+            )
+            .unwrap();
+        let delegated_list = serde_json::json!({
+            "v": 1,
+            "updatedAt": "2026-12-22T00:00:00.000Z",
+            "entries": [],
+            "certifier": dev_pub,
+            "signature": encode_hex(&list_sig),
+            "serverCertificate": valid_cert,
+        });
+        assert_eq!(verify_verified_issuer_list_with_root(&delegated_list, &root_pub), Some(vec![]));
+
+        // Without serverCertificate, delegated list is refused
+        let mut no_chain = delegated_list.clone();
+        no_chain.as_object_mut().unwrap().remove("serverCertificate");
+        assert!(verify_verified_issuer_list_with_root(&no_chain, &root_pub).is_none());
+
+        // With wrong-root serverCertificate, delegated list is refused
+        let mut bad_chain = delegated_list;
+        bad_chain["serverCertificate"] = self_signed;
+        assert!(verify_verified_issuer_list_with_root(&bad_chain, &root_pub).is_none());
     }
 }

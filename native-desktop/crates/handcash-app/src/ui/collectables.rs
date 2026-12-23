@@ -98,7 +98,7 @@ pub fn CollectionViewToggle(mut view: Signal<CollectionView>) -> Element {
                 aria_pressed: cur == CollectionView::List,
                 title: "List",
                 "data-active": if cur == CollectionView::List { Some("true") } else { None },
-                onclick: move |_| {
+                onclick: move |_| { crate::sound::click();
                     view.set(CollectionView::List);
                     svc_list.save_collection_view(CollectionView::List);
                 },
@@ -111,7 +111,7 @@ pub fn CollectionViewToggle(mut view: Signal<CollectionView>) -> Element {
                 aria_pressed: cur == CollectionView::Grid,
                 title: "Grid",
                 "data-active": if cur == CollectionView::Grid { Some("true") } else { None },
-                onclick: move |_| {
+                onclick: move |_| { crate::sound::click();
                     view.set(CollectionView::Grid);
                     svc_grid.save_collection_view(CollectionView::Grid);
                 },
@@ -433,7 +433,7 @@ fn CollectSelect(
             title: "{label}",
             "data-state": if mixed { "indeterminate" } else if checked { "checked" } else { "unchecked" },
             "data-checked": if checked { Some("") } else { None },
-            onclick: move |evt| {
+            onclick: move |evt| { crate::sound::click();
                 trace_collect_select(&format!("label.onclick class={class} checked={checked} mixed={mixed} disabled={disabled}"));
                 evt.stop_propagation();
             },
@@ -1048,7 +1048,7 @@ fn bnt_item_grid_card(
             button {
                 r#type: "button",
                 class: "collection-grid-main collectable-main",
-                onclick: move |_| {
+                onclick: move |_| { crate::sound::click();
                     nav_child.set(Some(NavChild::BntAssetDetails(aid.clone())));
                 },
                 div { class: "collectable-media",
@@ -1082,7 +1082,7 @@ fn bnt_item_grid_card(
                     class: "collectable-send-btn",
                     title: "Send {lbl}",
                     aria_label: "Send {lbl}",
-                    onclick: move |_| {
+                    onclick: move |_| { crate::sound::click();
                         nav_child.set(Some(NavChild::BntAssetDetails(aid_send.clone())));
                     },
                     SendIcon { size: 14 }
@@ -1118,7 +1118,7 @@ fn bnt_item_list_row(
             button {
                 r#type: "button",
                 class: "connected-app-main collectable-row-main",
-                onclick: move |_| {
+                onclick: move |_| { crate::sound::click();
                     nav_child.set(Some(NavChild::BntAssetDetails(aid.clone())));
                 },
                 div { class: "collectable-media collectable-media-sm",
@@ -1147,7 +1147,7 @@ fn bnt_item_list_row(
                     class: "collectable-send-btn collectable-send-btn--row",
                     title: "Send {lbl}",
                     aria_label: "Send {lbl}",
-                    onclick: move |_| {
+                    onclick: move |_| { crate::sound::click();
                         nav_child.set(Some(NavChild::BntAssetDetails(aid_send.clone())));
                     },
                     SendIcon { size: 14 }
@@ -1229,7 +1229,7 @@ fn collect_grid_card(
             button {
                 r#type: "button",
                 class: "collection-grid-main collectable-main",
-                onclick: move |_| {
+                onclick: move |_| { crate::sound::click();
                     nav_child.set(Some(NavChild::CollectableDetails(outpoint.clone())));
                 },
                 div { class: "collectable-media",
@@ -1260,7 +1260,7 @@ fn collect_grid_card(
                     class: "collectable-send-btn",
                     title: "Send {item.name}",
                     aria_label: "Send {item.name}",
-                    onclick: move |_| {
+                    onclick: move |_| { crate::sound::click();
                         nav_child.set(Some(NavChild::SendCollectable(outpoint_send.clone())));
                     },
                     SendIcon { size: 14 }
@@ -1293,7 +1293,7 @@ fn collect_list_row(
             button {
                 r#type: "button",
                 class: "connected-app-main collectable-row-main",
-                onclick: move |_| {
+                onclick: move |_| { crate::sound::click();
                     nav_child.set(Some(NavChild::CollectableDetails(outpoint.clone())));
                 },
                 div { class: "collectable-media collectable-media-sm",
@@ -1319,7 +1319,7 @@ fn collect_list_row(
                     class: "collectable-send-btn collectable-send-btn--row",
                     title: "Send {item.name}",
                     aria_label: "Send {item.name}",
-                    onclick: move |_| {
+                    onclick: move |_| { crate::sound::click();
                         nav_child.set(Some(NavChild::SendCollectable(outpoint_send.clone())));
                     },
                     SendIcon { size: 14 }
@@ -1415,7 +1415,7 @@ fn collect_items_list(
                 button {
                     r#type: "button",
                     class: "btn btn-ghost collect-load-more-btn",
-                    onclick: move |_| {
+                    onclick: move |_| { crate::sound::click();
                         let mut next = shelf_view.peek().clone();
                         next.1.insert(more_key.clone(), next_limit);
                         shelf_view.set(next);
@@ -1843,7 +1843,7 @@ pub fn InventoryPanel(
                                                             r#type: "button",
                                                             class: "collect-collection-trigger",
                                                             "aria-expanded": "{open}",
-                                                            onclick: move |_| {
+                                                            onclick: move |_| { crate::sound::click();
                                                                 let mut next = shelf_view.peek().clone();
                                                                 next.0 = if next.0.as_deref() == Some(toggle_key.as_str()) {
                                                                     None
@@ -2019,7 +2019,7 @@ pub fn InventoryPanel(
                                     button {
                                         r#type: "button",
                                         class: "btn btn-ghost collect-load-more-btn",
-                                        onclick: move |_| {
+                                        onclick: move |_| { crate::sound::click();
                                             let mut next = shelf_view.peek().clone();
                                             next.1.insert("__shelves__".to_string(), next_shelves_limit);
                                             shelf_view.set(next);
@@ -2152,7 +2152,7 @@ fn MetaRow(label: &'static str, value: String, toast: Signal<Option<ToastNotice>
                 r#type: "button",
                 class: "mono collectable-meta-copy",
                 title: "{title}",
-                onclick: move |_| toast_copy(toast, &format!("{label} copied"), &value),
+                onclick: move |_| { crate::sound::click(); toast_copy(toast, &format!("{label} copied"), &value) },
                 span { class: "collectable-meta-copy-text", "{shown}" }
                 CopyIcon { size: 12 }
             }
@@ -2481,7 +2481,7 @@ pub fn CollectableDetailsPanel(
                             r#type: "button",
                             class: "btn btn-ghost",
                             style: "margin-top: 4px; align-self: flex-start;",
-                            onclick: move |_| {
+                            onclick: move |_| { crate::sound::click();
                                 let svc = Arc::clone(&svc_sync);
                                 spawn(async move {
                                     match crate::device_peer::sync_identities_from_connected_peers_manual(&svc).await {
@@ -2531,7 +2531,7 @@ pub fn CollectableDetailsPanel(
                                             r#type: "button",
                                             class: "btn btn-ghost btn-icon",
                                             "data-aeon-part": "copy-image",
-                                            onclick: move |_| toast_copy(toast, "Image copied", &val),
+                                            onclick: move |_| { crate::sound::click(); toast_copy(toast, "Image copied", &val) },
                                             CopyIcon { size: 14 }
                                             span { "Copy image" }
                                         }
@@ -2948,7 +2948,7 @@ pub fn SendCollectablePanel(
                                         spellcheck: false,
                                         value: "{raw_to}",
                                         onfocus: move |_| show_contacts.set(true),
-                                        onclick: move |_| show_contacts.set(true),
+                                        onclick: move |_| { crate::sound::click(); show_contacts.set(true) },
                                         oninput: move |e| {
                                             send_chart.send(AssetSendEvent::Edit {
                                                 to: Some(e.value()),
@@ -2982,7 +2982,7 @@ pub fn SendCollectablePanel(
                                                         button {
                                                             r#type: "button",
                                                             class: "friend-suggest-item",
-                                                            onclick: move |_| {
+                                                            onclick: move |_| { crate::sound::click();
                                                                 show_contacts.set(false);
                                                                 send_chart.send(AssetSendEvent::Edit {
                                                                     to: Some(target.clone()),

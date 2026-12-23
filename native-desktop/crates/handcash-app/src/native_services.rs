@@ -216,19 +216,7 @@ const BRC39_MEDIA: &str = "application/vnd.brc39.wallet";
 /// BRC-249 cloud-reconciled holding records (`holding.seq > 0` or `kind == "elsewhere"`).
 /// Preserves P0-5: fresh vaults and explicit file-only opt-outs (`baseUrl: ""`) return false.
 fn vault_has_cloud_holding_without_optout(services: &AppServices) -> bool {
-    let has_saved_prefs = services
-        .account_local_key(crate::state::HISTORY_BACKUP_PREFS_KEY)
-        .and_then(|k| services.durable.get(&k))
-        .is_some()
-        || services
-            .vault_local_key(crate::state::HISTORY_BACKUP_PREFS_KEY)
-            .and_then(|k| services.durable.get(&k))
-            .is_some()
-        || services
-            .durable
-            .get(crate::state::HISTORY_BACKUP_PREFS_KEY)
-            .is_some();
-    if has_saved_prefs {
+    if services.has_saved_history_backup_prefs() {
         return false;
     }
     let master_ik = {
@@ -304,7 +292,7 @@ pub fn resolved_identity_metadata_base_url(services: &AppServices) -> Option<Str
     }
     let resolved = crate::service_directory::resolve_history_backup_url(
         services,
-        crate::health::PUBLIC_BRC_CLOUD_ORIGIN,
+        crate::state::SUGGESTED_HISTORY_BACKUP_BASE_URL,
     );
     validate_history_backup_url(&resolved).ok()
 }
@@ -398,13 +386,27 @@ pub fn require_brc39_ciphertext_bytes(bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-fn url_path_and_query(url: &str) -> &str {
+fn url_path_and_query(url: &str) -> std::borrow::Cow<'_, str> {
     if let Some(rest) = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://")) {
         if let Some(pos) = rest.find('/') {
-            return &rest[pos..];
+            let path_q = &rest[pos..];
+            // `https://handcash.io/services/*` proxies to BRC-CLOUD after stripping `/services`,
+            // so BRC-CLOUD verifies `HandCash-request-v1` against the upstream path without it.
+            if url.starts_with("https://") && rest[..pos].eq_ignore_ascii_case("handcash.io") {
+                if path_q == "/services" {
+                    return std::borrow::Cow::Borrowed("/");
+                }
+                if path_q.starts_with("/services/") {
+                    return std::borrow::Cow::Borrowed(&path_q["/services".len()..]);
+                }
+                if let Some(q) = path_q.strip_prefix("/services?") {
+                    return std::borrow::Cow::Owned(format!("/?{q}"));
+                }
+            }
+            return std::borrow::Cow::Borrowed(path_q);
         }
     }
-    "/"
+    std::borrow::Cow::Borrowed("/")
 }
 
 fn url_authority_host(url: &str) -> Result<String, String> {
@@ -602,10 +604,10 @@ const HISTORY_BACKUP_META_PREFIX: &str = "handcash.history-backup.meta.v1.";
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct HistoryBackupMeta {
-    last_uploaded_at: i64,
-    high_water_spendable_sats: Option<u64>,
-    high_water_action_count: Option<u64>,
+pub(crate) struct HistoryBackupMeta {
+    pub(crate) last_uploaded_at: i64,
+    pub(crate) high_water_spendable_sats: Option<u64>,
+    pub(crate) high_water_action_count: Option<u64>,
 }
 
 fn history_backup_meta_key(chain: &str, identity_key: &str) -> String {
@@ -616,7 +618,11 @@ fn history_backup_meta_key(chain: &str, identity_key: &str) -> String {
     )
 }
 
-fn read_history_backup_meta(services: &AppServices, chain: &str, identity_key: &str) -> HistoryBackupMeta {
+pub(crate) fn read_history_backup_meta(
+    services: &AppServices,
+    chain: &str,
+    identity_key: &str,
+) -> HistoryBackupMeta {
     let key = history_backup_meta_key(chain, identity_key);
     services
         .durable
@@ -873,6 +879,12 @@ async fn upload_brc39_cloud_for_account_with_base(
     let status = resp.status().as_u16();
     if status == 412 {
         return Err("Cloud backup upload rejected (HTTP 412 Precondition Failed: ETag changed).".into());
+    }
+    if status == 413 {
+        let mb = ciphertext_bytes.len() as f64 / (1024.0 * 1024.0);
+        return Err(format!(
+            "Cloud backup upload rejected (HTTP 413 Payload Too Large: {mb:.1} MB)."
+        ));
     }
     if !resp.status().is_success() {
         return Err(format!("Cloud backup server returned HTTP {status}"));
@@ -2198,8 +2210,9 @@ fn set_local_holding(
             return;
         }
     };
-    if !holding.is_here() {
-        if let Some(chain) = services
+    if holding.is_here() {
+        clear_pending_handover(services, identity_key);
+    } else if let Some(chain) = services
             .session
             .lock()
             .ok()
@@ -2212,7 +2225,6 @@ fn set_local_holding(
             if (found || account_index == 0) && was_here {
                 enqueue_pending_handover(services, master_ik, account_index, identity_key, now_ms());
             }
-        }
     }
     services.notify_snapshot_changed();
 }
@@ -4165,6 +4177,18 @@ fn enqueue_pending_handover(
     );
 }
 
+fn clear_pending_handover(services: &AppServices, identity_key: &str) {
+    let ik = identity_key.trim().to_ascii_lowercase();
+    let _ = services.durable.update_json::<Vec<PendingHandoverRecord>, _, _>(
+        HANDOVER_PENDING_KEY,
+        Vec::new,
+        |rows| {
+            rows.retain(|r| !r.identity_key.eq_ignore_ascii_case(&ik));
+            Ok(())
+        },
+    );
+}
+
 /// Format a UTC millisecond timestamp as ISO-8601 (`YYYY-MM-DDTHH:MM:SS.sssZ`)
 /// matching JS `new Date().toISOString()` for BRC-169 §7 peer envelopes.
 fn iso8601_utc_from_ms(ms: i64) -> String {
@@ -4424,6 +4448,15 @@ pub async fn flush_pending_handovers_with_urls(
         return;
     };
     for entry in owed {
+        if read_local_holding(services, &master_ik, entry.index).is_here() {
+            clear_pending_handover(services, &entry.identity_key);
+            services.host_log.append(
+                "info",
+                "account-holding",
+                &format!("handover a{} cleared (account is held here)", entry.index),
+            );
+            continue;
+        }
         let Some(key) = keys_by_index.get(&entry.index) else {
             continue;
         };
@@ -4467,7 +4500,12 @@ pub async fn flush_pending_handovers_with_urls(
                 services.host_log.append(
                     "warn",
                     "account-holding",
-                    &format!("handover a{} deferred (delta exceeded max parts); not voiding", entry.index),
+                    &format!(
+                        "handover a{} deferred (delta {} chars exceeded max {} parts); not voiding",
+                        entry.index,
+                        delta_json.chars().count(),
+                        HANDOVER_MAX_PARTS,
+                    ),
                 );
                 continue;
             };
@@ -4618,15 +4656,7 @@ pub async fn flush_pending_handovers_with_urls(
             }
         }
         if all_sent {
-            let done_ik = entry.identity_key.clone();
-            let _ = services.durable.update_json::<Vec<PendingHandoverRecord>, _, _>(
-                HANDOVER_PENDING_KEY,
-                Vec::new,
-                |rows| {
-                    rows.retain(|r| r.identity_key != done_ik);
-                    Ok(())
-                },
-            );
+            clear_pending_handover(services, &entry.identity_key);
             services.host_log.append(
                 "info",
                 "account-holding",
@@ -4914,7 +4944,7 @@ mod tests {
     fn history_backup_url_and_signed_headers_match_brc_cloud_contract() {
         assert_eq!(
             crate::state::SUGGESTED_HISTORY_BACKUP_BASE_URL,
-            crate::health::PUBLIC_BRC_CLOUD_ORIGIN
+            handcash_primitives::HANDCASH_SERVICES_PROXY_URL
         );
         let ik = "02abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
         let url = history_backup_object_url("https://brc-cloud.handcash.io/", ik);
@@ -4922,7 +4952,28 @@ mod tests {
             url,
             format!("https://brc-cloud.handcash.io/v1/wallets/{ik}/wallet.brc39")
         );
-        assert_eq!(url_path_and_query(&url), format!("/v1/wallets/{ik}/wallet.brc39"));
+        assert_eq!(url_path_and_query(&url).as_ref(), format!("/v1/wallets/{ik}/wallet.brc39"));
+        let proxy_url = history_backup_object_url("https://handcash.io/services/", ik);
+        assert_eq!(
+            proxy_url,
+            format!("https://handcash.io/services/v1/wallets/{ik}/wallet.brc39")
+        );
+        assert_eq!(
+            url_path_and_query(&proxy_url).as_ref(),
+            format!("/v1/wallets/{ik}/wallet.brc39")
+        );
+        assert_eq!(
+            url_path_and_query("https://handcash.io/services?ping=1").as_ref(),
+            "/?ping=1"
+        );
+        assert_eq!(
+            url_path_and_query("https://handcash.io/services2/x").as_ref(),
+            "/services2/x"
+        );
+        assert_eq!(
+            url_path_and_query("https://evil.example/services/v1/wallets/a").as_ref(),
+            "/services/v1/wallets/a"
+        );
         let sk = SecretKeyBytes::random();
         let headers = signed_identity_request_headers(&sk, "history", "GET", &url, "", &[], 1_700_000_000_000, "", "", "").unwrap();
         assert_eq!(headers.len(), 4);
@@ -5791,6 +5842,7 @@ mod tests {
 
         // Valid HTTPS and strict loopback HTTP URLs must pass.
         for good in [
+            "https://handcash.io/services",
             "https://brc-cloud.handcash.io",
             "https://brc-cloud.handcash.io/",
             "http://127.0.0.1:8080",
@@ -6076,6 +6128,59 @@ mod tests {
     }
 
     #[test]
+    fn reclaiming_account_here_clears_pending_handover_and_flush_drops_stale_entry() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let dir = std::env::temp_dir().join(format!("hc-handover-reclaim-{}", now_ms()));
+            let svc = AppServices::open_in(dir.clone(), true).unwrap();
+            let (sum, _) = svc.create_vault("alice", "Pass1234!", "test").unwrap();
+            let master_ik = {
+                let g = svc.session.lock().unwrap();
+                g.as_ref().unwrap().vault.record.identity_key.clone()
+            };
+            let unb_txid = "aa".repeat(32);
+            let brc38 = json!({
+                "brc": 38,
+                "tables": {
+                    "outputBaskets": [{ "basketId": 1, "name": "default" }],
+                    "transactions": [{ "transactionId": 1, "txid": unb_txid, "status": "unproven", "isOutgoing": true, "satoshis": -1000, "description": "Pending" }],
+                    "outputs": []
+                }
+            });
+            svc.engine.import_brc38(&sum.account_id, sum.generation, brc38.to_string()).await.unwrap();
+            assert!(journal_owed_notice(&svc, "test", &sum.identity_key, &unb_txid, 0, 1000, "02aa", "p", "s", Some("AQID")));
+
+            // 1. Displacing enqueues pending handover; reclaiming to Here clears it immediately.
+            set_local_holding(
+                &svc,
+                &master_ik,
+                0,
+                &sum.identity_key,
+                &LocalHolding::Elsewhere { seq: 5, device_id: Some("dev-other".into()) },
+            );
+            assert_eq!(read_pending_handovers(&svc).len(), 1);
+            set_local_holding(
+                &svc,
+                &master_ik,
+                0,
+                &sum.identity_key,
+                &LocalHolding::Here { seq: 6 },
+            );
+            assert!(read_pending_handovers(&svc).is_empty(), "reclaiming account here must clear pending handover");
+
+            // 2. Legacy stale entry persisted while account is already Here is cleared on flush without voiding/tombstoning.
+            enqueue_pending_handover(&svc, &master_ik, 0, &sum.identity_key, now_ms());
+            assert_eq!(read_pending_handovers(&svc).len(), 1);
+            flush_pending_handovers_with_urls(&svc, "http://127.0.0.1:9", "http://127.0.0.1:9").await;
+            assert!(read_pending_handovers(&svc).is_empty(), "flush must clear stale pending handover when account is held here");
+            assert!(!notice_journal_settled(&svc, "test", &sum.identity_key, &unb_txid, 0), "owed notice must not be tombstoned for held account");
+            assert_eq!(svc.engine.list_unbroadcast_txids(&sum.account_id).unwrap(), vec![unb_txid], "unbroadcast tx must not be voided for held account");
+
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    #[test]
     fn legacy_cloud_holding_vault_resolves_cloud_url_while_explicit_optout_stays_none() {
         let dir = std::env::temp_dir().join(format!("hc-legacy-cloud-hold-{}", now_ms()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -6295,7 +6400,7 @@ mod tests {
             // Identity metadata base resolves to HandCash cloud storage even with zero URL setup.
             assert_eq!(
                 resolved_identity_metadata_base_url(&svc_a).as_deref(),
-                Some(crate::health::PUBLIC_BRC_CLOUD_ORIGIN)
+                Some(crate::state::SUGGESTED_HISTORY_BACKUP_BASE_URL)
             );
             svc_a.set_metadata_base_override(Some(base.clone()));
 

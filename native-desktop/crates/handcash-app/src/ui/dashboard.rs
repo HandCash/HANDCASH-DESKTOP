@@ -131,6 +131,8 @@ pub fn Dashboard(
     let mut dock_spec = action_dock.spec;
     let dock_trigger = action_dock.trigger;
     use_context_provider(|| action_dock);
+    let mut local_approval = permissions::use_local_approval_slot();
+    use_context_provider(|| local_approval);
     let last_dock_child = use_hook(|| std::rc::Rc::new(std::cell::RefCell::new(Option::<NavChild>::None)));
     let collection_view = use_signal(|| services.load_collection_view());
     let mut activity_filters_open = use_signal(|| false);
@@ -241,6 +243,7 @@ pub fn Dashboard(
         (snap.clone(), true)
     };
     let pending_perm = permissions::use_pending_permission();
+    let local_approval_req = local_approval.request.read().clone();
     let (perm_nav_dock, perm_nav_trigger) = permissions::use_permission_nav_bridge();
     let cur = *currency.read();
     let accepted_now = *accepted_coins.read();
@@ -248,7 +251,7 @@ pub fn Dashboard(
     if !multi_coin && *active_coin.peek() != MarketCoin::Bsv {
         active_coin.set(MarketCoin::Bsv);
     }
-    let solana_enabled = multi_coin && crate::solana::is_enabled(&services);
+    let solana_enabled = multi_coin;
     let selected_coin = if multi_coin {
         let c = *active_coin.read();
         if c == MarketCoin::Sol && !solana_enabled {
@@ -484,7 +487,7 @@ pub fn Dashboard(
                     t.set_visible(true, now);
                 }
             },
-            onclick: move |_| {
+            onclick: move |_| { crate::sound::click();
                 if open_menu.peek().is_some() {
                     open_menu.set(None);
                 }
@@ -525,7 +528,7 @@ pub fn Dashboard(
                                     "data-aeon-part": "balance",
                                     "data-aeon-state": cur.as_attr(),
                                     title: "{balance_toggle_title}",
-                                    onclick: move |_| {
+                                    onclick: move |_| { crate::sound::click();
                                         let next = cur.toggle();
                                         currency.set(next);
                                     },
@@ -564,7 +567,7 @@ pub fn Dashboard(
                                 disabled: is_taking_viewed,
                                 aria_pressed: matches!(active_child, Some(NavChild::Send(_))),
                                 "data-aeon-state": if matches!(active_child, Some(NavChild::Send(_))) { "selected" } else { "idle" },
-                                onclick: move |_| {
+                                onclick: move |_| { crate::sound::click();
                                     start_spend_from_view(
                                         viewed_index,
                                         NavChild::Send(None),
@@ -587,7 +590,7 @@ pub fn Dashboard(
                                     disabled: is_taking_viewed,
                                     aria_pressed: matches!(active_child, Some(NavChild::Swap | NavChild::SwapOffers | NavChild::SwapDetail(_))),
                                     "data-aeon-state": if matches!(active_child, Some(NavChild::Swap | NavChild::SwapOffers | NavChild::SwapDetail(_))) { "selected" } else { "idle" },
-                                    onclick: move |_| {
+                                    onclick: move |_| { crate::sound::click();
                                         start_spend_from_view(
                                             viewed_index,
                                             NavChild::Swap,
@@ -609,7 +612,7 @@ pub fn Dashboard(
                                 class: "btn btn-ghost btn-icon",
                                 aria_pressed: active_child == Some(NavChild::Receive),
                                 "data-aeon-state": if active_child == Some(NavChild::Receive) { "selected" } else { "idle" },
-                                onclick: move |_| nav_child.set(Some(NavChild::Receive)),
+                                onclick: move |_| { crate::sound::click(); nav_child.set(Some(NavChild::Receive)) },
                                 ReceiveIcon { size: 20 }
                                 span { class: "wallet-action-label", "RECEIVE" }
                             }
@@ -655,7 +658,7 @@ pub fn Dashboard(
                             button::Root {
                                 variant: button::ButtonVariant::Solid,
                                 class: "btn btn-primary",
-                                onclick: move |_| fresh_mnemonic.set(None),
+                                onclick: move |_| { crate::sound::click(); fresh_mnemonic.set(None) },
                                 button::Label { "I saved it" }
                             }
                         }
@@ -744,7 +747,7 @@ pub fn Dashboard(
                                                     button {
                                                         r#type: "button",
                                                         class: "nav-breadcrumb-link",
-                                                        onclick: move |_| nav_child.set(Some(NavChild::AppDetails(orig_back.clone()))),
+                                                        onclick: move |_| { crate::sound::click(); nav_child.set(Some(NavChild::AppDetails(orig_back.clone()))) },
                                                         "{app_label}"
                                                     }
                                                     span { class: "nav-breadcrumb-sep", aria_hidden: true, "/" }
@@ -825,7 +828,7 @@ pub fn Dashboard(
                                                 aria_selected: active_section == sec,
                                                 "data-selected": if active_section == sec { Some("") } else { None },
                                                 "data-before-selected": if NavSection::ALL.get(idx + 1) == Some(&active_section) { Some("") } else { None },
-                                                onclick: move |_| {
+                                                onclick: move |_| { crate::sound::click();
                                                     if !selected_collectables.peek().is_empty() {
                                                         selected_collectables.set(BTreeSet::new());
                                                     }
@@ -879,7 +882,7 @@ pub fn Dashboard(
                                             class: "wallet-nav-chrome-btn",
                                             aria_label: "Back",
                                             title: "Back",
-                                            onclick: move |_| {
+                                            onclick: move |_| { crate::sound::click();
                                                 dock_spec.set(None);
                                                 nav_child.set(None);
                                             },
@@ -909,7 +912,7 @@ pub fn Dashboard(
                                                 "Filters".into()
                                             },
                                             "data-active": if *activity_filters_open.read() || active_filter_count > 0 { Some("true") } else { None },
-                                            onclick: move |_| {
+                                            onclick: move |_| { crate::sound::click();
                                                 let next = !*activity_filters_open.read();
                                                 activity_filters_open.set(next);
                                             },
@@ -965,7 +968,7 @@ pub fn Dashboard(
                                                     class: "wallet-nav-chrome-btn",
                                                     aria_label: "Open messages",
                                                     title: "Messages",
-                                                    onclick: move |_| nav_child.set(Some(NavChild::Messages(None))),
+                                                    onclick: move |_| { crate::sound::click(); nav_child.set(Some(NavChild::Messages(None))) },
                                                     MessagesIcon { size: 16 }
                                                 }
                                                 }
@@ -974,7 +977,7 @@ pub fn Dashboard(
                                                     class: "wallet-nav-chrome-btn",
                                                     aria_label: "Add friend",
                                                     title: "Add friend",
-                                                    onclick: move |_| nav_child.set(Some(NavChild::AddFriend)),
+                                                    onclick: move |_| { crate::sound::click(); nav_child.set(Some(NavChild::AddFriend)) },
                                                     PersonAddIcon { size: 16 }
                                                 }
                                                 collectables::CollectionViewToggle { view: collection_view }
@@ -1002,7 +1005,7 @@ pub fn Dashboard(
                                             ),
                                             title: "Open web pages",
                                             disabled: open_tab_count == 0,
-                                            onclick: move |_| {
+                                            onclick: move |_| { crate::sound::click();
                                                 browser_tabs.write().set_tab_switcher_open(true);
                                             },
                                             ViewGridIcon { size: 16 }
@@ -1013,7 +1016,7 @@ pub fn Dashboard(
                                             class: "wallet-nav-chrome-btn",
                                             aria_label: "Developer keys",
                                             title: "Developer keys",
-                                            onclick: move |_| nav_child.set(Some(NavChild::DevKeys)),
+                                            onclick: move |_| { crate::sound::click(); nav_child.set(Some(NavChild::DevKeys)) },
                                             CodeIcon { size: 16 }
                                         }
                                         collectables::CollectionViewToggle { view: collection_view }
@@ -1029,7 +1032,7 @@ pub fn Dashboard(
                             render_inline: true,
                             div {
                                 class: "wallet-nav-stage",
-                            "data-compact-permission": if pending_perm.is_some() { Some("") } else { None },
+                            "data-compact-permission": if pending_perm.is_some() || local_approval_req.is_some() { Some("") } else { None },
                             "data-chat": if matches!(active_child, Some(NavChild::Messages(_))) { Some("") } else { None },
                             "data-browser": if browser_visible { Some("") } else { None },
                             if let Some(ref modal) = pending_perm {
@@ -1076,6 +1079,25 @@ pub fn Dashboard(
                                                     nav_dock: Some(perm_nav_dock),
                                                     nav_trigger: Some(perm_nav_trigger),
                                                 }
+                                            }
+                                        }
+                                    }
+                                }
+                            } else if let Some(ref req) = local_approval_req {
+                                {
+                                    let req = req.clone();
+                                    let req_id = req.id;
+                                    rsx! {
+                                        div { class: "compact-only-permission",
+                                            permissions::LocalApprovalPanel {
+                                                request: req,
+                                                placement: "inline".to_string(),
+                                                on_confirm: move |_| {
+                                                    local_approval.decision.set(Some((req_id, true)));
+                                                },
+                                                on_cancel: move |_| {
+                                                    local_approval.decision.set(Some((req_id, false)));
+                                                },
                                             }
                                         }
                                     }
@@ -1700,7 +1722,7 @@ pub fn Dashboard(
                                             aria_selected: active_section == sec,
                                             "data-selected": if active_section == sec { Some("") } else { None },
                                             "data-before-selected": if NavSection::ALL.get(idx + 1) == Some(&active_section) { Some("") } else { None },
-                                            onclick: move |_| {
+                                            onclick: move |_| { crate::sound::click();
                                                 if !selected_collectables.peek().is_empty() {
                                                     selected_collectables.set(BTreeSet::new());
                                                 }

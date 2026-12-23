@@ -605,7 +605,7 @@ pub fn AuthFlow(
                                 button::Root {
                                     variant: button::ButtonVariant::Solid,
                                     class: "btn btn-primary primary",
-                                    onclick: move |_| {
+                                    onclick: move |_| { crate::sound::click();
                                         if let Some(ref meta) = has_local_snap {
                                             let msg = match svc_hist.restore_local_brc39_snapshot(&meta.id, None) {
                                                 Ok(msg) => msg,
@@ -666,7 +666,7 @@ pub fn AuthFlow(
                                 button::Root {
                                     variant: button::ButtonVariant::Ghost,
                                     class: "btn btn-ghost",
-                                    onclick: move |_| {
+                                    onclick: move |_| { crate::sound::click();
                                         let mut next = p_skip.clone();
                                         next.step = OnboardStep::Protect;
                                         pending_onboard.set(Some(next));
@@ -723,7 +723,7 @@ pub fn AuthFlow(
                                         } else {
                                             "btn btn-ghost keys-backup-tab"
                                         },
-                                        onclick: move |_| {
+                                        onclick: move |_| { crate::sound::click();
                                             match svc_slices.load_or_issue_brc140_set() {
                                                 Ok(set) => {
                                                     saved_slices.set(BTreeSet::new());
@@ -748,7 +748,7 @@ pub fn AuthFlow(
                                         } else {
                                             "btn btn-ghost keys-backup-tab"
                                         },
-                                        onclick: move |_| {
+                                        onclick: move |_| { crate::sound::click();
                                             backup_kind.set("phrase");
                                             onboard_shares.set(None);
                                             saved_slices.set(BTreeSet::new());
@@ -804,7 +804,7 @@ pub fn AuthFlow(
                                     button::Root {
                                         variant: button::ButtonVariant::Ghost,
                                         class: "btn btn-ghost",
-                                        onclick: move |_| {
+                                        onclick: move |_| { crate::sound::click();
                                             if let Err(e) = crate::state::copy_secret_to_clipboard(&phrase_for_copy) {
                                                 toast.set(Some(ToastNotice { title: "Copy failed".into(), body: Some(e), tone: "error" }));
                                                 return;
@@ -823,7 +823,7 @@ pub fn AuthFlow(
                                     variant: button::ButtonVariant::Solid,
                                     class: "btn btn-primary",
                                     disabled: !can_confirm,
-                                    onclick: move |_| {
+                                    onclick: move |_| { crate::sound::click();
                                         if !svc_confirm.mark_keys_backup_confirmed(cur_kind) {
                                             toast.set(Some(ToastNotice { title: "Couldn’t save backup confirmation".into(), body: None, tone: "error" }));
                                             return;
@@ -843,7 +843,7 @@ pub fn AuthFlow(
                                     variant: button::ButtonVariant::Ghost,
                                     class: "btn btn-ghost",
                                     "data-aeon-part": "backup-later",
-                                    onclick: move |_| {
+                                    onclick: move |_| { crate::sound::click();
                                         svc_defer.mark_keys_backup_deferred();
                                         let mut next = p_defer.clone();
                                         next.step = OnboardStep::Accept;
@@ -928,7 +928,7 @@ pub fn AuthFlow(
                                 button::Root {
                                     variant: button::ButtonVariant::Solid,
                                     class: "btn btn-primary auth-submit",
-                                    onclick: move |_| {
+                                    onclick: move |_| { crate::sound::click();
                                         services.save_accepted_coins(*accept_choice.read());
                                         let mut next = p_accept.clone();
                                         next.step = OnboardStep::Fiat;
@@ -977,7 +977,7 @@ pub fn AuthFlow(
                                                 aria_selected: if selected { "true" } else { "false" },
                                                 aria_label: "{code.iso()} — {code.name()}",
                                                 "data-aeon-state": state_attr,
-                                                onclick: move |_| {
+                                                onclick: move |_| { crate::sound::click();
                                                     fiat_code.set(code);
                                                     svc_pick.save_fiat_currency(code);
                                                 },
@@ -997,7 +997,7 @@ pub fn AuthFlow(
                                 button::Root {
                                     variant: button::ButtonVariant::Solid,
                                     class: "btn btn-primary auth-submit",
-                                    onclick: move |_| {
+                                    onclick: move |_| { crate::sound::click();
                                         let mut next = p_fiat.clone();
                                         next.step = OnboardStep::Protect;
                                         pending_onboard.set(Some(next));
@@ -1021,7 +1021,7 @@ pub fn AuthFlow(
                             button::Root {
                                 variant: button::ButtonVariant::Solid,
                                 class: "btn btn-primary auth-submit",
-                                onclick: move |_| {
+                                onclick: move |_| { crate::sound::click();
                                     let mut next = p_adv.clone();
                                     next.step = OnboardStep::Accept;
                                     pending_onboard.set(Some(next));
@@ -1153,7 +1153,7 @@ pub fn AuthFlow(
                                 button::Root {
                                     variant: button::ButtonVariant::Solid,
                                     class: "btn btn-primary auth-submit",
-                                    onclick: move |_| {
+                                    onclick: move |_| { crate::sound::click();
                                         protect_error.set(None);
                                         let m = protect_mode.read().clone();
                                         let pw = protect_pw.read().clone();
@@ -1223,7 +1223,7 @@ pub fn AuthFlow(
                         variant: button::ButtonVariant::Solid,
                         class: "btn btn-primary auth-entry-primary",
                         "data-aeon-part": "sign-in",
-                        onclick: move |_| {
+                        onclick: move |_| { crate::sound::click();
                             error_msg.set(None);
                             auth_mode.set(AuthFormMode::Signin);
                         },
@@ -1234,7 +1234,7 @@ pub fn AuthFlow(
                             variant: button::ButtonVariant::Ghost,
                             class: "btn btn-ghost auth-entry-secondary",
                             "data-aeon-part": "create",
-                            onclick: move |_| {
+                            onclick: move |_| { crate::sound::click();
                                 error_msg.set(None);
                                 auth_mode.set(AuthFormMode::Create);
                             },
@@ -1247,7 +1247,7 @@ pub fn AuthFlow(
                         variant: button::ButtonVariant::Ghost,
                         class: "auth-alt-link",
                         "data-aeon-part": "migrate",
-                        onclick: move |_| {
+                        onclick: move |_| { crate::sound::click();
                             error_msg.set(None);
                             match resolve_migration_entry_action(&svc_migrate_entry, recovery_only) {
                                 Ok(next_mode) => auth_mode.set(next_mode),
@@ -1618,7 +1618,7 @@ pub fn AuthFlow(
                             role: "tab",
                             class: "auth-mode-tab",
                             "data-aeon-state": if mode == AuthFormMode::Unlock { "selected" } else { "idle" },
-                            onclick: move |_| {
+                            onclick: move |_| { crate::sound::click();
                                 error_msg.set(None);
                                 auth_mode.set(AuthFormMode::Unlock);
                             },
@@ -1629,7 +1629,7 @@ pub fn AuthFlow(
                             role: "tab",
                             class: "auth-mode-tab",
                             "data-aeon-state": if is_restore { "selected" } else { "idle" },
-                            onclick: move |_| {
+                            onclick: move |_| { crate::sound::click();
                                 error_msg.set(None);
                                 auth_mode.set(AuthFormMode::Shares);
                             },
@@ -1649,7 +1649,7 @@ pub fn AuthFlow(
                                 aria_selected: if mode == m_id { "true" } else { "false" },
                                 class: "auth-mode-tab",
                                 "data-aeon-state": if mode == m_id { "selected" } else { "idle" },
-                                onclick: move |_| {
+                                onclick: move |_| { crate::sound::click();
                                     error_msg.set(None);
                                     auth_mode.set(m_id);
                                 },
@@ -1734,7 +1734,7 @@ pub fn AuthFlow(
                                     aria_checked: if *restore_role.read() == r_id { "true" } else { "false" },
                                     class: "auth-mode-tab",
                                     "data-aeon-state": if *restore_role.read() == r_id { "selected" } else { "idle" },
-                                    onclick: move |_| restore_role.set(r_id),
+                                    onclick: move |_| { crate::sound::click(); restore_role.set(r_id) },
                                     "{r_label}"
                                 }
                             }
@@ -1783,7 +1783,7 @@ pub fn AuthFlow(
                             r#type: "button",
                             class: "auth-alt-link",
                             "data-aeon-part": "existing-wallet",
-                            onclick: move |_| {
+                            onclick: move |_| { crate::sound::click();
                                 error_msg.set(None);
                                 auth_mode.set(AuthFormMode::Signin);
                             },
@@ -1797,7 +1797,7 @@ pub fn AuthFlow(
                         button {
                             r#type: "button",
                             class: "auth-alt-link",
-                            onclick: move |_| {
+                            onclick: move |_| { crate::sound::click();
                                 error_msg.set(None);
                                 auth_mode.set(AuthFormMode::Signin);
                             },
@@ -1807,7 +1807,7 @@ pub fn AuthFlow(
                         button {
                             r#type: "button",
                             class: "auth-alt-link",
-                            onclick: move |_| {
+                            onclick: move |_| { crate::sound::click();
                                 error_msg.set(None);
                                 auth_mode.set(AuthFormMode::Create);
                             },
@@ -1847,14 +1847,14 @@ pub fn OnboardEntryPanel(
                     variant: button::ButtonVariant::Solid,
                     class: "btn btn-primary auth-entry-primary",
                     "data-aeon-part": "sign-in",
-                    onclick: move |_| on_sign_in.call(()),
+                    onclick: move |_| { crate::sound::click(); on_sign_in.call(()) },
                     button::Label { "Sign in" }
                 }
                 button::Root {
                     variant: button::ButtonVariant::Ghost,
                     class: "btn btn-ghost auth-entry-secondary",
                     "data-aeon-part": "create",
-                    onclick: move |_| on_create.call(()),
+                    onclick: move |_| { crate::sound::click(); on_create.call(()) },
                     button::Label { "Create new wallet" }
                 }
             }
@@ -1863,7 +1863,7 @@ pub fn OnboardEntryPanel(
                     variant: button::ButtonVariant::Ghost,
                     class: "auth-alt-link",
                     "data-aeon-part": "migrate",
-                    onclick: move |_| on_migrate.call(()),
+                    onclick: move |_| { crate::sound::click(); on_migrate.call(()) },
                     button::Label { "Recover an old HandCash wallet" }
                 }
             }
@@ -1925,7 +1925,7 @@ pub fn CreateKeysBackupPanel(
                         role: "tab",
                         aria_selected: if cur_kind == "split" { "true" } else { "false" },
                         class: if cur_kind == "split" { "btn btn-primary keys-backup-tab" } else { "btn btn-ghost keys-backup-tab" },
-                        onclick: move |_| {
+                        onclick: move |_| { crate::sound::click();
                             split_error.set(None);
                             if share_set.read().is_none() {
                                 let res = if let Some(ref svc) = svc_for_split {
@@ -1950,7 +1950,7 @@ pub fn CreateKeysBackupPanel(
                         role: "tab",
                         aria_selected: if cur_kind == "phrase" { "true" } else { "false" },
                         class: if cur_kind == "phrase" { "btn btn-primary keys-backup-tab" } else { "btn btn-ghost keys-backup-tab" },
-                        onclick: move |_| {
+                        onclick: move |_| { crate::sound::click();
                             split_error.set(None);
                             backup_kind.set("phrase");
                         },
@@ -2002,7 +2002,7 @@ pub fn CreateKeysBackupPanel(
                     button::Root {
                         variant: button::ButtonVariant::Ghost,
                         class: "btn btn-ghost",
-                        onclick: move |_| {
+                        onclick: move |_| { crate::sound::click();
                             let _ = crate::state::copy_secret_to_clipboard(&phrase_for_copy);
                             phrase_copied.set(true);
                         },
@@ -2013,7 +2013,7 @@ pub fn CreateKeysBackupPanel(
                     variant: button::ButtonVariant::Solid,
                     class: "btn btn-primary",
                     disabled: !can_confirm,
-                    onclick: move |_| {
+                    onclick: move |_| { crate::sound::click();
                         if let Some(ref svc) = svc_for_confirm {
                             let _ = svc.mark_keys_backup_confirmed(cur_kind);
                         }
@@ -2027,7 +2027,7 @@ pub fn CreateKeysBackupPanel(
                     variant: button::ButtonVariant::Ghost,
                     class: "btn btn-ghost",
                     "data-aeon-part": "backup-later",
-                    onclick: move |_| {
+                    onclick: move |_| { crate::sound::click();
                         if let Some(cb) = on_done {
                             cb.call(());
                         }
@@ -2115,7 +2115,7 @@ pub fn OnboardAcceptPanel(
                 button::Root {
                     variant: button::ButtonVariant::Solid,
                     class: "btn btn-primary auth-submit",
-                    onclick: move |_| {
+                    onclick: move |_| { crate::sound::click();
                         if let Some(cb) = on_done {
                             cb.call(*choice_sig.read());
                         }
@@ -2161,7 +2161,7 @@ pub fn OnboardFiatPanel(
                                 aria_selected: if selected { "true" } else { "false" },
                                 aria_label: "{code.iso()} — {code.name()}",
                                 "data-aeon-state": if selected { "selected" } else { "idle" },
-                                onclick: move |_| fiat_sig.set(code),
+                                onclick: move |_| { crate::sound::click(); fiat_sig.set(code) },
                                 span { class: "onboard-fiat-flag", aria_hidden: "true",
                                     crate::icons::FiatFlagIcon { code, size: 22 }
                                 }
@@ -2177,7 +2177,7 @@ pub fn OnboardFiatPanel(
                 button::Root {
                     variant: button::ButtonVariant::Solid,
                     class: "btn btn-primary auth-submit",
-                    onclick: move |_| {
+                    onclick: move |_| { crate::sound::click();
                         if let Some(cb) = on_done {
                             cb.call(*fiat_sig.read());
                         }
@@ -2265,7 +2265,7 @@ pub fn OnboardProtectPanel(
                 button::Root {
                     variant: button::ButtonVariant::Solid,
                     class: "btn btn-primary auth-submit",
-                    onclick: move |_| {
+                    onclick: move |_| { crate::sound::click();
                         if let Some(cb) = on_done {
                             cb.call(mode_sig.read().clone());
                         }
@@ -2303,13 +2303,13 @@ fn DeviceSignInPanel(
                 button::Root {
                     variant: button::ButtonVariant::Solid,
                     class: "btn btn-primary",
-                    onclick: move |_| on_start_migration.call(()),
+                    onclick: move |_| { crate::sound::click(); on_start_migration.call(()) },
                     button::Label { "Start BRC-100 migration" }
                 }
                 button::Root {
                     variant: button::ButtonVariant::Ghost,
                     class: "btn btn-ghost",
-                    onclick: move |_| on_recovery.call(()),
+                    onclick: move |_| { crate::sound::click(); on_recovery.call(()) },
                     button::Label { "Use recovery phrase" }
                 }
             }
@@ -2317,13 +2317,13 @@ fn DeviceSignInPanel(
                 button::Root {
                     variant: button::ButtonVariant::Ghost,
                     class: "btn btn-ghost",
-                    onclick: move |_| on_cancel.call(()),
+                    onclick: move |_| { crate::sound::click(); on_cancel.call(()) },
                     button::Label { "Back" }
                 }
                 button::Root {
                     variant: button::ButtonVariant::Ghost,
                     class: "btn btn-ghost",
-                    onclick: move |_| on_other_ways.call(()),
+                    onclick: move |_| { crate::sound::click(); on_other_ways.call(()) },
                     button::Label { "Other restore methods" }
                 }
             }
@@ -2357,7 +2357,7 @@ pub fn PasswordField(
                     r#type: "button",
                     class: "password-field-toggle",
                     aria_label: if is_vis { "Hide password" } else { "Show password" },
-                    onclick: move |_| visible.set(!is_vis),
+                    onclick: move |_| { crate::sound::click(); visible.set(!is_vis) },
                     if is_vis {
                         EyeOffIcon { size: 18 }
                     } else {
@@ -2445,7 +2445,7 @@ pub fn KeySliceList(
                                     r#type: "button",
                                     class: "key-slice-trigger",
                                     aria_expanded: is_open,
-                                    onclick: move |_| {
+                                    onclick: move |_| { crate::sound::click();
                                         let cur = *open_idx.read();
                                         open_idx.set(if cur == Some(index) { None } else { Some(index) });
                                     },
@@ -2472,7 +2472,7 @@ pub fn KeySliceList(
                                             button::Root {
                                                 variant: button::ButtonVariant::Solid,
                                                 class: "btn btn-primary",
-                                                onclick: move |_| {
+                                                onclick: move |_| { crate::sound::click();
                                                     match crate::state::copy_secret_to_clipboard(&share_copy) {
                                                         Ok(()) => {
                                                             toast.set(Some(ToastNotice {
@@ -2495,7 +2495,7 @@ pub fn KeySliceList(
                                             button::Root {
                                                 variant: button::ButtonVariant::Ghost,
                                                 class: "btn btn-ghost",
-                                                onclick: move |_| {
+                                                onclick: move |_| { crate::sound::click();
                                                     let fname = share_download_filename(index, total, &integrity_save);
                                                     let content = format!(
                                                         "# {destination}\n# integrity {integrity_save}\n# {issued_save}\n{share_save}\n"
@@ -2525,7 +2525,7 @@ pub fn KeySliceList(
                                                 variant: button::ButtonVariant::Ghost,
                                                 class: if saved { "btn btn-ghost" } else { "btn btn-primary" },
                                                 disabled: saved,
-                                                onclick: move |_| {
+                                                onclick: move |_| { crate::sound::click();
                                                     let mut next = saved_indices.read().clone();
                                                     next.insert(index);
                                                     saved_indices.set(next);
@@ -2553,7 +2553,7 @@ pub fn KeySliceList(
                     variant: button::ButtonVariant::Ghost,
                     class: "btn btn-ghost",
                     title: "Replace this set. Slices from the old set will not combine with the new ones.",
-                    onclick: move |evt| on_rotate.call(evt),
+                    onclick: move |evt| { crate::sound::click(); on_rotate.call(evt) },
                     button::Label { "Replace slice set" }
                 }
             }

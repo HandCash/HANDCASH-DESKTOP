@@ -82,7 +82,13 @@ pub fn DashboardSideColumn(
     toast: Signal<Option<ToastNotice>>,
 ) -> Element {
     let pending_perm = crate::ui::permissions::use_pending_permission();
-    let side_state = if pending_perm.is_some() { "permission" } else { "idle" };
+    let local_approval = try_use_context::<crate::ui::permissions::LocalApprovalSlot>();
+    let local_req = local_approval.and_then(|slot| slot.request.read().clone());
+    let side_state = if pending_perm.is_some() || local_req.is_some() {
+        "permission"
+    } else {
+        "idle"
+    };
     rsx! {
         aside {
             class: "dashboard-side",
@@ -150,6 +156,30 @@ pub fn DashboardSideColumn(
                         }
                     }
                 }
+            } else if let Some(req) = local_req {
+                {
+                    let req_id = req.id;
+                    rsx! {
+                        section {
+                            class: "panel permission-side-panel",
+                            aria_label: "Wallet confirmation",
+                            crate::ui::permissions::LocalApprovalPanel {
+                                request: req,
+                                placement: "inline".to_string(),
+                                on_confirm: move |_| {
+                                    if let Some(mut slot) = local_approval {
+                                        slot.decision.set(Some((req_id, true)));
+                                    }
+                                },
+                                on_cancel: move |_| {
+                                    if let Some(mut slot) = local_approval {
+                                        slot.decision.set(Some((req_id, false)));
+                                    }
+                                },
+                            }
+                        }
+                    }
+                }
             } else {
                 WhatIsBsvPanel {
                     active_coin,
@@ -202,9 +232,7 @@ pub fn TickerCoinSelectorPanel(
             }
         });
     }
-    let solana_enabled = services
-        .as_ref()
-        .is_some_and(|svc| crate::solana::is_enabled(svc));
+    let solana_enabled = true;
     let visible_coins = crate::solana::visible_market_coins(solana_enabled);
     let sol_lamports = if solana_enabled {
         services
@@ -263,7 +291,7 @@ pub fn TickerCoinSelectorPanel(
                                     aria_selected: selected,
                                     "data-aeon-part": "coin",
                                     "data-aeon-state": if selected { "selected" } else { "idle" },
-                                    onclick: move |_| on_pick.call(coin),
+                                    onclick: move |_| { crate::sound::click(); on_pick.call(coin) },
                                     span { class: "ticker-coin-option-mark", aria_hidden: true,
                                         if coin == MarketCoin::Bsv {
                                             BsvLogoMark { size: 22 }
@@ -348,9 +376,7 @@ pub fn WhatIsBsvPanel(
             }
         });
     }
-    let solana_enabled = services_side
-        .as_ref()
-        .is_some_and(|svc| crate::solana::is_enabled(svc));
+    let solana_enabled = true;
     let visible_coins = crate::solana::visible_market_coins(solana_enabled);
     let multi_coin = accepted_coins == AcceptedCoins::All;
     let view = *panel_view.read();
@@ -376,11 +402,7 @@ pub fn WhatIsBsvPanel(
                 return;
             };
             let coin = if accepted_coins == AcceptedCoins::All {
-                if raw_coin == MarketCoin::Sol && !crate::solana::is_enabled(svc) {
-                    MarketCoin::Bsv
-                } else {
-                    raw_coin
-                }
+                raw_coin
             } else {
                 MarketCoin::Bsv
             };
@@ -486,7 +508,7 @@ pub fn WhatIsBsvPanel(
                         div {
                             class: "bsv-market-body bsv-slide bsv-slide--compact",
                             "data-coin": current_coin.as_str(),
-                            onclick: move |_| {
+                            onclick: move |_| { crate::sound::click();
                                 if multi_coin {
                                     ticker.send(TickerEvent::Choose);
                                     if let Some(cb) = on_open_in_main {
@@ -503,7 +525,7 @@ pub fn WhatIsBsvPanel(
                                     aria_haspopup: "listbox",
                                     disabled: !multi_coin,
                                     title: "Choose the coin shown here",
-                                    onclick: move |evt| {
+                                    onclick: move |evt| { crate::sound::click();
                                         evt.stop_propagation();
                                         if multi_coin {
                                             ticker.send(TickerEvent::Choose);
@@ -556,7 +578,7 @@ pub fn WhatIsBsvPanel(
                                     r#type: "button",
                                     class: "{change_class}",
                                     title: "Click to cycle 24h → 7D → 1M",
-                                    onclick: move |evt| {
+                                    onclick: move |evt| { crate::sound::click();
                                         evt.stop_propagation();
                                         let mut cur = *panel_view.read();
                                         cur.chart_range = cur.chart_range.next();
@@ -575,7 +597,7 @@ pub fn WhatIsBsvPanel(
                                     r#type: "button",
                                     aria_label: "Show {coin.name()}",
                                     aria_current: if coin == current_coin { Some("true") } else { None },
-                                    onclick: move |evt| {
+                                    onclick: move |evt| { crate::sound::click();
                                         evt.stop_propagation();
                                         active_coin.set(coin);
                                     },
@@ -598,7 +620,7 @@ pub fn WhatIsBsvPanel(
                                     aria_label: "{current_coin.name()}. Choose the coin shown here",
                                     title: "Choose the coin shown here",
                                     disabled: !multi_coin,
-                                    onclick: move |_| {
+                                    onclick: move |_| { crate::sound::click();
                                         if multi_coin {
                                             ticker.send(TickerEvent::Choose);
                                         }
@@ -634,7 +656,7 @@ pub fn WhatIsBsvPanel(
                                         r#type: "button",
                                         class: "{change_class}",
                                         title: "Click to cycle 24h → 7D → 1M",
-                                        onclick: move |_| {
+                                        onclick: move |_| { crate::sound::click();
                                             let mut cur = *panel_view.read();
                                             cur.chart_range = cur.chart_range.next();
                                             panel_view.set(cur);
@@ -669,7 +691,7 @@ pub fn WhatIsBsvPanel(
                                     button {
                                         r#type: "button",
                                         class: if is_about { "bsv-about-trigger is-open" } else { "bsv-about-trigger" },
-                                        onclick: move |_| {
+                                        onclick: move |_| { crate::sound::click();
                                             let mut cur = *panel_view.read();
                                             cur.about_open = !cur.about_open;
                                             panel_view.set(cur);
@@ -691,7 +713,7 @@ pub fn WhatIsBsvPanel(
                                     r#type: "button",
                                     aria_label: "Show {coin.name()}",
                                     aria_current: if coin == current_coin { Some("true") } else { None },
-                                    onclick: move |_| active_coin.set(coin),
+                                    onclick: move |_| { crate::sound::click(); active_coin.set(coin) },
                                 }
                             }
                         }
@@ -713,7 +735,7 @@ pub fn WhatIsBsvPanel(
                             "data-aeon-part": "toast-cover",
                             "data-tone": tone,
                             title: "Dismiss",
-                            onclick: move |_| toast.set(None),
+                            onclick: move |_| { crate::sound::click(); toast.set(None) },
                             strong { class: "bsv-toast-title", "{t.title}" }
                             if let Some(b) = body_text {
                                 span { class: "bsv-toast-body", "{b}" }

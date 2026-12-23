@@ -564,21 +564,34 @@ pub fn copy_to_clipboard(text: &str) -> Result<(), String> {
         // the selection offer. Pipe via wl-copy (stdin only, never CLI args) so
         // wl-copy serves the selection reliably across focus/process changes.
         if is_wayland_session() && write_wayland_clipboard(text).is_ok() {
+            if !text.is_empty() {
+                crate::sound::play(crate::sound::WalletSound::Copy);
+            }
             return Ok(());
         }
         if with_persistent_arboard(|cb| cb.set_text(text.to_string())).is_ok() {
+            if !text.is_empty() {
+                crate::sound::play(crate::sound::WalletSound::Copy);
+            }
             return Ok(());
         }
         if write_linux_cli_clipboard("xclip", &["-selection", "clipboard"], text).is_ok()
             || write_linux_cli_clipboard("xsel", &["--clipboard", "--input"], text).is_ok()
         {
+            if !text.is_empty() {
+                crate::sound::play(crate::sound::WalletSound::Copy);
+            }
             return Ok(());
         }
         return Err("Failed to copy to clipboard.".into());
     }
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     {
-        with_persistent_arboard(|cb| cb.set_text(text.to_string()))
+        let res = with_persistent_arboard(|cb| cb.set_text(text.to_string()));
+        if res.is_ok() && !text.is_empty() {
+            crate::sound::play(crate::sound::WalletSound::Copy);
+        }
+        res
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     {

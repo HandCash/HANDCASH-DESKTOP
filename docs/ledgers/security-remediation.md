@@ -1,6 +1,6 @@
 # Live Ledger — Security Remediation (`HC-Rust-Audit`)
 
-Last consolidated: 2026-12-19 (`rust` @ `9230b967`, `v1.3.728`).  
+Last consolidated: 2026-12-22 (`master`, post pure-Rust cutover `task-1797821509688`).  
 Source plan: [`docs/rust-security-audit-remediation-plan.md`](../rust-security-audit-remediation-plan.md) · Audit: [`BMX-Casey94/HC-Rust-Audit`](https://github.com/BMX-Casey94/HC-Rust-Audit) (`SECURITY_AUDIT_VERIFIED.md`, Phase 2: **489 actionable findings** — 13 Critical, 70 High, 243 Medium, 163 Low).
 
 **Primary remediation commit:** `df8eabd6` (`rust` branch). Follow-up hardening through `9a372579`.
@@ -20,7 +20,7 @@ Source plan: [`docs/rust-security-audit-remediation-plan.md`](../rust-security-a
 | **W3.2** | BRC-150 lineage, issuer verification, market & direct offers | H/M6 | **OPEN** | Findings: `HC-S04-01`..`03`, `HC-S21-01`/`03`/`04`, `HC-S22-01`/`02`, `HC-S34-01` (H) + M6. Need full origin lineage walk, offer-token/`expiresAt` binding, seller receipt consent gating, broadcast-verdict commit gating. |
 | **W4.1** | Atomic swaps (BRC-178/256) & multi-coin settlement | H/M6 | **OPEN** | Findings: `HC-S23-03`/`04`, `HC-S26-01`, `HC-S39-01` (H) + M6. Need pre-broadcast funding intent persistence, v1 BSV refund co-sig binding, DOGE raw prevtx amount verification, quote disarm on edit. |
 | **W4.2** | Handles, certs, messagebox, URL/loopback & WebView IPC | H/M6 | **PARTIAL / OPEN** | Strict loopback URL helpers (`bridge_protocol.rs`, `brc185.rs`) and `brc100_server`/`spend_ledger` hardening landed (`93bed19e`, `971aa698`). Still verify/close WebView main-frame IPC (`HC-S37-01`), cert checks (`HC-S14-01`/`02`, `HC-S15-05`), and full BRC-103/104/33/78 auth (`HC-S20-01`..`06`). |
-| **W5.1** | Signed updater, endpoint migration & HTTP listener hardening | H/M6 | **PARTIAL / OPEN** | `native-desktop/` now has **0** `bcryderman.workers.dev` refs (`9a372579`, `d75737cb`); preprod defaults dropped (`971aa698`). Remaining: signed release-manifest updater (`HC-S10-02`), legacy TS worker defaults in `src/wallet/`, listener caps/manifest generator point (`HC-S10-03`). |
+| **W5.1** | Signed updater, endpoint migration & HTTP listener hardening | H/M6 | **PARTIAL / OPEN** | `native-desktop/` consolidated onto `handcash_primitives::{PUBLIC_BRC_CLOUD_ORIGIN, PUBLIC_BRC_CLOUD_HOST, PUBLIC_BRC_CLOUD_MESSAGEBOX_URL}` with **0** `bcryderman.workers.dev` prod refs (`9a372579`, `d75737cb`, `task-1797447944562`); preprod defaults dropped (`971aa698`); legacy TS `src/` removed (`task-1797821509688`); 0 prod `.unwrap()` in target custody/settlement/core files. Remaining: signed release-manifest updater (`HC-S10-02`), listener caps/manifest generator point (`HC-S10-03`). |
 | **W5.2** | Remaining UI/statechart guards & Medium/Low backlog | M6/M/L | **OPEN** | Score-6 Mediums (`HC-S02-01`, `HC-S29-04`, `HC-S33-02`, `HC-S35-03`, `HC-S36-01`, `HC-S40-03`, `HC-S42-01`, `HC-S44-03`, `HC-S45-05`, `HC-S48-02`) plus remaining 4–5 Medium and Low crate sweep. |
 
 ## Production custody exit gate
@@ -29,7 +29,7 @@ Before declaring mainnet custody ready (unblocking task `543f8547`):
 1. All **13 Critical** and **70 High** findings closed with negative/regression tests (`W3.1`–`W5.1` remaining).
 2. All **Score-6 Medium** findings closed or explicitly risk-accepted.
 3. `cargo test --workspace` green in `native-desktop/` and RSI render/eval clean for touched UI panels.
-4. Local install rebuilt (`./scripts/install-local.sh`) and pushed on `rust`.
+4. Local install rebuilt (`./scripts/install-local.sh`) and pushed on `master`.
 5. External re-verification pass against the release commit SHA (`docs/public-security-audit-scope.md`).
 
 ## Licensing gates (summary)

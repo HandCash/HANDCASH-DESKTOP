@@ -97,7 +97,7 @@ pub fn SupportAssistantPanel(
                     class: "support-tab-btn",
                     aria_selected: if active_tab == SupportTab::Faq { "true" } else { "false" },
                     "data-selected": if active_tab == SupportTab::Faq { Some("") } else { None },
-                    onclick: move |_| machine.send(SupportAssistantEvent::SelectTab(SupportTab::Faq)),
+                    onclick: move |_| { crate::sound::click(); machine.send(SupportAssistantEvent::SelectTab(SupportTab::Faq)) },
                     InfoIcon { size: 16 }
                     span { "FAQ" }
                 }
@@ -143,7 +143,7 @@ pub fn SupportAssistantPanel(
                                 button::Root {
                                     variant: button::ButtonVariant::Ghost,
                                     class: "btn btn-ghost settings-action-btn",
-                                    onclick: move |_| machine.send(SupportAssistantEvent::ClearQuery),
+                                    onclick: move |_| { crate::sound::click(); machine.send(SupportAssistantEvent::ClearQuery) },
                                     button::Label { "Clear" }
                                 }
                             }
@@ -156,7 +156,7 @@ pub fn SupportAssistantPanel(
                                     r#type: "button",
                                     class: "support-chip",
                                     "data-selected": if ctx.category == cat { Some("") } else { None },
-                                    onclick: move |_| machine.send(SupportAssistantEvent::SelectCategory(cat)),
+                                    onclick: move |_| { crate::sound::click(); machine.send(SupportAssistantEvent::SelectCategory(cat)) },
                                     "{cat.label()}"
                                 }
                             }
@@ -169,7 +169,7 @@ pub fn SupportAssistantPanel(
                                     button::Root {
                                         variant: button::ButtonVariant::Ghost,
                                         class: "btn btn-ghost",
-                                        onclick: move |_| machine.send(SupportAssistantEvent::Reset),
+                                        onclick: move |_| { crate::sound::click(); machine.send(SupportAssistantEvent::Reset) },
                                         button::Label { "Show all topics" }
                                     }
                                     button::Root {
@@ -193,7 +193,7 @@ pub fn SupportAssistantPanel(
                                                 class: "settings-nav-row",
                                                 "data-aeon-scope": "listRow",
                                                 "data-aeon-part": "root",
-                                                onclick: move |_| {
+                                                onclick: move |_| { crate::sound::click();
                                                     machine.send(SupportAssistantEvent::OpenTopic(topic.id.to_string()));
                                                 },
                                                 span { "data-aeon-scope": "listRow", "data-aeon-part": "content",
@@ -219,7 +219,7 @@ pub fn SupportAssistantPanel(
                                     button::Root {
                                         variant: button::ButtonVariant::Ghost,
                                         class: "btn btn-ghost settings-action-btn",
-                                        onclick: move |_| machine.send(SupportAssistantEvent::CloseTopic),
+                                        onclick: move |_| { crate::sound::click(); machine.send(SupportAssistantEvent::CloseTopic) },
                                         button::Label { "← All topics" }
                                     }
                                     span { class: "spec-tag", "{topic.wallet_layer}" }
@@ -249,7 +249,7 @@ pub fn SupportAssistantPanel(
                                         button::Root {
                                             variant: button::ButtonVariant::Ghost,
                                             class: "btn btn-ghost",
-                                            onclick: move |_| nav_child.set(Some(NavChild::Setting(sub))),
+                                            onclick: move |_| { crate::sound::click(); nav_child.set(Some(NavChild::Setting(sub))) },
                                             button::Label { "Open {sub.label()}" }
                                         }
                                     }
@@ -263,7 +263,7 @@ pub fn SupportAssistantPanel(
                                 button::Root {
                                     variant: button::ButtonVariant::Ghost,
                                     class: "btn btn-ghost",
-                                    onclick: move |_| machine.send(SupportAssistantEvent::CloseTopic),
+                                    onclick: move |_| { crate::sound::click(); machine.send(SupportAssistantEvent::CloseTopic) },
                                     button::Label { "Back to FAQ" }
                                 }
                             }
@@ -337,7 +337,7 @@ pub fn SupportAssistantPanel(
                                                             button::Root {
                                                                 variant: button::ButtonVariant::Ghost,
                                                                 class: "btn btn-ghost settings-action-btn",
-                                                                onclick: move |_| {
+                                                                onclick: move |_| { crate::sound::click();
                                                                     machine.send(SupportAssistantEvent::OpenTopic(topic_id.to_string()));
                                                                 },
                                                                 button::Label { "Guide" }
@@ -346,7 +346,7 @@ pub fn SupportAssistantPanel(
                                                             button::Root {
                                                                 variant: button::ButtonVariant::Ghost,
                                                                 class: "btn btn-ghost settings-action-btn",
-                                                                onclick: move |_| nav_child.set(Some(NavChild::Setting(sub))),
+                                                                onclick: move |_| { crate::sound::click(); nav_child.set(Some(NavChild::Setting(sub))) },
                                                                 button::Label { "Open" }
                                                             }
                                                         }
@@ -453,21 +453,21 @@ pub fn SupportAssistantPanel(
                                 button::Root {
                                     variant: button::ButtonVariant::Ghost,
                                     class: "btn btn-ghost settings-action-btn",
-                                    onclick: move |_| nav_child.set(Some(NavChild::Setting(SettingSubpage::WalletHealth))),
+                                    onclick: move |_| { crate::sound::click(); nav_child.set(Some(NavChild::Setting(SettingSubpage::WalletHealth))) },
                                     ActivityIcon { size: 16 }
                                     button::Label { "Wallet health" }
                                 }
                                 button::Root {
                                     variant: button::ButtonVariant::Ghost,
                                     class: "btn btn-ghost settings-action-btn",
-                                    onclick: move |_| nav_child.set(Some(NavChild::Setting(SettingSubpage::RecoverTx))),
+                                    onclick: move |_| { crate::sound::click(); nav_child.set(Some(NavChild::Setting(SettingSubpage::RecoverTx))) },
                                     RefreshIcon { size: 16 }
                                     button::Label { "Recover from transaction" }
                                 }
                                 button::Root {
                                     variant: button::ButtonVariant::Ghost,
                                     class: "btn btn-ghost settings-action-btn",
-                                    onclick: move |_| nav_child.set(Some(NavChild::Setting(SettingSubpage::Logs))),
+                                    onclick: move |_| { crate::sound::click(); nav_child.set(Some(NavChild::Setting(SettingSubpage::Logs))) },
                                     FileIcon { size: 16 }
                                     button::Label { "Session logs" }
                                 }

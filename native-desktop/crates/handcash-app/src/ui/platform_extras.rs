@@ -188,7 +188,7 @@ pub fn UpdatePrompt(
                                         button::Root {
                                             variant: button::ButtonVariant::Solid,
                                             class: "btn btn-primary",
-                                            onclick: move |_| {
+                                            onclick: move |_| { crate::sound::click();
                                                 update_chart.send(UpdateEvent::Download);
                                                 if let Some(cb) = on_download { cb.call(()); }
                                             },
@@ -198,7 +198,7 @@ pub fn UpdatePrompt(
                                         button::Root {
                                             variant: button::ButtonVariant::Solid,
                                             class: "btn btn-primary",
-                                            onclick: move |_| {
+                                            onclick: move |_| { crate::sound::click();
                                                 update_chart.send(UpdateEvent::Install);
                                                 if let Some(cb) = on_install { cb.call(()); }
                                             },
@@ -214,7 +214,7 @@ pub fn UpdatePrompt(
                                     "data-aeon-scope": "toast",
                                     "data-aeon-part": "closeTrigger",
                                     aria_label: "Dismiss",
-                                    onclick: move |_| {
+                                    onclick: move |_| { crate::sound::click();
                                         update_chart.send(UpdateEvent::DismissPrompt);
                                         if let Some(cb) = on_dismiss { cb.call(()); }
                                     },
@@ -263,14 +263,14 @@ pub fn UpdatePrompt(
                                 prompt::Actions {
                                     prompt::Secondary {
                                         class: "btn btn-ghost",
-                                        onclick: move |_| {
+                                        onclick: move |_| { crate::sound::click();
                                             if let Some(cb) = on_dismiss { cb.call(()); }
                                         },
                                         "Later"
                                     }
                                     prompt::Primary {
                                         class: "btn btn-primary",
-                                        onclick: move |_| {
+                                        onclick: move |_| { crate::sound::click();
                                             update_chart.send(UpdateEvent::Install);
                                             if let Some(cb) = on_install { cb.call(()); }
                                         },
@@ -371,21 +371,18 @@ pub fn CallDock(
                 if incoming {
                     button::Root {
                         class: "btn",
-                        onclick: move |_| { if let Some(cb) = on_accept { cb.call(()); } },
-                        button::Label { "Answer" }
+                        onclick: move |_| { crate::sound::click(); if let Some(cb) = on_accept { cb.call(()); } },                        button::Label { "Answer" }
                     }
                     button::Root {
                         variant: button::ButtonVariant::Ghost,
                         class: "btn btn-ghost",
-                        onclick: move |_| { if let Some(cb) = on_decline { cb.call(()); } },
-                        button::Label { "Decline" }
+                        onclick: move |_| { crate::sound::click(); if let Some(cb) = on_decline { cb.call(()); } },                        button::Label { "Decline" }
                     }
                 } else if ended {
                     button::Root {
                         variant: button::ButtonVariant::Ghost,
                         class: "btn btn-ghost",
-                        onclick: move |_| { if let Some(cb) = on_dismiss { cb.call(()); } },
-                        button::Label { "Close" }
+                        onclick: move |_| { crate::sound::click(); if let Some(cb) = on_dismiss { cb.call(()); } },                        button::Label { "Close" }
                     }
                 } else {
                     if live {
@@ -393,21 +390,18 @@ pub fn CallDock(
                             variant: button::ButtonVariant::Ghost,
                             class: "btn btn-ghost",
                             aria_pressed: if muted { "true" } else { "false" },
-                            onclick: move |_| { if let Some(cb) = on_toggle_mute { cb.call(()); } },
-                            button::Label { if muted { "Unmute" } else { "Mute" } }
+                            onclick: move |_| { crate::sound::click(); if let Some(cb) = on_toggle_mute { cb.call(()); } },                            button::Label { if muted { "Unmute" } else { "Mute" } }
                         }
                         button::Root {
                             variant: button::ButtonVariant::Ghost,
                             class: "btn btn-ghost",
                             aria_pressed: if camera_on { "true" } else { "false" },
-                            onclick: move |_| { if let Some(cb) = on_toggle_camera { cb.call(()); } },
-                            button::Label { if camera_on { "Camera off" } else { "Camera on" } }
+                            onclick: move |_| { crate::sound::click(); if let Some(cb) = on_toggle_camera { cb.call(()); } },                            button::Label { if camera_on { "Camera off" } else { "Camera on" } }
                         }
                     }
                     button::Root {
                         class: "btn",
-                        onclick: move |_| { if let Some(cb) = on_hang_up { cb.call(()); } },
-                        button::Label { if live { "Hang up" } else { "Cancel" } }
+                        onclick: move |_| { crate::sound::click(); if let Some(cb) = on_hang_up { cb.call(()); } },                        button::Label { if live { "Hang up" } else { "Cancel" } }
                     }
                 }
             }

@@ -60,7 +60,8 @@ pub const BACKUP_DEFERRED_KEY: &str = "handcash.brc100.backupDeferred";
 pub const BACKUP_FORMATS_SAVED_KEY: &str = "handcash.backup.formatsSaved.v1";
 pub const DEVICE_ID_STORAGE_KEY: &str = "handcash.brc100.deviceId.v1";
 pub const DEVICE_WALLETS_STORAGE_KEY: &str = "handcash.brc100.deviceWallets.v1";
-pub const SUGGESTED_HISTORY_BACKUP_BASE_URL: &str = crate::health::PUBLIC_BRC_CLOUD_ORIGIN;
+pub const SUGGESTED_HISTORY_BACKUP_BASE_URL: &str =
+    handcash_primitives::HANDCASH_SERVICES_PROXY_URL;
 pub const APPEARANCE_STORAGE_KEY: &str = "handcash.appearance";
 pub const FIAT_CURRENCY_STORAGE_KEY: &str = "handcash.brc100.fiatCurrency";
 pub const BSV_USD_STORAGE_KEY: &str = "handcash.brc100.bsvUsd";
@@ -163,7 +164,7 @@ impl LabFeature {
         match self {
             Self::LocalHandCashHosts => "Local HandCash hosts",
             Self::ArcUsdc => "Wrap USDC (Arc)",
-            Self::Solana => "Solana & SPL tokens",
+            Self::Solana => "Solana dApp bridge",
             Self::P2pChatCalls => "P2P chat & calls",
             Self::InAppBrowser => "In-app browser",
             Self::P2pAtomicSwaps => "P2P atomic swaps",
@@ -176,7 +177,7 @@ impl LabFeature {
         match self {
             Self::LocalHandCashHosts => "Treat pages on localhost as HandCash sites for migrate, handle claim and market listing. For local testing only.",
             Self::ArcUsdc => "Experimental: wrap USDC on Arc onto BSV claim units (not Ethereum or other networks). Holding, send and receive do not need this. Off by default; lab wrap credits a local claim ledger (live Arc payout still unfinished).",
-            Self::Solana => "Experimental: hold, send and receive SOL and SPL tokens with per-account Ed25519 keys over a direct Solana RPC (never routed through HandCash servers).",
+            Self::Solana => "Experimental: expose the Solana Wallet Standard dApp bridge inside the in-app browser. Basic SOL & SPL balance, receive, send, and RPC settings work without Labs.",
             Self::P2pChatCalls => "Experimental: encrypted peer-to-peer messaging and call signaling over BRC-33/78. Off by default; Friends and peer payments stay in core.",
             Self::InAppBrowser => "Experimental: open connected apps and web links inside HandCash’s isolated in-app browser instead of your system browser.",
             Self::P2pAtomicSwaps => "Experimental: direct wallet-to-wallet HTLC swap offer book and standing offers. Standard Exolix swaps stay in core.",
@@ -2184,6 +2185,10 @@ pub struct AppServices {
     market_chart_inflight: Mutex<HashSet<MarketCoin>>,
     /// Monotonic counter for debounced identity metadata syncs.
     metadata_sync_seq: std::sync::atomic::AtomicU64,
+    /// Monotonic counter for debounced automatic BRC-39 cloud uploads.
+    history_upload_seq: std::sync::atomic::AtomicU64,
+    /// Set after wallet mutations so the background service schedules a debounced cloud backup.
+    history_backup_dirty: std::sync::atomic::AtomicBool,
     /// Optional base URL override for identity metadata sync (tests / local mock server).
     metadata_base_override: Mutex<Option<String>>,
     patch_tx: watch::Sender<u64>,
@@ -2311,6 +2316,8 @@ impl AppServices {
             market_board_inflight: std::sync::atomic::AtomicBool::new(false),
             market_chart_inflight: Mutex::new(HashSet::new()),
             metadata_sync_seq: std::sync::atomic::AtomicU64::new(0),
+            history_upload_seq: std::sync::atomic::AtomicU64::new(0),
+            history_backup_dirty: std::sync::atomic::AtomicBool::new(false),
             metadata_base_override: Mutex::new(None),
             patch_tx,
             theme_tx,
@@ -2440,8 +2447,7 @@ impl AppServices {
         if self.is_network_disabled() || self.is_market_rate_limited() {
             return;
         }
-        let sol_lab = self.lab_enabled(LabFeature::Solana);
-        let coins = crate::solana::visible_market_coins(sol_lab);
+        let coins = crate::solana::visible_market_coins(true);
         let now = now_ms();
         if !force && self.current_market_board().is_board_fresh(&coins, now) {
             return;
@@ -2676,12 +2682,7 @@ impl AppServices {
         let prev = self.current_fx_rates();
         let mut coin_usd_prices = prev.coin_usd_prices.clone();
         coin_usd_prices.entry("arc-usd".into()).or_insert(1.0);
-        let sol_lab = self.lab_enabled(LabFeature::Solana);
-        let cg_ids = if sol_lab {
-            "bitcoin-cash-sv,litecoin,bitcoin-cash,bitcoin,dogecoin,solana"
-        } else {
-            "bitcoin-cash-sv,litecoin,bitcoin-cash,bitcoin,dogecoin"
-        };
+        let cg_ids = "bitcoin-cash-sv,litecoin,bitcoin-cash,bitcoin,dogecoin,solana";
         let cg_url = format!(
             "https://api.coingecko.com/api/v3/simple/price?ids={cg_ids}&vs_currencies={vs}"
         );
@@ -2704,9 +2705,6 @@ impl AppServices {
                         ("dogecoin", "doge"),
                         ("solana", "sol"),
                     ] {
-                        if coin_key == "sol" && !sol_lab {
-                            continue;
-                        }
                         if let Some(usd_px) = v
                             .get(gecko_id)
                             .and_then(|o| o.get("usd"))
@@ -3042,6 +3040,7 @@ impl AppServices {
         let _ = self
             .durable
             .set(SFX_PREF_KEY, if enabled { "1" } else { "0" }, false);
+        crate::sound::set_sfx_enabled_global(enabled);
     }
 
     pub fn load_collection_view(&self) -> CollectionView {
@@ -3169,6 +3168,78 @@ impl AppServices {
                     created_at: now,
                     handle,
                     messagebox: None,
+                };
+                list.push(rec.clone());
+                Ok(rec)
+            })
+    }
+
+    /// Save (or backfill handle/messagebox metadata on) a cryptographically verified
+    /// BRC-169 handle contact.
+    pub fn add_verified_handle_friend(
+        &self,
+        identity_key: &str,
+        handle: &str,
+        display: &str,
+        messagebox: Option<&str>,
+    ) -> Result<FriendRecord, String> {
+        let norm_ik = identity_key.trim().to_ascii_lowercase();
+        handcash_primitives::keys::parse_public_key_hex(&norm_ik)
+            .map_err(|e| format!("Invalid identity key: {e}"))?;
+        let clean_handle = handle
+            .trim()
+            .trim_start_matches("@$")
+            .trim_start_matches('$')
+            .trim_start_matches('@')
+            .to_ascii_lowercase();
+        if clean_handle.is_empty() {
+            return Err("Handle cannot be empty.".into());
+        }
+        let stored_handle = format!("${clean_handle}");
+        let label = {
+            let t = display.trim();
+            if t.is_empty() {
+                stored_handle.clone()
+            } else {
+                t.to_string()
+            }
+        };
+        let stored_mb = messagebox
+            .map(str::trim)
+            .filter(|s| handcash_shell::bridge_protocol::is_allowed_https_or_loopback_url(s))
+            .map(ToString::to_string);
+        let scoped = self.friends_storage_key();
+        let now = now_ms();
+        self.durable
+            .update_json::<Vec<FriendRecord>, _, _>(&scoped, Vec::new, |list| {
+                if let Some(existing) = list
+                    .iter_mut()
+                    .find(|f| f.identity_key.trim().eq_ignore_ascii_case(&norm_ik))
+                {
+                    let mut updated = false;
+                    if existing.handle.is_none() {
+                        existing.handle = Some(stored_handle.clone());
+                        updated = true;
+                    }
+                    if existing.messagebox.is_none() && stored_mb.is_some() {
+                        existing.messagebox = stored_mb.clone();
+                        updated = true;
+                    }
+                    if updated {
+                        return Ok(existing.clone());
+                    }
+                    return Err(format!(
+                        "Already in your friends list as {}.",
+                        existing.label
+                    ));
+                }
+                let rec = FriendRecord {
+                    id: format!("fr-{now}-{}", list.len() + 1),
+                    label,
+                    identity_key: norm_ik,
+                    created_at: now,
+                    handle: Some(stored_handle),
+                    messagebox: stored_mb,
                 };
                 list.push(rec.clone());
                 Ok(rec)
@@ -3958,6 +4029,12 @@ impl AppServices {
                     // Re-check holder.json roughly every 5 minutes (60 * 5 s = HOLDING_WATCH_MS).
                     if tick % 60 == 0 {
                         crate::native_services::reconcile_vault_holdings(&svc).await;
+                    }
+                    if svc
+                        .history_backup_dirty
+                        .swap(false, std::sync::atomic::Ordering::SeqCst)
+                    {
+                        svc.schedule_history_backup_upload(45_000, true);
                     }
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(
@@ -6680,7 +6757,10 @@ impl AppServices {
                                 && existing_kind.starts_with("market-purchase"));
                         let is_action_mint_or_token = direction == "in"
                             && (is_item || is_token)
-                            && matches!(existing_kind.as_str(), "action" | "tx" | "payment" | "");
+                            && matches!(
+                                existing_kind.as_str(),
+                                "action" | "tx" | "payment" | "issue-ipt" | "issue-bnt" | "mint-bnt" | ""
+                            );
                         if (is_market && !is_self_deal) || is_action_mint_or_token {
                             Some(idx)
                         } else {
@@ -7849,6 +7929,27 @@ impl AppServices {
         ),
         String,
     > {
+        self.resolve_send_recipient_detailed_with_verified(raw, satoshis, summary, deriver, None)
+    }
+
+    /// Same as [`Self::resolve_send_recipient_detailed`], accepting an already-verified
+    /// BRC-169 remote handle resolution result so async send paths never block inside tokio.
+    pub fn resolve_send_recipient_detailed_with_verified(
+        &self,
+        raw: &str,
+        satoshis: u64,
+        summary: &SessionSummary,
+        deriver: &KeyDeriver,
+        verified_handle: Option<&crate::brc100_native::VerifiedCloudHandle>,
+    ) -> Result<
+        (
+            Vec<u8>,
+            Option<String>,
+            Option<handcash_storage::NewOutputSpec>,
+            Option<PeerBrc29Remittance>,
+        ),
+        String,
+    > {
         let kind = crate::machines::classify_recipient(raw)
             .ok_or_else(|| "Enter a valid BSV address, peerpay: URI, $handle, or wallet key.".to_string())?;
         let own_ik_low = summary.identity_key.trim().to_ascii_lowercase();
@@ -7961,21 +8062,32 @@ impl AppServices {
                 }
             }
             crate::machines::RecipientKind::Handle(handle) => {
-                let needle = handle.trim_start_matches('$').to_ascii_lowercase();
-                let own_handle = summary.handle.trim().trim_start_matches('$').to_ascii_lowercase();
+                let needle = handle.trim_start_matches(['$', '@']).to_ascii_lowercase();
+                if let Some(verified) = verified_handle {
+                    let display = if verified.domain == crate::brc100_native::HOME_HANDLE_DOMAIN {
+                        format!("${}", verified.handle)
+                    } else {
+                        format!("@{}@{}", verified.handle, verified.domain)
+                    };
+                    if verified.identity_key.trim().eq_ignore_ascii_case(&own_ik_low) {
+                        let (script, spec) = derive_self_brc29()?;
+                        return Ok((script, Some(display), Some(spec), None));
+                    }
+                    let (script, remit) =
+                        derive_peer_brc29(&verified.identity_key, verified.messagebox.clone())?;
+                    return Ok((script, Some(display), None, Some(remit)));
+                }
+                if needle.contains('@') {
+                    return Err(format!(
+                        "Could not verify handle @{needle} via BRC-169."
+                    ));
+                }
+                let own_handle = summary.handle.trim().trim_start_matches(['$', '@']).to_ascii_lowercase();
                 if !own_handle.is_empty() && needle == own_handle {
                     let (script, spec) = derive_self_brc29()?;
                     return Ok((script, Some(format!("${needle}")), Some(spec), None));
                 }
-                let friends = self.list_friends();
-                let found = friends.into_iter().find(|f| {
-                    f.handle
-                        .as_deref()
-                        .map(|h| h.trim().trim_start_matches('$').to_ascii_lowercase())
-                        .is_some_and(|h| h == needle)
-                        || f.label.trim().trim_start_matches('$').to_ascii_lowercase() == needle
-                });
-                let Some(friend) = found else {
+                let Some(friend) = self.lookup_local_handle_friend(&needle, None) else {
                     return Err(format!(
                         "Handle ${needle} is not in your contacts yet — add them or send to a BSV address or peerpay: URI."
                     ));
@@ -8045,16 +8157,13 @@ impl AppServices {
                 Ok((script, Some(identity_key)))
             }
             crate::machines::RecipientKind::Handle(handle) => {
-                let needle = handle.trim_start_matches('$').to_ascii_lowercase();
-                let friends = self.list_friends();
-                let found = friends.into_iter().find(|f| {
-                    f.handle
-                        .as_deref()
-                        .map(|h| h.trim().trim_start_matches('$').to_ascii_lowercase())
-                        .is_some_and(|h| h == needle)
-                        || f.label.trim().trim_start_matches('$').to_ascii_lowercase() == needle
-                });
-                let Some(friend) = found else {
+                let needle = handle.trim_start_matches(['$', '@']).to_ascii_lowercase();
+                if needle.contains('@') {
+                    return Err(format!(
+                        "Could not verify handle @{needle} via BRC-169."
+                    ));
+                }
+                let Some(friend) = self.lookup_local_handle_friend(&needle, None) else {
                     return Err(format!(
                         "Handle ${needle} is not in your contacts yet — add them or send to a BSV address or peerpay: URI."
                     ));
@@ -8106,7 +8215,12 @@ impl AppServices {
                 Ok(())
             }
             crate::machines::RecipientKind::Handle(handle) => {
-                let needle = handle.trim_start_matches('$').to_ascii_lowercase();
+                let needle = handle.trim_start_matches(['$', '@']).to_ascii_lowercase();
+                if needle.contains('@') {
+                    return Err(format!(
+                        "Could not verify handle @{needle} via BRC-169."
+                    ));
+                }
                 let own_handle = if let Some(idx) = viewed_index {
                     self.view_account_summary(idx).map(|s| s.handle)
                 } else {
@@ -8114,20 +8228,12 @@ impl AppServices {
                 };
                 if own_handle
                     .as_deref()
-                    .map(|h| h.trim().trim_start_matches('$').to_ascii_lowercase())
+                    .map(|h| h.trim().trim_start_matches(['$', '@']).to_ascii_lowercase())
                     .is_some_and(|h| !h.is_empty() && h == needle)
                 {
                     return Ok(());
                 }
-                let friends = self.list_friends_for_account(viewed_index);
-                let found = friends.into_iter().find(|f| {
-                    f.handle
-                        .as_deref()
-                        .map(|h| h.trim().trim_start_matches('$').to_ascii_lowercase())
-                        .is_some_and(|h| h == needle)
-                        || f.label.trim().trim_start_matches('$').to_ascii_lowercase() == needle
-                });
-                let Some(friend) = found else {
+                let Some(friend) = self.lookup_local_handle_friend(&needle, viewed_index) else {
                     return Err(format!(
                         "Handle ${needle} is not in your contacts yet — add them or send to a BSV address or peerpay: URI."
                     ));
@@ -8137,6 +8243,101 @@ impl AppServices {
                 Ok(())
             }
         }
+    }
+
+    fn lookup_local_handle_friend(
+        &self,
+        needle: &str,
+        viewed_index: Option<u32>,
+    ) -> Option<FriendRecord> {
+        let clean = needle
+            .trim()
+            .trim_start_matches("@$")
+            .trim_start_matches('$')
+            .trim_start_matches('@')
+            .to_ascii_lowercase();
+        if clean.is_empty() || clean.contains('@') {
+            return None;
+        }
+        let friends = self.list_friends_for_account(viewed_index);
+        friends
+            .iter()
+            .find(|f| {
+                f.handle
+                    .as_deref()
+                    .map(|h| {
+                        h.trim()
+                            .trim_start_matches("@$")
+                            .trim_start_matches('$')
+                            .trim_start_matches('@')
+                            .to_ascii_lowercase()
+                    })
+                    .is_some_and(|h| h == clean)
+            })
+            .or_else(|| {
+                friends.iter().find(|f| {
+                    f.label
+                        .trim()
+                        .trim_start_matches("@$")
+                        .trim_start_matches('$')
+                        .trim_start_matches('@')
+                        .to_ascii_lowercase()
+                        == clean
+                })
+            })
+            .cloned()
+    }
+
+    /// Validate a handle recipient locally (own handle or saved contact), or resolve and
+    /// cryptographically verify it via BRC-169 on a blocking worker thread when online.
+    async fn resolve_handle_for_send_async(
+        &self,
+        handle: &str,
+        viewed_index: Option<u32>,
+    ) -> Result<Option<crate::brc100_native::VerifiedCloudHandle>, String> {
+        let needle = handle.trim().trim_start_matches(['$', '@']).to_ascii_lowercase();
+        if !needle.contains('@') {
+            let own_handle = if let Some(idx) = viewed_index {
+                self.view_account_summary(idx).map(|s| s.handle)
+            } else {
+                self.current_session_summary().map(|s| s.handle)
+            };
+            if own_handle
+                .as_deref()
+                .map(|h| h.trim().trim_start_matches(['$', '@']).to_ascii_lowercase())
+                .is_some_and(|h| !h.is_empty() && h == needle)
+            {
+                return Ok(None);
+            }
+            if let Some(friend) = self.lookup_local_handle_friend(&needle, viewed_index) {
+                handcash_primitives::keys::parse_public_key_hex(&friend.identity_key)
+                    .map_err(|e| format!("Could not derive recipient key: {e}"))?;
+                return Ok(None);
+            }
+        }
+        if self.is_network_disabled() {
+            return Err(format!(
+                "Handle ${needle} is not in your contacts yet — add them or send to a BSV address or peerpay: URI."
+            ));
+        }
+        let base = crate::brc100_native::resolve_handles_base_url(self);
+        let raw_query = if needle.contains('@') {
+            format!("@{needle}")
+        } else {
+            format!("${needle}")
+        };
+        let verified = tokio::task::spawn_blocking(move || {
+            crate::brc100_native::resolve_and_verify_cloud_handle_with_base(
+                &raw_query,
+                &base,
+                crate::brc100_native::HOME_HANDLE_CERTIFIER_PUB,
+            )
+        })
+        .await
+        .map_err(|e| format!("Handle resolution task failed: {e}"))??;
+        handcash_primitives::keys::parse_public_key_hex(&verified.identity_key)
+            .map_err(|e| format!("Could not derive recipient key: {e}"))?;
+        Ok(Some(verified))
     }
 
     /// Execute a native BSV send through `WalletEngine::send_bsv` and `Broadcaster::post_beef`.
@@ -8167,7 +8368,15 @@ impl AppServices {
             }
         }
         let viewed_idx = self.persisted_viewed_account_index();
-        self.validate_send_recipient(recipient, viewed_idx)?;
+        let remote_handle = match crate::machines::classify_recipient(recipient) {
+            Some(crate::machines::RecipientKind::Handle(h)) => {
+                self.resolve_handle_for_send_async(&h, viewed_idx).await?
+            }
+            _ => {
+                self.validate_send_recipient(recipient, viewed_idx)?;
+                None
+            }
+        };
         if let Some(viewed_idx) = viewed_idx {
             self.take_viewed_account_for_spend(viewed_idx).await?;
         }
@@ -8182,8 +8391,14 @@ impl AppServices {
             )
         };
         let _ = self.seed_engine_from_toolbox_if_empty(&summary).await;
-        let (locking_script, counterparty, self_output_spec, peer_brc29) =
-            self.resolve_send_recipient_detailed(recipient, satoshis, &summary, &deriver)?;
+        let (locking_script, counterparty, self_output_spec, peer_brc29) = self
+            .resolve_send_recipient_detailed_with_verified(
+                recipient,
+                satoshis,
+                &summary,
+                &deriver,
+                remote_handle.as_ref(),
+            )?;
         let is_self_send = self_output_spec.is_some();
         let recipient_script_for_notice = locking_script.clone();
         crate::native_services::ensure_holding_fresh(self).await?;
@@ -8227,6 +8442,7 @@ impl AppServices {
         {
             self.persist_last_trusted_balance(&summary, bal.displayed_sats);
         }
+        self.mark_history_backup_dirty();
         let rejected = matches!(&res.broadcast_verdict, Some(handcash_net::BroadcastVerdict::ProvenRejected { .. }));
         let send_ts = now_ms();
         if let (Some(remit), false) = (peer_brc29, rejected) {
@@ -8359,7 +8575,15 @@ impl AppServices {
             }
         }
         let viewed_idx = self.persisted_viewed_account_index();
-        self.validate_send_recipient(recipient, viewed_idx)?;
+        let remote_handle = match crate::machines::classify_recipient(recipient) {
+            Some(crate::machines::RecipientKind::Handle(h)) => {
+                self.resolve_handle_for_send_async(&h, viewed_idx).await?
+            }
+            _ => {
+                self.validate_send_recipient(recipient, viewed_idx)?;
+                None
+            }
+        };
         if let Some(viewed_idx) = viewed_idx {
             self.take_viewed_account_for_spend(viewed_idx).await?;
         }
@@ -8440,35 +8664,50 @@ impl AppServices {
                 }
             }
             crate::machines::RecipientKind::Handle(handle) => {
-                let needle = handle.trim_start_matches('$').to_ascii_lowercase();
-                let own_handle = summary
-                    .handle
-                    .trim()
-                    .trim_start_matches('$')
-                    .to_ascii_lowercase();
-                if !own_handle.is_empty() && needle == own_handle {
-                    ResolvedItemTarget::SelfBrc29(format!("${needle}"))
-                } else {
-                    let found = self.list_friends().into_iter().find(|f| {
-                        f.handle
-                            .as_deref()
-                            .map(|h| h.trim().trim_start_matches('$').to_ascii_lowercase())
-                            .is_some_and(|h| h == needle)
-                            || f.label.trim().trim_start_matches('$').to_ascii_lowercase() == needle
-                    });
-                    let Some(friend) = found else {
-                        return Err(format!(
-                            "Handle ${needle} is not in your contacts yet — add them or send to a BSV address or peerpay: URI."
-                        ));
+                let needle = handle.trim_start_matches(['$', '@']).to_ascii_lowercase();
+                if let Some(verified) = remote_handle {
+                    let display = if verified.domain == crate::brc100_native::HOME_HANDLE_DOMAIN {
+                        format!("${}", verified.handle)
+                    } else {
+                        format!("@{}@{}", verified.handle, verified.domain)
                     };
-                    let norm_ik = friend.identity_key.trim().to_ascii_lowercase();
+                    let norm_ik = verified.identity_key.trim().to_ascii_lowercase();
                     if norm_ik == own_ik_low {
-                        ResolvedItemTarget::SelfBrc29(format!("${needle}"))
+                        ResolvedItemTarget::SelfBrc29(display)
                     } else {
                         ResolvedItemTarget::PeerBrc29 {
                             peer_ik: norm_ik,
-                            messagebox: friend.messagebox,
-                            counterparty: format!("${needle}"),
+                            messagebox: verified.messagebox,
+                            counterparty: display,
+                        }
+                    }
+                } else if needle.contains('@') {
+                    return Err(format!(
+                        "Could not verify handle @{needle} via BRC-169."
+                    ));
+                } else {
+                    let own_handle = summary
+                        .handle
+                        .trim()
+                        .trim_start_matches(['$', '@'])
+                        .to_ascii_lowercase();
+                    if !own_handle.is_empty() && needle == own_handle {
+                        ResolvedItemTarget::SelfBrc29(format!("${needle}"))
+                    } else {
+                        let Some(friend) = self.lookup_local_handle_friend(&needle, None) else {
+                            return Err(format!(
+                                "Handle ${needle} is not in your contacts yet — add them or send to a BSV address or peerpay: URI."
+                            ));
+                        };
+                        let norm_ik = friend.identity_key.trim().to_ascii_lowercase();
+                        if norm_ik == own_ik_low {
+                            ResolvedItemTarget::SelfBrc29(format!("${needle}"))
+                        } else {
+                            ResolvedItemTarget::PeerBrc29 {
+                                peer_ik: norm_ik,
+                                messagebox: friend.messagebox,
+                                counterparty: format!("${needle}"),
+                            }
                         }
                     }
                 }
@@ -8707,6 +8946,7 @@ impl AppServices {
         {
             self.persist_last_trusted_balance(&summary, bal.displayed_sats);
         }
+        self.mark_history_backup_dirty();
         self.notify_snapshot_changed();
         match res.broadcast_verdict {
             Some(handcash_net::BroadcastVerdict::ProvenRejected { reason, .. }) => {
@@ -8827,6 +9067,7 @@ impl AppServices {
         {
             self.persist_last_trusted_balance(&summary, bal.displayed_sats);
         }
+        self.mark_history_backup_dirty();
         self.notify_snapshot_changed();
         match res.broadcast_verdict {
             Some(handcash_net::BroadcastVerdict::ProvenRejected { reason, .. }) => {
@@ -8984,6 +9225,7 @@ impl AppServices {
         {
             self.persist_last_trusted_balance(&summary, bal.displayed_sats);
         }
+        self.mark_history_backup_dirty();
         let rejected = matches!(&res.broadcast_verdict, Some(handcash_net::BroadcastVerdict::ProvenRejected { .. }));
         if record_default_activity || rejected {
             self.record_app_activity(
@@ -9249,6 +9491,124 @@ impl AppServices {
         });
     }
 
+    /// Mark the active account's encrypted history backup dirty so the background service
+    /// schedules a debounced BRC-39 cloud upload (never triggered by Dashboard Refresh).
+    pub(crate) fn mark_history_backup_dirty(&self) {
+        if self.is_network_disabled()
+            || crate::native_services::resolved_history_base_url(self).is_none()
+            || self.active_account_spend_refusal().is_some()
+        {
+            return;
+        }
+        self.history_backup_dirty
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Schedule a debounced automatic BRC-39 cloud backup upload (60 s after unlock,
+    /// 45 s after wallet mutations). Strictly respects file-only opt-out, network-disabled
+    /// mode, account holding, empty-local, thin-overwrite, and ETag CAS guards.
+    pub fn schedule_history_backup_upload(
+        self: &Arc<Self>,
+        delay_ms: u64,
+        force_even_if_unchanged: bool,
+    ) {
+        if self.is_network_disabled()
+            || crate::native_services::resolved_history_base_url(self).is_none()
+            || self.active_account_spend_refusal().is_some()
+        {
+            return;
+        }
+        let Some(target) = self.current_session_summary() else {
+            return;
+        };
+        let seq = self
+            .history_upload_seq
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
+        let svc = Arc::clone(self);
+        self.engine.runtime_handle().spawn(async move {
+            if delay_ms > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+            }
+            if svc
+                .history_upload_seq
+                .load(std::sync::atomic::Ordering::SeqCst)
+                != seq
+            {
+                return;
+            }
+            if svc.is_network_disabled()
+                || crate::native_services::resolved_history_base_url(&svc).is_none()
+                || svc.active_account_spend_refusal().is_some()
+            {
+                return;
+            }
+            let still_same = svc.current_session_summary().is_some_and(|s| {
+                s.account_id == target.account_id && s.generation == target.generation
+            });
+            if !still_same {
+                return;
+            }
+            if !force_even_if_unchanged {
+                let meta = crate::native_services::read_history_backup_meta(
+                    &svc,
+                    &target.chain,
+                    &target.identity_key,
+                );
+                if meta.last_uploaded_at > 0
+                    && now_ms().saturating_sub(meta.last_uploaded_at) < 6 * 3600 * 1000
+                {
+                    let bal = svc
+                        .engine
+                        .read_balance(&target.account_id, target.generation)
+                        .await
+                        .ok();
+                    let act = svc
+                        .engine
+                        .read_activity_page(&target.account_id, target.generation, None, 1)
+                        .await
+                        .ok();
+                    if let (Some(bal), Some(act)) = (bal, act) {
+                        if meta.high_water_spendable_sats == Some(bal.spendable_sats)
+                            && meta.high_water_action_count == Some(act.total)
+                        {
+                            return;
+                        }
+                    }
+                }
+            }
+            let bytes = match svc.create_brc39_backup_bytes_async().await {
+                Ok(b) => b,
+                Err(err) => {
+                    svc.host_log.append(
+                        "warn",
+                        "history-backup",
+                        &format!("auto-backup export failed: {err}"),
+                    );
+                    return;
+                }
+            };
+            match crate::native_services::upload_brc39_cloud(&svc, &bytes, true, false).await {
+                Ok(msg) => {
+                    svc.mark_history_backup_confirmed();
+                    svc.host_log.append(
+                        "info",
+                        "history-backup",
+                        &format!("auto-upload: {msg}"),
+                    );
+                    svc.notify_snapshot_changed();
+                }
+                Err(err) => {
+                    svc.host_log.append(
+                        "warn",
+                        "history-backup",
+                        &format!("auto-upload failed: {err}"),
+                    );
+                }
+            }
+        });
+    }
+
     /// Schedule a debounced identity-keyed sync of `vault-meta.json` (accepted coins, vault
     /// accounts, backup confirmations) without requiring any saved or configured backup URL.
     pub fn schedule_vault_metadata_sync(&self) {
@@ -9319,6 +9679,17 @@ impl AppServices {
         });
     }
 
+    pub fn has_saved_history_backup_prefs(&self) -> bool {
+        self.account_local_key(HISTORY_BACKUP_PREFS_KEY)
+            .and_then(|k| self.durable.get(&k))
+            .is_some()
+            || self
+                .vault_local_key(HISTORY_BACKUP_PREFS_KEY)
+                .and_then(|k| self.durable.get(&k))
+                .is_some()
+            || self.durable.get(HISTORY_BACKUP_PREFS_KEY).is_some()
+    }
+
     pub fn load_history_backup_prefs(&self) -> HistoryBackupPrefs {
         let own_raw = self
             .account_local_key(HISTORY_BACKUP_PREFS_KEY)
@@ -9327,7 +9698,39 @@ impl AppServices {
         let vault_raw = self
             .vault_local_key(HISTORY_BACKUP_PREFS_KEY)
             .and_then(|k| self.durable.get(&k));
-        HistoryBackupPrefs::from_stored(own_raw.as_deref(), vault_raw.as_deref())
+        let mut prefs = HistoryBackupPrefs::from_stored(own_raw.as_deref(), vault_raw.as_deref());
+        // Cloud uploads record timestamps and high-water marks in the per-account
+        // `handcash.history-backup.meta.v1.<chain>.<identity_key>` entry; merge it so
+        // Settings status and Cloud sync agree after an upload.
+        if let Some(summary) = self.current_session_summary() {
+            let meta = crate::native_services::read_history_backup_meta(
+                self,
+                &summary.chain,
+                &summary.identity_key,
+            );
+            if meta.last_uploaded_at > 0 {
+                prefs.last_uploaded_at = Some(
+                    prefs
+                        .last_uploaded_at
+                        .map_or(meta.last_uploaded_at, |prev| prev.max(meta.last_uploaded_at)),
+                );
+            }
+            if let Some(hw) = meta.high_water_spendable_sats {
+                prefs.high_water_spendable_sats = Some(
+                    prefs
+                        .high_water_spendable_sats
+                        .map_or(hw, |prev| prev.max(hw)),
+                );
+            }
+            if let Some(hw) = meta.high_water_action_count {
+                prefs.high_water_action_count = Some(
+                    prefs
+                        .high_water_action_count
+                        .map_or(hw, |prev| prev.max(hw)),
+                );
+            }
+        }
+        prefs
     }
 
     pub fn save_history_backup_prefs(&self, prefs: &HistoryBackupPrefs) {
@@ -9795,6 +10198,8 @@ impl AppServices {
             // Always pull & merge identity-keyed Settings backups and saved imports even when
             // local chain state is already present and no backup URL was configured.
             self.spawn_identity_metadata_sync();
+            // Schedule a guarded automatic cloud history backup (skips if file-only or unchanged).
+            self.schedule_history_backup_upload(60_000, false);
             return;
         }
         let svc = Arc::clone(self);
@@ -10203,6 +10608,7 @@ impl AppServices {
         {
             self.mark_account_hydrated(&summary.account_id);
         }
+        self.mark_history_backup_dirty();
         self.notify_snapshot_changed();
         let snap = self.read_snapshot();
         let recovered_sats = snap.balance.spendable_sats.saturating_sub(balance_before);
@@ -10666,6 +11072,48 @@ impl AppServices {
         None
     }
 
+    pub fn claimed_handle_ipt_for(
+        &self,
+        chain: &str,
+        account_index: u32,
+        identity_key: &str,
+    ) -> Option<crate::brc100_native::ClaimedHandleIpt> {
+        let ik_lower = identity_key.trim().to_ascii_lowercase();
+        for key in [
+            format!(
+                "handcash.brc100.claimedHandle:wallet:{chain}:{account_index}:{ik_lower}"
+            ),
+            format!("handcash.brc100.claimedHandle:wallet:{chain}:{account_index}:{identity_key}"),
+            format!("handcash.cloudHandle.v1:{identity_key}"),
+            format!("handcash.brc100.claimedHandle:{identity_key}"),
+            "handcash.cloudHandle.v1".to_string(),
+        ] {
+            if let Some(raw) = self.durable.get(&key) {
+                if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                    let matches_ik = v
+                        .get("identityKey")
+                        .and_then(Value::as_str)
+                        .map(|s| s.trim().eq_ignore_ascii_case(&ik_lower))
+                        .unwrap_or(true);
+                    if !matches_ik {
+                        continue;
+                    }
+                    let handle = v
+                        .get("handle")
+                        .or_else(|| v.get("display"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if let Some(ipt) =
+                        crate::brc100_native::parse_claimed_handle_ipt(&v, handle, &ik_lower)
+                    {
+                        return Some(ipt);
+                    }
+                }
+            }
+        }
+        None
+    }
+
     pub fn build_identity_cards(&self, profile: &SessionSummary) -> Vec<IdentityCardItem> {
         let mut cards = vec![IdentityCardItem {
             id: "key".into(),
@@ -10675,10 +11123,17 @@ impl AppServices {
             holder: "WALLET KEY".into(),
             identity_key: profile.identity_key.clone(),
             own: true,
+            ipt_asset_id: None,
+            ipt_outpoint: None,
         }];
         if let Some(claimed) =
             self.claimed_handle_for(&profile.chain, profile.account_index, &profile.identity_key)
         {
+            let ipt = self.claimed_handle_ipt_for(
+                &profile.chain,
+                profile.account_index,
+                &profile.identity_key,
+            );
             cards.push(IdentityCardItem {
                 id: "own-handle".into(),
                 kind: "handle",
@@ -10687,6 +11142,8 @@ impl AppServices {
                 holder: "YOU".into(),
                 identity_key: profile.identity_key.clone(),
                 own: true,
+                ipt_asset_id: ipt.as_ref().map(|i| i.asset_id.clone()),
+                ipt_outpoint: ipt.map(|i| i.outpoint),
             });
         }
         cards
@@ -11214,7 +11671,13 @@ impl AppServices {
 
         let mut rows = Vec::with_capacity(raw_entries.len());
         for (ik, signer, published) in raw_entries {
-            let own_prof = self.identity_profile_for(&profile.chain, &ik);
+            let own_prof = self.identity_profile_for(&profile.chain, &ik).or_else(|| {
+                if ik == owner_ik {
+                    self.account_profile_for(&profile.chain, profile.account_index, &profile.identity_key)
+                } else {
+                    None
+                }
+            });
             let bap_prof = published
                 .as_deref()
                 .and_then(|bid| self.bap_identity_for(&profile.chain, bid))
@@ -12313,7 +12776,7 @@ impl AppServices {
                 list.sort_by_key(|n| std::cmp::Reverse(n.saved_at));
                 Ok(list.clone())
             })
-            .map_err(|_| "Could not save note.".to_string())
+            .map_err(|e| format!("Could not save note: {e}"))
     }
 
     pub fn delete_note(&self, id: &str) -> Result<Vec<NoteEntry>, String> {
@@ -12562,6 +13025,8 @@ pub struct IdentityCardItem {
     pub holder: String,
     pub identity_key: String,
     pub own: bool,
+    pub ipt_asset_id: Option<String>,
+    pub ipt_outpoint: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -12599,6 +13064,7 @@ pub struct PublicIdentitiesView {
 pub struct NoteEntry {
     pub id: String,
     pub body: String,
+    #[serde(alias = "savedAt")]
     pub saved_at: i64,
 }
 
@@ -12683,7 +13149,14 @@ impl HistoryBackupPrefs {
             v.get("baseUrl")
                 .or_else(|| v.get("customBaseUrl"))
                 .and_then(Value::as_str)
-                .map(|s| s.trim().trim_end_matches('/').to_string())
+                .map(|s| {
+                    let trimmed = s.trim().trim_end_matches('/');
+                    if trimmed.eq_ignore_ascii_case(crate::health::PUBLIC_BRC_CLOUD_ORIGIN) {
+                        SUGGESTED_HISTORY_BACKUP_BASE_URL.to_string()
+                    } else {
+                        trimmed.to_string()
+                    }
+                })
         };
         let extract_service_key = |v: Option<&Value>| -> Option<String> {
             let v = v?;
@@ -14181,6 +14654,51 @@ mod tests {
         assert_eq!(merged_res2.len(), 2, "merge_durable_app_activity must keep send + receive rows");
         assert!(merged_res2.iter().any(|r| r.direction == "out"));
         assert!(merged_res2.iter().any(|r| r.direction == "in"));
+
+        // 2b. Outgoing `issue-ipt` ledger row merges with durable incoming `mint-collectable` row.
+        let ipt_tx = "77".repeat(32);
+        svc.record_app_activity(
+            &summary,
+            serde_json::json!({
+                "id": format!("ipt-issue:{ipt_tx}"),
+                "kind": "earned",
+                "method": "mint-collectable",
+                "origin": "handcash",
+                "txid": ipt_tx,
+                "sats": 0,
+                "status": "complete",
+                "description": "Issued $alice identity key",
+                "at": send_ts + 2,
+                "item": {
+                    "name": "$alice identity key",
+                    "origin": format!("{ipt_tx}_0"),
+                    "outpoint": format!("{ipt_tx}.0"),
+                    "isToken": false,
+                    "amt": "1",
+                    "dec": 0
+                }
+            }),
+        );
+        let mut ipt_rows = vec![ActivityRow {
+            activity_id: format!("tx:{ipt_tx}"),
+            txid: Some(ipt_tx.clone()),
+            kind: "issue-ipt".into(),
+            direction: "out".into(),
+            satoshis: -250,
+            status: "signed".into(),
+            title: "Issue $alice identity key (IPT)".into(),
+            counterparty: None,
+            app_origin: Some("handcash".into()),
+            sort_ts_ms: send_ts + 2,
+        }];
+        let mut ipt_meta = HashMap::new();
+        svc.merge_durable_app_activity(&summary, &mut ipt_rows, &mut ipt_meta, &[], &HashMap::new());
+        assert_eq!(ipt_rows.len(), 1, "issue-ipt must merge into single Minted row");
+        assert_eq!(ipt_rows[0].direction, "in");
+        assert_eq!(ipt_rows[0].kind, "mint-collectable");
+        assert_eq!(ipt_rows[0].satoshis, 0);
+        assert_eq!(ipt_rows[0].title, "Minted $alice identity key");
+        assert!(ipt_meta.get(&ipt_rows[0].activity_id).is_some_and(|m| m.is_item));
 
         // 3. Self-send to own $handle resolves and passes validation.
         svc.validate_send_recipient("$alice", None).expect("own $handle validates");

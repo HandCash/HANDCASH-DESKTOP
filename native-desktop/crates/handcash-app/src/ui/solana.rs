@@ -1,8 +1,8 @@
 // Copyright HandCash. Licensed under the Apache License, Version 2.0.
-//! Strictly modular & isolated Solana (SOL) & SPL UI components.
+//! Solana (SOL) & SPL UI components.
 //!
-//! Every component in this module is gated behind `LabFeature::Solana` so that
-//! BSV, BRC-100, and other wallet surfaces are untouched when the lab flag is off.
+//! Basic SOL/SPL balance, receive, send, and RPC settings work without Labs;
+//! `LabFeature::Solana` gates only the experimental in-app webview dApp bridge.
 
 use crate::machines::{FiatCode, NavChild, ToastNotice};
 use crate::solana::{
@@ -17,7 +17,6 @@ use crate::ui::chrome::{
     use_wallet_action_dock, ActionIcon, ActionTone, DockActionSpec, DockSpec, DockTrigger,
     WalletActionBarInline, WalletActionDock,
 };
-use crate::ui::primitives::SettingsControlRow;
 use aeon_dioxus::{use_aeon_machine, use_aeon_machine_with};
 use aeon_ui::button;
 use dioxus::prelude::*;
@@ -90,7 +89,7 @@ pub fn SplTokenMark(mint: String, #[props(default = 18)] size: u32) -> Element {
 }
 
 /// 1:1 port of `SolanaRpcSetting` in `src/components/settings/LabsPanel.tsx`.
-/// Only mounted when `LabFeature::Solana` is enabled.
+/// Shown regardless of the experimental dApp bridge Lab toggle.
 #[component]
 pub fn SolanaRpcSetting() -> Element {
     let services = use_context::<Arc<AppServices>>();
@@ -106,27 +105,28 @@ pub fn SolanaRpcSetting() -> Element {
     let svc_reset = Arc::clone(&services);
 
     rsx! {
-        SettingsControlRow {
-            label: "Solana RPC endpoint".to_string(),
-            description: Some(
-                "Direct JSON-RPC (never routed through HandCash). Point to your own node for maximum privacy."
-                    .to_string(),
-            ),
-            div {
-                class: "settings-inline-field",
-                style: "display:flex;gap:6px;align-items:center;flex-wrap:wrap;",
+        li {
+            class: "settings-stacked-row solana-rpc-row",
+            div { class: "solana-rpc-head",
+                span { class: "settings-row-label", "Solana RPC endpoint" }
+                span { class: "settings-row-desc",
+                    "Direct JSON-RPC (never routed through HandCash). Point to your own node for maximum privacy."
+                }
+            }
+            div { class: "solana-rpc-controls",
                 input {
                     r#type: "url",
+                    class: "field-input solana-rpc-input",
                     aria_label: "Solana RPC endpoint",
                     value: "{cur_draft}",
                     placeholder: "{DEFAULT_SOLANA_RPC_URL}",
-                    style: "min-width:220px;flex:1;",
                     oninput: move |e| form.send(SolanaRpcFormEvent::Edit(e.value())),
                 }
                 if dirty {
                     button::Root {
                         variant: button::ButtonVariant::Solid,
-                        onclick: move |_| {
+                        class: "btn btn-primary solana-rpc-btn",
+                        onclick: move |_| { crate::sound::click();
                             let next = form.peek_snapshot().context.draft.trim().to_string();
                             if !next.is_empty() && !is_valid_solana_rpc_url(&next) {
                                 form.send(SolanaRpcFormEvent::Error(
@@ -149,7 +149,8 @@ pub fn SolanaRpcSetting() -> Element {
                 if is_custom {
                     button::Root {
                         variant: button::ButtonVariant::Ghost,
-                        onclick: move |_| {
+                        class: "btn btn-ghost solana-rpc-btn",
+                        onclick: move |_| { crate::sound::click();
                             if let Ok(url) = solana::set_rpc_url(&svc_reset, "") {
                                 form.send(SolanaRpcFormEvent::Saved {
                                     url,
@@ -168,7 +169,7 @@ pub fn SolanaRpcSetting() -> Element {
                     } else {
                         "settings-row-desc"
                     },
-                    style: "margin-top:4px;",
+                    style: "margin: 0;",
                     "{msg}"
                 }
             }
@@ -177,7 +178,6 @@ pub fn SolanaRpcSetting() -> Element {
 }
 
 /// Isolated Solana / SPL body for `ReceivePanel`.
-/// Only mounted when `LabFeature::Solana` is enabled and `asset_id` is `sol` or `spl:<mint>`.
 #[component]
 pub fn SolanaReceiveBody(
     profile: SessionSummary,
@@ -189,12 +189,10 @@ pub fn SolanaReceiveBody(
     {
         let svc_bg = Arc::clone(&services);
         use_hook(move || {
-            if solana::is_enabled(&svc_bg) {
-                let svc_run = Arc::clone(&svc_bg);
-                svc_bg.engine.runtime_handle().spawn(async move {
-                    let _ = solana::refresh_wallet_async(svc_run).await;
-                });
-            }
+            let svc_run = Arc::clone(&svc_bg);
+            svc_bg.engine.runtime_handle().spawn(async move {
+                let _ = solana::refresh_wallet_async(svc_run).await;
+            });
         });
     }
 
@@ -323,16 +321,14 @@ pub fn SolanaSendBody(
     let services = use_context::<Arc<AppServices>>();
     let send_chart = use_aeon_machine::<SolanaSendMachine>();
 
-    // Refresh Solana balances on mount when lab is on.
+    // Refresh Solana balances on mount.
     {
         let svc_bg = Arc::clone(&services);
         use_hook(move || {
-            if solana::is_enabled(&svc_bg) {
-                let svc_run = Arc::clone(&svc_bg);
-                svc_bg.engine.runtime_handle().spawn(async move {
-                    let _ = solana::refresh_wallet_async(svc_run).await;
-                });
-            }
+            let svc_run = Arc::clone(&svc_bg);
+            svc_bg.engine.runtime_handle().spawn(async move {
+                let _ = solana::refresh_wallet_async(svc_run).await;
+            });
         });
     }
 
@@ -718,7 +714,7 @@ pub fn SolanaSendBody(
                             class: "send-currency-opt",
                             "data-active": if use_fiat { Some("") } else { None },
                             aria_pressed: use_fiat,
-                            onclick: move |_| {
+                            onclick: move |_| { crate::sound::click();
                                 if !send_chart.peek_snapshot().context.fiat_mode {
                                     if let (Some(u), Some(rate)) = (parsed_units, unit_fiat_rate) {
                                         let val = (u as f64 / 10f64.powi(decimals as i32)) * rate;
@@ -736,7 +732,7 @@ pub fn SolanaSendBody(
                             class: "send-currency-opt",
                             "data-active": if !use_fiat { Some("") } else { None },
                             aria_pressed: !use_fiat,
-                            onclick: move |_| {
+                            onclick: move |_| { crate::sound::click();
                                 if send_chart.peek_snapshot().context.fiat_mode {
                                     if let Some(u) = parsed_units {
                                         send_chart.send(SolanaSendEvent::EditAmount(
@@ -753,7 +749,7 @@ pub fn SolanaSendBody(
                         r#type: "button",
                         class: "link-btn",
                         disabled: is_busy || max_units == 0,
-                        onclick: move |_| {
+                        onclick: move |_| { crate::sound::click();
                             if send_chart.peek_snapshot().context.fiat_mode {
                                 if let Some(rate) = unit_fiat_rate {
                                     let val = (max_units as f64 / 10f64.powi(decimals as i32)) * rate;

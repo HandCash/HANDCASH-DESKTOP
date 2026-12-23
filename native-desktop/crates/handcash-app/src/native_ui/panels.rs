@@ -2537,7 +2537,7 @@ pub fn project_setting_subpage(
                     .p(panel)
                     .inline_style("margin:0 0 6px 0;font-size:12px;opacity:0.72;")
                     .text(feat.description());
-                if on && feat == LabFeature::Solana {
+                if feat == LabFeature::Solana {
                     let saved_url = crate::solana::rpc_url(vm.services);
                     let draft = if vm.settings_sub.solana_rpc_draft.is_empty() {
                         saved_url.clone()
@@ -2928,14 +2928,15 @@ pub fn project_vault_rotation_panel(
                                     if active_retired { "Retired" } else { "Writable" },
                                     if active_retired { "danger" } else { "ok" },
                                 );
-                                let history_detail = if !history_prefs.base_url.is_empty() {
+                                let history_cloud = history_prefs.is_cloud_enabled();
+                                let history_detail = if history_cloud {
                                     format!("Cloud URL configured · {local_archive_count} local snapshot(s).")
                                 } else if local_archive_count > 0 {
                                     format!("File-only mode · {local_archive_count} local snapshot(s).")
                                 } else {
                                     "No local BRC-39 snapshots saved yet.".to_string()
                                 };
-                                let (history_badge, history_tone) = if !history_prefs.base_url.is_empty() {
+                                let (history_badge, history_tone) = if history_cloud {
                                     ("Configured", "ok")
                                 } else if local_archive_count > 0 {
                                     ("Local only", "muted")

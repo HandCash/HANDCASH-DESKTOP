@@ -2607,7 +2607,9 @@ pub fn aggregate_spl_holdings(accounts: Vec<SolanaTokenAccountInfo>) -> Vec<Sola
 }
 
 // ---------------------------------------------------------------------------
-// Lab-gated Solana & SPL service facade (strictly isolated behind LabFeature::Solana)
+// Core Solana & SPL wallet service facade.
+// Basic balance/receive/send/account flows work without Labs; `LabFeature::Solana`
+// gates only the experimental in-app webview Solana Wallet Standard dApp bridge.
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2617,7 +2619,8 @@ pub struct SplFeeEstimate {
     pub needs_ata_creation: bool,
 }
 
-/// Returns true only when `Settings -> Labs -> Solana & SPL tokens` is enabled.
+/// Returns true only when `Settings -> Labs -> Solana dApp bridge` is enabled.
+/// Gates the experimental in-app webview Solana Wallet Standard bridge (`solana_bridge.rs`).
 pub fn is_enabled(services: &crate::state::AppServices) -> bool {
     services.lab_enabled(crate::state::LabFeature::Solana)
 }
@@ -2627,12 +2630,10 @@ pub fn is_solana_asset_id(asset_id: &str) -> bool {
     asset_id == "sol" || spl_mint_from_asset_id(asset_id).is_some()
 }
 
-/// Market coins visible in ticker/coin selector. Appends `MarketCoin::Sol` only when lab is on.
-pub fn visible_market_coins(solana_enabled: bool) -> Vec<crate::machines::MarketCoin> {
+/// Market coins visible in ticker/coin selector. Always includes `MarketCoin::Sol`.
+pub fn visible_market_coins(_solana_enabled: bool) -> Vec<crate::machines::MarketCoin> {
     let mut coins = crate::machines::MarketCoin::ALL.to_vec();
-    if solana_enabled {
-        coins.push(crate::machines::MarketCoin::Sol);
-    }
+    coins.push(crate::machines::MarketCoin::Sol);
     coins
 }
 
@@ -2685,17 +2686,9 @@ fn store_key_lower_for(summary: &crate::state::SessionSummary) -> String {
     )
 }
 
-fn require_enabled(services: &crate::state::AppServices) -> Result<(), String> {
-    if !is_enabled(services) {
-        return Err("Solana lab is off. Enable it in Settings → Labs first.".to_string());
-    }
-    Ok(())
-}
-
 /// Derive the active account's SLIP-0010 Solana keypair from the active account root
 /// (matching `solana_bridge.rs` and Mobile — zero BRC-2 on non-BSV coins, `HC-S25-03`).
 fn active_keypair(services: &crate::state::AppServices) -> Result<SolanaKeypair, String> {
-    require_enabled(services)?;
     let root = services
         .active_root_secret()
         .ok_or_else(|| "Wallet is locked.".to_string())?;
@@ -2709,7 +2702,6 @@ fn active_keypair(services: &crate::state::AppServices) -> Result<SolanaKeypair,
 pub fn legacy_recovery_addresses(
     services: &crate::state::AppServices,
 ) -> Result<Vec<(String, String)>, String> {
-    require_enabled(services)?;
     let summary = services
         .current_session_summary()
         .ok_or_else(|| "Wallet is locked.".to_string())?;
@@ -2794,19 +2786,16 @@ pub(crate) async fn enforce_solana_holding_guard_async(
     Ok(())
 }
 
-/// Derive the active account's Solana base58 address. Fails closed when Solana lab is off.
+/// Derive the active account's Solana base58 address.
 pub fn active_address(services: &crate::state::AppServices) -> Result<String, String> {
     Ok(active_keypair(services)?.address)
 }
 
-/// Read the cached `SolanaStore` for `summary`. Always returns `None` when Solana lab is off.
+/// Read the cached `SolanaStore` for `summary`.
 pub fn read_cached_store(
     services: &crate::state::AppServices,
     summary: &crate::state::SessionSummary,
 ) -> Option<SolanaStore> {
-    if !is_enabled(services) {
-        return None;
-    }
     let raw = services
         .durable
         .get(&store_key_for(summary))
@@ -2825,14 +2814,11 @@ fn persist_store(
     }
 }
 
-/// NetworkPicker options for Solana & held SPL tokens. Empty when Solana lab is off.
+/// NetworkPicker options for Solana & held SPL tokens.
 pub fn network_options(
     services: &crate::state::AppServices,
     summary: Option<&crate::state::SessionSummary>,
 ) -> Vec<crate::ui_helpers::NetworkAssetOption> {
-    if !is_enabled(services) {
-        return Vec::new();
-    }
     let mut opts = vec![crate::ui_helpers::NetworkAssetOption {
         value: "sol".to_string(),
         name: "Solana".to_string(),
@@ -2860,7 +2846,6 @@ pub fn network_options(
 pub async fn refresh_wallet_async(
     services: std::sync::Arc<crate::state::AppServices>,
 ) -> Result<SolanaStore, String> {
-    require_enabled(&services)?;
     let summary = services
         .current_session_summary()
         .ok_or_else(|| "Wallet is locked.".to_string())?;
@@ -2891,7 +2876,6 @@ pub async fn estimate_spl_send_fee_async(
     mint: &str,
     token_program: &str,
 ) -> Result<SplFeeEstimate, String> {
-    require_enabled(&services)?;
     let to = to.trim();
     if !is_solana_address(to) {
         return Err("Not a valid Solana recipient address.".to_string());
@@ -2927,7 +2911,6 @@ pub async fn send_sol_async(
     to: &str,
     lamports: u64,
 ) -> Result<SendSolanaResult, String> {
-    require_enabled(&services)?;
     enforce_solana_holding_guard_async(&services).await?;
     if lamports == 0 {
         return Err("Amount must be greater than 0.".to_string());
@@ -2971,7 +2954,6 @@ pub async fn send_spl_async(
     decimals: u8,
     token_program: &str,
 ) -> Result<SendSolanaResult, String> {
-    require_enabled(&services)?;
     enforce_solana_holding_guard_async(&services).await?;
     if amount == 0 {
         return Err("Amount must be greater than 0.".to_string());
@@ -3413,14 +3395,43 @@ mod tests {
     }
 
     #[test]
-    fn visible_market_coins_respects_lab_flag() {
+    fn visible_market_coins_always_includes_sol() {
         let off = visible_market_coins(false);
-        assert!(!off.contains(&crate::machines::MarketCoin::Sol));
-        assert_eq!(off.len(), crate::machines::MarketCoin::ALL.len());
+        assert!(off.contains(&crate::machines::MarketCoin::Sol));
+        assert_eq!(off.len(), crate::machines::MarketCoin::ALL.len() + 1);
 
         let on = visible_market_coins(true);
         assert!(on.contains(&crate::machines::MarketCoin::Sol));
         assert_eq!(on.len(), crate::machines::MarketCoin::ALL.len() + 1);
+    }
+
+    #[test]
+    fn basic_solana_wallet_works_without_labs_flag() {
+        let dir = std::env::temp_dir().join(format!(
+            "hc-solana-no-labs-{}-{}",
+            std::process::id(),
+            crate::state::now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let svc = crate::state::AppServices::open_in(dir.clone(), false).unwrap();
+        let (summary, _) = svc
+            .restore_vault_root_key_onboard("sol-no-labs", &"99".repeat(32), "main")
+            .unwrap();
+        assert!(!is_enabled(&svc));
+        let addr = active_address(&svc).expect("active_address must work without Labs");
+        assert!(is_solana_address(&addr));
+        let opts = network_options(&svc, Some(&summary));
+        assert!(opts.iter().any(|o| o.value == "sol"));
+        let store = SolanaStore {
+            lamports: "420000".to_string(),
+            tokens: Vec::new(),
+            updated_at: 123,
+            legacy_recovery_notices: Vec::new(),
+        };
+        persist_store(&svc, &summary, &store);
+        let loaded = read_cached_store(&svc, &summary).expect("read_cached_store must work without Labs");
+        assert_eq!(loaded.lamports_u64(), 420_000);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

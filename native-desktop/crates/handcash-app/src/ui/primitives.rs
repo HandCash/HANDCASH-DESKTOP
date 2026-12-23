@@ -229,12 +229,37 @@ pub fn profile_fingerprint(id: &str) -> ProfileFingerprintData {
     ProfileFingerprintData { hue, cells, short }
 }
 
+/// Convert HSL (hue in degrees 0..360, s/l in 0..100) to `#rrggbb` hex so inline SVGs
+/// render identically across `resvg`/`usvg`, `aeon-native`, and WebViews.
+pub fn hsl_to_hex(hue_deg: u32, sat_pct: f64, light_pct: f64) -> String {
+    let h = (hue_deg % 360) as f64;
+    let s = (sat_pct / 100.0).clamp(0.0, 1.0);
+    let l = (light_pct / 100.0).clamp(0.0, 1.0);
+    let c = (1.0 - (2.0 * l - 1.0).abs()) * s;
+    let x = c * (1.0 - ((h / 60.0) % 2.0 - 1.0).abs());
+    let m = l - c / 2.0;
+    let (r1, g1, b1) = match h as u32 {
+        0..=59 => (c, x, 0.0),
+        60..=119 => (x, c, 0.0),
+        120..=179 => (0.0, c, x),
+        180..=239 => (0.0, x, c),
+        240..=299 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    let to_u8 = |v: f64| ((v + m).clamp(0.0, 1.0) * 255.0).round() as u8;
+    format!("#{:02x}{:02x}{:02x}", to_u8(r1), to_u8(g1), to_u8(b1))
+}
+
+/// Deterministic `(plate_hex, ink_hex)` palette matching `ProfileIdenticon`.
+pub fn identicon_colors(hue: u32) -> (String, String) {
+    (hsl_to_hex(hue, 48.0, 91.0), hsl_to_hex(hue, 62.0, 40.0))
+}
+
 /// TS `ProfileIdenticon`: 5×5 mirrored grid on a tinted plate.
 #[component]
 pub fn ProfileIdenticon(id: String, #[props(default = 16)] size: u32) -> Element {
     let fp = profile_fingerprint(&id);
-    let plate = format!("hsl({} 48% 91%)", fp.hue);
-    let ink = format!("hsl({} 62% 40%)", fp.hue);
+    let (plate, ink) = identicon_colors(fp.hue);
     let on: Vec<(usize, usize)> = (0..25)
         .filter(|&i| fp.cells[i])
         .map(|i| (i % 5, i / 5))
@@ -243,6 +268,7 @@ pub fn ProfileIdenticon(id: String, #[props(default = 16)] size: u32) -> Element
         svg {
             class: "profile-identicon",
             "data-aeon-part": "profile-identicon",
+            xmlns: "http://www.w3.org/2000/svg",
             width: "{size}",
             height: "{size}",
             view_box: "0 0 5 5",
@@ -588,13 +614,13 @@ pub fn CommandConfirmPrompt(
                         aeon_ui::prompt::Actions { class: "actions",
                             aeon_ui::prompt::Secondary {
                                 class: "btn btn-ghost",
-                                onclick: move |_| on_cancel.call(()),
+                                onclick: move |_| { crate::sound::click(); on_cancel.call(()) },
                                 "Cancel"
                             }
                             aeon_ui::prompt::Primary {
                                 class: "btn btn-primary",
                                 disabled: confirming,
-                                onclick: move |_| on_confirm.call(()),
+                                onclick: move |_| { crate::sound::click(); on_confirm.call(()) },
                                 if confirming { "Sending…" } else { "Confirm" }
                             }
                         }
@@ -663,12 +689,12 @@ pub fn AsyncActionPrompt(
                             aeon_ui::prompt::Actions { class: "actions",
                                 aeon_ui::prompt::Secondary {
                                     class: "btn btn-ghost",
-                                    onclick: move |_| on_cancel.call(()),
+                                    onclick: move |_| { crate::sound::click(); on_cancel.call(()) },
                                     "{cancel}"
                                 }
                                 aeon_ui::prompt::Primary {
                                     class: primary_class,
-                                    onclick: move |_| on_confirm.call(()),
+                                    onclick: move |_| { crate::sound::click(); on_confirm.call(()) },
                                     "{spec.confirm_label}"
                                 }
                             }
@@ -704,7 +730,7 @@ pub fn CopyableError(
                 role: role,
                 title: title_attr,
                 tabindex: tab_attr,
-                onclick: move |_| {
+                onclick: move |_| { crate::sound::click();
                     if can_copy {
                         let _ = crate::state::copy_to_clipboard(&copy_click);
                     }
@@ -725,7 +751,7 @@ pub fn CopyableError(
             role: role,
             title: title_attr,
             tabindex: tab_attr,
-            onclick: move |_| {
+            onclick: move |_| { crate::sound::click();
                 if can_copy {
                     let _ = crate::state::copy_to_clipboard(&copy_click);
                 }
@@ -779,7 +805,6 @@ pub fn SearchField(
             "data-aeon-scope": "search-field",
             "data-aeon-state": if filled { "filled" } else { "empty" },
             label { class: "sr-only", r#for: "{id}", "{label}" }
-            crate::icons::SearchIcon { size: 16, data_aeon_part: "mark" }
             input {
                 id: "{id}",
                 r#type: "search",
@@ -817,6 +842,7 @@ pub fn SearchField(
                     }
                 },
             }
+            crate::icons::SearchIcon { size: 16, data_aeon_part: "mark" }
             if filled {
                 button {
                     r#type: "button",
@@ -824,7 +850,7 @@ pub fn SearchField(
                     aria_label: "Clear search",
                     title: "Clear search",
                     disabled: disabled,
-                    onclick: move |_| on_value_change.call(String::new()),
+                    onclick: move |_| { crate::sound::click(); on_value_change.call(String::new()) },
                     crate::icons::CloseIcon { size: 14 }
                 }
             }
@@ -867,7 +893,7 @@ pub fn TopBarPopover(
             "data-aeon-scope": "popover",
             "data-aeon-part": "root",
             "data-aeon-state": if is_open { "open" } else { "closed" },
-            onclick: move |e| {
+            onclick: move |e| { crate::sound::click();
                 e.stop_propagation();
             },
             onkeydown: move |e: KeyboardEvent| {
@@ -887,7 +913,7 @@ pub fn TopBarPopover(
                 aria_haspopup: "dialog",
                 aria_expanded: if is_open { "true" } else { "false" },
                 "data-active": if active || is_open { Some("") } else { None },
-                onclick: move |e| {
+                onclick: move |e| { crate::sound::click();
                     e.stop_propagation();
                     match (menu_key, shared_menu) {
                         (Some(key), Some(mut sig)) => {
@@ -1053,7 +1079,7 @@ pub fn PanelFilter(
                                         aria_selected: if is_cur { "true" } else { "false" },
                                         "data-highlight": if is_cur { Some("") } else { None },
                                         onmouseenter: move |_| highlight.set(index),
-                                        onclick: move |_| {
+                                        onclick: move |_| { crate::sound::click();
                                             let mut joined = terms_click.clone();
                                             joined.push(term.clone());
                                             highlight.set(0);
@@ -1124,7 +1150,7 @@ pub fn NavBreadcrumbTrail(
                                     button {
                                         r#type: "button",
                                         class: "nav-breadcrumb-link",
-                                        onclick: move |_| cb.call(()),
+                                        onclick: move |_| { crate::sound::click(); cb.call(()) },
                                         "{crumb.label}"
                                     }
                                 } else {
@@ -1165,7 +1191,7 @@ pub fn NavBreadcrumb(
                         class: "wallet-nav-chrome-btn",
                         aria_label: "Back",
                         title: "Back",
-                        onclick: move |_| back_cb.call(()),
+                        onclick: move |_| { crate::sound::click(); back_cb.call(()) },
                         crate::icons::BackIcon { size: 18 }
                     }
                 }
@@ -1298,7 +1324,7 @@ pub fn ExclusiveActionRegion(
                         class: "btn btn-ghost",
                         "data-aeon-part": "secondary",
                         disabled: busy,
-                        onclick: move |_| {
+                        onclick: move |_| { crate::sound::click();
                             if let Some(cb) = on_secondary {
                                 cb.call(());
                             }
@@ -1462,7 +1488,7 @@ pub fn AmountPad(
                             "data-aeon-part": "key",
                             aria_label: "{aria}",
                             disabled: disabled,
-                            onclick: move |_| on_change.call(apply_amount_pad_key(&cur, key)),
+                            onclick: move |_| { crate::sound::click(); on_change.call(apply_amount_pad_key(&cur, key)) },
                             match key {
                                 AmountPadKey::Back => rsx! { crate::icons::BackspaceIcon { size: 22 } },
                                 AmountPadKey::Decimal => rsx! { "." },
@@ -1578,7 +1604,7 @@ pub fn SettingsIconToggle(
                                 "data-aeon-state": state,
                                 "data-highlighted": if selected { Some("") } else { None },
                                 "data-selected": if selected { Some("") } else { None },
-                                onclick: move |_| {
+                                onclick: move |_| { crate::sound::click();
                                     if opt_val != cur_val {
                                         on_change.call(opt_val.clone());
                                     }

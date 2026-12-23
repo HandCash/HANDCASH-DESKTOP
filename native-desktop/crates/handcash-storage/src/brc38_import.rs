@@ -8,7 +8,7 @@ use crate::store::{AccountStore, StorageError, UtxoState};
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use handcash_primitives::encoding::{encode_hex, sha256};
-use rusqlite::{params, TransactionBehavior};
+use rusqlite::{params, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -843,6 +843,23 @@ pub fn import_brc38_json_authenticated(
                                 params![h, now_ms, txid_lc],
                             );
                         }
+                        let tx_status: Option<String> = tx
+                            .query_row(
+                                "SELECT status FROM transactions WHERE lower(txid) = ?1",
+                                [&txid_lc],
+                                |r| r.get(0),
+                            )
+                            .optional()?;
+                        let is_terminal = tx_status.as_deref().is_some_and(|s| {
+                            matches!(
+                                s.to_ascii_lowercase().as_str(),
+                                "mined" | "invalidated" | "proven_rejected" | "rejected" | "abandoned"
+                            )
+                        });
+                        if is_terminal {
+                            stats.skipped_retired_proof_reqs += 1;
+                            continue;
+                        }
                         tx.execute(
                             "INSERT OR IGNORE INTO proof_requests (txid, state, attempts, next_retry_at_ms, notified, updated_at_ms)
                              VALUES (?1, ?2, 0, ?3, ?4, ?3)",
@@ -1639,6 +1656,43 @@ mod tests {
         assert_eq!(st_ds, "double_spent");
         assert_eq!(st_ro, "reorg_orphaned");
         assert_eq!(store.balance_summary().unwrap().spendable_sats, 0);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn brc38_import_skips_proof_requests_for_abandoned_transactions() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("hc-brc38-abandoned-pr-{nanos}.sqlite3"));
+        let store = AccountStore::open(&path, 2).unwrap();
+        let tx_failed = "55".repeat(32);
+        let tx_live = "66".repeat(32);
+        let doc = serde_json::json!({
+            "brc": 38,
+            "schema": "brc-38",
+            "tables": {
+                "transactions": [
+                    { "transactionId": 1, "txid": tx_failed, "status": "failed", "satoshis": -100 },
+                    { "transactionId": 2, "txid": tx_live, "status": "unproven", "satoshis": -200 }
+                ],
+                "provenTxReqs": [
+                    { "txid": tx_failed, "status": "nosend", "notified": false },
+                    { "txid": tx_live, "status": "unmined", "notified": false }
+                ]
+            }
+        });
+        let stats = import_brc38_json(&store, &doc.to_string(), 1_000).unwrap();
+        assert_eq!(stats.skipped_retired_proof_reqs, 1);
+        let due: Vec<String> = store
+            .list_due_proof_requests(2_000, 10)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.txid)
+            .collect();
+        assert_eq!(due, vec![tx_live]);
 
         let _ = std::fs::remove_file(&path);
     }

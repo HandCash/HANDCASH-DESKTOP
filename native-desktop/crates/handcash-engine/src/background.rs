@@ -519,6 +519,44 @@ pub(crate) fn find_permanently_rejected_ancestor(
     None
 }
 
+/// Inspect a transaction's stored payload (BEEF or raw tx) and check whether any of its
+/// inputs is already spent by a different confirmed (`mined`) transaction in local SQLite.
+/// Returns `Some((input_outpoint, mined_competing_txid))`.
+pub(crate) fn find_local_mined_double_spend(
+    store: &AccountStore,
+    txid: &str,
+) -> Option<(String, String)> {
+    let (kind, bytes) = store.get_tx_source_bytes(txid).ok()??;
+    find_local_mined_double_spend_from_bytes(store, txid, &kind, &bytes)
+}
+
+fn find_local_mined_double_spend_from_bytes(
+    store: &AccountStore,
+    txid: &str,
+    kind: &str,
+    bytes: &[u8],
+) -> Option<(String, String)> {
+    let needle = txid.trim().to_ascii_lowercase();
+    let tx = if kind == "beef" {
+        let mut beef = handcash_bitcoin::beef::Beef::from_bytes(bytes).ok()?;
+        beef.link_matching_bumps();
+        beef.find_tx(&needle)?.clone()
+    } else {
+        handcash_bitcoin::tx::Transaction::from_bytes(bytes).ok()?
+    };
+    let outpoints: Vec<String> = tx
+        .inputs
+        .iter()
+        .map(|inp| format!("{}.{}", inp.prev_txid.to_ascii_lowercase(), inp.prev_vout))
+        .collect();
+    store.find_mined_input_conflict(&needle, &outpoints).ok()?
+}
+
+fn is_missing_parent_reason(reason: &str) -> bool {
+    let low = reason.to_ascii_lowercase();
+    low.contains("tx_missing_parent") || low.contains("parent not yet accepted")
+}
+
 /// Retry threshold after which non-consensus policy rejections slow to `POLICY_RETRY_CAP_MS`
 /// instead of terminating as `proven_rejected` (which would split-brain change vs. inputs).
 const MAX_POLICY_REJECTION_RETRIES: u32 = 8;
@@ -629,6 +667,26 @@ pub async fn run_lane2_sync_pass(ctx: &BackgroundContext) -> Lane2SyncSummary {
                 continue;
             };
             let ts = now_ms();
+            if let Some(txid) = &entry.txid {
+                if let Some((conflict_op, conflict_txid)) =
+                    find_local_mined_double_spend_from_bytes(&ctx.store, txid, "beef", &bytes)
+                {
+                    let short = &conflict_txid[..conflict_txid.len().min(12)];
+                    let reason = format!(
+                        "DOUBLE_SPEND_ATTEMPTED: input {conflict_op} already spent by mined tx {short}"
+                    );
+                    let _ = ctx.store.mark_tx_rejected_with_conflicts(
+                        txid,
+                        "invalidated",
+                        &reason,
+                        Some(&conflict_txid),
+                        &[conflict_op],
+                        ts,
+                    );
+                    out.broadcasts_rejected += 1;
+                    continue;
+                }
+            }
             if let Some((anc_txid, anc_reason)) =
                 find_permanently_rejected_ancestor(&ctx.store, &bytes)
             {
@@ -733,7 +791,11 @@ pub async fn run_lane2_sync_pass(ctx: &BackgroundContext) -> Lane2SyncSummary {
                     }
                 }
                 BroadcastVerdict::Retryable { reason } => {
-                    let backoff_ms = 15_000i64 * (1i64 << entry.attempts.min(5));
+                    let backoff_ms = if is_missing_parent_reason(&reason) {
+                        policy_rejection_backoff_ms(entry.attempts)
+                    } else {
+                        15_000i64 * (1i64 << entry.attempts.min(5))
+                    };
                     let _ = ctx
                         .store
                         .bump_outbox_retry_with_error(&entry.id, ts + backoff_ms, &reason, ts);
@@ -743,13 +805,36 @@ pub async fn run_lane2_sync_pass(ctx: &BackgroundContext) -> Lane2SyncSummary {
     }
 
     // 2b. Check Arcade landing status for unconfirmed transactions (seen / pending retry / rejected).
+    //     Respects outbox backoff and throttles old raw-only legacy rows (no BEEF, no queued outbox)
+    //     so un-broadcastable transactions never hammer Arcade/fallbacks or starve real sends.
     if !ctx.scheduler.is_spend_active() {
-        if let Ok(unconfirmed) = ctx.store.list_unconfirmed_landing_txids(6) {
+        if let Ok(unconfirmed) =
+            ctx.store
+                .list_due_unconfirmed_landing_txids(now, POLICY_RETRY_CAP_MS, 6)
+        {
             for txid in unconfirmed {
                 if ctx.scheduler.is_spend_active() {
                     break;
                 }
                 let ts = now_ms();
+                if let Some((conflict_op, conflict_txid)) =
+                    find_local_mined_double_spend(&ctx.store, &txid)
+                {
+                    let short = &conflict_txid[..conflict_txid.len().min(12)];
+                    let reason = format!(
+                        "DOUBLE_SPEND_ATTEMPTED: input {conflict_op} already spent by mined tx {short}"
+                    );
+                    let _ = ctx.store.mark_tx_rejected_with_conflicts(
+                        &txid,
+                        "invalidated",
+                        &reason,
+                        Some(&conflict_txid),
+                        &[conflict_op],
+                        ts,
+                    );
+                    out.broadcasts_rejected += 1;
+                    continue;
+                }
                 if let Ok(Some((kind, bytes))) = ctx.store.get_tx_source_bytes(&txid) {
                     if kind == "beef" {
                         if let Some((anc_txid, anc_reason)) =
@@ -796,7 +881,7 @@ pub async fn run_lane2_sync_pass(ctx: &BackgroundContext) -> Lane2SyncSummary {
                             }
                             if !landed_via_fallback {
                                 let _ = ctx.store.update_tx_status_with_arc(&txid, "queued", Some(&status), ts);
-                                let backoff_ms = 15_000i64 * (1i64 << entry.attempts.min(5));
+                                let backoff_ms = policy_rejection_backoff_ms(entry.attempts);
                                 let _ = ctx.store.bump_outbox_retry_with_error(&entry.id, ts + backoff_ms, &reason, ts);
                             }
                         } else {
@@ -853,7 +938,11 @@ pub async fn run_lane2_sync_pass(ctx: &BackgroundContext) -> Lane2SyncSummary {
             if settle_proof_request(ctx, &req.txid).await {
                 out.proofs_settled += 1;
             } else {
-                let backoff_ms = 20_000i64 * (1i64 << req.attempts.min(5));
+                let backoff_ms = if req.attempts >= MAX_POLICY_REJECTION_RETRIES {
+                    POLICY_RETRY_CAP_MS
+                } else {
+                    20_000i64 * (1i64 << req.attempts.min(5))
+                };
                 let _ = ctx
                     .store
                     .bump_proof_request_retry(&req.txid, now_ms() + backoff_ms, now_ms());
@@ -3080,6 +3169,63 @@ mod tests {
         ));
         assert!(policy_rejection_backoff_ms(0) < POLICY_RETRY_CAP_MS);
         assert_eq!(policy_rejection_backoff_ms(MAX_POLICY_REJECTION_RETRIES), POLICY_RETRY_CAP_MS);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn find_local_mined_double_spend_catches_legacy_raw_tx_against_mined_spender() {
+        use base64::Engine;
+        let tmp = std::env::temp_dir().join(format!(
+            "hc-bg-local-ds-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::create_dir_all(&tmp);
+        let store = AccountStore::open(&tmp.join("w.sqlite3"), 2).unwrap();
+
+        let parent_txid = "11".repeat(32);
+        let mined_spender = "22".repeat(32);
+        let legacy_tx = Transaction {
+            version: 1,
+            inputs: vec![handcash_bitcoin::tx::TxInput {
+                prev_txid: parent_txid.clone(),
+                prev_vout: 0,
+                unlocking_script: vec![0x51],
+                sequence: 0xffff_ffff,
+            }],
+            outputs: vec![handcash_bitcoin::tx::TxOutput {
+                satoshis: 1_000,
+                locking_script: vec![0x6a],
+            }],
+            lock_time: 0,
+        };
+        let legacy_raw = legacy_tx.to_bytes().unwrap();
+        let legacy_txid = legacy_tx.txid_hex().unwrap();
+        let raw_b64 = base64::engine::general_purpose::STANDARD.encode(&legacy_raw);
+
+        let doc = serde_json::json!({
+            "brc": 38,
+            "schema": "brc-38",
+            "tables": {
+                "outputBaskets": [{ "basketId": 1, "name": "default" }],
+                "provenTxs": [{ "provenTxId": 1, "txid": mined_spender, "height": 961905 }],
+                "transactions": [
+                    { "transactionId": 1, "txid": parent_txid, "status": "completed", "satoshis": 1100, "provenTxId": 1 },
+                    { "transactionId": 2, "txid": mined_spender, "status": "completed", "isOutgoing": true, "satoshis": -100, "provenTxId": 1 },
+                    { "transactionId": 3, "txid": legacy_txid, "status": "unproven", "isOutgoing": true, "satoshis": -100, "rawTx": raw_b64 }
+                ],
+                "outputs": [
+                    { "outputId": 1, "transactionId": 1, "vout": 0, "satoshis": 1100, "basketId": 1, "spendable": false, "spentBy": 2 }
+                ]
+            }
+        });
+        handcash_storage::import_brc38_json(&store, &doc.to_string(), 1_000).unwrap();
+
+        let conflict = find_local_mined_double_spend(&store, &legacy_txid);
+        assert_eq!(conflict, Some((format!("{parent_txid}.0"), mined_spender)));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

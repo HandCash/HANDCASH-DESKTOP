@@ -30,7 +30,11 @@ encrypted export the user asked for.
      and signs the request with the receiving wallet identity key; BRC-CLOUD
      verifies `legacyProof` against the existing HandCash paymail PKI lookup
      (no new HandCash Cloud endpoints). Pairwise identity mode and mismatched
-     `expectedIdentityKey` are refused.
+     `expectedIdentityKey` are refused. After a verified handle claim (or a
+     verified legacy handle probe), the wallet best-effort discovers the public
+     paymail profile endpoint via `https://cloud.handcash.io/.well-known/bsvalias`
+     (`f12f968c92d6`) to populate any unset display name and avatar picture
+     (resized to <= 64 KB) without overwriting existing customized profile fields.
 5. **Scan, preview, confirm.** Nothing moves until the user confirms a sweep
    on the preview.
 

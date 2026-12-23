@@ -29,13 +29,32 @@ pub enum SpendBegin {
     Replay(BridgeReply),
 }
 
-pub fn spend_request_key(origin: Option<&str>, path: &str, body: &str) -> String {
+fn update_field(h: &mut Sha256, field: &str) {
+    h.update((field.len() as u64).to_be_bytes());
+    h.update(field.as_bytes());
+}
+
+fn update_opt_field(h: &mut Sha256, field: Option<&str>) {
+    match field {
+        None => h.update([0u8]),
+        Some(s) => {
+            h.update([1u8]);
+            update_field(h, s);
+        }
+    }
+}
+
+pub fn spend_request_key(
+    account_context: Option<&str>,
+    origin: Option<&str>,
+    path: &str,
+    body: &str,
+) -> String {
     let mut h = Sha256::new();
-    h.update(origin.unwrap_or("").as_bytes());
-    h.update(b"\n");
-    h.update(path.as_bytes());
-    h.update(b"\n");
-    h.update(body.as_bytes());
+    update_opt_field(&mut h, account_context);
+    update_opt_field(&mut h, origin);
+    update_field(&mut h, path);
+    update_field(&mut h, body);
     hex::encode(h.finalize())
 }
 
@@ -175,6 +194,18 @@ impl SpendLedger {
         }
     }
 
+    /// Drop all tracked runs (e.g. on account switch), waking any waiting callers
+    /// so they never hang or replay a response from the previous account.
+    pub fn clear(&self, wake_reply: BridgeReply) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        for (_, run) in inner.runs.drain() {
+            for (_, tx) in run.waiters {
+                let _ = tx.send(wake_reply.clone());
+            }
+        }
+        inner.key_by_id.clear();
+    }
+
     fn forget_locked(inner: &mut Inner, key: &str) {
         if let Some(run) = inner.runs.remove(key) {
             inner.key_by_id.remove(&run.request_id);
@@ -211,7 +242,7 @@ mod tests {
     #[test]
     fn deduplicates_in_flight_and_orphaned_spends() {
         let ledger = SpendLedger::default();
-        let key = spend_request_key(Some("https://app.test"), "/createAction", r#"{"a":1}"#);
+        let key = spend_request_key(Some("acct-1"), Some("https://app.test"), "/createAction", r#"{"a":1}"#);
 
         assert!(matches!(ledger.begin(key.clone(), 1), SpendBegin::Dispatch));
 
@@ -245,7 +276,7 @@ mod tests {
     #[test]
     fn lose_all_answers_waiters_and_replays_until_ttl() {
         let ledger = SpendLedger::new(Duration::from_millis(10));
-        let key = spend_request_key(None, "/createAction", "{}");
+        let key = spend_request_key(Some("acct-1"), None, "/createAction", "{}");
         assert!(matches!(ledger.begin(key.clone(), 1), SpendBegin::Dispatch));
         let rx = match ledger.begin(key.clone(), 2) {
             SpendBegin::Join { rx, .. } => rx,
@@ -261,5 +292,30 @@ mod tests {
 
         std::thread::sleep(Duration::from_millis(20));
         assert!(matches!(ledger.begin(key, 4), SpendBegin::Dispatch));
+    }
+
+    #[test]
+    fn scopes_keys_by_account_and_clears_runs_and_waiters_on_switch() {
+        let k_none = spend_request_key(None, Some("https://app.test"), "/createAction", "{}");
+        let k_empty = spend_request_key(Some(""), Some("https://app.test"), "/createAction", "{}");
+        let k1 = spend_request_key(Some("acct-1"), Some("https://app.test"), "/createAction", "{}");
+        let k2 = spend_request_key(Some("acct-2"), Some("https://app.test"), "/createAction", "{}");
+        assert_ne!(k_none, k_empty);
+        assert_ne!(k1, k2);
+
+        let ledger = SpendLedger::default();
+        assert!(matches!(ledger.begin(k1.clone(), 1), SpendBegin::Dispatch));
+        let rx = match ledger.begin(k1.clone(), 2) {
+            SpendBegin::Join { rx, .. } => rx,
+            _ => panic!("expected Join"),
+        };
+        let wake = BridgeReply {
+            status: 503,
+            body: r#"{"code":"WALLET_BRIDGE_PENDING"}"#
+                .into(),
+        };
+        ledger.clear(wake.clone());
+        assert_eq!(rx.recv().unwrap(), wake);
+        assert!(matches!(ledger.begin(k1, 3), SpendBegin::Dispatch));
     }
 }

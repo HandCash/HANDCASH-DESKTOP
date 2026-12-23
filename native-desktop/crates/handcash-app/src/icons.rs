@@ -186,22 +186,22 @@ pub fn HandCashBrandMark(#[props(default = 28)] size: u32) -> Element {
     }
 }
 
-/// HandCash mark (ring, hub and spoke) as a one-colour glyph — 1:1 port of TS `HandCashMarkIcon`.
+/// HandCash mark (tilted split-C, hub and spoke) as a one-colour glyph,
+/// matching `assets/brand/handcash-logo-black-green.svg` (pre-rotated for
+/// universal SVG/Aeon rendering without `<g transform>`).
 #[component]
 pub fn HandCashMarkIcon(#[props(default = 24)] size: u32) -> Element {
     rsx! {
         svg {
-            view_box: "0 0 24 24",
+            view_box: "0 0 1024 1024",
             width: "{size}",
             height: "{size}",
             fill: "currentColor",
             "aria-hidden": "true",
-            path {
-                fill_rule: "evenodd",
-                d: "M12 4.125a7.875 7.875 0 1 0 0 15.75 7.875 7.875 0 0 0 0-15.75zm0 2.25a5.625 5.625 0 1 1 0 11.25 5.625 5.625 0 0 1 0-11.25z",
-            }
-            path { d: "M12 9.56a2.44 2.44 0 1 0 0 4.88 2.44 2.44 0 0 0 0-4.88z" }
-            path { d: "M12 10.6h7.1v2.8H12z" }
+            path { d: "M 326.29 91.15 A 460.00 460.00 0 0 0 542.40 970.99 L 508.22 831.84 A 319.86 319.86 0 0 1 360.47 230.31 Z" }
+            path { d: "M 481.60 53.01 A 460.00 460.00 0 0 1 697.71 932.85 L 663.53 793.69 A 319.86 319.86 0 0 0 515.78 192.16 Z" }
+            circle { cx: "513.76", cy: "514.79", r: "159.93" }
+            path { d: "M 494.68 437.13 L 929.38 330.36 L 967.65 486.18 L 532.96 592.95 Z" }
         }
     }
 }

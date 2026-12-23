@@ -12,6 +12,7 @@ import { fileURLToPath } from 'node:url'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const pkgPath = path.join(root, 'package.json')
+const versionFilePath = path.join(root, 'VERSION')
 const changelogPath = path.join(root, 'CHANGELOG.md')
 const versionTsPath = path.join(root, 'src/version.ts')
 const marketDownloads = path.resolve(
@@ -111,10 +112,16 @@ function prependChangelog(version, note) {
   }
 }
 
-const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'))
+const hasPkg = fs.existsSync(pkgPath)
+const hasVersionFile = fs.existsSync(versionFilePath)
+const pkg = hasPkg ? JSON.parse(fs.readFileSync(pkgPath, 'utf8')) : null
+const prev = pkg?.version ?? (hasVersionFile ? fs.readFileSync(versionFilePath, 'utf8').trim() : null)
+if (!prev) {
+  throw new Error(`Neither package.json nor VERSION found at ${root}`)
+}
 
 if (syncOnly) {
-  syncMarket(pkg.version)
+  syncMarket(prev)
   process.exit(0)
 }
 
@@ -123,10 +130,14 @@ if (!bump) {
   process.exit(1)
 }
 
-const prev = pkg.version
 const next = bumpSemver(prev, bump)
-pkg.version = next
-fs.writeFileSync(pkgPath, `${JSON.stringify(pkg, null, 2)}\n`)
+if (pkg) {
+  pkg.version = next
+  fs.writeFileSync(pkgPath, `${JSON.stringify(pkg, null, 2)}\n`)
+}
+if (hasVersionFile || !pkg) {
+  fs.writeFileSync(versionFilePath, `${next}\n`)
+}
 syncVersionTs(next)
 syncWalletUiPackage(next)
 prependChangelog(
@@ -140,7 +151,7 @@ console.log(`version ${prev} → ${next}`)
 if (doSyncMarket) syncMarket(next)
 
 if (!noCommit) {
-  const toAdd = ['package.json', 'CHANGELOG.md', 'src/version.ts', 'packages/wallet-ui/package.json']
+  const toAdd = ['VERSION', 'package.json', 'CHANGELOG.md', 'src/version.ts', 'packages/wallet-ui/package.json']
     .filter((rel) => fs.existsSync(path.join(root, rel)))
   execSync(`git add ${toAdd.join(' ')}`, {
     cwd: root,

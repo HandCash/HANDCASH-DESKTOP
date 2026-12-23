@@ -14,11 +14,19 @@ pub mod standard_hd;
 pub mod vault;
 pub mod x25519_seal;
 
+/// Canonical HandCash HTTPS proxy URL for BRC-CLOUD services (`https://handcash.io/services`).
+/// Proxied by `items-market` (`/services/*` → `brc-cloud` upstream with `/services` stripped).
+pub const HANDCASH_SERVICES_PROXY_URL: &str = "https://handcash.io/services";
+
 /// Canonical BRC-CLOUD origin (`PUBLIC_BRC_CLOUD_ORIGIN` in `src/wallet/walletConfig.ts`).
 /// Must stay on the live reachable BRC-CLOUD host until a custom domain has DNS + Worker routes.
 pub const PUBLIC_BRC_CLOUD_ORIGIN: &str = "https://brc-cloud.bcryderman.workers.dev";
 
-/// Host component of [`PUBLIC_BRC_CLOUD_ORIGIN`] (also the canonical BRC-169 `HOME_HANDLE_DOMAIN`).
+/// Canonical BRC-169 home handle namespace (`handcash.io`).
+pub const HOME_HANDLE_DOMAIN: &str = "handcash.io";
+
+/// Host component of [`PUBLIC_BRC_CLOUD_ORIGIN`] (retained separately from [`HOME_HANDLE_DOMAIN`]
+/// so host allowlists never drop path checks on `https://handcash.io/services`).
 pub const PUBLIC_BRC_CLOUD_HOST: &str = "brc-cloud.bcryderman.workers.dev";
 
 /// Default BRC-CLOUD messagebox URL derived from [`PUBLIC_BRC_CLOUD_ORIGIN`].
@@ -39,5 +47,6 @@ mod origin_tests {
             PUBLIC_BRC_CLOUD_MESSAGEBOX_URL,
             format!("{PUBLIC_BRC_CLOUD_ORIGIN}/v1/messagebox")
         );
+        assert_eq!(HOME_HANDLE_DOMAIN, "handcash.io");
     }
 }
