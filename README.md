@@ -46,6 +46,8 @@ unzip HandCash-<version>-<arch>-linux.zip
 1. Download `HandCash-<version>-x64-win.zip` and extract it.
 2. Launch `HandCash.cmd` (or `handcash-aeon.exe` directly).
 
+For step-by-step requirements, extraction, SmartScreen, and first-time setup instructions, see [`docs/windows-install.md`](docs/windows-install.md).
+
 ## Build from Source
 
 Requires Rust **1.89+** (`rustup` stable toolchain).
@@ -90,6 +92,7 @@ Connected apps communicate with the local wallet over `http://127.0.0.1:3321` (o
 
 | Topic | Document |
 | --- | --- |
+| Windows installation guide | [`docs/windows-install.md`](docs/windows-install.md) |
 | Rust workspace & crate overview | [`native-desktop/README.md`](native-desktop/README.md) |
 | Partner BRC-100 bridge FAQ | [`docs/partner-brc100-faq.md`](docs/partner-brc100-faq.md) |
 | Wallet-to-app identity proof (BRC-138) | [`docs/wallet-to-app-identity-proof.md`](docs/wallet-to-app-identity-proof.md) |

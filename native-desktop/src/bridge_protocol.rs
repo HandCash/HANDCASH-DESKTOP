@@ -453,20 +453,21 @@ pub fn validate_bridge_origin(raw: &str) -> Option<String> {
         || url.password().is_some()
         || url.query().is_some()
         || url.fragment().is_some()
-        || url.path() != "/"
     {
         return None;
     }
     match url.scheme() {
-        "https" => {
+        "https" if url.path() == "/" => {
             let serialized = url.origin().ascii_serialization();
             (serialized != "null" && serialized == trimmed).then_some(serialized)
         }
-        "http" if is_loopback_parsed_url(&url) => {
+        "http" if url.path() == "/" && is_loopback_parsed_url(&url) => {
             let serialized = url.origin().ascii_serialization();
             (serialized != "null" && serialized == trimmed).then_some(serialized)
         }
-        "chrome-extension" | "moz-extension" | "safari-web-extension" => {
+        "chrome-extension" | "moz-extension" | "safari-web-extension"
+            if url.path().is_empty() && url.port().is_none() && !host.is_empty() =>
+        {
             let serialized = format!("{}://{}", url.scheme(), host.to_ascii_lowercase());
             (serialized == trimmed).then_some(serialized)
         }
@@ -741,6 +742,31 @@ mod tests {
         assert!(!is_strict_loopback_http_url("http://127.0.0.1@evil.com:3321"));
         assert_eq!(validate_bridge_origin("http://127.0.0.1:3321").as_deref(), Some("http://127.0.0.1:3321"));
         assert_eq!(validate_bridge_origin("https://market.handcash.io").as_deref(), Some("https://market.handcash.io"));
+        assert_eq!(
+            validate_bridge_origin("moz-extension://550e8400-e29b-41d4-a716-446655440000").as_deref(),
+            Some("moz-extension://550e8400-e29b-41d4-a716-446655440000")
+        );
+        assert_eq!(
+            validate_bridge_origin("chrome-extension://abcdefghijklmnop").as_deref(),
+            Some("chrome-extension://abcdefghijklmnop")
+        );
+        assert_eq!(
+            validate_bridge_origin("safari-web-extension://550e8400-e29b-41d4-a716-446655440000").as_deref(),
+            Some("safari-web-extension://550e8400-e29b-41d4-a716-446655440000")
+        );
+        for bad_ext in [
+            "moz-extension://",
+            "moz-extension://550e8400-e29b-41d4-a716-446655440000/",
+            "moz-extension://550e8400-e29b-41d4-a716-446655440000/popup.html",
+            "moz-extension://550e8400-e29b-41d4-a716-446655440000?q=1",
+            "moz-extension://550e8400-e29b-41d4-a716-446655440000#frag",
+            "moz-extension://user:pass@550e8400-e29b-41d4-a716-446655440000",
+            "moz-extension://550e8400-e29b-41d4-a716-446655440000:8080",
+            "moz-extension://550E8400-E29B-41D4-A716-446655440000",
+            "chrome-extension://abcdefghijklmnop/popup.html",
+        ] {
+            assert!(validate_bridge_origin(bad_ext).is_none(), "must reject extension origin: {bad_ext}");
+        }
     }
 
     #[test]

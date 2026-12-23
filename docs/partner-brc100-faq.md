@@ -71,9 +71,19 @@ Stable BRC-100 error codes from `createAction` / `signAction` include:
 | `OFFLINE_PAYMENTS_DISABLED` | Device offline |
 | `ACTION_DENIED` | User declined |
 
+## Can a browser extension bundle `@handcash/wallet-engine` for local signing?
+
+No. `packages/wallet-engine` (including `packages/wallet-engine/src/index.ts`) was removed in commit `28989276` when the wallet core moved to pure Rust (`native-desktop/`), and the stale `scripts/build-wallet-engine.mjs` script has been removed.
+
+Browser extensions should connect to a running HandCash Desktop wallet over the local BRC-100 bridge (`http://127.0.0.1:3321` / `https://127.0.0.1:2121`). Valid `chrome-extension://<id>`, `moz-extension://<uuid>`, and `safari-web-extension://<uuid>` origins are accepted for public discovery (`/getVersion`, `/getNetwork`, `/isAuthenticated`) and go through normal per-origin approval for protected operations.
+
+## Can connected apps open a BSV card-purchase checkout or query card minimums?
+
+No. HandCash Desktop does not include a built-in card-purchase / fiat on-ramp checkout or Guardarian integration, and exposes no bridge endpoint to start a card purchase or read card minimums/fees. Card minimums listed on `handcash.io/support` (`US$5`) or `handcash.io/legal/terms` (`€10` equivalent) and standalone third-party provider quotes belong to separate web products or providers, not the Desktop bridge.
+
 ## Where is the changelog?
 
-GitHub Releases for Desktop (`v1.3.x`) and Mobile (`v0.1.x`). Installers/APKs attach to those tags.
+GitHub Releases for Desktop (`v2.0.0` / `v1.3.x`) and Mobile (`v0.1.x`). Installers/APKs attach to those tags.
 
 ## When does HandCash leave beta?
 

@@ -691,6 +691,15 @@ impl<'a> IssuerDisplayContext<'a> {
             return res;
         }
 
+        // Resolve delegated BNT server dev keys to their verified root certifier identity.
+        let norm_key = crate::bnt_native::delegated_issuer_root(self.services, self.chain, &norm_key)
+            .unwrap_or(norm_key);
+        let short_key = if norm_key.is_ascii() && norm_key.len() == 66 {
+            format!("{}…{}", &norm_key[..8], &norm_key[60..])
+        } else {
+            truncate_mid(&norm_key, 10)
+        };
+
         let own_profile = self.services.identity_profile_for(self.chain, &norm_key);
         // A copied BAP stamp does not bind its signer to that profile.
         let bap_identity = norm_bap

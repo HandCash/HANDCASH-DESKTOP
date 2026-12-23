@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.1.6] - 2026-12-23
+
+### Fixed
+
+- **Delegated BNT issuer display:** Verify and persist BRC-52 `serverCertificate` delegations on BNT internalization (`bnt_native.rs`) and resolve delegated dev-key issuers to their verified root certifier identity in `IssuerDisplayContext::resolve` (`state.rs`).
+- **Issues #76–#79:** Bridge protocol, BRC-100 native, service directory, and docs fixes (including Windows install guide and partner BRC-100 FAQ updates); removed obsolete `scripts/build-wallet-engine.mjs`.
+
 ## [2.1.5] - 2026-12-23
 
 ### Fixed

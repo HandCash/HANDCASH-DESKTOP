@@ -498,6 +498,23 @@ pub(crate) struct BntLedger {
     pub row_senders: std::collections::HashMap<String, String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dropped_assets: Vec<String>,
+    /// Verified BRC-52 `serverCertificate` delegations: lowercase dev pubkey -> lowercase root certifier pubkey.
+    #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
+    pub delegated_issuers: std::collections::HashMap<String, String>,
+}
+
+pub(crate) fn delegated_issuer_root(
+    services: &AppServices,
+    chain: &str,
+    issuer_key: &str,
+) -> Option<String> {
+    let target = handcash_bitcoin::issuer::normalize_issuer_identity_key(issuer_key)?;
+    let summary = services.current_session_summary()?;
+    if summary.chain != chain {
+        return None;
+    }
+    let ledger = read_ledger(services, &summary);
+    ledger.delegated_issuers.get(&target).cloned()
 }
 
 fn is_compressed_pubkey_hex(s: &str) -> bool {
@@ -4174,8 +4191,39 @@ pub(crate) fn persist_internalized_bnt_output(
         .to_string();
     let outpoint = format!("{txid}.{vout}");
     let row_basket = bnt_basket(deploy_fields.kind, deploy_fields.mode).to_string();
+    let verified_delegations: Vec<(String, String)> = ci_json
+        .as_ref()
+        .and_then(|v| v.get("serverCertificate"))
+        .and_then(|raw_cert| {
+            let root = raw_cert
+                .get("certifier")
+                .and_then(Value::as_str)
+                .and_then(handcash_bitcoin::issuer::normalize_issuer_identity_key)?;
+            let pairs: Vec<(String, String)> = deploy_fields
+                .iss
+                .iter()
+                .filter_map(|raw_iss| {
+                    let dev = handcash_bitcoin::issuer::normalize_issuer_identity_key(raw_iss)?;
+                    if dev == root {
+                        return None;
+                    }
+                    if handcash_bitcoin::issuer::verify_server_certificate_delegation(
+                        raw_cert, &dev, &root,
+                    ) {
+                        Some((dev, root.clone()))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            Some(pairs)
+        })
+        .unwrap_or_default();
 
     if update_ledger(services, summary, |ledger| {
+        for (dev, root) in &verified_delegations {
+            ledger.delegated_issuers.insert(dev.clone(), root.clone());
+        }
         if !ledger
             .deploys
             .iter()

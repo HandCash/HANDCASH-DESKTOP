@@ -218,16 +218,17 @@ pub fn normalize_exact_origin(raw: &str) -> Option<String> {
         || parsed.password().is_some()
         || parsed.query().is_some()
         || parsed.fragment().is_some()
-        || parsed.path() != "/"
     {
         return None;
     }
     match parsed.scheme() {
-        "https" | "http" => {
+        "https" | "http" if parsed.path() == "/" => {
             let serialized = parsed.origin().ascii_serialization();
             (serialized != "null").then(|| serialized.to_ascii_lowercase())
         }
-        "chrome-extension" | "moz-extension" | "safari-web-extension" => {
+        "chrome-extension" | "moz-extension" | "safari-web-extension"
+            if parsed.path().is_empty() && parsed.port().is_none() =>
+        {
             let host = parsed.host_str().filter(|h| !h.is_empty())?;
             Some(format!("{}://{}", parsed.scheme(), host.to_ascii_lowercase()))
         }
@@ -1629,5 +1630,29 @@ mod tests {
         assert_eq!(restored.url, "https://storage.handcash.io");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn normalize_exact_origin_accepts_extension_origins_and_rejects_invalid() {
+        assert_eq!(
+            normalize_exact_origin("https://Market.HandCash.io:443"),
+            Some("https://market.handcash.io".to_string())
+        );
+        assert_eq!(normalize_exact_origin("https://market.handcash.io/"), None);
+        assert_eq!(
+            normalize_exact_origin("chrome-extension://abcdefghijklmnop"),
+            Some("chrome-extension://abcdefghijklmnop".to_string())
+        );
+        assert_eq!(
+            normalize_exact_origin("moz-extension://550e8400-e29b-41d4-a716-446655440000"),
+            Some("moz-extension://550e8400-e29b-41d4-a716-446655440000".to_string())
+        );
+        assert_eq!(
+            normalize_exact_origin("safari-web-extension://550e8400-e29b-41d4-a716-446655440000"),
+            Some("safari-web-extension://550e8400-e29b-41d4-a716-446655440000".to_string())
+        );
+        assert_eq!(normalize_exact_origin("moz-extension://550e8400-e29b-41d4-a716-446655440000/"), None);
+        assert_eq!(normalize_exact_origin("moz-extension://550e8400-e29b-41d4-a716-446655440000/popup.html"), None);
+        assert_eq!(normalize_exact_origin("moz-extension://550e8400-e29b-41d4-a716-446655440000:8080"), None);
     }
 }

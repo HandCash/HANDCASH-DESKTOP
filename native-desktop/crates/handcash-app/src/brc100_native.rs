@@ -500,7 +500,7 @@ fn validated_browser_origin(headers: &HashMap<String, String>) -> Result<Option<
     let Some(raw) = raw_origin else {
         return Ok(None);
     };
-    if raw.eq_ignore_ascii_case("null") {
+    if raw.eq_ignore_ascii_case("null") || raw.ends_with('/') {
         return Err(err_reply(403, "INVALID_ORIGIN", "A valid caller origin is required."));
     }
     let Ok(url) = reqwest::Url::parse(raw) else {
@@ -511,18 +511,21 @@ fn validated_browser_origin(headers: &HashMap<String, String>) -> Result<Option<
     };
     if !url.username().is_empty()
         || url.password().is_some()
-        || url.path() != "/"
         || url.query().is_some()
         || url.fragment().is_some()
     {
         return Err(err_reply(403, "INVALID_ORIGIN", "A valid caller origin is required."));
     }
     match url.scheme() {
-        "https" => Ok(Some(url.origin().ascii_serialization().to_ascii_lowercase())),
-        "http" if plaintext_host_allowed(host) => {
+        "https" if url.path() == "/" => {
             Ok(Some(url.origin().ascii_serialization().to_ascii_lowercase()))
         }
-        "chrome-extension" | "moz-extension" | "safari-web-extension" => {
+        "http" if url.path() == "/" && plaintext_host_allowed(host) => {
+            Ok(Some(url.origin().ascii_serialization().to_ascii_lowercase()))
+        }
+        "chrome-extension" | "moz-extension" | "safari-web-extension"
+            if url.path().is_empty() && url.port().is_none() && !host.is_empty() =>
+        {
             Ok(Some(format!("{}://{}", url.scheme(), host.to_ascii_lowercase())))
         }
         _ => Err(err_reply(403, "INVALID_ORIGIN", "A valid caller origin is required.")),

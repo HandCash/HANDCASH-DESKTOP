@@ -593,6 +593,41 @@ fn p0_8_originator_spoofing_and_scheme_downgrade_are_blocked() {
         assert!(res.body.contains("INVALID_ORIGIN"));
     }
 
+    // 5. Valid browser extension origins are accepted on /getVersion; malformed ones return 403 INVALID_ORIGIN.
+    for ok_ext in [
+        "moz-extension://550e8400-e29b-41d4-a716-446655440000",
+        "chrome-extension://abcdefghijklmnop",
+        "safari-web-extension://550e8400-e29b-41d4-a716-446655440000",
+    ] {
+        let res = brc100_native::handle_brc100_request(
+            &svc,
+            "POST",
+            "/getVersion",
+            &HashMap::from([("origin".into(), ok_ext.into())]),
+            "{}",
+        );
+        assert_eq!(res.status, 200, "{ok_ext}: {}", res.body);
+    }
+    for bad_ext in [
+        "moz-extension://",
+        "moz-extension://550e8400-e29b-41d4-a716-446655440000/",
+        "moz-extension://550e8400-e29b-41d4-a716-446655440000/popup.html",
+        "moz-extension://550e8400-e29b-41d4-a716-446655440000?q=1",
+        "moz-extension://550e8400-e29b-41d4-a716-446655440000#frag",
+        "moz-extension://user:pass@550e8400-e29b-41d4-a716-446655440000",
+        "moz-extension://550e8400-e29b-41d4-a716-446655440000:8080",
+    ] {
+        let res = brc100_native::handle_brc100_request(
+            &svc,
+            "POST",
+            "/getVersion",
+            &HashMap::from([("origin".into(), bad_ext.into())]),
+            "{}",
+        );
+        assert_eq!(res.status, 403, "{bad_ext}: {}", res.body);
+        assert!(res.body.contains("INVALID_ORIGIN"));
+    }
+
     svc.lock();
     let _ = std::fs::remove_dir_all(&dir);
 }
