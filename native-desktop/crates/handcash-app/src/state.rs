@@ -797,6 +797,28 @@ impl<'a> IssuerDisplayContext<'a> {
         {
             let resolved_bap = own_bap.as_ref().map(|b| b.bap_id.as_str());
             self.resolve_profile_display(norm_key, own_linked_prof, resolved_bap, issuer_attested)
+        } else if let Some((bap_opt, dev_label, owner_ik)) =
+            crate::dev_keys::match_own_dev_key_issuer(self.services, self.chain, &norm_key)
+        {
+            let bap = bap_opt
+                .as_deref()
+                .and_then(|bid| self.services.bap_identity_for(self.chain, bid))
+                .or_else(|| self.services.linked_bap_identity_for_key(self.chain, &owner_ik));
+            if let Some(prof) = self.services.identity_profile_for(self.chain, &owner_ik) {
+                let resolved_bap = bap.as_ref().map(|b| b.bap_id.as_str());
+                self.resolve_profile_display(norm_key, prof, resolved_bap, issuer_attested)
+            } else if let Some(bap) = bap {
+                self.resolve_bap_display(norm_key, None, bap, issuer_attested)
+            } else {
+                ResolvedIssuerDisplay {
+                    identity_key: norm_key,
+                    label: dev_label.unwrap_or(short_key),
+                    state: if issuer_attested { "key" } else { "claim" },
+                    profile_id: None,
+                    image_url: None,
+                    issuer_attested,
+                }
+            }
         } else {
             ResolvedIssuerDisplay {
                 identity_key: norm_key,

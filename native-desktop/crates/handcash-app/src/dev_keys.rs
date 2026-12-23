@@ -1364,6 +1364,41 @@ pub fn list_dev_keys(services: &AppServices) -> Vec<DevKeyView> {
     views
 }
 
+/// If `issuer_key` matches one of this wallet's derived, BAP, or legacy HandCash dev keys,
+/// return `(bap_id, friendly_label, owner_identity_key)`.
+pub fn match_own_dev_key_issuer(
+    services: &AppServices,
+    chain: &str,
+    issuer_key: &str,
+) -> Option<(Option<String>, Option<String>, String)> {
+    let target = handcash_bitcoin::issuer::normalize_issuer_identity_key(issuer_key)?;
+    let summary = services.current_session_summary()?;
+    if summary.chain != chain {
+        return None;
+    }
+    for view in list_dev_keys(services) {
+        let matches = view
+            .public_key
+            .as_deref()
+            .and_then(handcash_bitcoin::issuer::normalize_issuer_identity_key)
+            .as_deref()
+            == Some(target.as_str());
+        if !matches {
+            continue;
+        }
+        if let Some(sign) = view.sign {
+            return Some((Some(sign.bap_id), sign.name, summary.identity_key));
+        }
+        if let Some(stub) = view.legacy_stub {
+            let label = (!stub.label.trim().is_empty()).then_some(stub.label);
+            return Some((None, label, summary.identity_key));
+        }
+        let label = (view.n > 0).then(|| format!("Dev key #{}", view.n));
+        return Some((None, label, summary.identity_key));
+    }
+    None
+}
+
 /// Generate a new deterministic BRC-42 server wallet key + revocable BRC-52 certificate.
 pub fn generate_dev_key(services: &AppServices) -> Result<u32, String> {
     let summary = services

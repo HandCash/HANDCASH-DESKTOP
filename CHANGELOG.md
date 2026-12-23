@@ -1,5 +1,11 @@
 # Changelog
 
+## [2.1.1] - 2026-12-23
+
+### Fixed
+
+- **Item detail issuer identity resolution:** Resolve HandCash dev keys (`handcash.serverWallet.ledger.v1` / `handcash.devKeys.v1`) in `IssuerDisplayContext::resolve` so BNT/collectable items issued by known dev keys display the associated profile, BAP identity, or dev-key label instead of the raw truncated public key.
+
 ## [2.1.0] - 2026-12-23
 
 ### Added
