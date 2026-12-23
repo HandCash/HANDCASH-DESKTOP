@@ -10,6 +10,7 @@
 //! Every step yields immediately when Lane 0 (`Spend`) is active and terminates
 //! immediately when the account switches or locks.
 
+use crate::bills::BillPolicy;
 use crate::layers::HoldingFreshness;
 use crate::projector::{DirtySlices, ViewProjector};
 use crate::scheduler::WorkScheduler;

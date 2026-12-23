@@ -87,6 +87,175 @@ pub struct SweepPassSummary {
     pub quarantined_exposed_dust_count: usize,
 }
 
+/// Thresholds and cooldown controlling when consolidation may be *suggested* to the user.
+///
+/// Never triggers automatic signing or broadcasting: a qualifying plan only produces a
+/// [`ConsolidationProposal`] that must be explicitly approved before execution.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConsolidationApprovalConfig {
+    /// Minimum total inputs across planned sweeps before suggesting consolidation.
+    pub min_input_count: usize,
+    /// Minimum gross satoshis across planned sweeps before suggesting consolidation.
+    pub min_gross_sats: u64,
+    /// Cooldown between suggestions, dismissals, or approved runs (default: 24 hours).
+    pub cooldown_ms: i64,
+}
+
+impl Default for ConsolidationApprovalConfig {
+    fn default() -> Self {
+        Self {
+            min_input_count: 4,
+            min_gross_sats: 5_000,
+            cooldown_ms: 24 * 60 * 60 * 1_000,
+        }
+    }
+}
+
+/// Read-only summary of a proposed consolidation pass awaiting explicit user approval.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConsolidationProposal {
+    pub proposal_id: String,
+    pub account_id: String,
+    pub generation: u64,
+    pub sweep_count: usize,
+    pub input_count: usize,
+    pub gross_sats: u64,
+    pub estimated_fee_sats: u64,
+    pub net_sats: u64,
+    pub created_at_ms: i64,
+}
+
+/// Build a [`ConsolidationProposal`] from a dry-run [`SweepPlan`] if it meets `config` thresholds.
+pub fn build_consolidation_proposal(
+    account_id: &str,
+    generation: u64,
+    plan: &SweepPlan,
+    config: &ConsolidationApprovalConfig,
+    now_ms: i64,
+) -> Option<ConsolidationProposal> {
+    if plan.sweeps.is_empty() {
+        return None;
+    }
+    let input_count: usize = plan.sweeps.iter().map(|s| s.inputs.len()).sum();
+    let gross_sats: u64 = plan.sweeps.iter().map(|s| s.gross_sats).sum();
+    let estimated_fee_sats: u64 = plan.sweeps.iter().map(|s| s.estimated_fee_sats).sum();
+    if input_count < config.min_input_count || gross_sats < config.min_gross_sats {
+        return None;
+    }
+    let net_sats = gross_sats.saturating_sub(estimated_fee_sats);
+    Some(ConsolidationProposal {
+        proposal_id: format!("consolidation-{account_id}-{generation}-{now_ms}-{input_count}"),
+        account_id: account_id.to_string(),
+        generation,
+        sweep_count: plan.sweeps.len(),
+        input_count,
+        gross_sats,
+        estimated_fee_sats,
+        net_sats,
+        created_at_ms: now_ms,
+    })
+}
+
+#[derive(Debug, Default)]
+struct ConsolidationApprovalInner {
+    pending: Option<ConsolidationProposal>,
+    last_prompted_at_ms: Option<i64>,
+    last_dismissed_at_ms: Option<i64>,
+    last_approved_at_ms: Option<i64>,
+}
+
+/// Thread-safe approval gate ensuring consolidation never runs without explicit user approval
+/// and never spams repeated suggestions on wallet open or background ticks.
+#[derive(Clone, Default)]
+pub struct ConsolidationApprovalState {
+    inner: Arc<Mutex<ConsolidationApprovalInner>>,
+}
+
+impl ConsolidationApprovalState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Evaluate a dry-run [`SweepPlan`] and store a pending proposal only if thresholds and
+    /// cooldowns allow. Returns `None` if already pending, in cooldown, or below thresholds.
+    pub fn evaluate_suggestion(
+        &self,
+        account_id: &str,
+        generation: u64,
+        plan: &SweepPlan,
+        config: &ConsolidationApprovalConfig,
+        now_ms: i64,
+    ) -> Option<ConsolidationProposal> {
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = state.pending.as_ref() {
+            if existing.account_id == account_id && existing.generation == generation {
+                return None;
+            }
+        }
+        let in_cooldown = [
+            state.last_prompted_at_ms,
+            state.last_dismissed_at_ms,
+            state.last_approved_at_ms,
+        ]
+        .into_iter()
+        .flatten()
+        .any(|ts| config.cooldown_ms > 0 && now_ms.saturating_sub(ts) < config.cooldown_ms);
+        if in_cooldown {
+            return None;
+        }
+        let proposal = build_consolidation_proposal(account_id, generation, plan, config, now_ms)?;
+        state.last_prompted_at_ms = Some(now_ms);
+        state.pending = Some(proposal.clone());
+        Some(proposal)
+    }
+
+    /// Return the currently pending proposal, if any.
+    pub fn pending(&self) -> Option<ConsolidationProposal> {
+        let state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        state.pending.clone()
+    }
+
+    /// Dismiss a pending proposal and start the cooldown window.
+    pub fn dismiss(&self, proposal_id: &str, now_ms: i64) -> bool {
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if state
+            .pending
+            .as_ref()
+            .is_some_and(|p| p.proposal_id == proposal_id)
+        {
+            state.pending = None;
+            state.last_dismissed_at_ms = Some(now_ms);
+            return true;
+        }
+        false
+    }
+
+    /// Consume a matching pending proposal once explicit user approval is granted.
+    /// Returns `true` exactly once per approved proposal (prevents replay/double execution).
+    pub fn approve_once(
+        &self,
+        proposal_id: &str,
+        account_id: &str,
+        generation: u64,
+        now_ms: i64,
+    ) -> bool {
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let matches = state.pending.as_ref().is_some_and(|p| {
+            p.proposal_id == proposal_id
+                && p.account_id == account_id
+                && p.generation == generation
+        });
+        if !matches {
+            return false;
+        }
+        state.pending = None;
+        state.last_approved_at_ms = Some(now_ms);
+        true
+    }
+}
+
 fn dummy_p2pkh_outputs(count: usize) -> Vec<TxOutput> {
     (0..count.max(1))
         .map(|_| TxOutput {
@@ -903,5 +1072,85 @@ mod fence_tests {
         assert!(err2.to_string().contains("holding gap"));
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn consolidation_approval_enforces_thresholds_cooldown_and_single_use_gate() {
+        let make_plan = |inputs: usize, gross_sats: u64, fee_sats: u64| SweepPlan {
+            sweeps: vec![PlannedSweep {
+                kind: SweepKind::InboxVaultSweep,
+                privacy_context: "ctx-1".to_string(),
+                inputs: (0..inputs)
+                    .map(|i| {
+                        let txid = format!("{i:064x}");
+                        UtxoRecord {
+                            outpoint: format!("{txid}:0"),
+                            txid,
+                            vout: 0,
+                            satoshis: gross_sats / inputs.max(1) as u64,
+                            basket: "default".to_string(),
+                            state: handcash_storage::UtxoState::Spendable,
+                            is_change: false,
+                            derivation_json: None,
+                            script_blob_hash: None,
+                            spent_by_txid: None,
+                        }
+                    })
+                    .collect(),
+                gross_sats,
+                estimated_fee_sats: fee_sats,
+                decomposition: BillDecomposition {
+                    bills: Vec::new(),
+                    remainder: None,
+                    absorbed_to_fee: 0,
+                },
+            }],
+            ..Default::default()
+        };
+
+        let cfg = ConsolidationApprovalConfig::default();
+        let state = ConsolidationApprovalState::new();
+        let t0 = 1_700_000_000_000i64;
+
+        // Below input count threshold -> no suggestion.
+        let small_plan = make_plan(2, 10_000, 100);
+        assert!(state
+            .evaluate_suggestion("main:a", 1, &small_plan, &cfg, t0)
+            .is_none());
+
+        // Qualifying plan -> creates a pending proposal.
+        let big_plan = make_plan(5, 20_000, 250);
+        let prop = state
+            .evaluate_suggestion("main:a", 1, &big_plan, &cfg, t0)
+            .expect("expected proposal");
+        assert_eq!(prop.input_count, 5);
+        assert_eq!(prop.net_sats, 19_750);
+
+        // Repeated call while pending -> suppressed.
+        assert!(state
+            .evaluate_suggestion("main:a", 1, &big_plan, &cfg, t0 + 1_000)
+            .is_none());
+
+        // Wrong id/account/generation cannot approve.
+        assert!(!state.approve_once("wrong", "main:a", 1, t0 + 1_000));
+        assert!(!state.approve_once(&prop.proposal_id, "main:b", 1, t0 + 1_000));
+        assert!(!state.approve_once(&prop.proposal_id, "main:a", 2, t0 + 1_000));
+
+        // Matching approval succeeds once and blocks replay.
+        assert!(state.approve_once(&prop.proposal_id, "main:a", 1, t0 + 2_000));
+        assert!(!state.approve_once(&prop.proposal_id, "main:a", 1, t0 + 2_001));
+        assert!(state.pending().is_none());
+
+        // Cooldown blocks re-suggesting before cooldown_ms elapses.
+        assert!(state
+            .evaluate_suggestion("main:a", 1, &big_plan, &cfg, t0 + cfg.cooldown_ms - 1)
+            .is_none());
+
+        // After cooldown elapses, a new proposal can be created and dismissed.
+        let prop2 = state
+            .evaluate_suggestion("main:a", 1, &big_plan, &cfg, t0 + cfg.cooldown_ms + 2_000)
+            .expect("expected post-cooldown proposal");
+        assert!(state.dismiss(&prop2.proposal_id, t0 + cfg.cooldown_ms + 3_000));
+        assert!(state.pending().is_none());
     }
 }

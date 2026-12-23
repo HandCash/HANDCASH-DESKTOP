@@ -46,7 +46,9 @@ pub use handle_market::{
     HOME_HANDLE_DOMAIN,
 };
 pub use inbox_sweep::{
-    plan_inbox_sweeps, DeferredDustEntry, PlannedSweep, SweepKind, SweepPassSummary, SweepPlan,
+    build_consolidation_proposal, plan_inbox_sweeps, ConsolidationApprovalConfig,
+    ConsolidationApprovalState, ConsolidationProposal, DeferredDustEntry, PlannedSweep,
+    SweepKind, SweepPassSummary, SweepPlan,
 };
 pub use projector::{DirtySlices, EngineViewPatch, ViewProjector};
 pub use scheduler::{Lane, WorkScheduler};
