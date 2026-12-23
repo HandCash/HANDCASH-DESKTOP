@@ -10,12 +10,9 @@
 //! Every step yields immediately when Lane 0 (`Spend`) is active and terminates
 //! immediately when the account switches or locks.
 
-use crate::bills::BillPolicy;
-use crate::inbox_sweep::run_inbox_sweep_with_context;
 use crate::layers::HoldingFreshness;
 use crate::projector::{DirtySlices, ViewProjector};
 use crate::scheduler::WorkScheduler;
-use crate::send::DEFAULT_SAT_PER_KB;
 use handcash_bitcoin::beef::Beef;
 use handcash_bitcoin::brc150::{
     required_lineage_txids, verify_lineage, Brc150Verdict, DEFAULT_MAX_HOPS,
@@ -182,63 +179,10 @@ pub fn spawn_background_runtime(
                     }
                 }
                 _ = sweep_tick.tick() => {
-                    if *cancel_rx.borrow() || ctx.scheduler.is_spend_active() {
-                        continue;
-                    }
-                    let keys = ctx
-                        .active_keys
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .clone();
-                    if let Some((deriver, bill_root)) = keys {
-                        let policy = BillPolicy::default();
-                        let cancel_check = cancel_rx.clone();
-                        let running_check = Arc::clone(&running);
-                        let keys_check = Arc::clone(&ctx.active_keys);
-                        let holding_check = Arc::clone(&ctx.holding);
-                        let sweep_fence = move || -> Result<(), crate::engine::EngineError> {
-                            if *cancel_check.borrow() || !running_check.load(Ordering::Acquire) {
-                                return Err(crate::engine::EngineError::InvalidParam(
-                                    "background inbox sweep cancelled".into(),
-                                ));
-                            }
-                            if keys_check
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .is_none()
-                            {
-                                return Err(crate::engine::EngineError::NoActiveAccount);
-                            }
-                            if holding_check
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .needs_check()
-                            {
-                                return Err(crate::engine::EngineError::InvalidParam(
-                                    "holding freshness requires re-check before background sweep"
-                                        .into(),
-                                ));
-                            }
-                            Ok(())
-                        };
-                        let _ = run_inbox_sweep_with_context(
-                            &ctx.account_id,
-                            ctx.generation,
-                            &ctx.store,
-                            &ctx.holding,
-                            &ctx.scheduler,
-                            &ctx.fetcher,
-                            &ctx.broadcaster,
-                            &ctx.projector,
-                            &deriver,
-                            &bill_root,
-                            &policy,
-                            DEFAULT_SAT_PER_KB,
-                            true,
-                            &sweep_fence,
-                        )
-                        .await;
-                    }
+                    // Automatic background consolidation/inbox sweep is disabled.
+                    // Hook an approval-based consolidation flow here (e.g. emit a pending
+                    // suggestion to the UI instead of signing/broadcasting automatically).
+                    let _ = (&ctx, &running);
                 }
                 _ = seal_tick.tick() => {
                     if *cancel_rx.borrow() || ctx.scheduler.is_spend_active() {

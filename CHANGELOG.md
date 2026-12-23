@@ -1,5 +1,11 @@
 # Changelog
 
+## [2.1.3] - 2026-12-23
+
+### Fixed
+
+- **Disable automatic wallet consolidation:** Turned off the background `sweep_tick` inbox sweep and the post-receipt / wallet-open `spawn_inbox_sweep_if_ready` trigger so the wallet no longer creates repeated auto-consolidation transactions. Manual `run_inbox_sweep_pass` and `run_inbox_sweep_with_context` remain intact.
+
 ## [2.1.2] - 2026-12-23
 
 ### Added

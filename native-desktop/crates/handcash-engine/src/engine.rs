@@ -528,44 +528,11 @@ impl WalletEngine {
     }
 
     /// Fire-and-forget post-receipt BRC-29 inbox sweep on the engine's Tokio runtime.
-    /// Yields immediately if a user spend is active or keys are not yet attached.
-    pub fn spawn_inbox_sweep_if_ready(self: &Arc<Self>, account_id: String, generation: u64) {
-        let engine = Arc::clone(self);
-        self.rt.spawn(async move {
-            if engine.scheduler.is_spend_active() {
-                return;
-            }
-            let keys = {
-                let guard = engine.active.lock().unwrap_or_else(|e| e.into_inner());
-                let Some(active) = guard.as_ref() else {
-                    return;
-                };
-                if active.account_id != account_id || active.generation != generation {
-                    return;
-                }
-                let cloned = active
-                    .active_keys
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clone();
-                cloned
-            };
-            let Some((deriver, bill_root)) = keys else {
-                return;
-            };
-            let policy = BillPolicy::default();
-            let _ = engine
-                .run_inbox_sweep_pass(
-                    &account_id,
-                    generation,
-                    &deriver,
-                    &bill_root,
-                    &policy,
-                    crate::send::DEFAULT_SAT_PER_KB,
-                    true,
-                )
-                .await;
-        });
+    ///
+    /// Currently disabled so the wallet never auto-consolidates on open or receipt.
+    /// Manual/explicit callers should continue to call [`Self::run_inbox_sweep_pass`];
+    /// a future approval-based consolidation flow can hook in here.
+    pub fn spawn_inbox_sweep_if_ready(self: &Arc<Self>, _account_id: String, _generation: u64) {
     }
 
     /// Lock / deactivate the current account runtime and cancel all background tasks.
