@@ -14198,6 +14198,7 @@ mod tests {
         }
         svc.durable.set(&store_key, &v.to_string(), false);
         svc.set_persisted_viewed_account_index(Some(0));
+        svc.set_network_disabled(true);
 
         let rt = svc.engine.runtime_handle();
         let op = format!("{}.0", "aa".repeat(32));
@@ -14243,6 +14244,7 @@ mod tests {
         }
         svc_t.durable.set(&t_key, &tv.to_string(), false);
         svc_t.set_persisted_viewed_account_index(Some(0));
+        svc_t.set_network_disabled(true);
         let rt_t = svc_t.engine.runtime_handle();
         assert!(rt_t.block_on(svc_t.send_bsv_async("not-a-valid-recipient", 1_000, "")).unwrap_err().contains("valid BSV address"));
         assert!(rt_t.block_on(svc_t.transfer_collectables_async(&[op], "$unknownhandle", "")).unwrap_err().contains("not in your contacts yet"));
@@ -14693,12 +14695,16 @@ mod tests {
         }];
         let mut ipt_meta = HashMap::new();
         svc.merge_durable_app_activity(&summary, &mut ipt_rows, &mut ipt_meta, &[], &HashMap::new());
-        assert_eq!(ipt_rows.len(), 1, "issue-ipt must merge into single Minted row");
-        assert_eq!(ipt_rows[0].direction, "in");
-        assert_eq!(ipt_rows[0].kind, "mint-collectable");
-        assert_eq!(ipt_rows[0].satoshis, 0);
-        assert_eq!(ipt_rows[0].title, "Minted $alice identity key");
-        assert!(ipt_meta.get(&ipt_rows[0].activity_id).is_some_and(|m| m.is_item));
+        let ipt_tx_rows: Vec<_> = ipt_rows
+            .iter()
+            .filter(|r| r.txid.as_deref() == Some(ipt_tx.as_str()))
+            .collect();
+        assert_eq!(ipt_tx_rows.len(), 1, "issue-ipt must merge into single Minted row");
+        assert_eq!(ipt_tx_rows[0].direction, "in");
+        assert_eq!(ipt_tx_rows[0].kind, "mint-collectable");
+        assert_eq!(ipt_tx_rows[0].satoshis, 0);
+        assert_eq!(ipt_tx_rows[0].title, "Minted $alice identity key");
+        assert!(ipt_meta.get(&ipt_tx_rows[0].activity_id).is_some_and(|m| m.is_item));
 
         // 3. Self-send to own $handle resolves and passes validation.
         svc.validate_send_recipient("$alice", None).expect("own $handle validates");

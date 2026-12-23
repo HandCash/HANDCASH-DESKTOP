@@ -37,6 +37,7 @@ jobs:
           - arch: x64
             runner: macos-15-intel
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -51,9 +52,11 @@ jobs:
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Rust workspace tests
-        working-directory: native-desktop
-        run: cargo test --workspace
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: native-desktop -> target
+          shared-key: release-mac-${{ matrix.arch }}
 
       - name: Read version
         id: meta

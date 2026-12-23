@@ -1,5 +1,11 @@
 # Changelog
 
+## [2.0.0] - 2026-12-23
+
+### Changed
+
+- Major version bump to `2.0.0` (skips the existing published `v1.0.0` tag so existing `1.3.x` installs upgrade cleanly under SemVer).
+
 ## [1.3.735] - 2026-12-23
 
 ### Changed

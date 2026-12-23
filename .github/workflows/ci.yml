@@ -8,11 +8,20 @@ on:
 jobs:
   rust-desktop:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: native-desktop -> target
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@nextest
 
       - name: Install native build deps
         run: bash scripts/ci-linux-native-deps.sh
@@ -22,6 +31,12 @@ jobs:
         env:
           CARGO_TARGET_DIR: ${{ github.workspace }}/native-desktop/target
         run: |
-          cargo test --workspace
+          cat > /tmp/nextest.toml <<'EOF'
+          [profile.ci]
+          slow-timeout = { period = "60s", terminate-after = 2 }
+          fail-fast = false
+          EOF
+          cargo nextest run --workspace --config-file /tmp/nextest.toml --profile ci
+          cargo test --workspace --doc
           cargo build -p handcash-app --no-default-features --features aeon --bin handcash-aeon
           cargo build -p handcash-webview --bin handcash-webview

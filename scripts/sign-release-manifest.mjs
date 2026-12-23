@@ -27,8 +27,10 @@ import { BigNumber, KeyDeriver, PrivateKey, PublicKey, Signature } from '@bsv/sd
 export const RELEASE_MANIFEST_ASSET = 'handcash-release-manifest.json'
 export const RELEASE_MANIFEST_SIG_ASSET = 'handcash-release-manifest.json.sig'
 export const MANIFEST_SIGNING_DOMAIN = 'handcash-release-manifest-v1\n'
-export const DEFAULT_RELEASE_SIGNING_PUBLIC_KEY_HEX =
+export const PLACEHOLDER_RELEASE_SIGNING_PUBLIC_KEY_HEX =
   '026c9f4d8e2b71a035e4c8192f6b0d5a47f2e3819c4b5d6e7a8091a2b3c4d5e6f7'
+export const DEFAULT_RELEASE_SIGNING_PUBLIC_KEY_HEX =
+  PLACEHOLDER_RELEASE_SIGNING_PUBLIC_KEY_HEX
 export const SECP256K1_GENERATOR_EVEN =
   '0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798'
 export const SECP256K1_GENERATOR_ODD =
@@ -54,7 +56,7 @@ const anyoneKeyDeriver = new KeyDeriver(new PrivateKey(1))
 export function isPlaceholderSigningKeyHex(hexStr) {
   return (
     typeof hexStr === 'string' &&
-    hexStr.trim().toLowerCase() === DEFAULT_RELEASE_SIGNING_PUBLIC_KEY_HEX
+    hexStr.trim().toLowerCase() === PLACEHOLDER_RELEASE_SIGNING_PUBLIC_KEY_HEX
   )
 }
 

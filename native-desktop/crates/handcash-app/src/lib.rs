@@ -273,30 +273,36 @@ mod tests {
             false
         );
 
-        let call_with_approval = |path: &'static str, body: String, expect_action: bool| {
+        let call_with_approvals = |path: &'static str, body: String, expected_actions: &[bool]| {
             let svc_bg = std::sync::Arc::clone(&svc);
             let h_bg = headers.clone();
             let worker = std::thread::spawn(move || {
                 brc100_native::handle_brc100_request(&svc_bg, "POST", path, &h_bg, &body)
             });
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-            loop {
-                if let Some(modal) = brc100_native::current_pending_permission() {
-                    let (is_action, id) = match modal {
-                        brc100_native::PendingPermissionModal::Connect(v) => (false, v.id),
-                        brc100_native::PendingPermissionModal::Action(v) => (true, v.id),
-                    };
-                    assert_eq!(is_action, expect_action);
-                    assert!(brc100_native::resolve_pending_permission(id, true));
-                    break;
+            for &expect_action in expected_actions {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+                loop {
+                    if let Some(modal) = brc100_native::current_pending_permission() {
+                        let (is_action, id) = match modal {
+                            brc100_native::PendingPermissionModal::Connect(v) => (false, v.id),
+                            brc100_native::PendingPermissionModal::Action(v) => (true, v.id),
+                        };
+                        assert_eq!(is_action, expect_action);
+                        assert!(brc100_native::resolve_pending_permission(id, true));
+                        break;
+                    }
+                    assert!(std::time::Instant::now() < deadline, "permission prompt not published for {path}");
+                    std::thread::sleep(std::time::Duration::from_millis(5));
                 }
-                assert!(std::time::Instant::now() < deadline, "permission prompt not published for {path}");
-                std::thread::sleep(std::time::Duration::from_millis(5));
             }
             worker.join().unwrap()
         };
 
-        let id_key = call_with_approval("/getPublicKey", json!({ "identityKey": true }).to_string(), false);
+        let id_key = call_with_approvals(
+            "/getPublicKey",
+            json!({ "identityKey": true }).to_string(),
+            &[false, true],
+        );
         assert_eq!(id_key.status, 200);
         assert_eq!(
             serde_json::from_str::<Value>(&id_key.body).unwrap()["publicKey"],
@@ -321,7 +327,7 @@ mod tests {
         assert_eq!(reserved.status, 403);
 
         // Sign + verify round-trip (sensitive signing requires explicit action consent)
-        let sign_res = call_with_approval(
+        let sign_res = call_with_approvals(
             "/createSignature",
             json!({
                 "protocolID": [1, "handcash demo"],
@@ -330,7 +336,7 @@ mod tests {
                 "data": [1, 2, 3, 4],
             })
             .to_string(),
-            true,
+            &[true],
         );
         assert_eq!(sign_res.status, 200);
         let sig = serde_json::from_str::<Value>(&sign_res.body).unwrap()["signature"].clone();

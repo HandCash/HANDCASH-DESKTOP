@@ -647,7 +647,7 @@ mod tests {
         let trans = loader::decode_capped_meta(&trans_buf.into_inner(), 64).unwrap();
         assert!(trans.has_transparency, "transparent PNG must report has_transparency = true");
 
-        let trans_svg = br##"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"16\" height=\"16\"><circle cx=\"8\" cy=\"8\" r=\"6\" fill=\"white\"/></svg>"##;
+        let trans_svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><circle cx="8" cy="8" r="6" fill="white"/></svg>"##;
         let svg_decoded = loader::decode_capped_meta(trans_svg, 64).unwrap();
         assert!(svg_decoded.has_transparency, "SVG with transparent corners must report has_transparency = true");
     }

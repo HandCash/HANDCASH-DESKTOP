@@ -4997,7 +4997,7 @@ mod tests {
         assert!(tree_contains_text(&host, "Your keys stay on this device."));
 
         // Restore screen defaults to Key slices (recommended) and has role=tablist switcher (Key slices / Phrase / Key), RestoreRole radiogroup, and 2 visible labels.
-        let restore_btn = find_button_by_text(&host, "Restore with key slices or phrase");
+        let restore_btn = find_button_by_text(&host, "Log in with key slices or mnemonic");
         click_node(&mut host, restore_btn);
         assert!(host.session.tree.nodes.iter().flatten().any(|n| n.attr("role") == Some("tablist")));
         assert!(host.session.tree.nodes.iter().flatten().any(|n| n.attr("role") == Some("radiogroup")));
@@ -5118,7 +5118,7 @@ mod tests {
             host.session.tree.nodes.iter().flatten().filter(|n| n.attr("class") == Some("recovery-phrase-word")).count(),
             24
         );
-        let defer_btn = find_button_by_text(&host, "I'll do this later");
+        let defer_btn = find_button_by_text(&host, "I’ll do this later");
         click_node(&mut host, defer_btn);
 
         // Step 2: 5 services configured.

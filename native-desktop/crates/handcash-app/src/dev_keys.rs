@@ -1432,6 +1432,12 @@ pub fn export_dev_key_config(services: &AppServices, n: u32) -> Result<String, S
     let mut lines = Vec::new();
     lines.push(format!("SERVER_PRIVATE_KEY={}", sk_hex.as_str()));
     if let Some(ref w) = record.wallet {
+        if let Some(ref ik) = w.storage_identity_key {
+            sanitize_env_value("WALLET_STORAGE_IDENTITY_KEY", ik)?;
+        }
+        if !w.storage_url.is_empty() {
+            sanitize_env_value("WALLET_STORAGE_URL", &w.storage_url)?;
+        }
         let resolved = resolved_dev_wallet_storage_endpoint(services, w, &summary.chain);
         if let Some(ref ik) = resolved.identity_key {
             lines.push(format!(

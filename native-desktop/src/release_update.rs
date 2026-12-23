@@ -29,13 +29,19 @@ pub const RELEASE_MANIFEST_ASSET: &str = "handcash-release-manifest.json";
 pub const RELEASE_MANIFEST_SIG_ASSET: &str = "handcash-release-manifest.json.sig";
 pub const MANIFEST_SIGNING_DOMAIN: &[u8] = b"handcash-release-manifest-v1\n";
 
+/// Fail-closed nothing-up-my-sleeve placeholder key (never valid for real manifest verification).
+/// Kept separate from [`DEFAULT_RELEASE_SIGNING_PUBLIC_KEY_HEX`] so pinning a real key does not
+/// make [`is_placeholder_signing_key_hex`] reject that real key.
+pub const PLACEHOLDER_RELEASE_SIGNING_PUBLIC_KEY_HEX: &str =
+    "026c9f4d8e2b71a035e4c8192f6b0d5a47f2e3819c4b5d6e7a8091a2b3c4d5e6f7";
+
 /// Pinned secp256k1 compressed release-signing public key (33 bytes, 66-char hex).
 /// Derived from the HandCash identity key under BRC-100 so release signing is identity-linked,
-/// isolated, and revocable. Provisioned with a nothing-up-my-sleeve placeholder so unsigned or
-/// unprovisioned builds fail closed until replaced with the real derived public key
+/// isolated, and revocable. Defaults to [`PLACEHOLDER_RELEASE_SIGNING_PUBLIC_KEY_HEX`] so unsigned
+/// or unprovisioned builds fail closed until replaced with the real derived public key
 /// (either directly or via `HANDCASH_RELEASE_SIGNING_PUBLIC_KEY_HEX` at release build time).
 pub const DEFAULT_RELEASE_SIGNING_PUBLIC_KEY_HEX: &str =
-    "026c9f4d8e2b71a035e4c8192f6b0d5a47f2e3819c4b5d6e7a8091a2b3c4d5e6f7";
+    PLACEHOLDER_RELEASE_SIGNING_PUBLIC_KEY_HEX;
 
 const SECP256K1_GENERATOR_EVEN: &str =
     "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
@@ -55,7 +61,7 @@ pub fn active_default_signing_public_key_hex() -> &'static str {
 pub fn is_placeholder_signing_key_hex(hex_str: &str) -> bool {
     hex_str
         .trim()
-        .eq_ignore_ascii_case(DEFAULT_RELEASE_SIGNING_PUBLIC_KEY_HEX)
+        .eq_ignore_ascii_case(PLACEHOLDER_RELEASE_SIGNING_PUBLIC_KEY_HEX)
 }
 
 type Push = Arc<dyn Fn(Value) + Send + Sync>;
@@ -2521,7 +2527,7 @@ mod tests {
 
     #[test]
     fn download_dir_is_store_scoped_and_rejects_symlinks() {
-        assert!(is_placeholder_signing_key_hex(DEFAULT_RELEASE_SIGNING_PUBLIC_KEY_HEX));
+        assert!(is_placeholder_signing_key_hex(PLACEHOLDER_RELEASE_SIGNING_PUBLIC_KEY_HEX));
         let (path, updater) = fixture("private-dir", Arc::new(|| Ok(json!([]))));
         assert!(updater.download_dir.starts_with(&path));
         #[cfg(unix)]

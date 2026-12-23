@@ -1,0 +1,191 @@
+# Assemble the unified cross-platform handcash-release-manifest.json for a GitHub Release
+# and verify an attached handcash-release-manifest.json.sig against the pinned secp256k1
+# public key (if present).
+#
+# By design (see scripts/sign-release-manifest.mjs), no signing private key enters GitHub
+# Actions secrets: after this workflow publishes the canonical manifest, the maintainer signs
+# it locally via HandCash Desktop BRC-100 approval and uploads handcash-release-manifest.json.sig.
+#
+# Trigger manually after release-linux, release-mac, and release-windows finish for a tag.
+
+name: Release Manifest
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Git release tag (e.g. v1.3.735)'
+        required: true
+        type: string
+      upload_manifest:
+        description: 'Upload assembled handcash-release-manifest.json to the GitHub Release'
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-manifest-${{ inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  manifest:
+    name: Assemble & verify release manifest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Validate tag & release
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          TAG="${INPUT_TAG}"
+          if [[ ! "$TAG" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+(\.[0-9A-Za-z-]+)*)?$ ]]; then
+            echo "::error::Invalid release tag: $TAG" >&2
+            exit 1
+          fi
+          VERSION="${TAG#v}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Download release ZIP assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          rm -rf dist-assets manifest-out
+          mkdir -p dist-assets manifest-out
+          gh release download "$TAG" --repo "$REPO" --pattern 'HandCash-*.zip' --dir dist-assets
+          shopt -s nullglob
+          zips=(dist-assets/HandCash-*.zip)
+          if [ ${#zips[@]} -eq 0 ]; then
+            echo "::error::No HandCash-*.zip assets found on release $TAG" >&2
+            exit 1
+          fi
+          printf 'Downloaded %d asset(s):\n' "${#zips[@]}"
+          printf '  %s\n' "${zips[@]}"
+
+      - name: Build canonical handcash-release-manifest.json
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib
+
+          tag = os.environ['TAG']
+          version = os.environ['VERSION']
+          zips = sorted(pathlib.Path('dist-assets').glob('HandCash-*.zip'), key=lambda p: p.name)
+          if not zips:
+              raise SystemExit('No ZIP assets found')
+
+          artifacts = {}
+          for p in zips:
+              h = hashlib.sha256()
+              with p.open('rb') as f:
+                  for chunk in iter(lambda: f.read(65536), b''):
+                      h.update(chunk)
+              artifacts[p.name] = {'sha256': h.hexdigest()}
+
+          manifest = {'tag': tag, 'version': version, 'artifacts': artifacts}
+          out = pathlib.Path('manifest-out/handcash-release-manifest.json')
+          data = (json.dumps(manifest, indent=2) + '\n').encode('utf-8')
+          if len(data) > 256 * 1024:
+              raise SystemExit(f'Manifest too large: {len(data)} bytes')
+          out.write_bytes(data)
+          print(data.decode('utf-8'), end='')
+          PY
+
+      - name: Upload handcash-release-manifest.json
+        if: ${{ inputs.upload_manifest }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          gh release upload "$TAG" manifest-out/handcash-release-manifest.json --repo "$REPO" --clobber
+
+      - name: Check signature asset & pinned public key
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          REPO: ${{ github.repository }}
+          PUBKEY_HEX: ${{ secrets.HANDCASH_RELEASE_SIGNING_PUBLIC_KEY_HEX }}
+        run: |
+          set -euo pipefail
+          PLACEHOLDER="026c9f4d8e2b71a035e4c8192f6b0d5a47f2e3819c4b5d6e7a8091a2b3c4d5e6f7"
+          if ! gh release download "$TAG" --repo "$REPO" --pattern 'handcash-release-manifest.json.sig' --dir manifest-out 2>/dev/null; then
+            echo "::warning title=Unsigned release manifest::handcash-release-manifest.json.sig is not uploaded for $TAG yet. Sign locally via HandCash Desktop BRC-100 approval and upload it."
+            echo "Run locally (after unlocking HandCash Desktop):"
+            echo "  gh release download $TAG --repo $REPO --pattern 'handcash-release-manifest.json' --clobber"
+            echo "  node scripts/sign-release-manifest.mjs sign --tag $TAG --manifest handcash-release-manifest.json --sig handcash-release-manifest.json.sig --upload"
+            exit 0
+          fi
+          if [[ -z "${PUBKEY_HEX}" || "${PUBKEY_HEX,,}" == "$PLACEHOLDER" ]]; then
+            echo "::warning title=Placeholder signing key::Set repository secret HANDCASH_RELEASE_SIGNING_PUBLIC_KEY_HEX to verify $TAG signature in CI."
+            exit 0
+          fi
+          python3 - <<'PY'
+          import base64, hashlib, os, pathlib, re, subprocess, tempfile
+
+          pub_hex = os.environ['PUBKEY_HEX'].strip().lower()
+          if not re.fullmatch(r'(02|03)[0-9a-f]{64}', pub_hex):
+              raise SystemExit('Invalid HANDCASH_RELEASE_SIGNING_PUBLIC_KEY_HEX (expected 33-byte compressed secp256k1 hex)')
+          if pub_hex in (
+              '0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798',
+              '0379be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798',
+          ):
+              raise SystemExit('Release signing public key must not be the secp256k1 generator point')
+
+          manifest = pathlib.Path('manifest-out/handcash-release-manifest.json').read_bytes()
+          sig_raw = pathlib.Path('manifest-out/handcash-release-manifest.json.sig').read_bytes()
+          text = sig_raw.decode('utf-8').strip()
+          if re.fullmatch(r'[0-9a-fA-F]+', text) and len(text) % 2 == 0:
+              sig_bytes = bytes.fromhex(text)
+          else:
+              sig_bytes = base64.b64decode(text, validate=True)
+
+          def der_int(n: int) -> bytes:
+              b = n.to_bytes((n.bit_length() + 8) // 8, 'big')
+              return b'\x02' + bytes([len(b)]) + b
+
+          if len(sig_bytes) == 64:
+              r = int.from_bytes(sig_bytes[:32], 'big')
+              s = int.from_bytes(sig_bytes[32:], 'big')
+              body = der_int(r) + der_int(s)
+              der_sig = b'\x30' + bytes([len(body)]) + body
+          else:
+              der_sig = sig_bytes
+
+          # Build ASN.1 DER SubjectPublicKeyInfo for compressed secp256k1 public key.
+          spki = bytes.fromhex('3036301006072a8648ce3d020106052b8104000a032200') + bytes.fromhex(pub_hex)
+          msg = b'handcash-release-manifest-v1\n' + manifest
+          with tempfile.TemporaryDirectory() as td:
+              m_path = pathlib.Path(td) / 'msg.bin'
+              s_path = pathlib.Path(td) / 'sig.der'
+              k_path = pathlib.Path(td) / 'pub.pem'
+              m_path.write_bytes(msg)
+              s_path.write_bytes(der_sig)
+              k_path.write_text('-----BEGIN PUBLIC KEY-----\n' + base64.b64encode(spki).decode() + '\n-----END PUBLIC KEY-----\n')
+              res = subprocess.run(
+                  ['openssl', 'dgst', '-sha256', '-verify', str(k_path), '-signature', str(s_path), str(m_path)],
+                  check=False, capture_output=True, text=True,
+              )
+              if res.returncode != 0:
+                  raise SystemExit(f'Signature verification FAILED: {res.stderr or res.stdout}')
+          print('Verified handcash-release-manifest.json.sig against HANDCASH_RELEASE_SIGNING_PUBLIC_KEY_HEX')
+          PY
+
+      - name: Upload manifest artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-manifest-${{ steps.meta.outputs.tag }}
+          path: manifest-out/handcash-release-manifest.json
+          if-no-files-found: error

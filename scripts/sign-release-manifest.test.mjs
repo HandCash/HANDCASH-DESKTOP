@@ -10,7 +10,7 @@ import { PrivateKey, ProtoWallet } from '@bsv/sdk'
 import {
   DEFAULT_KEY_ID,
   DEFAULT_PROTOCOL_ID,
-  DEFAULT_RELEASE_SIGNING_PUBLIC_KEY_HEX,
+  PLACEHOLDER_RELEASE_SIGNING_PUBLIC_KEY_HEX,
   MANIFEST_SIGNING_DOMAIN,
   SECP256K1_GENERATOR_EVEN,
   buildReleaseManifest,
@@ -164,7 +164,7 @@ test('rejects tampered manifest, placeholder key, generator point, and mismatche
     )
     assert.equal(verifyManifestSignature(tampered, signed.signatureHex, signed.signingKey).valid, false)
     assert.throws(
-      () => verifyManifestSignature(manifestBytes, signed.signatureHex, DEFAULT_RELEASE_SIGNING_PUBLIC_KEY_HEX),
+      () => verifyManifestSignature(manifestBytes, signed.signatureHex, PLACEHOLDER_RELEASE_SIGNING_PUBLIC_KEY_HEX),
       /placeholder/,
     )
     assert.throws(

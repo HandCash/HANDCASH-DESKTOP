@@ -25,6 +25,7 @@ use aeon_ui::{button, list_row};
 use base64::Engine as _;
 use dioxus::prelude::*;
 use handcash_machines::app::{AppEvent, AppMachine};
+use handcash_machines::async_action::{AsyncActionEvent, AsyncActionMachine, AsyncActionState};
 use handcash_machines::chart_apps::{
     ChartAppsEvent, ChartAppsInput, ChartAppsMachine, ChartAppsState,
 };
@@ -1005,9 +1006,7 @@ fn ProfileImagePreview(src: String) -> Element {
 pub fn IdentityPanel(profile: SessionSummary, mut toast: Signal<Option<ToastNotice>>) -> Element {
     let services = use_context::<Arc<AppServices>>();
     let mut rev = use_signal(|| 0u64);
-    let mut resume_busy = use_signal(|| false);
-    let mut resume_status = use_signal(|| Option::<String>::None);
-    let mut resume_error = use_signal(|| Option::<String>::None);
+    let resume_action = use_aeon_machine::<AsyncActionMachine>();
     let _ = *rev.read();
 
     let details = services.load_identity_details(&profile);
@@ -1170,13 +1169,13 @@ pub fn IdentityPanel(profile: SessionSummary, mut toast: Signal<Option<ToastNoti
                             button::Root {
                                 variant: button::ButtonVariant::Ghost,
                                 class: "btn btn-ghost identity-resume-purchase-btn",
-                                disabled: *resume_busy.read(),
+                                disabled: resume_action.state() == AsyncActionState::Busy,
                                 onclick: {
                                     let svc_resume = Arc::clone(&services);
                                     move |_| {
-                                        resume_busy.set(true);
-                                        resume_error.set(None);
-                                        resume_status.set(Some("Resuming handle issuance…".into()));
+                                        resume_action.send(AsyncActionEvent::Start {
+                                            action: "Resuming handle issuance…".into(),
+                                        });
                                         let svc_task = Arc::clone(&svc_resume);
                                         spawn(async move {
                                             let outcomes =
@@ -1184,16 +1183,25 @@ pub fn IdentityPanel(profile: SessionSummary, mut toast: Signal<Option<ToastNoti
                                                     svc_task,
                                                 )
                                                 .await;
-                                            resume_busy.set(false);
                                             let issued_count = outcomes.iter().filter(|o| o.result.is_ok()).count();
                                             if issued_count > 0 {
-                                                resume_status.set(Some(format!("Finished {issued_count} handle purchase(s).")));
-                                                resume_error.set(None);
+                                                resume_action.send(AsyncActionEvent::Succeed);
+                                                toast.set(Some(ToastNotice {
+                                                    title: "Handle issuance".into(),
+                                                    body: Some(format!("Finished {issued_count} handle purchase(s).")),
+                                                    tone: "success",
+                                                }));
                                             } else if let Some(first_err) = outcomes.iter().find_map(|o| o.result.as_ref().err()) {
-                                                resume_status.set(None);
-                                                resume_error.set(Some(first_err.message.clone()));
+                                                resume_action.send(AsyncActionEvent::Fail {
+                                                    error: first_err.message.clone(),
+                                                });
                                             } else {
-                                                resume_status.set(Some("The handles market is not open yet.".into()));
+                                                resume_action.send(AsyncActionEvent::Succeed);
+                                                toast.set(Some(ToastNotice {
+                                                    title: "Handle issuance".into(),
+                                                    body: Some("The handles market is not open yet.".into()),
+                                                    tone: "info",
+                                                }));
                                             }
                                             let next_rev = *rev.read() + 1;
                                             rev.set(next_rev);
@@ -1203,11 +1211,15 @@ pub fn IdentityPanel(profile: SessionSummary, mut toast: Signal<Option<ToastNoti
                                 button::Label { "Resume issuance" }
                             }
                         }
-                        if let Some(ref status_msg) = *resume_status.read() {
-                            p { class: "identity-note", "{status_msg}" }
+                        if resume_action.state() == AsyncActionState::Busy {
+                            if let Some(ref status_msg) = resume_action.context().action {
+                                p { class: "identity-note", "{status_msg}" }
+                            }
                         }
-                        if let Some(ref err_msg) = *resume_error.read() {
-                            p { class: "identity-note", role: "alert", "{err_msg}" }
+                        if resume_action.state() == AsyncActionState::Failure {
+                            if let Some(ref err_msg) = resume_action.context().error {
+                                p { class: "identity-note", role: "alert", "{err_msg}" }
+                            }
                         }
                     }
                 }
