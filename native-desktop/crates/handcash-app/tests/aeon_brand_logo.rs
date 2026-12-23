@@ -36,7 +36,7 @@ fn assert_mark_box_and_mips(
         .image
         .as_ref()
         .expect("brand mark must carry aeon-image pixels");
-    assert_eq!((image.pixels.width(), image.pixels.height()), (144, 144));
+    assert_eq!((image.pixels.width(), image.pixels.height()), (400, 400));
     assert_eq!(image.quality, ImageQuality::Medium);
     assert!(
         computed.style.background.is_some(),

@@ -82,6 +82,11 @@ async fn complete_create_onboarding_is_reachable() {
         let submit = find_class(&session, "auth-submit");
         click(&mut session, submit, height);
         assert_step(&session, "keys-backup");
+        // Backup defaults to Key slices (recommended); switch to 24-word phrase to verify phrase layout.
+        let phrase_tab = session.tree.nodes.iter().flatten().find(|n| {
+            n.attr("role") == Some("tab") && n.attr("aria-selected") == Some("false")
+        }).expect("24-word phrase tab").id;
+        click(&mut session, phrase_tab, height);
         let words = session.tree.nodes.iter().flatten().filter(|n| {
             n.attr("class") == Some("recovery-phrase-word")
         }).count();
@@ -319,6 +324,9 @@ async fn clipboard_paste_works_in_handcash_text_inputs() {
     click(&mut session, signin, 760.);
     let other = button_named(&session, "Other restore methods");
     click(&mut session, other, 760.);
+    // Other restore methods defaults to Key slices; switch to Phrase tab for mnemonic field.
+    let phrase_tab = button_named(&session, "Phrase");
+    click(&mut session, phrase_tab, 760.);
 
     // Phrase field (textarea): Ctrl+V pastes and normalizes CRLF to LF.
     let mnemonic_id = session

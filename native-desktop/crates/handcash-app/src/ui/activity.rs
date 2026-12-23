@@ -566,7 +566,9 @@ pub fn HistoryIconCluster(
                 }
             }
             Some("done") => {
-                if check_hidden_for.read().as_deref() != Some(aid.as_str()) {
+                if check_hidden_for.read().as_deref() != Some(aid.as_str())
+                    && tokio::runtime::Handle::try_current().is_ok()
+                {
                     spawn(async move {
                         tokio::time::sleep(std::time::Duration::from_millis(VERIFY_CHECK_VISIBLE_MS)).await;
                         check_hidden_for.set(Some(aid));
@@ -3423,8 +3425,20 @@ pub fn SwapActivityRow(
                     }
                 }
                 div { class: "history-body history-progress-body",
-                    strong { class: "history-title", "{swap.title}" }
-                    span { class: "history-when", title: "{subtitle}", "{subtitle}" }
+                    strong { class: "history-title",
+                        crate::ui::primitives::TextOverflowCarousel {
+                            label: swap.title.clone(),
+                            class: "history-title-text".to_string(),
+                            max_fit_chars: 28,
+                        }
+                    }
+                    span { class: "history-when", title: "{subtitle}",
+                        crate::ui::primitives::TextOverflowCarousel {
+                            label: subtitle.clone(),
+                            class: "history-when-text".to_string(),
+                            max_fit_chars: 32,
+                        }
+                    }
                 }
                 div { class: "history-amount-block",
                     span {

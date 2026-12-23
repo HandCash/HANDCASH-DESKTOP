@@ -575,7 +575,15 @@ fn e2e_vacuum_conformance_and_genuine_store_screenshots() {
     let orig = "market.handcash.io";
 
     let (st, auth_json) = bridge_post(&client, &bridge_http_url, orig, "/isAuthenticated", json!({})).await;
-    assert_eq!(st, 200, "isAuthenticated: {auth_json}");
+    assert_eq!(st, 200, "isAuthenticated (before connect): {auth_json}");
+    assert_eq!(auth_json["authenticated"].as_bool(), Some(false));
+
+    let (st, wait_json) = bridge_post(&client, &bridge_http_url, orig, "/waitForAuthentication", json!({})).await;
+    assert_eq!(st, 200, "waitForAuthentication: {wait_json}");
+    assert_eq!(wait_json["authenticated"].as_bool(), Some(true));
+
+    let (st, auth_json) = bridge_post(&client, &bridge_http_url, orig, "/isAuthenticated", json!({})).await;
+    assert_eq!(st, 200, "isAuthenticated (after connect): {auth_json}");
     assert_eq!(auth_json["authenticated"].as_bool(), Some(true));
 
     let (st, net_json) = bridge_post(&client, &bridge_http_url, orig, "/getNetwork", json!({})).await;

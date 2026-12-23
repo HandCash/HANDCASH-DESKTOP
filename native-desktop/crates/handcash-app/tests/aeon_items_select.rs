@@ -555,7 +555,7 @@ fn item_details_has_open_in_market_and_no_in_app_listing_and_send_defaults_to_us
     let services = AppServices::open_in(dir.clone(), false).expect("open test services");
     let snap = sample_snapshot();
 
-    // 1. CollectableDetailsPanel: has Open in Market button, icons, and zero in-app listing box.
+    // 1. CollectableDetailsPanel: Open in Market was removed (8cd1c093), zero in-app listing box.
     let dom = VirtualDom::new_with_props(
         DetailsAndSendHarness,
         DetailsAndSendHarnessProps { snap: snap.clone(), show_send: false },
@@ -563,16 +563,13 @@ fn item_details_has_open_in_market_and_no_in_app_listing_and_send_defaults_to_us
     dom.provide_root_context(Arc::clone(&services));
     let session = AeonNativeSession::from_virtual_dom(dom, 1120.0, 760.0);
 
-    let market_btn = session
+    let has_market_btn = session
         .tree
         .nodes
         .iter()
         .flatten()
-        .find(|n| n.attr("data-aeon-part") == Some("open-in-market"))
-        .expect("CollectableDetailsPanel must have Open in Market button")
-        .id;
-    let market_rect = session.layout.get(market_btn).expect("market btn layout").abs_rect;
-    assert!(market_rect.width > 40.0 && market_rect.height > 18.0, "Open in Market button invalid layout: {market_rect:?}");
+        .any(|n| n.attr("data-aeon-part") == Some("open-in-market"));
+    assert!(!has_market_btn, "Open in Market button was removed from CollectableDetailsPanel (8cd1c093)");
 
     let has_in_app_listing = session
         .tree

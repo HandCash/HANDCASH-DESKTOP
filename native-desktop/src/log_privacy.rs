@@ -40,8 +40,8 @@ impl LogScrubber {
     }
 
     pub fn scrub(&self, line: &str) -> String {
-        let s = scrub_blobs(line);
-        let s = scrub_addresses(&s);
+        let s = scrub_addresses(line);
+        let s = scrub_blobs(&s);
         let s = scrub_paymails(&s, &self.key);
         let s = scrub_handles(&s, &self.key);
         let s = self.scrub_hex(&s);

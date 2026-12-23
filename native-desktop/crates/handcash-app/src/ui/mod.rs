@@ -109,7 +109,6 @@ pub fn HandCashApp() -> Element {
     let fiat_code = use_signal(|| services.load_fiat_currency());
     let mut accepted_coins = use_signal(|| services.load_accepted_coins());
     let mut fx_rates = use_signal(|| services.current_fx_rates());
-    let mut updater_status = use_signal(|| services.updater.status());
     let mut toast = use_signal(|| Option::<ToastNotice>::None);
     let mut fresh_mnemonic = use_signal(|| Option::<String>::None);
 
@@ -195,20 +194,6 @@ pub fn HandCashApp() -> Element {
                 });
                 while rx.changed().await.is_ok() {
                     fx_rates.set(rx.borrow().clone());
-                }
-            }
-        });
-    }
-
-    // Live reactive updates from ReleaseUpdater (check, download, stage, install).
-    {
-        let svc_upd = Arc::clone(&services);
-        use_future(move || {
-            let svc = Arc::clone(&svc_upd);
-            async move {
-                let mut rx = svc.subscribe_updater();
-                while rx.changed().await.is_ok() {
-                    updater_status.set(rx.borrow().clone());
                 }
             }
         });
@@ -640,14 +625,6 @@ pub fn HandCashApp() -> Element {
                         0
                     };
                     let shot_ver = crate::p2p_chat_calls::current_screenshot_toast();
-                    let upd = updater_status.read().clone();
-                    let upd_phase = upd.get("phase").and_then(|v| v.as_str()).unwrap_or("idle").to_string();
-                    let upd_mode = upd.get("mode").and_then(|v| v.as_str()).unwrap_or("default").to_string();
-                    let upd_ver = upd.get("availableVersion").and_then(|v| v.as_str()).map(ToString::to_string);
-                    let upd_pct = upd.get("percent").and_then(|v| v.as_u64()).map(|p| p.min(100) as u8);
-                    let upd_err = upd.get("error").and_then(|v| v.as_str()).map(ToString::to_string);
-                    let upd_can_install = upd.get("canInstall").and_then(|v| v.as_bool()).unwrap_or(false);
-                    let upd_sideload = upd.get("sideloadManual").and_then(|v| v.as_bool()).unwrap_or(false);
                     let svc_dl = Arc::clone(&services);
                     let svc_inst = Arc::clone(&services);
                     rsx! {
@@ -656,13 +633,7 @@ pub fn HandCashApp() -> Element {
                             toast: Some(toast),
                         }
                         platform_extras::UpdatePrompt {
-                            phase: upd_phase,
-                            mode: upd_mode,
-                            available_version: upd_ver,
-                            percent: upd_pct,
-                            error: upd_err,
-                            can_install: upd_can_install,
-                            sideload_manual: upd_sideload,
+                            live_from_services: true,
                             on_download: move |_| {
                                 let svc_bg = Arc::clone(&svc_dl);
                                 spawn(async move {

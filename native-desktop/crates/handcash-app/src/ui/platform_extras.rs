@@ -124,19 +124,75 @@ pub fn UpdatePrompt(
     #[props(default)] prompt_open: bool,
     #[props(default)] from_check: bool,
     #[props(default)] sideload_manual: bool,
+    #[props(default)] live_from_services: bool,
     #[props(default)] on_download: Option<EventHandler<()>>,
     #[props(default)] on_install: Option<EventHandler<()>>,
     #[props(default)] on_dismiss: Option<EventHandler<()>>,
 ) -> Element {
     let update_chart = use_aeon_machine::<UpdateMachine>();
-    let dismiss_key = available_version
+    let live_services = use_hook(|| {
+        if live_from_services {
+            try_use_context::<std::sync::Arc<crate::state::AppServices>>()
+        } else {
+            None
+        }
+    });
+    let status_from_json = |upd: &serde_json::Value| UpdateStatus {
+        phase: UpdatePhase::parse(upd.get("phase").and_then(|v| v.as_str()).unwrap_or("idle")),
+        mode: UpdateMode::parse(upd.get("mode").and_then(|v| v.as_str()).unwrap_or("default")),
+        current_version: crate::state::APP_VERSION.to_string(),
+        available_version: upd
+            .get("availableVersion")
+            .and_then(|v| v.as_str())
+            .map(ToString::to_string),
+        percent: upd.get("percent").and_then(|v| v.as_u64()).map(|p| p.min(100) as i32),
+        error: upd.get("error").and_then(|v| v.as_str()).map(ToString::to_string),
+        can_install: upd.get("canInstall").and_then(|v| v.as_bool()).unwrap_or(false),
+    };
+    use_hook(|| {
+        if let Some(ref svc) = live_services {
+            let upd = svc.updater.status();
+            update_chart.send(UpdateEvent::Sync {
+                status: status_from_json(&upd),
+            });
+        }
+    });
+    {
+        let svc_opt = live_services.clone();
+        use_future(move || {
+            let svc_opt = svc_opt.clone();
+            async move {
+                let Some(svc) = svc_opt else { return };
+                let mut rx = svc.subscribe_updater();
+                while rx.changed().await.is_ok() {
+                    let upd = rx.borrow().clone();
+                    update_chart.send(UpdateEvent::Sync {
+                        status: UpdateStatus {
+                            phase: UpdatePhase::parse(upd.get("phase").and_then(|v| v.as_str()).unwrap_or("idle")),
+                            mode: UpdateMode::parse(upd.get("mode").and_then(|v| v.as_str()).unwrap_or("default")),
+                            current_version: crate::state::APP_VERSION.to_string(),
+                            available_version: upd.get("availableVersion").and_then(|v| v.as_str()).map(ToString::to_string),
+                            percent: upd.get("percent").and_then(|v| v.as_u64()).map(|p| p.min(100) as i32),
+                            error: upd.get("error").and_then(|v| v.as_str()).map(ToString::to_string),
+                            can_install: upd.get("canInstall").and_then(|v| v.as_bool()).unwrap_or(false),
+                        },
+                    });
+                }
+            }
+        });
+    }
+    let dismiss_key_prop = available_version
         .clone()
         .unwrap_or_else(|| phase.clone());
     let sync_phase = phase.clone();
     let sync_mode = mode.clone();
-    let sync_ver = available_version.clone().or_else(|| Some(dismiss_key.clone()));
+    let sync_ver = available_version.clone().or_else(|| Some(dismiss_key_prop.clone()));
     let sync_err = error.clone();
+    let has_live = live_services.is_some();
     use_effect(move || {
+        if has_live {
+            return;
+        }
         update_chart.send(UpdateEvent::Sync {
             status: UpdateStatus {
                 phase: UpdatePhase::parse(&sync_phase),
@@ -151,6 +207,38 @@ pub fn UpdatePrompt(
     });
     let chart_ctx = update_chart.context();
     let chart_state = update_chart.state();
+    let phase = if has_live {
+        chart_ctx.phase.as_str().to_string()
+    } else {
+        phase
+    };
+    let available_version = if has_live {
+        chart_ctx.available_version.clone()
+    } else {
+        available_version
+    };
+    let percent = if has_live {
+        chart_ctx.percent.map(|p| p.clamp(0, 100) as u8)
+    } else {
+        percent
+    };
+    let error = if has_live {
+        chart_ctx.error.clone()
+    } else {
+        error
+    };
+    let sideload_manual = if let Some(ref svc) = live_services {
+        svc.updater
+            .status()
+            .get("sideloadManual")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+    } else {
+        sideload_manual
+    };
+    let dismiss_key = available_version
+        .clone()
+        .unwrap_or_else(|| phase.clone());
     let scope_state_attr = update_state_attr(chart_state, &chart_ctx);
     let is_dismissed = chart_ctx
         .prompt_dismissed_version

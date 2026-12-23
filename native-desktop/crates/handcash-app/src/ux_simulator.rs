@@ -1972,7 +1972,7 @@ pub fn built_in_ux_flows() -> Vec<UxFlowSpec> {
                 },
                 FlowStep {
                     id: "restore-shares".into(),
-                    action: Some(SimAction::ClickText { text: "Shares".into() }),
+                    action: Some(SimAction::ClickText { text: "Key slices".into() }),
                     expect: vec![StateExpectation::in_state("auth", "idle")],
                     capture_visual: false,
                 },

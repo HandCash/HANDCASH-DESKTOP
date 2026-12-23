@@ -5118,7 +5118,7 @@ mod tests {
             host.session.tree.nodes.iter().flatten().filter(|n| n.attr("class") == Some("recovery-phrase-word")).count(),
             24
         );
-        let defer_btn = find_button_by_text(&host, "I’ll do this later");
+        let defer_btn = find_button_by_text(&host, "Set up keys later");
         click_node(&mut host, defer_btn);
 
         // Step 2: 5 services configured.

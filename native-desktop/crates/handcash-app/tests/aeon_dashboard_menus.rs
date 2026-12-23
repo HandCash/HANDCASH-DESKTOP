@@ -441,13 +441,19 @@ fn apps_focused_tile_panel_and_app_details_are_visible_across_viewports() {
             .find(|n| n.attr("data-aeon-part") == Some("label"))
             .expect("expanded app panel label")
             .id;
+        // When WalletActionDock is mounted (inside Dashboard), actions render in the nav dock
+        // (`role="group" aria-label="App actions"`) instead of inline `data-aeon-part="actions"`.
         let actions = session
             .tree
             .nodes
             .iter()
             .flatten()
-            .find(|n| n.attr("data-aeon-part") == Some("actions"))
-            .expect("expanded app panel actions")
+            .find(|n| {
+                n.attr("data-aeon-part") == Some("actions")
+                    || (n.attr("role") == Some("group")
+                        && n.attr("aria-label") == Some("App actions"))
+            })
+            .expect("expanded app panel or docked App actions")
             .id;
 
         let cell_r = session.layout.get(focused_cell).unwrap().abs_rect;
