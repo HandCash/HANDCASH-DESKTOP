@@ -1,6 +1,6 @@
 # Security and Licensing
 
-Current behaviour at `rust` (`9230b967`, `v1.3.728`). **Technical status only — not legal clearance or patent advice.**
+Current behaviour at `master` (`f8c50d98`, `v2.0.0`). **Technical status only — not legal clearance or patent advice.**
 
 ## Security posture (`HC-Rust-Audit` Phases 0–5)
 
@@ -24,8 +24,8 @@ Current behaviour at `rust` (`9230b967`, `v1.3.728`). **Technical status only �
 
 | Gate | Status | Summary |
 |---|---|---|
-| **L1 — Restrictive BSV-only exposure** | **OPEN** | `@bsv/sdk@4.2.2`, `@bsv/verifast@0.3.11`, and `@bsv/webrtpay@0.2.4` are now Apache-2.0. Open exposure remains in pre-2026 Open BSV v4 code in `packages/wallet-engine` and counsel review of shared custody/runtime paths. |
-| **L2 — Missing notice files** | **CLOSED (source)** | Restored byte-identical in `df57bc65` (`packages/wallet-engine/LICENSE.txt` and both `Open-BSV-License-4-*.txt` files). Verified by `audit-license-evidence.mjs` and `generate-sbom-notices.mjs --verify-only`. Re-verify inside signed release artifacts under L3/L4. |
+| **L1 — Restrictive BSV-only exposure** | **OPEN** | Legacy TS `src/`, `package.json`, and `packages/wallet-engine/` were removed from the pure-Rust `master` tree (prior to removal, `@bsv/sdk@4.2.2`, `@bsv/verifast@0.3.11`, and `@bsv/webrtpay@0.2.4` were upgraded to Apache-2.0). Open exposure remains in counsel review of historical pre-2026 Open BSV v4 material and shared custody/runtime paths. |
+| **L2 — Missing notice files** | **CLOSED (source)** | Restored byte-identical in `df57bc65` (`packages/wallet-engine/LICENSE.txt` and both `Open-BSV-License-4-*.txt` files; preserved in git history after `packages/wallet-engine/` removal from `master`). Verified by `audit-license-evidence.mjs` and `generate-sbom-notices.mjs --verify-only`. Re-verify inside signed release artifacts under L3/L4. |
 | **L3 — Signed release artifact inventory** | **OPEN** | Exact release artifact hashes, dirty state, and bundled notices must be inspected per signed release build. |
 | **L4 — Shipped SBOM provenance** | **OPEN** | Checkout lockfile scan is not a shipped SBOM; classify actual target inclusion per platform release. |
 | **L5 — Ownership, patents & counsel** | **OPEN** | Company ownership, contributor authority, and patent review remain open for counsel. |

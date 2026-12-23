@@ -1,6 +1,6 @@
 # HandCash Desktop
 
-Official HandCash **desktop wallet (BETA)** — self-custodial, multi-coin, built on the BSV Association open [BRC-100](https://brc.dev/100) wallet interface (same protocol surface as [bsv-desktop](https://github.com/bsv-blockchain/bsv-desktop)).
+Official HandCash **desktop wallet** (`v2.0.0`) — self-custodial, multi-coin, built on the BSV Association open [BRC-100](https://brc.dev/100) wallet interface (same protocol surface as [bsv-desktop](https://github.com/bsv-blockchain/bsv-desktop)).
 
 ## What you get
 
@@ -33,11 +33,11 @@ Official HandCash **desktop wallet (BETA)** — self-custodial, multi-coin, buil
 
 ## License
 
-HandCash Desktop is licensed under the [Apache License, Version 2.0](LICENSE). Third-party dependencies and vendored upstream components (including the legacy Toolbox snapshot in `packages/wallet-engine/`) retain their own licenses and notices; see [`docs/bsva-apache-relicense.md`](docs/bsva-apache-relicense.md) and [`packages/wallet-engine/THIRD_PARTY_NOTICES.md`](packages/wallet-engine/THIRD_PARTY_NOTICES.md).
+HandCash Desktop is licensed under the [Apache License, Version 2.0](LICENSE). Third-party dependencies retain their own licenses and notices; historical notices for the removed legacy Toolbox snapshot (`packages/wallet-engine/`) remain in git history (restored in `df57bc65`) — see [`docs/bsva-apache-relicense.md`](docs/bsva-apache-relicense.md) and [`docs/specs/security-and-licensing.md`](docs/specs/security-and-licensing.md).
 
 ## Mac install (before notarization)
 
-> **BETA — ad-hoc signed Mac build.** Notarization comes later. Builds carry a valid ad-hoc signature, so Gatekeeper asks for confirmation rather than refusing to launch.
+> **Ad-hoc signed Mac build.** Notarization comes later. Builds carry a valid ad-hoc signature, so Gatekeeper asks for confirmation rather than refusing to launch.
 
 1. Download **HandCash-*-mac.dmg** from [GitHub Releases](https://github.com/HandCash/HANDCASH-DESKTOP/releases) (arm64 or x64).
 2. Drag HandCash into **Applications**.
@@ -60,9 +60,9 @@ xattr -cr /Applications/HandCash.app
 codesign --force --deep --sign - /Applications/HandCash.app
 ```
 
-## Linux install (prebuilt beta ZIP)
+## Linux install (prebuilt portable ZIP)
 
-> **BETA — portable ZIP.** No `.deb`, AppImage, or Flatpak wrapper yet. Release builds are compiled on Ubuntu 24.04 and require **glibc 2.39+** (e.g., Ubuntu 24.04+, Linux Mint 22+, Fedora 40+, Arch/Omarchy).
+> **Portable ZIP.** No `.deb`, AppImage, or Flatpak wrapper yet. Release builds are compiled on Ubuntu 24.04 and require **glibc 2.39+** (e.g., Ubuntu 24.04+, Linux Mint 22+, Fedora 40+, Arch/Omarchy).
 
 1. Download the ZIP for your architecture from [GitHub Releases](https://github.com/HandCash/HANDCASH-DESKTOP/releases) (no repo clone needed):
    - **x86_64 (Intel/AMD):** `HandCash-<version>-x64-linux.zip`
@@ -75,9 +75,9 @@ unzip HandCash-<version>-<arch>-linux.zip
 ./HandCash/HandCash
 ```
 
-## Windows install (prebuilt beta ZIP)
+## Windows install (prebuilt portable ZIP)
 
-> **BETA — unsigned portable ZIP.** Windows SmartScreen may show "Windows protected your PC" on first launch — choose **More info → Run anyway** only if you downloaded from GitHub Releases.
+> **Unsigned portable ZIP.** Windows SmartScreen may show "Windows protected your PC" on first launch — choose **More info → Run anyway** only if you downloaded from GitHub Releases.
 
 1. Download **HandCash-<version>-x64-win.zip** from [GitHub Releases](https://github.com/HandCash/HANDCASH-DESKTOP/releases) (arm64 builds are not currently published on every release).
 2. Extract the ZIP to a folder of your choice.
@@ -85,7 +85,7 @@ unzip HandCash-<version>-<arch>-linux.zip
 
 ## Mobile / quick start
 
-HandCash Desktop beta builds target **macOS, Linux, and Windows**. There is no iOS App Store build or browser-hosted preview in this repository — if you are browsing from a phone, bookmark [GitHub Releases](https://github.com/HandCash/HANDCASH-DESKTOP/releases) for desktop downloads or start with [`docs/handcash-three-parts.md`](docs/handcash-three-parts.md) for how Desktop and Mobile share `@handcash/wallet-ui`.
+HandCash Desktop builds target **macOS, Linux, and Windows**. There is no iOS App Store build or browser-hosted preview in this repository — if you are browsing from a phone, bookmark [GitHub Releases](https://github.com/HandCash/HANDCASH-DESKTOP/releases) for desktop downloads or start with [`docs/handcash-three-parts.md`](docs/handcash-three-parts.md) for how Desktop and Mobile share `@handcash/wallet-ui`.
 
 ## Develop
 
@@ -131,7 +131,7 @@ Installers publish to **GitHub Releases** on `HandCash/HANDCASH-DESKTOP` (tag-tr
 
 ```bash
 # after packaging
-gh release create v1.0.0 release/HandCash-* release/latest-mac.yml --title "HandCash Desktop 1.0.0"
+gh release create v2.0.0 release/HandCash-* release/latest-mac.yml --title "HandCash Desktop 2.0.0"
 ```
 
 Mac production needs **Apple Developer ID Application** signing + notarization before

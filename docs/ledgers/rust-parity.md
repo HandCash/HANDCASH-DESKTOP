@@ -1,6 +1,6 @@
 # Live Ledger — Rust UI & Statechart Parity
 
-Last consolidated: 2026-12-19 (`rust` @ `9230b967`, `v1.3.728`).  
+Last consolidated: 2026-12-23 (`master` @ `f8c50d98`, `v2.0.0`). Note: legacy TS `src/` and `packages/wallet-engine/` have since been removed on `master`; parity/chart counts below reflect the final pre-removal cutover snapshot.  
 Single consolidated matrix merging [`docs/rust-ui-parity-matrix.md`](../rust-ui-parity-matrix.md) (last audited 2026-11-24) and [`docs/rust-statechart-migration-plan.md`](../rust-statechart-migration-plan.md).
 
 ## Scoreboard

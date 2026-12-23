@@ -29,3 +29,9 @@ mobile-android/build/
 mobile-android/app/build/
 mobile-android/app/src/main/jniLibs/
 mobile-android/local.properties
+
+# local generated renders & python cache
+.alignity/renders*/
+.alignity/blender-arm/
+.alignity/media/
+scripts/__pycache__/
