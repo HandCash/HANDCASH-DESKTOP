@@ -7,7 +7,18 @@ on:
 
 jobs:
   rust-desktop:
-    runs-on: ubuntu-latest
+    name: Rust desktop (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x64
+            runner: ubuntu-latest
+          - name: windows-x64
+            runner: windows-latest
+          - name: macos-arm64
+            runner: macos-latest
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
@@ -19,24 +30,29 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: native-desktop -> target
+          shared-key: ci-${{ matrix.name }}
 
       - name: Install cargo-nextest
         uses: taiki-e/install-action@nextest
 
       - name: Install native build deps
+        if: runner.os == 'Linux'
         run: bash scripts/ci-linux-native-deps.sh
 
       - name: Rust workspace test + build
         working-directory: native-desktop
+        shell: bash
         env:
           CARGO_TARGET_DIR: ${{ github.workspace }}/native-desktop/target
         run: |
-          cat > /tmp/nextest.toml <<'EOF'
+          set -euo pipefail
+          mkdir -p target
+          cat > target/ci-nextest.toml <<'EOF'
           [profile.ci]
           slow-timeout = { period = "60s", terminate-after = 2 }
           fail-fast = false
           EOF
-          cargo nextest run --workspace --config-file /tmp/nextest.toml --profile ci
+          cargo nextest run --workspace --config-file target/ci-nextest.toml --profile ci
           cargo test --workspace --doc
           cargo build -p handcash-app --no-default-features --features aeon --bin handcash-aeon
           cargo build -p handcash-webview --bin handcash-webview
