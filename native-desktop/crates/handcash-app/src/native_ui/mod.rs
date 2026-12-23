@@ -182,6 +182,10 @@ pub enum TreeAction {
     SetFiatCode(FiatCode),
     ToggleSfx,
     ToggleInAppBrowser,
+    UpdateCheck,
+    UpdateDownload,
+    UpdateInstall,
+    UpdateSetMode(String),
     RemoveFriend(String),
     DeleteNote(String),
     CpfpTx(String),
@@ -2761,6 +2765,46 @@ impl HandCashTreeApp {
                     }
                     let cur = crate::embedded_webview::is_in_app_browser_enabled(svc);
                     crate::embedded_webview::set_in_app_browser_enabled(svc, !cur);
+                    return true;
+                }
+                false
+            }
+            TreeAction::UpdateCheck => {
+                if let Some(ref svc) = self.services {
+                    let svc_bg = std::sync::Arc::clone(svc);
+                    std::thread::spawn(move || {
+                        svc_bg.updater.check(false);
+                    });
+                    return true;
+                }
+                false
+            }
+            TreeAction::UpdateDownload => {
+                if let Some(ref svc) = self.services {
+                    let svc_bg = std::sync::Arc::clone(svc);
+                    std::thread::spawn(move || {
+                        svc_bg.updater.download();
+                    });
+                    return true;
+                }
+                false
+            }
+            TreeAction::UpdateInstall => {
+                if let Some(ref svc) = self.services {
+                    let svc_bg = std::sync::Arc::clone(svc);
+                    std::thread::spawn(move || {
+                        if svc_bg.updater.install().is_ok() {
+                            std::thread::sleep(std::time::Duration::from_millis(250));
+                            std::process::exit(0);
+                        }
+                    });
+                    return true;
+                }
+                false
+            }
+            TreeAction::UpdateSetMode(mode) => {
+                if let Some(ref svc) = self.services {
+                    let _ = svc.updater.mode(&mode);
                     return true;
                 }
                 false

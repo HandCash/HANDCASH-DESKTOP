@@ -1898,6 +1898,7 @@ pub fn project_settings_section(
         SettingSubpage::ChartApps,
         SettingSubpage::Labs,
         SettingSubpage::Statecharts,
+        SettingSubpage::Updates,
         SettingSubpage::About,
         SettingSubpage::WipeWallet,
     ];
@@ -1931,6 +1932,182 @@ pub fn project_settings_section(
         .text("Lock wallet")
         .finish();
     actions.on_click(lock_btn, TreeAction::LockWallet);
+}
+
+const BUNDLED_CHANGELOG: &str = include_str!("../../../../../CHANGELOG.md");
+
+struct ChangelogEntry<'a> {
+    heading: &'a str,
+    lines: Vec<&'a str>,
+}
+
+fn parse_changelog_entries(src: &str, max_entries: usize) -> Vec<ChangelogEntry<'_>> {
+    let mut out = Vec::new();
+    let mut current: Option<ChangelogEntry<'_>> = None;
+    for raw in src.lines() {
+        let line = raw.trim();
+        if let Some(rest) = line.strip_prefix("## ") {
+            if let Some(entry) = current.take() {
+                out.push(entry);
+                if out.len() >= max_entries {
+                    return out;
+                }
+            }
+            current = Some(ChangelogEntry {
+                heading: rest.trim(),
+                lines: Vec::new(),
+            });
+        } else if let Some(ref mut entry) = current {
+            if !line.is_empty() {
+                entry.lines.push(line);
+            }
+        }
+    }
+    if let Some(entry) = current {
+        if out.len() < max_entries {
+            out.push(entry);
+        }
+    }
+    out
+}
+
+pub fn project_updates_panel(
+    builder: &mut TreeBuilder<'_>,
+    panel: NodeId,
+    vm: &DashboardViewModel<'_>,
+    actions: &mut ActionRegistry,
+) {
+    let status = vm.services.updater.status();
+    let phase = status.get("phase").and_then(|v| v.as_str()).unwrap_or("idle");
+    let mode = status.get("mode").and_then(|v| v.as_str()).unwrap_or("default");
+    let avail_ver = status.get("availableVersion").and_then(|v| v.as_str());
+    let percent = status.get("percent").and_then(|v| v.as_u64());
+    let error = status.get("error").and_then(|v| v.as_str());
+    let can_install = status.get("canInstall").and_then(|v| v.as_bool()).unwrap_or(false);
+
+    builder
+        .h2(panel)
+        .inline_style("margin:0;font-size:16px;")
+        .text("Updates");
+    builder
+        .p(panel)
+        .inline_style("margin:0;font-size:13px;opacity:0.86;")
+        .text(format!("Installed version: v{APP_VERSION}"));
+
+    let status_line = match phase {
+        "checking" => "Checking for updates…".to_string(),
+        "available" => format!(
+            "Update available: v{}",
+            avail_ver.unwrap_or("new")
+        ),
+        "downloading" => format!(
+            "Downloading v{}… {}%",
+            avail_ver.unwrap_or("update"),
+            percent.unwrap_or(0)
+        ),
+        "ready" if can_install => format!(
+            "v{} is ready to install.",
+            avail_ver.unwrap_or("update")
+        ),
+        "installing" => "Installing update and restarting…".to_string(),
+        "not-available" => "You are up to date (or no signed manifest is published yet).".to_string(),
+        "error" => format!("Update error: {}", error.unwrap_or("Check failed")),
+        _ => "Check for a newer release or review the changelog below.".to_string(),
+    };
+
+    builder
+        .div(panel)
+        .inline_style("padding:12px 14px;border-radius:12px;border:1px solid var(--hc-border, rgba(255,255,255,0.12));display:flex;flex-direction:column;gap:10px;")
+        .children(|b, card| {
+            b.p(card)
+                .inline_style("margin:0;font-size:13px;line-height:1.45;")
+                .text(status_line);
+            if let Some(err) = error.filter(|_| phase != "error") {
+                b.p(card)
+                    .inline_style("margin:0;font-size:12px;opacity:0.75;")
+                    .text(err);
+            }
+            b.div(card)
+                .inline_style("display:flex;flex-wrap:wrap;gap:8px;")
+                .children(|b, row| {
+                    let check_btn = b
+                        .button(row)
+                        .class("btn btn-primary")
+                        .clickable()
+                        .text(if phase == "checking" {
+                            "Checking…"
+                        } else {
+                            "Check for updates"
+                        })
+                        .finish();
+                    if phase != "checking" && phase != "downloading" && phase != "installing" {
+                        actions.on_click(check_btn, TreeAction::UpdateCheck);
+                    }
+
+                    if phase == "available" {
+                        let dl_btn = b
+                            .button(row)
+                            .class("btn btn-primary")
+                            .clickable()
+                            .text("Download update")
+                            .finish();
+                        actions.on_click(dl_btn, TreeAction::UpdateDownload);
+                    }
+
+                    if phase == "ready" && can_install {
+                        let inst_btn = b
+                            .button(row)
+                            .class("btn btn-primary")
+                            .clickable()
+                            .text("Restart to update")
+                            .finish();
+                        actions.on_click(inst_btn, TreeAction::UpdateInstall);
+                    }
+                });
+            b.div(card)
+                .inline_style("display:flex;flex-wrap:wrap;gap:6px;align-items:center;")
+                .children(|b, row| {
+                    b.span(row)
+                        .inline_style("font-size:12px;opacity:0.75;margin-right:4px;")
+                        .text("Update mode:");
+                    for (val, label) in [("default", "Automatic"), ("manual", "Manual"), ("none", "Off")] {
+                        let active = mode == val;
+                        let btn = b
+                            .button(row)
+                            .class(if active { "btn btn-primary" } else { "btn btn-ghost" })
+                            .clickable()
+                            .text(label)
+                            .finish();
+                        actions.on_click(btn, TreeAction::UpdateSetMode(val.to_string()));
+                    }
+                });
+        });
+
+    builder
+        .h3(panel)
+        .inline_style("margin:8px 0 0 0;font-size:14px;")
+        .text("Changelog");
+    let entries = parse_changelog_entries(BUNDLED_CHANGELOG, 8);
+    builder
+        .div(panel)
+        .inline_style("display:flex;flex-direction:column;gap:8px;")
+        .children(|b, list| {
+            for entry in entries {
+                b.div(list)
+                    .inline_style("padding:10px 12px;border-radius:10px;border:1px solid var(--hc-border, rgba(255,255,255,0.10));display:flex;flex-direction:column;gap:4px;")
+                    .children(|b, box_node| {
+                        b.p(box_node)
+                            .inline_style("margin:0;font-size:13px;font-weight:600;")
+                            .text(entry.heading);
+                        for line in entry.lines.iter().take(6) {
+                            let cleaned = line.trim_start_matches("### ").trim_start_matches("- ");
+                            b.p(box_node)
+                                .inline_style("margin:0;font-size:12px;line-height:1.4;opacity:0.84;")
+                                .text(cleaned);
+                        }
+                    });
+            }
+        });
 }
 
 pub fn project_setting_subpage(
@@ -2615,6 +2792,7 @@ pub fn project_setting_subpage(
                 }
             }
         }
+        SettingSubpage::Updates => project_updates_panel(builder, panel, vm, actions),
         SettingSubpage::About => {
             builder
                 .h2(panel)

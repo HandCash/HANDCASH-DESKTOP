@@ -559,6 +559,7 @@ pub enum SettingSubpage {
     Logs,
     ChartApps,
     Labs,
+    Updates,
     About,
     Statecharts,
 }
@@ -581,6 +582,7 @@ impl SettingSubpage {
             Self::Logs => "Session logs",
             Self::ChartApps => "Apps",
             Self::Labs => "Labs",
+            Self::Updates => "Updates",
             Self::About => "HandCash",
             Self::Statecharts => "Statecharts",
         }

@@ -1,5 +1,11 @@
 # Changelog
 
+## [2.1.2] - 2026-12-23
+
+### Added
+
+- **Settings Updates page:** Added an Updates subpage under Settings in both `handcash-aeon` and the fallback Dioxus UI with live updater status/progress/errors, Check/Download/Restart controls, Automatic/Manual/Off mode toggle, and bundled recent changelog entries.
+
 ## [2.1.1] - 2026-12-23
 
 ### Fixed

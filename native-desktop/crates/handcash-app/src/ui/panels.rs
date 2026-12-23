@@ -2747,6 +2747,12 @@ pub fn SettingsPanel(
                     h3 { class: "settings-group-title", "About" }
                     ul { class: "settings-list",
                         SettingsNavRow {
+                            label: "Updates",
+                            description: "Check for updates & changelog",
+                            icon: setting_icon(SettingSubpage::Updates),
+                            onclick: move |_| { crate::sound::click(); open(SettingSubpage::Updates) },
+                        }
+                        SettingsNavRow {
                             label: "HandCash",
                             description: if crate::platform::IS_MOBILE { "Mobile wallet" } else { "Desktop wallet" },
                             icon: setting_icon(SettingSubpage::About),
@@ -2965,6 +2971,7 @@ fn setting_icon(sub: SettingSubpage) -> Element {
         SettingSubpage::Import | SettingSubpage::RecoverTx => rsx! { RefreshIcon { size: 20 } },
         SettingSubpage::Unlock => rsx! { LockIcon { size: 20 } },
         SettingSubpage::WipeWallet => rsx! { WarningIcon { size: 20 } },
+        SettingSubpage::Updates => rsx! { SystemUpdateIcon { size: 20 } },
         SettingSubpage::About => rsx! { LaunchIcon { size: 20 } },
         SettingSubpage::Support => rsx! { InfoIcon { size: 20 } },
         SettingSubpage::Statecharts | SettingSubpage::WalletHealth => {
@@ -3960,6 +3967,81 @@ fn UnlockSettingsPanel(mut toast: Signal<Option<ToastNotice>>) -> Element {
 
 /// 1:1 port of `src/components/AboutHandCashPanel.tsx`.
 #[component]
+fn UpdatesPanel(mut nav_child: Signal<Option<NavChild>>) -> Element {
+    let services = use_context::<std::sync::Arc<AppServices>>();
+    let status = services.updater.status();
+    let phase = status.get("phase").and_then(|v| v.as_str()).unwrap_or("idle").to_string();
+    let avail_ver = status.get("availableVersion").and_then(|v| v.as_str()).map(ToString::to_string);
+    let error = status.get("error").and_then(|v| v.as_str()).map(ToString::to_string);
+    let can_install = status.get("canInstall").and_then(|v| v.as_bool()).unwrap_or(false);
+    let svc_check = std::sync::Arc::clone(&services);
+    let svc_dl = std::sync::Arc::clone(&services);
+    let svc_inst = std::sync::Arc::clone(&services);
+    let changelog = include_str!("../../../../../CHANGELOG.md");
+    let recent_lines: String = changelog.lines().take(60).collect::<Vec<_>>().join("\n");
+    rsx! {
+        section { class: "settings-subpage",
+            h2 { class: "settings-subpage-title", "Updates" }
+            p { class: "settings-row-desc", "Installed version: v{APP_VERSION}" }
+            p { class: "settings-row-desc", "Status: {phase}" }
+            if let Some(ref v) = avail_ver {
+                p { class: "settings-row-desc", "Available: v{v}" }
+            }
+            if let Some(ref e) = error {
+                p { class: "settings-row-desc", "{e}" }
+            }
+            div { class: "settings-actions",
+                button::Root {
+                    variant: button::ButtonVariant::Solid,
+                    class: "btn btn-primary",
+                    onclick: move |_| {
+                        crate::sound::click();
+                        let svc_bg = std::sync::Arc::clone(&svc_check);
+                        spawn(async move {
+                            let _ = tokio::task::spawn_blocking(move || svc_bg.updater.check(false)).await;
+                        });
+                    },
+                    button::Label { "Check for updates" }
+                }
+                if phase == "available" {
+                    button::Root {
+                        variant: button::ButtonVariant::Solid,
+                        class: "btn btn-primary",
+                        onclick: move |_| {
+                            crate::sound::click();
+                            let svc_bg = std::sync::Arc::clone(&svc_dl);
+                            spawn(async move {
+                                let _ = tokio::task::spawn_blocking(move || svc_bg.updater.download()).await;
+                            });
+                        },
+                        button::Label { "Download update" }
+                    }
+                }
+                if phase == "ready" && can_install {
+                    button::Root {
+                        variant: button::ButtonVariant::Solid,
+                        class: "btn btn-primary",
+                        onclick: move |_| {
+                            crate::sound::click();
+                            let svc_bg = std::sync::Arc::clone(&svc_inst);
+                            spawn(async move {
+                                if matches!(tokio::task::spawn_blocking(move || svc_bg.updater.install()).await, Ok(Ok(_))) {
+                                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                                    std::process::exit(0);
+                                }
+                            });
+                        },
+                        button::Label { "Restart to update" }
+                    }
+                }
+            }
+            h3 { class: "settings-group-title", "Changelog" }
+            pre { class: "settings-changelog", "{recent_lines}" }
+        }
+    }
+}
+
+#[component]
 fn AboutHandCashPanel(mut nav_child: Signal<Option<NavChild>>) -> Element {
     let dev_tools_enabled = try_use_context::<Arc<AppServices>>()
         .map(|s| s.lab_enabled(LabFeature::DeveloperTools))
@@ -4083,6 +4165,9 @@ pub fn SettingSubpagePanel(
                 nav_child,
                 toast,
             }
+        },
+        SettingSubpage::Updates => rsx! {
+            UpdatesPanel { nav_child }
         },
         SettingSubpage::About => rsx! {
             AboutHandCashPanel { nav_child }
