@@ -9,7 +9,7 @@ license.workspace = true
 publish.workspace = true
 
 [features]
-default = ["aeon", "aeon-servo"]
+default = ["aeon"]
 # Shipping desktop shell (dioxus/desktop: WebKitGTK on Linux, WKWebView on macOS, WebView2 on Windows).
 desktop = ["dioxus/desktop", "dioxus/document", "dep:image"]
 # Pure native renderer (aeon-native: Taffy + Parley + Vello), decoupled from aeon-servo so mobile builds cleanly.

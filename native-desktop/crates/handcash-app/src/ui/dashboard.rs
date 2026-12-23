@@ -1114,6 +1114,8 @@ pub fn Dashboard(
                                     let tab_surface_id = tab.surface_id.clone();
                                     #[cfg(feature = "aeon-servo")]
                                     let servo_close_tab = servo_host.clone();
+                                    #[cfg(not(feature = "aeon-servo"))]
+                                    let wv_close_tab = services.clone();
                                     rsx! {
                                         div {
                                             key: "browser-tab-{tab_origin}",
@@ -1156,6 +1158,8 @@ pub fn Dashboard(
                                                         if let Some(ref host) = servo_close_tab {
                                                             host.close_tab(&crate::browser_tabs::surface_id_for_origin(&close_origin));
                                                         }
+                                                        #[cfg(not(feature = "aeon-servo"))]
+                                                        wv_close_tab.webview.close(&close_origin);
                                                         let next = browser_tabs.write().close_tab(&close_origin);
                                                         if let Some(tab) = next {
                                                             if matches!(*nav_child.peek(), Some(NavChild::AppBrowser { .. })) {
@@ -1176,7 +1180,11 @@ pub fn Dashboard(
                                 }
                             }
                             if tab_switcher_open {
-                                crate::ui::app_browser::AppBrowserTabSwitcher {
+                                {
+                                    #[cfg(not(feature = "aeon-servo"))]
+                                    let wv_close_switcher = std::sync::Arc::clone(&services);
+                                    rsx! {
+                                        crate::ui::app_browser::AppBrowserTabSwitcher {
                                     tabs: browser_snapshot
                                         .tabs
                                         .iter()
@@ -1203,6 +1211,8 @@ pub fn Dashboard(
                                         if let Some(ref host) = servo_host {
                                             host.close_tab(&crate::browser_tabs::surface_id_for_origin(&close_origin));
                                         }
+                                        #[cfg(not(feature = "aeon-servo"))]
+                                        wv_close_switcher.webview.close(&close_origin);
                                         let next = browser_tabs.write().close_tab(&close_origin);
                                         if let Some(tab) = next {
                                             if matches!(*nav_child.peek(), Some(NavChild::AppBrowser { .. })) {
@@ -1219,6 +1229,8 @@ pub fn Dashboard(
                                     on_done: move |_| {
                                         browser_tabs.write().set_tab_switcher_open(false);
                                     },
+                                        }
+                                    }
                                 }
                             }
                             if let Some(child) = stage_child.clone() {

@@ -74,7 +74,10 @@ if (!/^[a-zA-Z0-9_-]+$/.test(cargoProfile)) {
 }
 const cargoProfileArgs = cargoProfile === 'release' ? ['--release'] : ['--profile', cargoProfile]
 if (useDioxusNative && useAeonNative) {
-  const aeonFeatures = process.env.HANDCASH_NO_SERVO === '1' ? 'aeon' : 'aeon,servo'
+  const aeonFeatures =
+    process.env.HANDCASH_WITH_SERVO === '1' && process.env.HANDCASH_NO_SERVO !== '1'
+      ? 'aeon,servo'
+      : 'aeon'
   console.log(`==> cargo build ${cargoProfileArgs.join(' ')} -p handcash-app --no-default-features --features ${aeonFeatures} --bin handcash-aeon (aeon-native)`)
   run('cargo', ['build', ...cargoProfileArgs, '-p', 'handcash-app', '--no-default-features', '--features', aeonFeatures, '--bin', 'handcash-aeon'], {
     cwd: crate,

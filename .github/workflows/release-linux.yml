@@ -13,6 +13,11 @@ on:
         description: 'Git tag to build & upload (e.g. v1.3.729). Leave empty to use VERSION.'
         required: false
         type: string
+      all_arches:
+        description: 'Also build secondary arch (arm64). Tag pushes build x64 only.'
+        required: false
+        default: true
+        type: boolean
 
 permissions:
   contents: write
@@ -27,11 +32,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - arch: x64
-            runner: ubuntu-24.04
-          - arch: arm64
-            runner: ubuntu-24.04-arm
+        include: ${{ fromJSON((github.event_name == 'workflow_dispatch' && inputs.all_arches) && '[{"arch":"x64","runner":"ubuntu-24.04"},{"arch":"arm64","runner":"ubuntu-24.04-arm"}]' || '[{"arch":"x64","runner":"ubuntu-24.04"}]') }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     steps:
@@ -48,6 +49,7 @@ jobs:
         with:
           workspaces: native-desktop -> target
           shared-key: release-linux-${{ matrix.arch }}
+          cache-on-failure: "true"
 
       - name: Install native build deps
         run: bash scripts/ci-linux-native-deps.sh
@@ -71,7 +73,7 @@ jobs:
           CARGO_TARGET_DIR: ${{ github.workspace }}/native-desktop/target
           HANDCASH_RELEASE_SIGNING_PUBLIC_KEY_HEX: ${{ secrets.HANDCASH_RELEASE_SIGNING_PUBLIC_KEY_HEX }}
         run: |
-          cargo build --release -p handcash-app --no-default-features --features aeon,servo --bin handcash-aeon
+          cargo build --release -p handcash-app --no-default-features --features aeon --bin handcash-aeon
           cargo build --release -p handcash-webview --bin handcash-webview
 
       - name: Package zip

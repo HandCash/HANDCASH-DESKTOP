@@ -17,6 +17,11 @@ on:
         description: 'Git tag to build & upload (e.g. v1.0.0). Leave empty to use the current branch tip / VERSION file.'
         required: false
         type: string
+      all_arches:
+        description: 'Also build secondary arch (x64 Intel). Tag pushes build arm64 only.'
+        required: false
+        default: true
+        type: boolean
 
 permissions:
   contents: write
@@ -31,11 +36,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - arch: arm64
-            runner: macos-latest
-          - arch: x64
-            runner: macos-15-intel
+        include: ${{ fromJSON((github.event_name == 'workflow_dispatch' && inputs.all_arches) && '[{"arch":"arm64","runner":"macos-latest"},{"arch":"x64","runner":"macos-15-intel"}]' || '[{"arch":"arm64","runner":"macos-latest"}]') }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     steps:
@@ -57,6 +58,7 @@ jobs:
         with:
           workspaces: native-desktop -> target
           shared-key: release-mac-${{ matrix.arch }}
+          cache-on-failure: "true"
 
       - name: Read version
         id: meta

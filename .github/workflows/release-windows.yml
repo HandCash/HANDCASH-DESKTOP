@@ -16,6 +16,11 @@ on:
         description: 'Git tag to build & upload (e.g. v1.0.0). Leave empty to use the current branch tip / VERSION file.'
         required: false
         type: string
+      all_arches:
+        description: 'Also build secondary arch (arm64). Tag pushes build x64 only.'
+        required: false
+        default: true
+        type: boolean
 
 permissions:
   contents: write
@@ -30,11 +35,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - arch: x64
-            runner: windows-latest
-          - arch: arm64
-            runner: windows-11-arm
+        include: ${{ fromJSON((github.event_name == 'workflow_dispatch' && inputs.all_arches) && '[{"arch":"x64","runner":"windows-latest"},{"arch":"arm64","runner":"windows-11-arm"}]' || '[{"arch":"x64","runner":"windows-latest"}]') }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     steps:
@@ -56,6 +57,7 @@ jobs:
         with:
           workspaces: native-desktop -> target
           shared-key: release-windows-${{ matrix.arch }}
+          cache-on-failure: "true"
 
       - name: Read version
         id: meta

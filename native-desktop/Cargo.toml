@@ -150,8 +150,8 @@ opt-level = 2
 opt-level = 2
 
 [profile.release]
-lto = true
-codegen-units = 1
+lto = "thin"
+codegen-units = 16
 strip = true
 
 # Fast optimized profile for local developer installs (keeps full LTO for release builds).

@@ -17,7 +17,7 @@ if [[ -z "$TARGET_DIR" ]]; then
 fi
 
 echo "==> Building handcash-aeon + handcash-webview (version: $VERSION, profile: $PROFILE)…"
-cargo build --manifest-path "$ROOT/native-desktop/Cargo.toml" --profile "$PROFILE" -p handcash-app --no-default-features --features aeon,servo --bin handcash-aeon
+cargo build --manifest-path "$ROOT/native-desktop/Cargo.toml" --profile "$PROFILE" -p handcash-app --no-default-features --features aeon --bin handcash-aeon
 cargo build --manifest-path "$ROOT/native-desktop/Cargo.toml" --profile "$PROFILE" -p handcash-webview --bin handcash-webview
 
 AEON_BIN="$TARGET_DIR/$PROFILE/handcash-aeon"

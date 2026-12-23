@@ -522,6 +522,8 @@ pub fn AppBrowserPanel(
     let _ = auto_launch_in_app;
     #[cfg(feature = "aeon-servo")]
     let servo = try_use_context::<crate::servo_browser::ServoBrowserHost>();
+    #[cfg(not(feature = "aeon-servo"))]
+    let webview_services = try_use_context::<std::sync::Arc<AppServices>>();
     let browser_chart = use_aeon_machine::<AppBrowserMachine>();
     let page_chart = use_aeon_machine_with::<AppBrowserPageMachine>(AppBrowserPageInput {
         origin: origin.clone(),
@@ -531,6 +533,9 @@ pub fn AppBrowserPanel(
         use_hook(|| std::rc::Rc::new(std::cell::RefCell::new(String::new())));
     #[cfg(feature = "aeon-servo")]
     let servo_opened_key =
+        use_hook(|| std::rc::Rc::new(std::cell::RefCell::new(Option::<(String, String)>::None)));
+    #[cfg(not(feature = "aeon-servo"))]
+    let webview_opened_key =
         use_hook(|| std::rc::Rc::new(std::cell::RefCell::new(Option::<(String, String)>::None)));
     let _ = page_chart.context().webview_rev;
 
@@ -732,13 +737,133 @@ pub fn AppBrowserPanel(
         }
     }
     #[cfg(not(feature = "aeon-servo"))]
-    let _ = (visible, on_preview);
+    {
+        let _ = on_preview;
+        let wv_open_svc = webview_services.clone();
+        let wv_open_origin = origin.clone();
+        let wv_open_title = display_name.clone();
+        let wv_open_url = safe_url.clone();
+        let opened_key = webview_opened_key.clone();
+        use_effect(move || {
+            if !auto_launch_in_app || !visible || wv_open_url.is_empty() || wv_open_origin.is_empty() {
+                return;
+            }
+            let Some(ref svc) = wv_open_svc else {
+                return;
+            };
+            let key = (wv_open_origin.clone(), wv_open_url.clone());
+            {
+                let mut slot = opened_key.borrow_mut();
+                if slot.as_ref() == Some(&key) {
+                    return;
+                }
+                *slot = Some(key);
+            }
+            let bridge_url = svc.local_bridge_http_url();
+            let solana = crate::solana::is_enabled(svc);
+            if let Err(err) = svc.webview.open(&wv_open_origin, &wv_open_title, &wv_open_url, &bridge_url, solana) {
+                page_chart.send(AppBrowserPageEvent::Failed { description: err });
+            } else {
+                page_chart.send(AppBrowserPageEvent::Loading);
+            }
+        });
+
+        if let Some(svc) = webview_services.clone() {
+            let orig_watch = origin.clone();
+            use_future(move || {
+                let svc = svc.clone();
+                let orig_watch = orig_watch.clone();
+                let mut rx = svc.webview.subscribe();
+                async move {
+                    let mut last_url = String::new();
+                    let mut was_loading = false;
+                    let mut last_error: Option<String> = None;
+                    loop {
+                        if let Some(snap) = svc.webview.snapshot(&orig_watch) {
+                            let hist = handcash_machines::app_browser_page::AppBrowserPageHistory {
+                                back: snap.active,
+                                forward: snap.active,
+                            };
+                            if !snap.url.is_empty() && snap.url != last_url {
+                                last_url = snap.url.clone();
+                                page_chart.send(AppBrowserPageEvent::Navigated {
+                                    url: snap.url.clone(),
+                                    history: hist,
+                                });
+                                if let Some(cb) = on_navigated {
+                                    cb.call((orig_watch.clone(), snap.url.clone()));
+                                }
+                            }
+                            match snap.status {
+                                crate::embedded_webview::EmbeddedWebviewStatus::Failed(err) => {
+                                    if last_error.as_deref() != Some(err.as_str()) {
+                                        last_error = Some(err.clone());
+                                        page_chart.send(AppBrowserPageEvent::Failed { description: err });
+                                    }
+                                    was_loading = false;
+                                }
+                                crate::embedded_webview::EmbeddedWebviewStatus::Launching
+                                | crate::embedded_webview::EmbeddedWebviewStatus::Loading => {
+                                    last_error = None;
+                                    if !was_loading {
+                                        page_chart.send(AppBrowserPageEvent::Loading);
+                                    }
+                                    was_loading = true;
+                                }
+                                crate::embedded_webview::EmbeddedWebviewStatus::Ready => {
+                                    last_error = None;
+                                    if was_loading || matches!(page_chart.state(), AppBrowserPageState::Loading) {
+                                        page_chart.send(AppBrowserPageEvent::Loaded { history: hist });
+                                    }
+                                    was_loading = false;
+                                }
+                                crate::embedded_webview::EmbeddedWebviewStatus::Idle
+                                | crate::embedded_webview::EmbeddedWebviewStatus::Closed => {
+                                    was_loading = false;
+                                }
+                            }
+                            page_chart.send(AppBrowserPageEvent::WebviewTick);
+                        }
+                        if rx.changed().await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            });
+        }
+    }
     let show_address_form = page_ctx.editing_address || is_blank_home;
 
     let ext_url = display_url.clone();
     let ext_url_fail = display_url.clone();
     let nav_origin = origin.clone();
     let progress_style = progress.map(|p| format!("width: {}%;", p.max(8)));
+    #[cfg(not(feature = "aeon-servo"))]
+    let (wv_back, wv_fwd, wv_stop, wv_reload, wv_nav, wv_retry, wv_focus) = (
+        webview_services.clone(),
+        webview_services.clone(),
+        webview_services.clone(),
+        webview_services.clone(),
+        webview_services.clone(),
+        webview_services.clone(),
+        webview_services.clone(),
+    );
+    #[cfg(not(feature = "aeon-servo"))]
+    let (wv_orig_back, wv_orig_fwd, wv_orig_stop, wv_orig_reload, wv_orig_nav, wv_orig_retry, wv_orig_focus) = (
+        origin.clone(),
+        origin.clone(),
+        origin.clone(),
+        origin.clone(),
+        origin.clone(),
+        origin.clone(),
+        origin.clone(),
+    );
+    #[cfg(not(feature = "aeon-servo"))]
+    let (wv_title_nav, wv_title_retry, wv_url_retry) = (
+        display_name.clone(),
+        display_name.clone(),
+        display_url.clone(),
+    );
     #[cfg(feature = "aeon-servo")]
     let (
         servo_back,
@@ -826,6 +951,10 @@ pub fn AppBrowserPanel(
                             if let Some(ref host) = servo_back {
                                 host.go_back(&sid_back);
                             }
+                            #[cfg(not(feature = "aeon-servo"))]
+                            if let Some(ref svc) = wv_back {
+                                let _ = svc.webview.send_command(&wv_orig_back, crate::embedded_webview::WebviewCommand::Back);
+                            }
                         },
                         BackIcon { size: 16 }
                     }
@@ -841,6 +970,10 @@ pub fn AppBrowserPanel(
                             if let Some(ref host) = servo_fwd {
                                 host.go_forward(&sid_fwd);
                             }
+                            #[cfg(not(feature = "aeon-servo"))]
+                            if let Some(ref svc) = wv_fwd {
+                                let _ = svc.webview.send_command(&wv_orig_fwd, crate::embedded_webview::WebviewCommand::Forward);
+                            }
                         },
                         BackIcon { size: 16 }
                     }
@@ -854,6 +987,10 @@ pub fn AppBrowserPanel(
                                 #[cfg(feature = "aeon-servo")]
                                 if let Some(ref host) = servo_stop {
                                     host.stop(&sid_stop);
+                                }
+                                #[cfg(not(feature = "aeon-servo"))]
+                                if let Some(ref svc) = wv_stop {
+                                    let _ = svc.webview.send_command(&wv_orig_stop, crate::embedded_webview::WebviewCommand::Stop);
                                 }
                             },
                             CloseIcon { size: 16 }
@@ -869,6 +1006,10 @@ pub fn AppBrowserPanel(
                                 #[cfg(feature = "aeon-servo")]
                                 if let Some(ref host) = servo_reload {
                                     host.reload(&sid_reload);
+                                }
+                                #[cfg(not(feature = "aeon-servo"))]
+                                if let Some(ref svc) = wv_reload {
+                                    let _ = svc.webview.send_command(&wv_orig_reload, crate::embedded_webview::WebviewCommand::Reload);
                                 }
                             },
                             RefreshIcon { size: 16 }
@@ -893,6 +1034,14 @@ pub fn AppBrowserPanel(
                                 #[cfg(feature = "aeon-servo")]
                                 if let Some(ref host) = servo_nav {
                                     host.load_url(&sid_nav, &next_url);
+                                }
+                                #[cfg(not(feature = "aeon-servo"))]
+                                if let Some(ref svc) = wv_nav {
+                                    if svc.webview.send_command(&wv_orig_nav, crate::embedded_webview::WebviewCommand::Navigate { url: next_url.clone() }).is_err() {
+                                        let bridge_url = svc.local_bridge_http_url();
+                                        let solana = crate::solana::is_enabled(svc);
+                                        let _ = svc.webview.open(&wv_orig_nav, &wv_title_nav, &next_url, &bridge_url, solana);
+                                    }
                                 }
                                 page_chart.send(AppBrowserPageEvent::Loading);
                                 page_chart.send(AppBrowserPageEvent::Navigated {
@@ -1012,6 +1161,10 @@ pub fn AppBrowserPanel(
                             );
                         }
                         #[cfg(not(feature = "aeon-servo"))]
+                        if let Some(ref svc) = wv_focus {
+                            let _ = svc.webview.send_command(&wv_orig_focus, crate::embedded_webview::WebviewCommand::Focus);
+                        }
+                        #[cfg(not(feature = "aeon-servo"))]
                         let _ = ev;
                     },
                     onmouseup: move |ev: MouseEvent| {
@@ -1094,6 +1247,16 @@ pub fn AppBrowserPanel(
                                     #[cfg(feature = "aeon-servo")]
                                     if let Some(ref host) = servo_retry {
                                         host.reload(&sid_retry);
+                                    }
+                                    #[cfg(not(feature = "aeon-servo"))]
+                                    if let Some(ref svc) = wv_retry {
+                                        if svc.webview.send_command(&wv_orig_retry, crate::embedded_webview::WebviewCommand::Reload).is_err() && !wv_url_retry.is_empty() {
+                                            let bridge_url = svc.local_bridge_http_url();
+                                            let solana = crate::solana::is_enabled(svc);
+                                            if let Err(err) = svc.webview.open(&wv_orig_retry, &wv_title_retry, &wv_url_retry, &bridge_url, solana) {
+                                                page_chart.send(AppBrowserPageEvent::Failed { description: err });
+                                            }
+                                        }
                                     }
                                 },
                                 button::Label { "Try again" }
