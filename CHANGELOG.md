@@ -1,5 +1,11 @@
 # Changelog
 
+## [2.1.5] - 2026-12-23
+
+### Fixed
+
+- **Pinned release-signing public key:** Replaced the placeholder `DEFAULT_RELEASE_SIGNING_PUBLIC_KEY_HEX` in `native-desktop/src/release_update.rs` and `scripts/sign-release-manifest.mjs` with the verified real BRC-100 release-signing public key (`036c453a2cb76a33d92b795ed24bfc3168a9174c9aa59e151091e9930e3720c453`).
+
 ## [2.1.4] - 2026-12-23
 
 ### Added

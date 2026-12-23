@@ -41,7 +41,7 @@ pub const PLACEHOLDER_RELEASE_SIGNING_PUBLIC_KEY_HEX: &str =
 /// or unprovisioned builds fail closed until replaced with the real derived public key
 /// (either directly or via `HANDCASH_RELEASE_SIGNING_PUBLIC_KEY_HEX` at release build time).
 pub const DEFAULT_RELEASE_SIGNING_PUBLIC_KEY_HEX: &str =
-    PLACEHOLDER_RELEASE_SIGNING_PUBLIC_KEY_HEX;
+    "036c453a2cb76a33d92b795ed24bfc3168a9174c9aa59e151091e9930e3720c453";
 
 const SECP256K1_GENERATOR_EVEN: &str =
     "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
