@@ -1,5 +1,17 @@
 # Changelog
 
+## [2.1.4] - 2026-12-23
+
+### Added
+
+- **Approval-based consolidation helpers:** Added approval-based inbox sweep/consolidation helpers in `handcash-engine` (`inbox_sweep.rs`, `lib.rs`).
+- **Dashboard locked-offer balances:** Show amounts locked in open live swap offers (`(X locked)`) on the dashboard hero balance, coin pills, and held-coins list.
+
+### Fixed
+
+- **Engine build fix:** Restored missing `BillPolicy` import in `handcash-engine/src/background.rs`.
+- **Swap Offers native styling:** Added Aeon CSS rules for `[data-aeon-scope="swap-pair"]` and `[data-aeon-scope="swap-offers"]` list rows and action buttons.
+
 ## [2.1.3] - 2026-12-23
 
 ### Fixed

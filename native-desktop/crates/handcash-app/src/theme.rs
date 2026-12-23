@@ -3611,6 +3611,72 @@ textarea,
 .swap-pair-mark > *:last-child {{
   margin-left: -6px;
 }}
+[data-aeon-scope="swap-pair"] {{
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  position: relative;
+}}
+[data-aeon-scope="swap-pair"] > [data-aeon-part="coin"] {{
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 999px;
+  box-shadow: 0 0 0 2px var(--hc-surface-2, var(--hc-surface));
+  flex-shrink: 0;
+}}
+[data-aeon-scope="swap-pair"] > [data-aeon-part="coin"]:last-child {{
+  margin-left: -6px;
+}}
+[data-aeon-scope="swap-offers"] .settings-list {{
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}}
+[data-aeon-scope="swap-offers"] .settings-row {{
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 14px;
+  border-radius: var(--hc-radius);
+  border: 1px solid var(--hc-border);
+  background-color: var(--hc-surface-2);
+  min-width: 0;
+  box-sizing: border-box;
+}}
+[data-aeon-scope="swap-offers"] .settings-row:hover {{
+  background-color: var(--hc-hover);
+}}
+[data-aeon-scope="swap-offers"] .settings-row-copy {{
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  flex: 1 1 auto;
+  min-width: 0;
+}}
+[data-aeon-scope="swap-offers"] .settings-row-copy > strong {{
+  font-size: var(--hc-text-md);
+  font-weight: 600;
+  line-height: 1.3;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}}
+[data-aeon-scope="swap-offers"] .settings-row-desc {{
+  font-size: var(--hc-text-sm);
+  color: var(--hc-muted);
+  line-height: 1.3;
+}}
+[data-aeon-scope="swap-offers"] .settings-row > [data-aeon-scope="button"][data-aeon-part="root"] {{
+  width: auto;
+  flex: 0 0 auto;
+  min-height: 32px;
+  padding: 6px 14px;
+  white-space: nowrap;
+}}
 .collect-collection-trigger:hover {{
   background: var(--hc-hover);
 }}

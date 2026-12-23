@@ -18,6 +18,7 @@ use crate::state::{
     format_bsv, format_fiat_value, now_ms, AppServices, FxRates, LabFeature, SessionSummary,
     WalletSnapshot,
 };
+use crate::swap_service::{fill_offer, parse_swap_asset};
 use crate::theme::AppearancePreference;
 use aeon_native::{ImageAttr, NodeId, TreeBuilder};
 
@@ -151,15 +152,57 @@ pub fn project_dashboard(
             .map(|v| format_fiat_value(v, vm.fiat_code))
             .unwrap_or_else(|| "—".to_string())
     };
+    let mut offered_by_coin: std::collections::HashMap<MarketCoin, u128> =
+        std::collections::HashMap::new();
+    for offer in &vm.swap.live_offers {
+        if !offer.offer.maker.eq_ignore_ascii_case(&vm.profile.identity_key) {
+            continue;
+        }
+        let Some(give_coin) = parse_swap_asset(&offer.offer.give) else {
+            continue;
+        };
+        let filled = vm
+            .swap
+            .offers_filled
+            .get(&offer.offer.nonce)
+            .copied()
+            .unwrap_or(0);
+        let max_g = offer.offer.max_get.parse::<u128>().unwrap_or(0);
+        let room = max_g.saturating_sub(filled);
+        if room == 0 {
+            continue;
+        }
+        if let Some(give_units) = fill_offer(&offer.offer, room, filled) {
+            if give_units > 0 {
+                *offered_by_coin.entry(give_coin).or_insert(0) += give_units;
+            }
+        }
+    }
+    let format_locked_suffix = |coin: MarketCoin| -> String {
+        offered_by_coin
+            .get(&coin)
+            .copied()
+            .filter(|&u| u > 0)
+            .map(|u| format!(" ({} locked)", format_coin_units(coin, u)))
+            .unwrap_or_default()
+    };
     let (active_coin_label, active_fiat_label) = if vm.selected_coin == MarketCoin::Bsv {
-        (bsv_label.clone(), bsv_fiat_label.clone())
+        (
+            format!("{bsv_label}{}", format_locked_suffix(MarketCoin::Bsv)),
+            bsv_fiat_label.clone(),
+        )
     } else {
         let units = if vm.selected_coin == MarketCoin::Sol {
             sol_lamports
         } else {
             vm.snap.held_coins.units(vm.selected_coin).unwrap_or(0)
         };
-        let amt = format!("{} {}", format_coin_units(vm.selected_coin, units as u128), vm.selected_coin.code());
+        let amt = format!(
+            "{} {}{}",
+            format_coin_units(vm.selected_coin, units as u128),
+            vm.selected_coin.code(),
+            format_locked_suffix(vm.selected_coin)
+        );
         let fiat = vm
             .fx
             .format_coin_fiat(vm.selected_coin, units, vm.fiat_code)
@@ -316,7 +359,7 @@ pub fn project_dashboard(
                                                         })
                                                         .clickable()
                                                         .inline_style("padding:4px 10px;font-size:12px;")
-                                                        .text(format!("BSV · {bsv_label}"))
+                                                        .text(format!("BSV · {bsv_label}{}", format_locked_suffix(MarketCoin::Bsv)))
                                                         .finish();
                                                     actions.on_click(bsv_pill, TreeAction::SelectCoin(MarketCoin::Bsv));
                                                     for &(coin, units) in &held_other_coins {
@@ -331,7 +374,7 @@ pub fn project_dashboard(
                                                             })
                                                             .clickable()
                                                             .inline_style("padding:4px 10px;font-size:12px;")
-                                                            .text(format!("{} · {amt}", coin.code()))
+                                                            .text(format!("{} · {amt}{}", coin.code(), format_locked_suffix(coin)))
                                                             .finish();
                                                         actions.on_click(pill, TreeAction::SelectCoin(coin));
                                                     }
@@ -448,9 +491,10 @@ pub fn project_dashboard(
                                                         .text("Held coins");
                                                     for &(coin, units) in &held_other_coins {
                                                         let amt = format_coin_units(coin, units as u128);
+                                                        let locked_suffix = format_locked_suffix(coin);
                                                         let line = match vm.fx.format_coin_fiat(coin, units, vm.fiat_code) {
-                                                            Some(f) => format!("{}: {amt} {} ({f})", coin.code(), coin.code()),
-                                                            None => format!("{}: {amt} {}", coin.code(), coin.code()),
+                                                            Some(f) => format!("{}: {amt} {}{locked_suffix} ({f})", coin.code(), coin.code()),
+                                                            None => format!("{}: {amt} {}{locked_suffix}", coin.code(), coin.code()),
                                                         };
                                                         b.p(list)
                                                             .inline_style("margin:0;font-size:12px;opacity:0.85;")
