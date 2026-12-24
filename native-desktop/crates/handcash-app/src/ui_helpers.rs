@@ -662,6 +662,7 @@ pub struct ImportedSourceView {
     pub handle: Option<String>,
     pub cash_sats: u64,
     pub item_count: usize,
+    pub pending_sweep_items: usize,
     pub has_scan: bool,
     pub scan_complete: bool,
     pub last_sweep_summary: Option<String>,

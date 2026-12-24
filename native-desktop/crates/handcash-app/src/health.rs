@@ -1,6 +1,6 @@
 // Copyright HandCash. Licensed under the Apache License, Version 2.0.
 //! Upstream dependency probes — 1:1 port of `src/wallet/dependencyHealth.ts`.
-//! Arcade V2, HandCash Chain, Bitails, BananaBlocks, ord content (GorillaPool).
+//! Arcade V2, HandCash Chain, Bitails, BananaBlocks.
 //! Surfaced in Settings → Support → Wallet health so outages are visible.
 
 use std::time::{Duration, Instant};
@@ -334,38 +334,13 @@ async fn probe_handcash_chain(client: &reqwest::Client) -> DependencyProbe {
     }
 }
 
-async fn probe_gorillapool(client: &reqwest::Client) -> DependencyProbe {
-    let out = probe_url(
-        client,
-        "https://ordinals.gorillapool.io/favicon.ico",
-        true,
-        false,
-    )
-    .await;
-    let status = status_from_http(out.code, out.timed_out);
-    let detail = if status == ProbeStatus::Ok {
-        format!("{}ms", out.latency_ms)
-    } else if out.timed_out {
-        "Timeout".into()
-    } else {
-        "Down".into()
-    };
-    DependencyProbe {
-        id: "gorillapool",
-        label: "Ordinals",
-        status,
-        detail,
-        latency_ms: Some(out.latency_ms),
-    }
-}
-
-/// Run all probes concurrently (same order as TS).
+/// Run all probes concurrently.
 pub async fn run_probes() -> Vec<DependencyProbe> {
     let client = match reqwest::Client::builder().timeout(PROBE_TIMEOUT).build() {
         Ok(c) => c,
         Err(_) => reqwest::Client::new(),
     };
-    let (arcade, chain, bitails, banana, gorilla) = tokio::join!(
+    let (arcade, chain, bitails, banana) = tokio::join!(
         probe_json(
             &client,
             "arcade-v2",
@@ -385,9 +360,8 @@ pub async fn run_probes() -> Vec<DependencyProbe> {
             "BananaBlocks",
             "https://bananablocks.com/api/v1/bsv/main/chain/info"
         ),
-        probe_gorillapool(&client),
     );
-    vec![arcade, chain, bitails, banana, gorilla]
+    vec![arcade, chain, bitails, banana]
 }
 
 #[cfg(test)]

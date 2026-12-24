@@ -14,7 +14,7 @@ use crate::dev_keys::{
     dev_key_sign_note, dev_key_wallet_note, dev_wallet_holdings, list_dev_keys, DevKeyView,
     DevWalletStatus,
 };
-use crate::legacy_import::list_sources_for_active;
+use crate::legacy_import::{get_source_for_active, list_sources_for_active, MAX_ITEMS_PER_SWEEP_TX};
 use crate::machines::{DisplayCurrency, MarketCoin, NavChild, SettingSubpage};
 use crate::native_ui::MachineHost;
 use handcash_machines::async_action::{AsyncActionMachine, AsyncActionState};
@@ -143,6 +143,8 @@ pub struct MessagesState {
     pub status: Option<String>,
 }
 
+const NATIVE_IMPORT_PAGE_SIZE: usize = 60;
+
 #[derive(Debug, Clone)]
 pub struct LegacyImportState {
     pub kind: ImportSourceKind,
@@ -150,6 +152,12 @@ pub struct LegacyImportState {
     pub secondary: String,
     pub label: String,
     pub status: Option<String>,
+    pub browsing_source_id: Option<String>,
+    pub item_search: String,
+    pub item_page: usize,
+    pub selected_items: BTreeSet<String>,
+    pub pending_fee_confirm: Option<(String, Vec<String>, u64)>,
+    pub busy: bool,
 }
 
 impl Default for LegacyImportState {
@@ -160,6 +168,12 @@ impl Default for LegacyImportState {
             secondary: String::new(),
             label: String::new(),
             status: None,
+            browsing_source_id: None,
+            item_search: String::new(),
+            item_page: 0,
+            selected_items: BTreeSet::new(),
+            pending_fee_confirm: None,
+            busy: false,
         }
     }
 }
@@ -203,6 +217,10 @@ pub struct SettingsSubState {
     pub heal_status: Option<String>,
     pub solana_rpc_draft: String,
     pub solana_rpc_status: Option<String>,
+    pub service_wallet_storage_draft: String,
+    pub service_messagebox_draft: String,
+    pub service_overlay_draft: String,
+    pub service_status: Option<String>,
 }
 
 impl std::fmt::Debug for SettingsSubState {
@@ -305,10 +323,19 @@ pub fn project_collectables_section(
 ) {
     let st = vm.collectables;
     let q = st.search.trim().to_ascii_lowercase();
+    let is_scanned = |it: &handcash_storage::ItemCardRow| -> bool {
+        it.authenticity_status == "proven_brc150"
+            || it.authenticity_status == "brc150"
+            || it.art_blob_hash.is_some()
+    };
+    let unscanned_in_page = vm.snap.items.iter().filter(|it| !is_scanned(it)).count() as u64;
+    let unloaded_count = vm.snap.items_total.saturating_sub(vm.snap.items.len() as u64);
+    let unscanned_count = unscanned_in_page.saturating_add(unloaded_count);
     let filtered: Vec<_> = vm
         .snap
         .items
         .iter()
+        .filter(|it| is_scanned(it))
         .filter(|it| q.is_empty() || it.name.to_ascii_lowercase().contains(&q))
         .collect();
 
@@ -316,9 +343,20 @@ pub fn project_collectables_section(
         .div(panel)
         .inline_style("display:flex;align-items:center;justify-content:space-between;gap:8px;")
         .children(|b, head| {
-            b.h2(head)
-                .inline_style("margin:0;font-size:16px;")
-                .text(format!("Collectables ({})", vm.snap.items_total));
+            b.div(head)
+                .inline_style("display:flex;align-items:center;gap:8px;min-width:0;")
+                .children(|b, title_row| {
+                    b.h2(title_row)
+                        .inline_style("margin:0;font-size:16px;")
+                        .text(format!("Collectables ({})", vm.snap.items_total));
+                    if unscanned_count > 0 {
+                        b.span(title_row)
+                            .class("collectables-pending-scan-counter")
+                            .attr("data-aeon-part", "collectables-pending-scan-counter")
+                            .inline_style("font-size:12px;opacity:0.75;")
+                            .text(format!("{unscanned_count} pending scan"));
+                    }
+                });
             let sel_btn = b
                 .button(head)
                 .class("btn btn-ghost")
@@ -382,9 +420,11 @@ pub fn project_collectables_section(
             .class("empty-state")
             .inline_style("opacity:0.75;font-size:13px;")
             .text(if vm.snap.items.is_empty() {
-                "No collectables yet."
+                "No collectables yet.".to_string()
+            } else if q.is_empty() && unscanned_count > 0 {
+                format!("{unscanned_count} collectables pending scan…")
             } else {
-                "No collectables match that search."
+                "No collectables match that search.".to_string()
             });
     } else {
         builder
@@ -1568,6 +1608,296 @@ pub fn project_legacy_import_panel(
     actions: &mut ActionRegistry,
 ) {
     let st = vm.legacy_import;
+
+    if let Some(ref browse_id) = st.browsing_source_id {
+        let Some(src) = get_source_for_active(vm.services, browse_id) else {
+            builder
+                .h2(panel)
+                .inline_style("margin:0;font-size:16px;")
+                .text("Imported items");
+            builder
+                .p(panel)
+                .inline_style("margin:0;font-size:13px;opacity:0.8;")
+                .text("Imported source not found.");
+            let back_id = builder
+                .button(panel)
+                .class("btn btn-ghost")
+                .clickable()
+                .text("Back")
+                .finish();
+            actions.on_click(back_id, TreeAction::CloseLegacyItemBrowser);
+            return;
+        };
+
+        let (_, total) = src.browser_items_page(&st.item_search, 0, 0);
+        let page_count = total.max(1).div_ceil(NATIVE_IMPORT_PAGE_SIZE);
+        let page = st.item_page.min(page_count.saturating_sub(1));
+        let start = page.saturating_mul(NATIVE_IMPORT_PAGE_SIZE);
+        let (visible, _) =
+            src.browser_items_page(&st.item_search, start, NATIVE_IMPORT_PAGE_SIZE);
+        let end = (start + visible.len()).min(total);
+        let page_outpoints: Vec<String> = visible.iter().map(|it| it.outpoint.clone()).collect();
+        let selected_count = st.selected_items.len();
+        let count_label = if total > MAX_ITEMS_PER_SWEEP_TX {
+            format!("{total} items · {MAX_ITEMS_PER_SWEEP_TX}/tx")
+        } else {
+            format!("{total} items")
+        };
+
+        builder
+            .div(panel)
+            .inline_style("display:flex;align-items:center;justify-content:space-between;gap:8px;")
+            .children(|b, head| {
+                b.div(head)
+                    .inline_style("display:flex;flex-direction:column;gap:2px;")
+                    .children(|b, col| {
+                        b.h2(col)
+                            .inline_style("margin:0;font-size:16px;")
+                            .text(src.label.clone());
+                        b.span(col)
+                            .inline_style("font-size:12px;opacity:0.75;")
+                            .text(count_label.clone());
+                    });
+                let back_id = b
+                    .button(head)
+                    .class("btn btn-ghost")
+                    .clickable()
+                    .text("Back")
+                    .finish();
+                actions.on_click(back_id, TreeAction::CloseLegacyItemBrowser);
+            });
+
+        let search_id = builder
+            .input(panel)
+            .class("field-input")
+            .attr("type", "text")
+            .attr("placeholder", "Search by outpoint or address")
+            .attr("aria-label", "Search imported items")
+            .input_value(st.item_search.clone())
+            .listener("input")
+            .finish();
+        actions.on_input(search_id, InputField::ImportItemSearch);
+
+        let live_job = vm
+            .snap
+            .migration_jobs
+            .iter()
+            .find(|j| j.source_id == src.id);
+        let job_running = live_job
+            .is_some_and(|j| j.phase == "running" || j.phase == "waiting");
+
+        if let Some(job) = live_job {
+            let pct = job.percent.unwrap_or_else(|| {
+                if job.total_items > 0 {
+                    ((job.swept_items.min(job.total_items) * 100) / job.total_items) as u8
+                } else {
+                    0
+                }
+            });
+            builder
+                .div(panel)
+                .inline_style("display:flex;flex-direction:column;gap:4px;")
+                .children(|b, box_el| {
+                    b.p(box_el)
+                        .inline_style("margin:0;font-size:13px;opacity:0.9;")
+                        .text(format!("{} ({pct}%)", job.detail));
+                    b.div(box_el)
+                        .class("history-progress-track")
+                        .inline_style("width:100%;height:6px;border-radius:999px;background:var(--hc-surface-3, #23232c);overflow:hidden;")
+                        .children(|b, track| {
+                            b.div(track)
+                                .class("history-progress-range")
+                                .inline_style(format!("height:100%;border-radius:999px;background:var(--hc-accent, #38cb7c);width:{pct}%;"));
+                        });
+                });
+        }
+        if let Some(ref msg) = st.status {
+            builder
+                .p(panel)
+                .inline_style("margin:0;font-size:13px;opacity:0.85;")
+                .text(msg.clone());
+        }
+
+        if let Some((ref confirm_sid, ref confirm_ops, confirm_sats)) = st.pending_fee_confirm {
+            if confirm_sid == &src.id {
+                builder
+                    .div(panel)
+                    .inline_style("display:flex;flex-direction:column;gap:8px;padding:10px 12px;border-radius:10px;border:1px solid var(--hc-warn, #e5a93b);background:rgba(229,169,59,0.1);")
+                    .children(|b, box_el| {
+                        b.p(box_el)
+                            .inline_style("margin:0;font-size:13px;font-weight:600;")
+                            .text(format!("Pay ~{confirm_sats} sats from your main wallet?"));
+                        b.p(box_el)
+                            .inline_style("margin:0;font-size:12px;opacity:0.85;")
+                            .text(format!(
+                                "This legacy wallet does not have enough BSV to cover network fees for {} item(s). Confirm to send up to {confirm_sats} sats from your main wallet to fund the sweep.",
+                                confirm_ops.len()
+                            ));
+                        b.div(box_el)
+                            .inline_style("display:flex;gap:8px;flex-wrap:wrap;")
+                            .children(|b, row| {
+                                let ok_id = b
+                                    .button(row)
+                                    .class("btn btn-primary")
+                                    .clickable()
+                                    .text("Pay fee & import")
+                                    .finish();
+                                actions.on_click(ok_id, TreeAction::ConfirmLegacyFeeFunding);
+                                let cancel_id = b
+                                    .button(row)
+                                    .class("btn btn-ghost")
+                                    .clickable()
+                                    .text("Cancel")
+                                    .finish();
+                                actions.on_click(cancel_id, TreeAction::CancelLegacyFeeFunding);
+                            });
+                    });
+            }
+        }
+
+        builder
+            .div(panel)
+            .inline_style("display:flex;align-items:center;gap:6px;flex-wrap:wrap;")
+            .children(|b, bar| {
+                if !visible.is_empty() {
+                    let sp_id = b
+                        .button(bar)
+                        .class("btn btn-ghost")
+                        .clickable()
+                        .text("Select page")
+                        .finish();
+                    actions.on_click(sp_id, TreeAction::SelectLegacyItemsPage(page_outpoints));
+
+                    let sa_id = b
+                        .button(bar)
+                        .class("btn btn-ghost")
+                        .clickable()
+                        .text(format!("Select all ({total})"))
+                        .finish();
+                    actions.on_click(sa_id, TreeAction::SelectAllLegacyItems(src.id.clone()));
+                }
+                if selected_count > 0 {
+                    let clr_id = b
+                        .button(bar)
+                        .class("btn btn-ghost")
+                        .clickable()
+                        .text(format!("Clear ({selected_count})"))
+                        .finish();
+                    actions.on_click(clr_id, TreeAction::ClearLegacyItemSelection);
+                }
+                let import_label = if selected_count > 0 {
+                    format!("Import selected ({selected_count})")
+                } else {
+                    "Import selected".to_string()
+                };
+                let can_import = selected_count > 0 && !st.busy && !job_running;
+                let mut imp_btn = b
+                    .button(bar)
+                    .class(if can_import { "btn btn-primary" } else { "btn btn-ghost" })
+                    .text(import_label);
+                if can_import {
+                    imp_btn = imp_btn.clickable();
+                }
+                let imp_id = imp_btn.finish();
+                if can_import {
+                    actions.on_click(imp_id, TreeAction::ImportSelectedLegacyItems(src.id.clone()));
+                }
+                if job_running {
+                    let pause_id = b
+                        .button(bar)
+                        .class("btn btn-ghost")
+                        .clickable()
+                        .text("Pause")
+                        .finish();
+                    actions.on_click(pause_id, TreeAction::PauseLegacyItemSweep(src.id.clone()));
+                } else if live_job.is_some() {
+                    let dismiss_id = b
+                        .button(bar)
+                        .class("btn btn-ghost")
+                        .clickable()
+                        .text("Dismiss")
+                        .finish();
+                    actions.on_click(
+                        dismiss_id,
+                        TreeAction::DismissLegacyMigrationJob(src.id.clone()),
+                    );
+                }
+            });
+
+        if visible.is_empty() {
+            builder
+                .p(panel)
+                .inline_style("margin:4px 0 0;font-size:13px;opacity:0.75;")
+                .text(if st.item_search.trim().is_empty() {
+                    "No items left."
+                } else {
+                    "No items match that search."
+                });
+        } else {
+            builder
+                .div(panel)
+                .inline_style("display:flex;flex-direction:column;gap:4px;")
+                .children(|b, list| {
+                    for item in visible {
+                        let op = item.outpoint.clone();
+                        let is_sel = st.selected_items.contains(&op);
+                        let row_label = format!(
+                            "{} {} · {}",
+                            if is_sel { "[x]" } else { "[ ]" },
+                            item.name,
+                            item.shelf_label
+                        );
+                        let row_id = b
+                            .button(list)
+                            .class(if is_sel { "btn btn-primary" } else { "btn btn-ghost" })
+                            .attr("data-selected", if is_sel { "true" } else { "false" })
+                            .inline_style("justify-content:flex-start;text-align:left;width:100%;")
+                            .clickable()
+                            .text(row_label)
+                            .finish();
+                        actions.on_click(row_id, TreeAction::ToggleLegacyItem(op));
+                    }
+                });
+            if page_count > 1 {
+                let page_label = format!(
+                    "Page {} of {} ({}–{} of {total})",
+                    page + 1,
+                    page_count,
+                    start + 1,
+                    end
+                );
+                builder
+                    .div(panel)
+                    .inline_style("display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:6px;")
+                    .children(|b, pager| {
+                        let mut prev_btn = b.button(pager).class("btn btn-ghost").text("Previous");
+                        if page > 0 {
+                            prev_btn = prev_btn.clickable();
+                        }
+                        let prev_id = prev_btn.finish();
+                        if page > 0 {
+                            actions.on_click(
+                                prev_id,
+                                TreeAction::SetLegacyItemPage(page.saturating_sub(1)),
+                            );
+                        }
+                        b.span(pager)
+                            .inline_style("font-size:12px;opacity:0.75;")
+                            .text(page_label);
+                        let mut next_btn = b.button(pager).class("btn btn-ghost").text("Next");
+                        if page + 1 < page_count {
+                            next_btn = next_btn.clickable();
+                        }
+                        let next_id = next_btn.finish();
+                        if page + 1 < page_count {
+                            actions.on_click(next_id, TreeAction::SetLegacyItemPage(page + 1));
+                        }
+                    });
+            }
+        }
+        return;
+    }
+
     let sources = list_sources_for_active(vm.services);
 
     builder
@@ -1651,7 +1981,7 @@ pub fn project_legacy_import_panel(
     for src in sources {
         builder
             .div(panel)
-            .inline_style("display:flex;align-items:center;justify-content:space-between;gap:8px;")
+            .inline_style("display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;")
             .children(|b, row| {
                 b.span(row).text(format!(
                     "{} ({}) · {} sats · {} items",
@@ -1660,13 +1990,41 @@ pub fn project_legacy_import_panel(
                     src.cash_sats(),
                     src.item_count()
                 ));
-                let rm_id = b
-                    .button(row)
-                    .class("btn btn-ghost")
-                    .clickable()
-                    .text("Remove")
-                    .finish();
-                actions.on_click(rm_id, TreeAction::RemoveLegacySource(src.id.clone()));
+                b.div(row)
+                    .inline_style("display:flex;align-items:center;gap:6px;")
+                    .children(|b, btns| {
+                        let mut scan_btn = b
+                            .button(btns)
+                            .class("btn btn-ghost")
+                            .text(if st.busy { "Scanning..." } else { "Scan" });
+                        if !st.busy {
+                            scan_btn = scan_btn.clickable();
+                        }
+                        let scan_id = scan_btn.finish();
+                        if !st.busy {
+                            actions.on_click(scan_id, TreeAction::ScanLegacySource(src.id.clone()));
+                        }
+                        if src.item_count() > 0 {
+                            let browse_id = b
+                                .button(btns)
+                                .class("btn btn-primary")
+                                .clickable()
+                                .text(format!("Browse items ({})", src.item_count()))
+                                .finish();
+                            actions.on_click(
+                                browse_id,
+                                TreeAction::OpenLegacyItemBrowser(src.id.clone()),
+                            );
+                        }
+                        let mut rm_btn = b.button(btns).class("btn btn-ghost").text("Remove");
+                        if !st.busy {
+                            rm_btn = rm_btn.clickable();
+                        }
+                        let rm_id = rm_btn.finish();
+                        if !st.busy {
+                            actions.on_click(rm_id, TreeAction::RemoveLegacySource(src.id.clone()));
+                        }
+                    });
             });
     }
 }
@@ -1778,7 +2136,8 @@ pub fn project_settings_section(
     let cloud_history_backed_up = vm.services.is_history_backup_confirmed();
     let multi_device_synced = !vm.services.list_peer_devices().is_empty();
     let single_location_backup = !cloud_history_backed_up && !multi_device_synced;
-    let keys_backup_skipped = vm.services.is_keys_backup_deferred();
+    let keys_backup_deferred = vm.services.is_keys_backup_deferred();
+    let keys_backup_missing = keys_backup_deferred || !vm.services.is_keys_backup_confirmed();
     const WARN_STYLE: &str = "display:flex;flex-direction:column;gap:8px;padding:12px 14px;border-radius:10px;border:1px solid rgba(239,68,68,0.65);background:rgba(239,68,68,0.14);color:var(--hc-text,#f5f5f7);width:100%;min-width:0;box-sizing:border-box;";
 
     if single_location_backup {
@@ -1818,7 +2177,7 @@ pub fn project_settings_section(
             });
     }
 
-    if keys_backup_skipped {
+    if keys_backup_missing {
         builder
             .div(panel)
             .role("alert")
@@ -1827,7 +2186,11 @@ pub fn project_settings_section(
             .children(|b, alert| {
                 b.p(alert)
                     .inline_style("margin:0;font-size:13px;line-height:1.4;color:#fca5a5;")
-                    .text("You skipped backing up your keys. Save your key slices (recommended) or 24-word phrase now to avoid losing access to your wallet.");
+                    .text(if keys_backup_deferred {
+                        "You skipped backing up your keys. Save your key slices (recommended) or 24-word phrase now to avoid losing access to your wallet."
+                    } else {
+                        "Your recovery backup is not confirmed on this device. Save your key slices (recommended) or 24-word phrase to avoid losing access to your wallet."
+                    });
                 let backup_btn = b
                     .button(alert)
                     .class("btn btn-ghost")
@@ -1883,47 +2246,90 @@ pub fn project_settings_section(
             }
         });
 
-    let subpages: &[SettingSubpage] = &[
-        SettingSubpage::Backup,
-        SettingSubpage::HistoryBackup,
-        SettingSubpage::DeviceHandoff,
-        SettingSubpage::VaultRotation,
-        SettingSubpage::Import,
-        SettingSubpage::HandCashRecovery,
-        SettingSubpage::Unlock,
-        SettingSubpage::WalletHealth,
-        SettingSubpage::Support,
-        SettingSubpage::RecoverTx,
-        SettingSubpage::Logs,
-        SettingSubpage::ChartApps,
-        SettingSubpage::Labs,
-        SettingSubpage::Statecharts,
-        SettingSubpage::Updates,
-        SettingSubpage::About,
-        SettingSubpage::WipeWallet,
+    let dev_tools_on = vm.services.lab_enabled(LabFeature::DeveloperTools);
+    let cycle_account_on = vm.services.lab_enabled(LabFeature::VaultRotation);
+    let groups: &[(&str, &[SettingSubpage])] = &[
+        (
+            "Services",
+            &[SettingSubpage::Services],
+        ),
+        (
+            "Vault & security",
+            &[
+                SettingSubpage::Backup,
+                SettingSubpage::HistoryBackup,
+                SettingSubpage::DeviceHandoff,
+                SettingSubpage::Unlock,
+            ],
+        ),
+        (
+            "Account cycling",
+            &[SettingSubpage::VaultRotation],
+        ),
+        (
+            "Recovery & import",
+            &[
+                SettingSubpage::Import,
+                SettingSubpage::HandCashRecovery,
+                SettingSubpage::RecoverTx,
+            ],
+        ),
+        (
+            "System & support",
+            &[
+                SettingSubpage::WalletHealth,
+                SettingSubpage::Support,
+                SettingSubpage::Logs,
+                SettingSubpage::Updates,
+                SettingSubpage::About,
+            ],
+        ),
+        (
+            "Experimental & developer",
+            &[
+                SettingSubpage::Labs,
+                SettingSubpage::ChartApps,
+                SettingSubpage::Statecharts,
+            ],
+        ),
+        ("Danger zone", &[SettingSubpage::WipeWallet]),
     ];
 
-    let dev_tools_on = vm.services.lab_enabled(LabFeature::DeveloperTools);
-    builder
-        .div(panel)
-        .inline_style("display:flex;flex-wrap:wrap;gap:6px;margin-top:4px;")
-        .children(|b, grid| {
-            for &sub in subpages {
-                if !dev_tools_on
-                    && matches!(sub, SettingSubpage::ChartApps | SettingSubpage::Statecharts)
-                {
-                    continue;
-                }
-                    let id = b
-                        .button(grid)
-                        .class("btn btn-ghost")
-                        .inline_style("white-space:normal;max-width:100%;")
-                        .clickable()
-                        .text(sub.label())
-                        .finish();
-                actions.on_click(id, TreeAction::OpenChild(NavChild::Setting(sub)));
-            }
-        });
+    for &(heading, items) in groups {
+        if heading == "Account cycling" && !cycle_account_on {
+            continue;
+        }
+        builder
+            .div(panel)
+            .inline_style("display:flex;flex-direction:column;gap:6px;margin-top:8px;")
+            .children(|b, section| {
+                b.h3(section)
+                    .inline_style("margin:0;font-size:12px;font-weight:600;text-transform:uppercase;letter-spacing:0.04em;opacity:0.7;")
+                    .text(heading);
+                b.div(section)
+                    .inline_style("display:flex;flex-wrap:wrap;gap:6px;")
+                    .children(|b, grid| {
+                        for &sub in items {
+                            if !dev_tools_on
+                                && matches!(
+                                    sub,
+                                    SettingSubpage::ChartApps | SettingSubpage::Statecharts
+                                )
+                            {
+                                continue;
+                            }
+                            let id = b
+                                .button(grid)
+                                .class("btn btn-ghost")
+                                .inline_style("white-space:normal;max-width:100%;")
+                                .clickable()
+                                .text(sub.label())
+                                .finish();
+                            actions.on_click(id, TreeAction::OpenChild(NavChild::Setting(sub)));
+                        }
+                    });
+            });
+    }
 
     let lock_btn = builder
         .button(panel)
@@ -2132,9 +2538,9 @@ pub fn project_setting_subpage(
                 .text("Recovery backup");
             let confirmed = vm.services.is_keys_backup_confirmed();
             builder.p(panel).text(if confirmed {
-                "Status: Backup confirmed."
+                "Status: Marked confirmed on this device (not externally verified)."
             } else {
-                "Status: Backup not yet confirmed."
+                "Status: Not confirmed — save your key slices or 24-word phrase."
             });
             builder
                 .div(panel)
@@ -2515,6 +2921,7 @@ pub fn project_setting_subpage(
                 .finish();
             actions.on_click(lock_btn, TreeAction::LockWallet);
         }
+        SettingSubpage::Services => project_services_panel(builder, panel, vm, actions),
         SettingSubpage::VaultRotation => project_vault_rotation_panel(builder, panel, vm, actions),
         SettingSubpage::WalletHealth => {
             let health = vm.services.dependency_health();
@@ -2878,8 +3285,275 @@ pub fn project_setting_subpage(
 }
 
 // ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// Services (`SettingSubpage::Services`)
+// ---------------------------------------------------------------------------
+
+pub fn project_services_panel(
+    builder: &mut TreeBuilder<'_>,
+    panel: NodeId,
+    vm: &DashboardViewModel<'_>,
+    actions: &mut ActionRegistry,
+) {
+    const CARD_STYLE: &str = "display:flex;flex-direction:column;gap:12px;padding:14px 16px;border-radius:12px;border:1px solid var(--hc-border,rgba(148,163,184,0.2));background:var(--hc-surface-2,rgba(255,255,255,0.03));width:100%;min-width:0;box-sizing:border-box;";
+    const ROW_STYLE: &str = "display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 0;border-top:1px solid var(--hc-border,rgba(148,163,184,0.14));min-width:0;";
+
+    let history_prefs = vm.services.load_history_backup_prefs();
+    let history_url = history_prefs.effective_base_url();
+    let history_is_handcash = history_url.is_empty()
+        || crate::service_directory::KNOWN_HANDCASH_BACKUP_ORIGINS
+            .iter()
+            .any(|origin| history_url.eq_ignore_ascii_case(origin));
+    let history_display_url = if history_url.is_empty() {
+        "File-only (no cloud URL)".to_string()
+    } else {
+        history_url.to_string()
+    };
+
+    let chain = if vm.profile.chain.eq_ignore_ascii_case("test") { "test" } else { "main" };
+    let storage_identity = crate::service_directory::default_handcash_wallet_storage_identity_key(chain);
+    let storage_url = if chain == "main" {
+        crate::service_directory::BOOTSTRAP_WALLET_STORAGE_URL_MAIN
+    } else {
+        crate::service_directory::BOOTSTRAP_WALLET_STORAGE_URL_TEST
+    };
+    let ws_override = crate::service_directory::configured_wallet_storage_override(vm.services);
+    let ws_is_handcash = ws_override.is_none();
+    let ws_draft = if vm.settings_sub.service_wallet_storage_draft.is_empty() {
+        ws_override.clone().unwrap_or_else(|| storage_identity.to_string())
+    } else {
+        vm.settings_sub.service_wallet_storage_draft.clone()
+    };
+
+    let mb_override = crate::service_directory::configured_messagebox_provider(vm.services);
+    let messagebox_url = crate::messagebox::default_messagebox_base(vm.services);
+    let mb_is_handcash = mb_override.is_none();
+    let root_identity = crate::service_directory::HANDCASH_SERVICE_ROOT_KEY;
+    let mb_draft = if vm.settings_sub.service_messagebox_draft.is_empty() {
+        mb_override.clone().unwrap_or_else(|| root_identity.to_string())
+    } else {
+        vm.settings_sub.service_messagebox_draft.clone()
+    };
+
+    let overlay_url = crate::service_directory::configured_services_overlay_url(vm.services);
+    let ov_is_handcash = overlay_url == crate::service_directory::DEFAULT_SERVICES_OVERLAY_URL;
+    let ov_draft = if vm.settings_sub.service_overlay_draft.is_empty() {
+        overlay_url.clone()
+    } else {
+        vm.settings_sub.service_overlay_draft.clone()
+    };
+
+    builder
+        .div(panel)
+        .class("nav-section-body settings-detail settings-scroll")
+        .scope("services")
+        .inline_style("display:flex;flex-direction:column;gap:14px;width:100%;min-width:0;box-sizing:border-box;")
+        .children(|b, root| {
+            b.div(root)
+                .attr("data-aeon-part", "header")
+                .inline_style("display:flex;flex-direction:column;gap:4px;min-width:0;width:100%;")
+                .children(|b, hdr| {
+                    b.h2(hdr)
+                        .attr("data-aeon-part", "title")
+                        .inline_style("margin:0;font-size:18px;font-weight:700;line-height:1.25;color:var(--hc-text,#f5f5f7);")
+                        .text("Services");
+                    b.p(hdr)
+                        .attr("data-aeon-part", "explainer")
+                        .inline_style("margin:0;font-size:12px;line-height:1.45;opacity:0.74;white-space:normal;")
+                        .text("Connected wallet services use HandCash's verified official identity keys and handcash.io/services endpoints by default.");
+                });
+
+            b.div(root)
+                .attr("data-aeon-part", "services-change-warning")
+                .inline_style("display:flex;flex-direction:column;gap:4px;padding:10px 12px;border-radius:10px;border:1px solid rgba(245,158,11,0.45);background:rgba(245,158,11,0.12);width:100%;min-width:0;box-sizing:border-box;")
+                .children(|b, warn| {
+                    b.span(warn)
+                        .inline_style("font-size:12px;font-weight:700;color:#f59e0b;line-height:1.3;")
+                        .text("Warning: changing service providers");
+                    b.span(warn)
+                        .inline_style("font-size:11px;line-height:1.45;color:var(--hc-text,#f5f5f7);opacity:0.86;white-space:normal;")
+                        .text("Only override these if you run or trust your own BRC-100 infrastructure. Misconfigured or untrusted endpoints can break history sync, peer messaging, and payments, or expose metadata. Keep the verified HandCash identities unless you know what you are doing.");
+                });
+
+            if let Some(ref status) = vm.settings_sub.service_status {
+                b.p(root)
+                    .inline_style("margin:0;font-size:12px;opacity:0.9;")
+                    .text(status.clone());
+            }
+
+            b.div(root)
+                .attr("data-aeon-part", "services-card")
+                .inline_style(CARD_STYLE)
+                .children(|b, card| {
+                    // 1. History backup
+                    b.div(card).inline_style("display:flex;align-items:center;justify-content:space-between;gap:12px;padding:4px 0 10px 0;min-width:0;").children(|b, row| {
+                        b.div(row).inline_style("display:flex;flex-direction:column;gap:4px;min-width:0;flex:1;").children(|b, copy| {
+                            b.div(copy).inline_style("display:flex;align-items:center;gap:6px;flex-wrap:wrap;").children(|b, tr| {
+                                b.span(tr).inline_style("font-size:13px;font-weight:600;color:var(--hc-text,#f5f5f7);").text("History backup");
+                                b.span(tr).inline_style(vault_badge_style(if history_is_handcash { "ok" } else { "warn" })).text(if history_is_handcash { "✓ HandCash" } else { "Custom" });
+                            });
+                            b.span(copy).inline_style("font-size:11px;line-height:1.35;opacity:0.68;").text("Encrypted wallet history snapshots");
+                            b.div(copy).inline_style("display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0;").children(|b, meta| {
+                                if history_is_handcash {
+                                    project_profile_bubble(b, meta, root_identity, Some("HandCash"));
+                                }
+                                b.span(meta).inline_style("font-size:11px;font-family:monospace;opacity:0.78;").text(history_display_url.clone());
+                            });
+                        });
+                        let btn = b.button(row).class("btn btn-ghost").clickable().text("Configure").finish();
+                        actions.on_click(btn, TreeAction::OpenChild(NavChild::Setting(SettingSubpage::HistoryBackup)));
+                    });
+
+                    // 2. Wallet storage
+                    b.div(card).inline_style(ROW_STYLE).children(|b, row| {
+                        b.div(row).inline_style("display:flex;flex-direction:column;gap:6px;min-width:0;flex:1;").children(|b, copy| {
+                            b.div(copy).inline_style("display:flex;align-items:center;gap:6px;flex-wrap:wrap;").children(|b, tr| {
+                                b.span(tr).inline_style("font-size:13px;font-weight:600;color:var(--hc-text,#f5f5f7);").text("Wallet storage");
+                                b.span(tr).inline_style(vault_badge_style(if ws_is_handcash { "ok" } else { "warn" })).text(if ws_is_handcash { "✓ HandCash" } else { "Custom" });
+                            });
+                            b.span(copy).inline_style("font-size:11px;line-height:1.35;opacity:0.68;").text("Synced transaction and basket storage (identity key or HTTPS URL)");
+                            b.div(copy).inline_style("display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0;").children(|b, meta| {
+                                if ws_is_handcash {
+                                    project_profile_bubble(b, meta, storage_identity, Some("HandCash"));
+                                    b.span(meta).inline_style("font-size:11px;font-family:monospace;opacity:0.78;").text(storage_url);
+                                } else if let Some(ref custom) = ws_override {
+                                    if crate::service_directory::is_compressed_pubkey_hex(custom) {
+                                        project_profile_bubble(b, meta, custom, Some("Custom"));
+                                    } else {
+                                        b.span(meta).inline_style("font-size:11px;font-family:monospace;opacity:0.78;").text(custom.clone());
+                                    }
+                                }
+                            });
+                            let inp = b.input(copy).class("field-input").inline_style("width:100%;min-width:0;box-sizing:border-box;").attr("type", "text").attr("placeholder", "Identity pubkey (02/03…) or https://…").input_value(ws_draft.clone()).listener("input").finish();
+                            actions.on_input(inp, InputField::ServiceWalletStorage);
+                            b.div(copy).inline_style("display:flex;gap:8px;flex-wrap:wrap;").children(|b, btns| {
+                                let save = b.button(btns).class("btn btn-primary").clickable().text("Save").finish();
+                                actions.on_click(save, TreeAction::SaveServiceWalletStorage);
+                                if !ws_is_handcash {
+                                    let reset = b.button(btns).class("btn btn-ghost").clickable().text("Use HandCash").finish();
+                                    actions.on_click(reset, TreeAction::ResetServiceWalletStorage);
+                                }
+                            });
+                        });
+                    });
+
+                    // 3. Messagebox
+                    b.div(card).inline_style(ROW_STYLE).children(|b, row| {
+                        b.div(row).inline_style("display:flex;flex-direction:column;gap:6px;min-width:0;flex:1;").children(|b, copy| {
+                            b.div(copy).inline_style("display:flex;align-items:center;gap:6px;flex-wrap:wrap;").children(|b, tr| {
+                                b.span(tr).inline_style("font-size:13px;font-weight:600;color:var(--hc-text,#f5f5f7);").text("Messagebox");
+                                b.span(tr).inline_style(vault_badge_style(if mb_is_handcash { "ok" } else { "warn" })).text(if mb_is_handcash { "✓ HandCash" } else { "Custom" });
+                            });
+                            b.span(copy).inline_style("font-size:11px;line-height:1.35;opacity:0.68;").text("Peer notifications and device-to-device signals (identity key or HTTPS URL)");
+                            b.div(copy).inline_style("display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0;").children(|b, meta| {
+                                if mb_is_handcash {
+                                    project_profile_bubble(b, meta, root_identity, Some("HandCash"));
+                                } else if let Some(ref custom) = mb_override {
+                                    if crate::service_directory::is_compressed_pubkey_hex(custom) {
+                                        project_profile_bubble(b, meta, custom, Some("Custom"));
+                                    }
+                                }
+                                b.span(meta).inline_style("font-size:11px;font-family:monospace;opacity:0.78;").text(messagebox_url.clone());
+                            });
+                            let inp = b.input(copy).class("field-input").inline_style("width:100%;min-width:0;box-sizing:border-box;").attr("type", "text").attr("placeholder", "Identity pubkey (02/03…) or https://handcash.io/services/v1/messagebox").input_value(mb_draft.clone()).listener("input").finish();
+                            actions.on_input(inp, InputField::ServiceMessagebox);
+                            b.div(copy).inline_style("display:flex;gap:8px;flex-wrap:wrap;").children(|b, btns| {
+                                let save = b.button(btns).class("btn btn-primary").clickable().text("Save").finish();
+                                actions.on_click(save, TreeAction::SaveServiceMessagebox);
+                                if !mb_is_handcash {
+                                    let reset = b.button(btns).class("btn btn-ghost").clickable().text("Use HandCash").finish();
+                                    actions.on_click(reset, TreeAction::ResetServiceMessagebox);
+                                }
+                            });
+                        });
+                    });
+
+                    // 4. Services directory
+                    b.div(card).inline_style(ROW_STYLE).children(|b, row| {
+                        b.div(row).inline_style("display:flex;flex-direction:column;gap:6px;min-width:0;flex:1;").children(|b, copy| {
+                            b.div(copy).inline_style("display:flex;align-items:center;gap:6px;flex-wrap:wrap;").children(|b, tr| {
+                                b.span(tr).inline_style("font-size:13px;font-weight:600;color:var(--hc-text,#f5f5f7);").text("Services directory");
+                                b.span(tr).inline_style(vault_badge_style(if ov_is_handcash { "ok" } else { "warn" })).text(if ov_is_handcash { "✓ HandCash" } else { "Custom" });
+                            });
+                            b.span(copy).inline_style("font-size:11px;line-height:1.35;opacity:0.68;").text("Maps service identity keys to HTTPS endpoints");
+                            b.div(copy).inline_style("display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0;").children(|b, meta| {
+                                if ov_is_handcash {
+                                    project_profile_bubble(b, meta, root_identity, Some("HandCash"));
+                                }
+                                b.span(meta).inline_style("font-size:11px;font-family:monospace;opacity:0.78;").text(overlay_url.clone());
+                            });
+                            let inp = b.input(copy).class("field-input").inline_style("width:100%;min-width:0;box-sizing:border-box;").attr("type", "url").attr("placeholder", crate::service_directory::DEFAULT_SERVICES_OVERLAY_URL).input_value(ov_draft.clone()).listener("input").finish();
+                            actions.on_input(inp, InputField::ServiceOverlay);
+                            b.div(copy).inline_style("display:flex;gap:8px;flex-wrap:wrap;").children(|b, btns| {
+                                let save = b.button(btns).class("btn btn-primary").clickable().text("Save").finish();
+                                actions.on_click(save, TreeAction::SaveServiceOverlay);
+                                if !ov_is_handcash {
+                                    let reset = b.button(btns).class("btn btn-ghost").clickable().text("Use HandCash").finish();
+                                    actions.on_click(reset, TreeAction::ResetServiceOverlay);
+                                }
+                            });
+                        });
+                    });
+                });
+        });
+}
+
+// ---------------------------------------------------------------------------
 // Vault Rotation & Transfers (`SettingSubpage::VaultRotation`)
 // ---------------------------------------------------------------------------
+
+fn project_profile_bubble(
+    b: &mut TreeBuilder<'_>,
+    parent: NodeId,
+    identity_key: &str,
+    label: Option<&str>,
+) {
+    let fp = crate::ui::primitives::profile_fingerprint(identity_key);
+    let (plate, ink) = crate::ui::primitives::identicon_colors(fp.hue);
+    b.div(parent)
+        .class("identity-pill")
+        .attr("data-aeon-part", "profile-fingerprint")
+        .attr("data-has-lead", "")
+        .attr("title", format!("Profile ID {identity_key}"))
+        .inline_style("display:inline-flex;align-items:center;gap:6px;padding:3px 9px 3px 4px;border-radius:999px;background:var(--hc-sunken,rgba(148,163,184,0.14));border:1px solid var(--hc-border,rgba(148,163,184,0.24));max-width:100%;min-width:0;flex-shrink:0;")
+        .children(|b, pill| {
+            b.div(pill)
+                .class("identity-pill-lead")
+                .attr("data-aeon-part", "profile-identicon")
+                .attr("aria-hidden", "true")
+                .inline_style(format!(
+                    "width:16px;height:16px;border-radius:999px;overflow:hidden;padding:3px;box-sizing:border-box;background:{plate};display:flex;flex-direction:column;flex-shrink:0;"
+                ))
+                .children(|b, grid| {
+                    for row in 0..5 {
+                        b.div(grid)
+                            .inline_style("display:flex;flex-direction:row;width:10px;height:2px;flex-shrink:0;")
+                            .children(|b, r| {
+                                for col in 0..5 {
+                                    let bg = if fp.cells[row * 5 + col] {
+                                        ink.as_str()
+                                    } else {
+                                        "transparent"
+                                    };
+                                    b.div(r).inline_style(format!(
+                                        "width:2px;height:2px;background:{bg};flex-shrink:0;"
+                                    ));
+                                }
+                            });
+                    }
+                });
+            if let Some(lbl) = label {
+                b.span(pill)
+                    .class("identity-pill-label")
+                    .inline_style("font-size:11px;font-weight:600;color:var(--hc-text,#f5f5f7);line-height:1.2;")
+                    .text(lbl);
+            }
+            b.span(pill)
+                .class("identity-pill-id mono")
+                .inline_style("font-size:11px;font-family:monospace;opacity:0.82;color:var(--hc-text,#f5f5f7);line-height:1.2;")
+                .text(fp.short);
+        });
+}
 
 fn vault_badge_style(tone: &str) -> &'static str {
     match tone {
@@ -2932,6 +3606,16 @@ pub fn project_vault_rotation_panel(
     vm: &DashboardViewModel<'_>,
     actions: &mut ActionRegistry,
 ) {
+    if !vm.services.lab_enabled(LabFeature::VaultRotation) {
+        builder
+            .h2(panel)
+            .inline_style("margin:0;font-size:16px;")
+            .text("Cycle account");
+        builder
+            .p(panel)
+            .text("Cycle account (vault key rotation) is high-risk and disabled by default. Enable it in Settings → Labs to inspect it.");
+        return;
+    }
     const CARD_STYLE: &str = "display:flex;flex-direction:column;gap:12px;padding:14px 16px;border-radius:12px;border:1px solid var(--hc-border,rgba(148,163,184,0.2));background:var(--hc-surface-2,rgba(255,255,255,0.03));width:100%;min-width:0;box-sizing:border-box;";
     const CARD_HEAD_STYLE: &str = "display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;min-width:0;";
     const CARD_TITLE_STYLE: &str = "margin:0;font-size:14px;font-weight:600;line-height:1.3;color:var(--hc-text,#f5f5f7);white-space:normal;overflow-wrap:break-word;";
@@ -2939,10 +3623,7 @@ pub fn project_vault_rotation_panel(
 
     let journal = crate::vault_rotation::read_vault_migration_journal(vm.services);
     let retired = crate::vault_rotation::list_retired_vault_keys(vm.services);
-    let backup_confirmed = vm.services.is_keys_backup_confirmed();
     let active_retired = crate::vault_rotation::is_vault_retired(vm.services, &vm.profile.identity_key);
-    let history_prefs = vm.services.load_history_backup_prefs();
-    let local_archive_count = vm.services.list_local_brc39_archive().len();
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
@@ -2964,11 +3645,11 @@ pub fn project_vault_rotation_panel(
                     b.h2(hdr)
                         .attr("data-aeon-part", "title")
                         .inline_style("margin:0;font-size:18px;font-weight:700;line-height:1.25;color:var(--hc-text,#f5f5f7);white-space:normal;overflow-wrap:break-word;")
-                        .text("Vault rotation & transfers");
+                        .text("Vault rotation");
                     b.p(hdr)
                         .attr("data-aeon-part", "explainer")
                         .inline_style("margin:0;font-size:12px;line-height:1.45;opacity:0.74;white-space:normal;")
-                        .text("Rotate your vault root key with mandatory backup, holding, and chain-confirmation gates. Incoming transfers always require explicit approval.");
+                        .text("Move your wallet to a new root key while keeping your previous vault read-only. Currently unavailable while the automated sweep flow is being finished.");
                 });
 
             // Card 1: Root key rotation
@@ -2996,8 +3677,7 @@ pub fn project_vault_rotation_panel(
                             }
                         }
                         _ if active_retired => ("Read-only", "danger"),
-                        _ if !backup_confirmed => ("Backup required", "warn"),
-                        _ => ("Ready", "ok"),
+                        _ => ("Unavailable", "muted"),
                     };
 
                     b.div(card).inline_style(CARD_HEAD_STYLE).children(|b, head| {
@@ -3077,7 +3757,7 @@ pub fn project_vault_rotation_panel(
                     } else {
                         b.p(card)
                             .inline_style("margin:0;font-size:13px;line-height:1.45;opacity:0.84;")
-                            .text("No rotation in progress. Rotating moves all accounts to a new root key and keeps your previous vault read-only for audit and recovery.");
+                            .text("Starting a new vault rotation is temporarily disabled. When enabled, it will move your accounts to a new root key and keep your previous vault read-only for audit and recovery.");
 
                         b.div(card)
                             .inline_style("display:flex;flex-direction:column;width:100%;min-width:0;")
@@ -3085,111 +3765,29 @@ pub fn project_vault_rotation_panel(
                                 project_vault_prereq_row(
                                     b,
                                     list,
-                                    "Recovery backup",
-                                    if backup_confirmed {
-                                        "Current recovery backup is confirmed on this device."
-                                    } else {
-                                        "Confirm your recovery phrase or key slices before rotating."
-                                    },
-                                    if backup_confirmed { "Confirmed" } else { "Required" },
-                                    if backup_confirmed { "ok" } else { "warn" },
-                                );
-                                project_vault_prereq_row(
-                                    b,
-                                    list,
                                     "Active vault",
                                     if active_retired {
                                         "This vault is retired (read-only) and cannot sign or spend."
                                     } else {
-                                        "Active vault can sign and prepare a staged replacement."
+                                        "Active vault can sign and spend normally."
                                     },
                                     if active_retired { "Retired" } else { "Writable" },
                                     if active_retired { "danger" } else { "ok" },
-                                );
-                                let history_cloud = history_prefs.is_cloud_enabled();
-                                let history_detail = if history_cloud {
-                                    format!("Cloud URL configured · {local_archive_count} local snapshot(s).")
-                                } else if local_archive_count > 0 {
-                                    format!("File-only mode · {local_archive_count} local snapshot(s).")
-                                } else {
-                                    "No local BRC-39 snapshots saved yet.".to_string()
-                                };
-                                let (history_badge, history_tone) = if history_cloud {
-                                    ("Configured", "ok")
-                                } else if local_archive_count > 0 {
-                                    ("Local only", "muted")
-                                } else {
-                                    ("Optional", "muted")
-                                };
-                                project_vault_prereq_row(
-                                    b,
-                                    list,
-                                    "History backup (BRC-39)",
-                                    &history_detail,
-                                    history_badge,
-                                    history_tone,
                                 );
                                 project_vault_prereq_row(
                                     b,
                                     list,
                                     "Automated sweep wizard",
-                                    "Sweep execution and promotion are gated until holding & confirmation checks run in Rust.",
-                                    "Coming soon",
+                                    "Disabled for now while sweep execution and promotion are being finished.",
+                                    "Unavailable",
                                     "muted",
                                 );
-                            });
-
-                        b.div(card)
-                            .inline_style("display:flex;gap:8px;flex-wrap:wrap;padding-top:2px;")
-                            .children(|b, row| {
-                                if !backup_confirmed {
-                                    let backup_btn = b
-                                        .button(row)
-                                        .class("btn btn-primary")
-                                        .clickable()
-                                        .text("Confirm recovery backup")
-                                        .finish();
-                                    actions.on_click(
-                                        backup_btn,
-                                        TreeAction::OpenChild(NavChild::Setting(SettingSubpage::Backup)),
-                                    );
-                                    let health_btn = b
-                                        .button(row)
-                                        .class("btn btn-ghost")
-                                        .clickable()
-                                        .text("Check wallet health")
-                                        .finish();
-                                    actions.on_click(
-                                        health_btn,
-                                        TreeAction::OpenChild(NavChild::Setting(SettingSubpage::WalletHealth)),
-                                    );
-                                } else {
-                                    let health_btn = b
-                                        .button(row)
-                                        .class("btn btn-primary")
-                                        .clickable()
-                                        .text("Check wallet health")
-                                        .finish();
-                                    actions.on_click(
-                                        health_btn,
-                                        TreeAction::OpenChild(NavChild::Setting(SettingSubpage::WalletHealth)),
-                                    );
-                                    let history_btn = b
-                                        .button(row)
-                                        .class("btn btn-ghost")
-                                        .clickable()
-                                        .text("History backup")
-                                        .finish();
-                                    actions.on_click(
-                                        history_btn,
-                                        TreeAction::OpenChild(NavChild::Setting(SettingSubpage::HistoryBackup)),
-                                    );
-                                }
                             });
                     }
                 });
 
-            // Card 2: Retired vaults (read-only)
+            // Card 2: Retired vaults (read-only) — shown only when at least one exists
+            if !retired.is_empty() {
             b.div(root)
                 .attr("data-aeon-part", "retired-vaults-card")
                 .inline_style(CARD_STYLE)
@@ -3243,6 +3841,7 @@ pub fn project_vault_rotation_panel(
                             });
                     }
                 });
+            }
 
             // Card 3: Pending incoming account transfers
             b.div(root)

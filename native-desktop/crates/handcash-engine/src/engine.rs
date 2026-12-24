@@ -1535,6 +1535,84 @@ impl WalletEngine {
             .map_err(|e| EngineError::Brc39(e.to_string()))
     }
 
+    /// Fetch raw transaction bytes directly from non-GorillaPool chain providers
+    /// (Bitails -> WhatsOnChain) without requiring a local account SQLite store.
+    pub async fn fetch_raw_tx_direct(
+        &self,
+        chain: &str,
+        txid: &str,
+    ) -> Result<Option<Vec<u8>>, EngineError> {
+        let key = txid.trim().to_ascii_lowercase();
+        if key.len() != 64 || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Ok(None);
+        }
+        let fetcher = self.fetcher.with_testnet(chain != "main");
+        match fetcher.fetch_raw_tx_direct(&key).await {
+            Ok(src) => Ok(Some(src.bytes)),
+            Err(_) => Ok(None),
+        }
+    }
+
+    /// Hydrate a single transaction's bytes from local SQLite cold blobs first, falling back
+    /// to non-GorillaPool raw tx providers (Bitails -> WhatsOnChain) and caching in SQLite.
+    pub async fn hydrate_tx_bytes_direct(
+        &self,
+        account_id: &str,
+        generation: u64,
+        txid: &str,
+    ) -> Result<Option<(String, Vec<u8>)>, EngineError> {
+        let key = txid.trim().to_ascii_lowercase();
+        if key.len() != 64 || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Ok(None);
+        }
+        let store = self.fenced_store(account_id, generation)?;
+        if let Some((kind, bytes)) = store.get_tx_source_bytes(&key)? {
+            return Ok(Some((kind, bytes)));
+        }
+        match self.fetcher.fetch_raw_tx_direct(&key).await {
+            Ok(src) => {
+                let _ = store.upsert_tx_blob(&key, "raw_tx", &src.bytes, now_ms());
+                Ok(Some(("raw_tx".into(), src.bytes)))
+            }
+            Err(_) => Ok(None),
+        }
+    }
+
+    /// Persist extracted inscription artwork bytes onto an existing item row in SQLite.
+    pub async fn attach_item_art_blob(
+        &self,
+        account_id: &str,
+        generation: u64,
+        outpoint: String,
+        content_type: String,
+        art_bytes: Vec<u8>,
+    ) -> Result<bool, EngineError> {
+        let store = self.fenced_store(account_id, generation)?;
+        let now = now_ms();
+        let changed = self
+            .scheduler
+            .run_maintenance_blocking(move || {
+                store.attach_item_art_blob(&outpoint, &content_type, &art_bytes, now)
+            })
+            .await
+            .map_err(EngineError::InvalidParam)?
+            .map_err(EngineError::Storage)?;
+        if changed {
+            self.projector.mark_dirty(
+                account_id,
+                generation,
+                crate::projector::DirtySlices {
+                    balance: false,
+                    items: true,
+                    activity: false,
+                    sync: false,
+                },
+                None,
+            );
+        }
+        Ok(changed)
+    }
+
     /// Hydrate source tx bytes for a spend/burn: SQLite cold blobs first, then rate-limited ChainFetcher.
     pub async fn hydrate_input_txids(
         &self,

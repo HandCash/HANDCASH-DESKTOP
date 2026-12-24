@@ -18,7 +18,7 @@ pub use brc38_import::{
 pub use store::{
     pub_key_hash_hex_from_p2pkh, AccountStore, ActivityPage, ActivityRow, ActivityTxAsset,
     BalanceBreakdown, BlockHeaderRow, CommitSignedTx, FactRecord, FactSegment, ItemCardPage,
-    ItemCardRow, NewOutputSpec, OutboxEntry, ProofRequestRow, ReplicatedProvenItem,
+    ItemCardRow, NewOutputSpec, OutboxEntry, PendingIngestionRecord, ProofRequestRow, ReplicatedProvenItem,
     ReplicatedValidatedToken, SpendingKeyRecord, StorageError, TxFundingMeta, TxLifecycleMeta,
     UtxoRecord, UtxoState, MAX_PAGE_SLICE,
 };

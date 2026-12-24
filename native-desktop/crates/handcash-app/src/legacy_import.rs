@@ -28,7 +28,7 @@ use flate2::read::GzDecoder;
 use ring::agreement::{self, EphemeralPrivateKey, UnparsedPublicKey, ECDH_P256};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::io::Read;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -148,6 +148,8 @@ pub struct LegacyUtxo {
     pub vout: u32,
     pub satoshis: u64,
     pub address: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locking_script_hex: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -186,9 +188,11 @@ pub struct SweepOutcome {
     pub swept_items: usize,
     pub skipped_already_swept: usize,
     pub skipped_stale: usize,
+    pub skipped_unspendable: usize,
     pub txs_sent: usize,
     pub remaining_items: usize,
     pub paused: bool,
+    pub note: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -243,6 +247,13 @@ impl StoredLegacySource {
         }
     }
 
+    pub fn pending_sweep_item_count(&self) -> usize {
+        self.item_utxos
+            .iter()
+            .filter(|u| self.checkpoint.swept_outpoints.contains(&outpoint_key(u)))
+            .count()
+    }
+
     pub fn to_view(&self) -> ImportedSourceView {
         ImportedSourceView {
             id: self.id.clone(),
@@ -251,6 +262,7 @@ impl StoredLegacySource {
             handle: self.handle.clone(),
             cash_sats: self.cash_sats(),
             item_count: self.item_count(),
+            pending_sweep_items: self.pending_sweep_item_count(),
             has_scan: self.has_scan || self.scan_complete,
             scan_complete: self.scan_complete,
             last_sweep_summary: self.last_sweep_summary.clone(),
@@ -2165,7 +2177,13 @@ pub fn verify_handcash_utxo_set(
             continue;
         }
         address_map.entry(dk.address.clone()).or_insert_with(|| dk.clone());
-        let utxo = LegacyUtxo { txid: row.txid.to_ascii_lowercase(), vout: row.vout, satoshis: row.satoshis, address: dk.address.clone() };
+        let utxo = LegacyUtxo {
+            txid: row.txid.to_ascii_lowercase(),
+            vout: row.vout,
+            satoshis: row.satoshis,
+            address: dk.address.clone(),
+            locking_script_hex: if row.satoshis == 1 || !exact_p2pkh { Some(script_lower) } else { None },
+        };
         if row.satoshis == 1 { result.item_utxos.push(utxo); } else if row.satoshis > 1 { result.cash_utxos.push(utxo); }
     }
     let all_derived_hashes: BTreeSet<String> = derived_cache.values().flatten().map(|(_, _, h)| h.clone()).collect();
@@ -2425,6 +2443,7 @@ fn split_unspent_rows(addr: &str, rows: Vec<handcash_net::AddressUnspentRow>) ->
             vout: row.vout,
             satoshis: row.satoshis,
             address: addr.to_string(),
+            locking_script_hex: None,
         };
         if row.satoshis == 1 {
             items.push(utxo);
@@ -2455,18 +2474,41 @@ fn fetch_unspent_bitails(
     client: &reqwest::blocking::Client,
     base: &str,
     addr: &str,
+    max_retries: u32,
+    base_backoff: Duration,
 ) -> Result<Vec<handcash_net::AddressUnspentRow>, String> {
     let url = format!("{}/address/{addr}/unspent", base.trim_end_matches('/'));
-    let resp = client.get(&url).send().map_err(|e| format!("Bitails scan failed for {addr}: {e}"))?;
-    if !resp.status().is_success() {
-        return Err(format!("Bitails returned HTTP {} for {addr}", resp.status().as_u16()));
+    let mut last_err = String::new();
+    for attempt in 0..=max_retries {
+        match client.get(&url).send() {
+            Ok(resp) if resp.status().is_success() => {
+                let val: serde_json::Value = resp.json().map_err(|e| format!("Invalid Bitails UTXO response: {e}"))?;
+                let valid_shape = val.get("unspent").and_then(|v| v.as_array()).is_some() || val.as_array().is_some();
+                if !valid_shape {
+                    return Err(format!("Invalid Bitails UTXO payload for {addr}"));
+                }
+                return Ok(handcash_net::fetcher::parse_bitails_unspent_json(&val));
+            }
+            Ok(resp) if resp.status().as_u16() == 429 => {
+                let retry_after = parse_retry_after_secs(
+                    resp.headers().get(reqwest::header::RETRY_AFTER).and_then(|v| v.to_str().ok()),
+                );
+                last_err = format!("Bitails rate-limited (HTTP 429) for {addr}. Please wait a moment and retry the scan.");
+                if attempt < max_retries {
+                    std::thread::sleep(woc_backoff_delay(attempt, base_backoff, retry_after));
+                    continue;
+                }
+                return Err(last_err);
+            }
+            Ok(resp) => {
+                return Err(format!("Bitails returned HTTP {} for {addr}", resp.status().as_u16()));
+            }
+            Err(e) => {
+                return Err(format!("Bitails scan failed for {addr}: {e}"));
+            }
+        }
     }
-    let val: serde_json::Value = resp.json().map_err(|e| format!("Invalid Bitails UTXO response: {e}"))?;
-    let valid_shape = val.get("unspent").and_then(|v| v.as_array()).is_some() || val.as_array().is_some();
-    if !valid_shape {
-        return Err(format!("Invalid Bitails UTXO payload for {addr}"));
-    }
-    Ok(handcash_net::fetcher::parse_bitails_unspent_json(&val))
+    Err(last_err)
 }
 
 fn fetch_unspent_woc_with_retry(
@@ -2528,8 +2570,14 @@ fn scan_address_utxos_with_endpoints(
         Ok(rows) => return Ok(split_unspent_rows(addr, rows)),
         Err(e) => e,
     };
-    // 2. Secondary: Bitails explorer.
-    let bitails_err = match fetch_unspent_bitails(client, &endpoints.bitails_base, addr) {
+    // 2. Secondary: Bitails explorer (with HTTP 429 exponential backoff).
+    let bitails_err = match fetch_unspent_bitails(
+        client,
+        &endpoints.bitails_base,
+        addr,
+        woc_max_retries,
+        woc_base_backoff,
+    ) {
         Ok(rows) => return Ok(split_unspent_rows(addr, rows)),
         Err(e) => e,
     };
@@ -2627,6 +2675,7 @@ fn is_permanent_invalid_broadcast_error(err: &str) -> bool {
         "64: dust",
         "tx-dust",
         "tx-size",
+        "validation_failed",
     ]
     .iter()
     .any(|m| low.contains(m))
@@ -2711,6 +2760,218 @@ fn verify_p2pkh_key_matches_address(dk: &DerivedLegacyKey, address: &str) -> Res
         return Err(format!("Ownership check refused: signing key does not match {address}."));
     }
     Ok(locking_script)
+}
+
+/// Fetch the actual prevout locking script hex for an unspent output when `locking_script_hex`
+/// was not saved during scanning (e.g. `split_unspent_rows` or an older stored source).
+/// Tries Bitails first, then rate-limited WhatsOnChain.
+fn fetch_prevout_locking_script_hex(
+    client: &reqwest::blocking::Client,
+    net: &str,
+    txid: &str,
+    vout: u32,
+    woc_gate: &Mutex<Option<Instant>>,
+) -> Option<String> {
+    let bitails_url = if net == "main" {
+        format!("https://api.bitails.io/tx/{txid}")
+    } else {
+        format!("https://test-api.bitails.io/tx/{txid}")
+    };
+    if let Ok(resp) = client.get(&bitails_url).send() {
+        if resp.status().is_success() {
+            if let Ok(val) = resp.json::<serde_json::Value>() {
+                if let Some(outputs) = val.get("outputs").and_then(|v| v.as_array()) {
+                    if let Some(out) = outputs.iter().find(|o| o.get("index").and_then(|v| v.as_u64()) == Some(vout as u64)) {
+                        if let Some(hex) = out.get("script").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+                            return Some(hex.to_ascii_lowercase());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    pace_woc_request(woc_gate, Duration::from_millis(350));
+    let woc_url = format!("https://api.whatsonchain.com/v1/bsv/{net}/tx/{txid}");
+    if let Ok(resp) = client.get(&woc_url).send() {
+        if resp.status().is_success() {
+            if let Ok(val) = resp.json::<serde_json::Value>() {
+                if let Some(vouts) = val.get("vout").and_then(|v| v.as_array()) {
+                    if let Some(out) = vouts.iter().find(|o| o.get("n").and_then(|v| v.as_u64()) == Some(vout as u64)) {
+                        if let Some(hex) = out
+                            .get("scriptPubKey")
+                            .and_then(|s| s.get("hex"))
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            return Some(hex.to_ascii_lowercase());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Advance past a leading `OP_FALSE OP_IF ... OP_ENDIF` 1-sat ordinal inscription envelope.
+/// Returns the byte offset immediately after the matching `OP_ENDIF`, or `None` if malformed.
+fn skip_leading_ord_envelope(script: &[u8]) -> Option<usize> {
+    if script.len() < 3 || script[0] != 0x00 || script[1] != 0x63 {
+        return None;
+    }
+    let mut i = 2usize;
+    let mut depth = 1usize;
+    while i < script.len() {
+        let op = script[i];
+        i += 1;
+        match op {
+            0x01..=0x4b => {
+                let len = op as usize;
+                if i.saturating_add(len) > script.len() {
+                    return None;
+                }
+                i += len;
+            }
+            0x4c => {
+                if i >= script.len() {
+                    return None;
+                }
+                let len = script[i] as usize;
+                i += 1;
+                if i.saturating_add(len) > script.len() {
+                    return None;
+                }
+                i += len;
+            }
+            0x4d => {
+                if i + 2 > script.len() {
+                    return None;
+                }
+                let len = u16::from_le_bytes([script[i], script[i + 1]]) as usize;
+                i += 2;
+                if i.saturating_add(len) > script.len() {
+                    return None;
+                }
+                i += len;
+            }
+            0x4e => {
+                if i + 4 > script.len() {
+                    return None;
+                }
+                let len = u32::from_le_bytes([script[i], script[i + 1], script[i + 2], script[i + 3]]) as usize;
+                i += 4;
+                if i.saturating_add(len) > script.len() {
+                    return None;
+                }
+                i += len;
+            }
+            0x63 | 0x64 => depth = depth.saturating_add(1),
+            0x68 => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// True only when `full_script` is directly spendable by a plain `<sig> <pubkey>` P2PKH
+/// `scriptSig`: exact P2PKH, P2PKH + ord envelope / OP_RETURN, or ord envelope + P2PKH.
+/// Rejects OrdLock marketplace contracts, multisig, and arbitrary smart contracts.
+fn is_spendable_p2pkh_or_ord_script(full_script: &[u8], bare_p2pkh: &[u8]) -> bool {
+    if full_script == bare_p2pkh {
+        return true;
+    }
+    let valid_trailing = |tail: &[u8]| -> bool {
+        tail.is_empty()
+            || tail.starts_with(&[0x6a])
+            || tail.starts_with(&[0x00, 0x6a])
+            || tail.starts_with(&[0x00, 0x63])
+    };
+    if let Some(tail) = full_script.strip_prefix(bare_p2pkh) {
+        return valid_trailing(tail);
+    }
+    if let Some(after_env) = skip_leading_ord_envelope(full_script) {
+        if let Some(tail) = full_script[after_env..].strip_prefix(bare_p2pkh) {
+            return valid_trailing(tail);
+        }
+    }
+    false
+}
+
+fn resolve_item_signing_locking_script_strict(dk: &DerivedLegacyKey, utxo: &LegacyUtxo) -> Result<Vec<u8>, String> {
+    let bare_p2pkh = verify_p2pkh_key_matches_address(dk, &utxo.address)?;
+    let Some(script_hex) = utxo.locking_script_hex.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+        return Err(format!("Missing prevout locking script for {}:{}; refusing bare-P2PKH guess.", utxo.txid, utxo.vout));
+    };
+    let full_script = decode_hex(script_hex)
+        .map_err(|e| format!("Invalid locking script hex for {}:{}: {e}", utxo.txid, utxo.vout))?;
+    if !is_spendable_p2pkh_or_ord_script(&full_script, &bare_p2pkh) {
+        return Err(format!("Non-P2PKH/contract locking script for {}:{} (not plain P2PKH or 1-sat ordinal).", utxo.txid, utxo.vout));
+    }
+    Ok(full_script)
+}
+
+/// Compact confirmed sweep records so `StoredLegacySource` stays small and never triggers
+/// HTTP 413 on `account-meta` sync.
+fn compact_legacy_checkpoint(cp: &mut ScanCheckpoint) {
+    const MAX_CONFIRMED_HISTORY: usize = 25;
+    for rec in &mut cp.signed_sweeps {
+        if rec.broadcast_confirmed {
+            rec.raw_tx_hex.clear();
+            rec.input_outpoints.clear();
+        }
+    }
+    let confirmed_count = cp.signed_sweeps.iter().filter(|r| r.broadcast_confirmed).count();
+    if confirmed_count > MAX_CONFIRMED_HISTORY {
+        let mut to_drop = confirmed_count - MAX_CONFIRMED_HISTORY;
+        cp.signed_sweeps.retain(|r| {
+            if r.broadcast_confirmed && to_drop > 0 {
+                to_drop -= 1;
+                false
+            } else {
+                true
+            }
+        });
+    }
+}
+
+/// Extract a specific rejected input index from node/broadcaster error messages (e.g. `input 14`, `vin 14`, `inputs[14]`).
+fn parse_rejected_input_index(reason: &str) -> Option<usize> {
+    let low = reason.to_ascii_lowercase();
+    for pat in ["input ", "vin ", "vin:", "inputs[", "input["] {
+        if let Some(pos) = low.find(pat) {
+            let rest = &low[pos + pat.len()..];
+            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if !digits.is_empty() {
+                if let Ok(idx) = digits.parse::<usize>() {
+                    return Some(idx);
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+fn resolve_signing_locking_script(dk: &DerivedLegacyKey, utxo: &LegacyUtxo) -> Result<Vec<u8>, String> {
+    let bare_p2pkh = verify_p2pkh_key_matches_address(dk, &utxo.address)?;
+    if let Some(script_hex) = utxo.locking_script_hex.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let full_script = decode_hex(script_hex)
+            .map_err(|e| format!("Invalid locking script hex for {}:{}: {e}", utxo.txid, utxo.vout))?;
+        let contains_p2pkh = full_script
+            .windows(bare_p2pkh.len())
+            .any(|w| w == bare_p2pkh.as_slice());
+        if !contains_p2pkh {
+            return Err(format!("Ownership check refused: locking script for {}:{} does not pay {}.", utxo.txid, utxo.vout, utxo.address));
+        }
+        return Ok(full_script);
+    }
+    Ok(bare_p2pkh)
 }
 
 fn rollback_rejected_sweep(src: &mut StoredLegacySource, txid: &str, input_outpoints: &[String]) {
@@ -3154,7 +3415,6 @@ fn broadcast_raw_tx_with_endpoints_retry(
     let mut missing_or_spent = false;
     let mut permanent_invalid = false;
     let mut chain_limit = false;
-    let mut saw_retryable = false;
 
     for attempt in 0..=max_retries {
         pace_woc_request(woc_gate, min_spacing);
@@ -3181,13 +3441,10 @@ fn broadcast_raw_tx_with_endpoints_retry(
                 } else if is_permanent_invalid_broadcast_error(&body) {
                     permanent_invalid = true;
                 } else if status == 429 || status >= 500 {
-                    saw_retryable = true;
                     if attempt < max_retries {
                         std::thread::sleep(woc_backoff_delay(attempt, base_backoff, retry_after));
                         continue;
                     }
-                } else {
-                    saw_retryable = true;
                 }
                 let trimmed = body.trim();
                 if trimmed.is_empty() {
@@ -3198,7 +3455,6 @@ fn broadcast_raw_tx_with_endpoints_retry(
                 break;
             }
             Err(e) => {
-                saw_retryable = true;
                 if attempt < max_retries {
                     std::thread::sleep(woc_backoff_delay(attempt, base_backoff, None));
                     continue;
@@ -3238,13 +3494,10 @@ fn broadcast_raw_tx_with_endpoints_retry(
                     } else if is_permanent_invalid_broadcast_error(&body) {
                         permanent_invalid = true;
                     } else if status == 429 || status >= 500 {
-                        saw_retryable = true;
                         if attempt < max_retries {
                             std::thread::sleep(woc_backoff_delay(attempt, base_backoff, retry_after));
                             continue;
                         }
-                    } else {
-                        saw_retryable = true;
                     }
                     let trimmed = body.trim();
                     if trimmed.is_empty() {
@@ -3255,7 +3508,6 @@ fn broadcast_raw_tx_with_endpoints_retry(
                     break;
                 }
                 Err(e) => {
-                    saw_retryable = true;
                     if attempt < max_retries {
                         std::thread::sleep(woc_backoff_delay(attempt, base_backoff, None));
                         continue;
@@ -3272,15 +3524,14 @@ fn broadcast_raw_tx_with_endpoints_retry(
         Err(SweepBroadcastError::MissingOrSpent(msg))
     } else if chain_limit {
         Err(SweepBroadcastError::ChainLimit(msg))
-    } else if permanent_invalid && !saw_retryable {
-        Err(SweepBroadcastError::PermanentInvalid(msg))
-    } else if permanent_invalid && errors.len() == 1 {
+    } else if permanent_invalid {
         Err(SweepBroadcastError::PermanentInvalid(msg))
     } else {
         Err(SweepBroadcastError::Retryable(msg))
     }
 }
 
+#[cfg(test)]
 fn broadcast_raw_tx_with_endpoints(
     client: &reqwest::blocking::Client,
     woc_base: &str,
@@ -3298,6 +3549,75 @@ fn broadcast_raw_tx_with_endpoints(
         0,
         Duration::ZERO,
     )
+}
+
+/// Broadcast a sweep transaction: Arcade V2 (Extended Format) primary, then Bitails, then WoC.
+fn broadcast_sweep_tx_with_client(
+    client: &reqwest::blocking::Client,
+    net: &str,
+    raw_hex: &str,
+    ef_hex: Option<&str>,
+    woc_gate: &Mutex<Option<Instant>>,
+) -> Result<&'static str, SweepBroadcastError> {
+    let mut arcade_err: Option<SweepBroadcastError> = None;
+    if let Some(ef) = ef_hex.filter(|s| !s.is_empty()) {
+        let arcade_url = if net == "main" {
+            "https://arcade-v2-us-1.bsvblockchain.tech/tx"
+        } else {
+            "https://arcade-v2-testnet-us-1.bsvblockchain.tech/tx"
+        };
+        if let Ok(resp) = client
+            .post(arcade_url)
+            .header("Content-Type", "application/json")
+            .json(&serde_json::json!({ "rawTx": ef }))
+            .send()
+        {
+            let status = resp.status().as_u16();
+            let body = resp.text().unwrap_or_default();
+            match handcash_net::broadcast::classify_arcade_post(status, &body) {
+                handcash_net::BroadcastVerdict::Accepted { .. } => return Ok("arcade-v2"),
+                handcash_net::BroadcastVerdict::ProvenRejected { reason, .. } => {
+                    let msg = format!("Arcade V2 rejected (HTTP {status}): {reason}");
+                    arcade_err = Some(if is_missing_or_spent_broadcast_error(&reason) {
+                        SweepBroadcastError::MissingOrSpent(msg)
+                    } else if is_too_long_mempool_chain_error(&reason) {
+                        SweepBroadcastError::ChainLimit(msg)
+                    } else if is_permanent_invalid_broadcast_error(&reason) {
+                        SweepBroadcastError::PermanentInvalid(msg)
+                    } else {
+                        SweepBroadcastError::Retryable(msg)
+                    });
+                }
+                handcash_net::BroadcastVerdict::Retryable { reason } => {
+                    arcade_err = Some(SweepBroadcastError::Retryable(format!(
+                        "Arcade V2 retryable (HTTP {status}): {reason}"
+                    )));
+                }
+            }
+        }
+    }
+    match broadcast_raw_tx_with_client(client, net, raw_hex, woc_gate) {
+        Ok(()) => Ok("woc-or-bitails"),
+        Err(fb_err) => {
+            if let Some(ae) = arcade_err {
+                let combined = format!("{}; {}", ae.clone().into_message(), fb_err.clone().into_message());
+                Err(match (ae, fb_err) {
+                    (SweepBroadcastError::MissingOrSpent(_), _) | (_, SweepBroadcastError::MissingOrSpent(_)) => {
+                        SweepBroadcastError::MissingOrSpent(combined)
+                    }
+                    (SweepBroadcastError::ChainLimit(_), _) | (_, SweepBroadcastError::ChainLimit(_)) => {
+                        SweepBroadcastError::ChainLimit(combined)
+                    }
+                    (SweepBroadcastError::PermanentInvalid(_), _) | (_, SweepBroadcastError::PermanentInvalid(_)) => {
+                        SweepBroadcastError::PermanentInvalid(combined)
+                    }
+                    _ => SweepBroadcastError::Retryable(combined),
+                })
+            } else {
+                Err(fb_err)
+            }
+        }
+    }
 }
 
 fn broadcast_raw_tx_with_client(
@@ -3329,17 +3649,69 @@ fn broadcast_raw_tx_with_fallback(net: &str, raw_hex: &str) -> Result<(), SweepB
     broadcast_raw_tx_with_client(&client, net, raw_hex, &gate)
 }
 
+#[derive(Default, Debug)]
+struct PendingSweepRetryResult {
+    recovered_txs: usize,
+    recovered_items: usize,
+    last_txid: Option<String>,
+    recovered_change_outpoints: Vec<String>,
+    still_pending_error: Option<String>,
+}
+
+fn extract_source_change_utxos(
+    txid: &str,
+    raw_bytes: &[u8],
+    keys: &[DerivedLegacyKey],
+    swept_outpoints: &BTreeSet<String>,
+    existing_cash: &[LegacyUtxo],
+) -> Vec<LegacyUtxo> {
+    let Ok(tx) = Transaction::from_bytes(raw_bytes) else {
+        return Vec::new();
+    };
+    let script_to_addr: HashMap<Vec<u8>, String> = keys
+        .iter()
+        .filter_map(|k| address_to_locking_script(&k.address).ok().map(|s| (s, k.address.clone())))
+        .collect();
+    if script_to_addr.is_empty() {
+        return Vec::new();
+    }
+    let existing_keys: HashSet<String> = existing_cash.iter().map(outpoint_key).collect();
+    let mut recovered = Vec::new();
+    for (vout, out) in tx.outputs.iter().enumerate() {
+        if out.satoshis <= 1 {
+            continue;
+        }
+        let Some(addr) = script_to_addr.get(&out.locking_script) else {
+            continue;
+        };
+        let utxo = LegacyUtxo {
+            txid: txid.to_ascii_lowercase(),
+            vout: vout as u32,
+            satoshis: out.satoshis,
+            address: addr.clone(),
+            locking_script_hex: None,
+        };
+        let key = outpoint_key(&utxo);
+        if !swept_outpoints.contains(&key) && !existing_keys.contains(&key) {
+            recovered.push(utxo);
+        }
+    }
+    recovered
+}
+
 fn retry_pending_signed_sweeps_with_client(
     services: &AppServices,
     scope: &AccountScope,
     src: &mut StoredLegacySource,
     client: &reqwest::blocking::Client,
     woc_gate: &Mutex<Option<Instant>>,
-) -> usize {
+    ignore_backoff: bool,
+) -> PendingSweepRetryResult {
     let net = if src.testnet { "test" } else { "main" };
-    let mut recovered = 0usize;
+    let mut result = PendingSweepRetryResult::default();
     let mut changed = false;
     let mut confirmed_ops: HashSet<String> = HashSet::new();
+    let mut recovered_change: Vec<LegacyUtxo> = Vec::new();
     let mut rejected: Vec<(String, Vec<String>)> = Vec::new();
     let now = now_ms();
     for idx in 0..src.checkpoint.signed_sweeps.len() {
@@ -3350,23 +3722,41 @@ fn retry_pending_signed_sweeps_with_client(
             }
             (rec.raw_tx_hex.clone(), rec.txid.clone(), rec.attempt_count, rec.last_attempt_ms)
         };
-        if attempt_count > 0 && last_attempt_ms > 0 {
+        if !ignore_backoff && attempt_count > 0 && last_attempt_ms > 0 {
             let wait_ms = sweep_retry_backoff_ms(attempt_count.saturating_sub(1));
             if now < last_attempt_ms.saturating_add(wait_ms) {
+                if result.still_pending_error.is_none() {
+                    result.still_pending_error = src.checkpoint.signed_sweeps[idx]
+                        .last_error
+                        .clone()
+                        .or_else(|| Some("pending sweep backoff active".into()));
+                }
                 continue;
             }
         }
         match broadcast_raw_tx_with_client(client, net, &raw_tx_hex, woc_gate) {
             Ok(()) => {
+                let raw_bytes = decode_hex(&raw_tx_hex).ok();
+                if let Some(bytes) = raw_bytes.as_deref() {
+                    recovered_change.extend(extract_source_change_utxos(
+                        &txid,
+                        bytes,
+                        &src.keys,
+                        &src.checkpoint.swept_outpoints,
+                        &src.cash_utxos,
+                    ));
+                }
                 let rec = &mut src.checkpoint.signed_sweeps[idx];
                 rec.broadcast_confirmed = true;
                 rec.raw_tx_hex.clear();
                 rec.last_error = None;
+                let _ = sync_swept_tx_into_wallet(services, &rec.txid, raw_bytes.as_deref(), Some(&src.label));
                 for op in &rec.input_outpoints {
                     confirmed_ops.insert(op.trim().to_ascii_lowercase());
                 }
-                src.last_sweep_txid = Some(txid);
-                recovered += 1;
+                src.last_sweep_txid = Some(txid.clone());
+                result.last_txid = Some(txid);
+                result.recovered_txs += 1;
                 changed = true;
             }
             Err(SweepBroadcastError::MissingOrSpent(_))
@@ -3379,14 +3769,32 @@ fn retry_pending_signed_sweeps_with_client(
                 let rec = &mut src.checkpoint.signed_sweeps[idx];
                 rec.attempt_count = rec.attempt_count.saturating_add(1);
                 rec.last_attempt_ms = now_ms();
-                rec.last_error = Some(msg);
+                rec.last_error = Some(msg.clone());
+                if result.still_pending_error.is_none() {
+                    result.still_pending_error = Some(msg);
+                }
                 changed = true;
             }
         }
     }
     if !confirmed_ops.is_empty() {
+        result.recovered_items = src
+            .item_utxos
+            .iter()
+            .filter(|u| confirmed_ops.contains(&outpoint_key(u)))
+            .count();
         src.item_utxos.retain(|u| !confirmed_ops.contains(&outpoint_key(u)));
         src.cash_utxos.retain(|u| !confirmed_ops.contains(&outpoint_key(u)));
+    }
+    if !recovered_change.is_empty() {
+        let mut existing_cash: HashSet<String> = src.cash_utxos.iter().map(outpoint_key).collect();
+        for chg in recovered_change {
+            let key = outpoint_key(&chg);
+            if !confirmed_ops.contains(&key) && existing_cash.insert(key.clone()) {
+                result.recovered_change_outpoints.push(key);
+                src.cash_utxos.push(chg);
+            }
+        }
     }
     for (txid, ops) in rejected {
         rollback_rejected_sweep(src, &txid, &ops);
@@ -3396,7 +3804,25 @@ fn retry_pending_signed_sweeps_with_client(
         src.checkpoint.updated_at_ms = now_ms();
         let _ = save_source_for_account(services, scope, src.clone());
     }
-    recovered
+    result
+}
+
+/// Outpoints from `checkpoint.swept_outpoints` whose sweep transaction was confirmed broadcast.
+/// Unconfirmed pending-retry sweeps are excluded so live scans never hide unswept items from the
+/// user's count before they have actually landed on-chain and in the wallet.
+fn confirmed_swept_outpoints(checkpoint: &ScanCheckpoint) -> BTreeSet<String> {
+    let unconfirmed: BTreeSet<String> = checkpoint
+        .signed_sweeps
+        .iter()
+        .filter(|r| !r.broadcast_confirmed)
+        .flat_map(|r| r.input_outpoints.iter().map(|s| s.trim().to_ascii_lowercase()))
+        .collect();
+    checkpoint
+        .swept_outpoints
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty() && !unconfirmed.contains(s))
+        .collect()
 }
 
 /// Retry any signed sweeps persisted before an unexpected crash/restart (never-abort-signed),
@@ -3409,7 +3835,7 @@ pub fn retry_pending_signed_sweeps(services: &AppServices, scope: &AccountScope,
         return 0;
     };
     let gate = Mutex::new(None);
-    retry_pending_signed_sweeps_with_client(services, scope, src, &client, &gate)
+    retry_pending_signed_sweeps_with_client(services, scope, src, &client, &gate, false).recovered_txs
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -3642,7 +4068,13 @@ pub fn scan_source_on_chain(services: &AppServices, scope: &AccountScope, source
     let mut src = get_source_for_account(services, scope, source_id)
         .ok_or_else(|| "Legacy source not found for this account.".to_string())?;
     let net = if src.testnet { "test" } else { "main" };
-    let _ = retry_pending_signed_sweeps(services, scope, &mut src);
+    if let Ok(retry_client) = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .build()
+    {
+        let gate = Mutex::new(None);
+        let _ = retry_pending_signed_sweeps_with_client(services, scope, &mut src, &retry_client, &gate, true);
+    }
     if !src.testnet && src.handcash_shares.is_some() {
         if let Ok(Some(mut keyring)) = src.handcash_keyring() {
             if let Ok(utxo_client) = reqwest::blocking::Client::builder()
@@ -3676,8 +4108,9 @@ pub fn scan_source_on_chain(services: &AppServices, scope: &AccountScope, source
                         }
                         let swept_norm = normalize_outpoints(&src.checkpoint.swept_outpoints);
                         src.checkpoint.swept_outpoints = swept_norm;
-                        cash.retain(|u| !src.checkpoint.swept_outpoints.contains(&outpoint_key(u)));
-                        items.retain(|u| !src.checkpoint.swept_outpoints.contains(&outpoint_key(u)));
+                        let confirmed_swept = confirmed_swept_outpoints(&src.checkpoint);
+                        cash.retain(|u| !confirmed_swept.contains(&outpoint_key(u)));
+                        items.retain(|u| !confirmed_swept.contains(&outpoint_key(u)));
                         src.cash_utxos = cash;
                         src.item_utxos = items;
                         src.cached_cash_sats = 0;
@@ -3742,8 +4175,9 @@ pub fn scan_source_on_chain(services: &AppServices, scope: &AccountScope, source
         items.retain(|u| !stale_items.contains(&outpoint_key(u)));
     }
     src.checkpoint.swept_outpoints = normalize_outpoints(&src.checkpoint.swept_outpoints);
-    cash.retain(|u| !src.checkpoint.swept_outpoints.contains(&outpoint_key(u)));
-    items.retain(|u| !src.checkpoint.swept_outpoints.contains(&outpoint_key(u)));
+    let confirmed_swept = confirmed_swept_outpoints(&src.checkpoint);
+    cash.retain(|u| !confirmed_swept.contains(&outpoint_key(u)));
+    items.retain(|u| !confirmed_swept.contains(&outpoint_key(u)));
     src.cash_utxos = cash;
     src.item_utxos = items;
     src.cached_cash_sats = 0;
@@ -3776,7 +4210,7 @@ pub fn sweep_source_coins(
         .build()
         .map_err(|e| format!("HTTP client init failed: {e}"))?;
     let woc_gate: Mutex<Option<Instant>> = Mutex::new(None);
-    let _ = retry_pending_signed_sweeps_with_client(services, scope, &mut src, &client, &woc_gate);
+    let _ = retry_pending_signed_sweeps_with_client(services, scope, &mut src, &client, &woc_gate, true);
     src.checkpoint.swept_outpoints = normalize_outpoints(&src.checkpoint.swept_outpoints);
     let (eligible_cash, skipped_swept_cash) =
         filter_unswept_dedup_utxos(&src.cash_utxos, &src.checkpoint.swept_outpoints, None);
@@ -3881,7 +4315,9 @@ pub fn sweep_source_coins(
     src.cash_utxos.clear();
     src.last_sweep_txid = Some(txid.clone());
     src.checkpoint.updated_at_ms = now_ms();
+    let source_label = src.label.clone();
     save_source_for_account(services, scope, src)?;
+    let _ = sync_swept_tx_into_wallet(services, &txid, Some(&raw_bytes), Some(&source_label));
     Ok(txid)
 }
 
@@ -3930,6 +4366,60 @@ fn estimate_item_sweep_batch_fee(item_count: usize, dest_script: &[u8], sat_per_
     ];
     estimate_p2pkh_fee(item_count.saturating_add(1), &outputs, sat_per_kb)
         .saturating_add(SWEEP_FEE_VARIANCE_MARGIN_SATS)
+}
+
+/// Estimate how many sats (if any) must be sent from the active main wallet to cover
+/// network fees for sweeping the selected (or all unswept) 1-sat items from `src`.
+/// Returns `0` when the legacy source already has enough BSV to pay its own fees.
+pub fn estimate_main_wallet_fee_needed(
+    src: &StoredLegacySource,
+    selected_outpoints: Option<&[String]>,
+    destination_address: &str,
+) -> u64 {
+    let Ok(dest_script) = address_to_locking_script(destination_address) else {
+        return 0;
+    };
+    let selected_set: Option<HashSet<String>> = selected_outpoints.map(|sel| {
+        sel.iter()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect()
+    });
+    let swept = normalize_outpoints(&src.checkpoint.swept_outpoints);
+    let (pending_items, _) = filter_unswept_dedup_utxos(&src.item_utxos, &swept, selected_set.as_ref());
+    if pending_items.is_empty() {
+        return 0;
+    }
+    let key_addrs: HashSet<&str> = src.keys.iter().map(|k| k.address.as_str()).collect();
+    let (usable_cash, _) = filter_unswept_dedup_utxos(&src.cash_utxos, &swept, None);
+    let usable_cash: Vec<LegacyUtxo> = usable_cash
+        .into_iter()
+        .filter(|u| key_addrs.contains(u.address.as_str()))
+        .collect();
+    let existing_cash_sats: u64 = usable_cash.iter().map(|u| u.satoshis).sum();
+    let batches = plan_item_sweep_batches(&pending_items, MAX_ITEMS_PER_SWEEP_TX);
+    let Some((first, rest)) = batches.split_first() else {
+        return 0;
+    };
+    let remaining_lens: Vec<usize> = rest.iter().map(|b| b.len()).collect();
+    let extra_in_fee = (usable_cash.len() as u64).saturating_mul(SWEEP_EXTRA_INPUT_FEE_EST_SATS);
+    let current_needed = estimate_item_sweep_batch_fee(first.len(), &dest_script, DEFAULT_SAT_PER_KB)
+        .saturating_add(extra_in_fee);
+    let all_needed = remaining_lens.iter().fold(current_needed, |acc, &n| {
+        acc.saturating_add(estimate_item_sweep_batch_fee(n, &dest_script, DEFAULT_SAT_PER_KB))
+    });
+    if existing_cash_sats >= all_needed {
+        return 0;
+    }
+    let (preferred_top_up, _) = plan_main_wallet_fee_top_up(
+        existing_cash_sats,
+        usable_cash.len(),
+        first.len(),
+        &remaining_lens,
+        &dest_script,
+        DEFAULT_SAT_PER_KB,
+    );
+    preferred_top_up
 }
 
 /// Plan `(preferred_top_up, min_top_up)` satoshis to send from the main wallet when the
@@ -4034,6 +4524,7 @@ fn fund_legacy_source_from_main_wallet(
             vout,
             satoshis: amount,
             address: funding_addr.to_string(),
+            locking_script_hex: None,
         },
         txid,
     ))
@@ -4060,6 +4551,7 @@ pub fn sweep_source_items(
         selected_outpoints,
         destination_address,
         None,
+        false,
         |_| {},
     )
     .map(|outcome| outcome.last_txid)
@@ -4075,6 +4567,7 @@ pub fn sweep_source_items_with_progress<F>(
     selected_outpoints: Option<&[String]>,
     destination_address: &str,
     stop_flag: Option<&AtomicBool>,
+    allow_main_wallet_fee_funding: bool,
     mut on_progress: F,
 ) -> Result<SweepOutcome, String>
 where
@@ -4091,6 +4584,7 @@ where
     }
     let mut src = get_source_for_account(services, scope, source_id)
         .ok_or_else(|| "Legacy source not found for this account.".to_string())?;
+    compact_legacy_checkpoint(&mut src.checkpoint);
     let net = if src.testnet { "test" } else { "main" };
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(15))
@@ -4105,7 +4599,7 @@ where
         .signed_sweeps
         .iter()
         .any(|r| !r.broadcast_confirmed && !r.raw_tx_hex.trim().is_empty());
-    if has_pending {
+    let pending_res = if has_pending {
         on_progress(SweepProgress {
             message: "Checking previous pending sweeps…".into(),
             percent: Some(0),
@@ -4115,7 +4609,14 @@ where
             batch: 0,
             total_batches: 0,
         });
-        let _ = retry_pending_signed_sweeps_with_client(services, scope, &mut src, &client, &woc_gate);
+        retry_pending_signed_sweeps_with_client(services, scope, &mut src, &client, &woc_gate, true)
+    } else {
+        PendingSweepRetryResult::default()
+    };
+    if let Some(pending_err) = pending_res.still_pending_error {
+        return Err(format!(
+            "Previous pending sweep batch still could not be broadcast ({pending_err}). Wait a moment and retry."
+        ));
     }
 
     src.checkpoint.swept_outpoints = normalize_outpoints(&src.checkpoint.swept_outpoints);
@@ -4128,9 +4629,56 @@ where
         selected_set.as_ref(),
     );
     if pending_items.is_empty() {
+        if pending_res.recovered_txs > 0 {
+            let remaining_items = src
+                .item_utxos
+                .iter()
+                .filter(|u| !src.checkpoint.swept_outpoints.contains(&outpoint_key(u)))
+                .count();
+            let last_txid = pending_res.last_txid.unwrap_or_default();
+            src.last_sweep_summary = Some(format!(
+                "Swept {} 1-sat item(s) in {} tx(s); last: {last_txid}",
+                pending_res.recovered_items,
+                pending_res.recovered_txs
+            ));
+            src.checkpoint.updated_at_ms = now_ms();
+            let _ = save_source_for_account_mode(services, scope, src, true);
+            return Ok(SweepOutcome {
+                last_txid,
+                swept_items: pending_res.recovered_items,
+                skipped_already_swept,
+                skipped_stale: 0,
+                skipped_unspendable: 0,
+                txs_sent: pending_res.recovered_txs,
+                remaining_items,
+                paused: false,
+                note: None,
+            });
+        }
         if skipped_already_swept > 0 {
+            let confirmed_txids: Vec<String> = src
+                .checkpoint
+                .signed_sweeps
+                .iter()
+                .filter(|r| r.broadcast_confirmed)
+                .map(|r| r.txid.clone())
+                .collect();
+            let mut synced_ok = 0usize;
+            let mut sync_failed = 0usize;
+            for txid in &confirmed_txids {
+                if sync_swept_tx_into_wallet(services, txid, None, Some(&src.label)).is_ok() {
+                    synced_ok += 1;
+                } else {
+                    sync_failed += 1;
+                }
+            }
+            let sync_note = if sync_failed > 0 {
+                format!("Synced {synced_ok}/{} confirmed sweep tx(s) into wallet ({sync_failed} failed — try Settings → Recover from transaction or Rescan).", confirmed_txids.len())
+            } else {
+                format!("Synced {synced_ok} confirmed sweep tx(s) into wallet; check Activity and Collectables or Rescan to refresh.")
+            };
             return Err(format!(
-                "All {skipped_already_swept} selected 1-sat item(s) were already swept or are awaiting confirmation. Rescan to refresh this wallet."
+                "All {skipped_already_swept} selected 1-sat item(s) are marked swept or awaiting confirmation in this importer's checkpoint. {sync_note}"
             ));
         }
         return Err("No 1-sat items selected or found to sweep.".into());
@@ -4155,20 +4703,34 @@ where
         .collect();
     src.item_utxos = dedup_utxos(std::mem::take(&mut src.item_utxos));
 
-    let batches = plan_item_sweep_batches(&pending_items, MAX_ITEMS_PER_SWEEP_TX);
-    let total_items = pending_items.len();
-    let total_batches = batches.len();
-    let mut total_swept = 0usize;
-    let mut txs_sent = 0usize;
-    let mut last_txid = String::new();
+    const DEFAULT_SWEEP_BATCH_SIZE: usize = 50;
+    let mut adaptive_batch_cap = DEFAULT_SWEEP_BATCH_SIZE.min(MAX_ITEMS_PER_SWEEP_TX);
+    let mut queue: VecDeque<Vec<LegacyUtxo>> =
+        plan_item_sweep_batches(&pending_items, adaptive_batch_cap)
+            .into_iter()
+            .map(|b| b.to_vec())
+            .collect();
+    let total_items = pending_items.len().saturating_add(pending_res.recovered_items);
+    let mut total_swept = pending_res.recovered_items;
+    let mut txs_sent = pending_res.recovered_txs;
+    let mut sync_failed = 0usize;
+    let mut last_txid = pending_res.last_txid.unwrap_or_default();
     let mut skipped_stale = 0usize;
+    let mut skipped_unspendable = 0usize;
     let mut stale_seen: BTreeSet<String> = BTreeSet::new();
+    let mut unspendable_seen: BTreeSet<String> = BTreeSet::new();
     let mut main_wallet_funded_sats = 0u64;
-    let mut fresh_funding_outpoints: BTreeSet<String> = BTreeSet::new();
-    let mut probed_fresh_cash: BTreeSet<String> = BTreeSet::new();
+    let mut fresh_funding_outpoints: BTreeSet<String> = pending_res.recovered_change_outpoints.iter().cloned().collect();
+    let mut probed_fresh_cash: BTreeSet<String> = pending_res.recovered_change_outpoints.into_iter().collect();
     let mut paused = false;
+    let mut pause_note: Option<String> = None;
+    let mut batch_num = 0usize;
 
-    for (batch_idx, batch) in batches.iter().enumerate() {
+    while let Some(mut batch) = queue.pop_front() {
+        if batch.len() > adaptive_batch_cap {
+            let tail = batch.split_off(adaptive_batch_cap);
+            queue.push_front(tail);
+        }
         if stop_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
             paused = true;
             let remaining_after = src
@@ -4183,25 +4745,33 @@ where
             let _ = save_source_for_account_mode(services, scope, src.clone(), true);
             break;
         }
-        let pct = ((total_swept.saturating_add(skipped_stale)).saturating_mul(100) / total_items.max(1)).min(99) as u8;
+        batch_num = batch_num.saturating_add(1);
+        let total_batches = batch_num.saturating_add(queue.len());
+        let pct = ((total_swept
+            .saturating_add(skipped_stale)
+            .saturating_add(skipped_unspendable))
+            .saturating_mul(100)
+            / total_items.max(1))
+            .min(99) as u8;
         on_progress(SweepProgress {
             message: format!(
-                "Batch {}/{total_batches} · checking {} item(s) ({total_swept}/{total_items} swept)…",
-                batch_idx + 1,
+                "Batch {batch_num}/{total_batches} · checking {} item(s) ({total_swept}/{total_items} swept)…",
                 batch.len()
             ),
             percent: Some(pct),
             swept_items: total_swept,
             total_items,
             txs_sent,
-            batch: batch_idx + 1,
+            batch: batch_num,
             total_batches,
         });
         let mut items: Vec<LegacyUtxo> = batch
             .iter()
             .filter(|u| {
                 let k = outpoint_key(u);
-                !src.checkpoint.swept_outpoints.contains(&k) && !stale_seen.contains(&k)
+                !src.checkpoint.swept_outpoints.contains(&k)
+                    && !stale_seen.contains(&k)
+                    && !unspendable_seen.contains(&k)
             })
             .cloned()
             .collect();
@@ -4227,24 +4797,63 @@ where
         }
 
         let mut missing_retries = 0u32;
-        let (txid, input_outpoints, change, change_vout, funding_change_addr, remaining_after) = loop {
+        let (txid, raw_bytes, input_outpoints, change, change_vout, funding_change_addr, remaining_after) = loop {
             let mut inputs = Vec::with_capacity(items.len() + 2);
             let mut input_outpoints = Vec::with_capacity(items.len() + 2);
             let mut outputs = Vec::with_capacity(items.len() + 1);
+            let mut valid_items = Vec::with_capacity(items.len());
             let mut total_in = 0u64;
             for item in &items {
-                let &key_idx = key_map
-                    .get(&item.address)
-                    .ok_or_else(|| {
-                        format!(
-                            "Missing signing key for item {}{}",
-                            item.address,
-                            progress_suffix(total_swept, txs_sent)
-                        )
-                    })?;
+                if stop_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
+                    paused = true;
+                    break;
+                }
+                let Some(&key_idx) = key_map.get(&item.address) else {
+                    if unspendable_seen.insert(outpoint_key(item)) {
+                        skipped_unspendable = skipped_unspendable.saturating_add(1);
+                    }
+                    continue;
+                };
                 let dk = &src.keys[key_idx];
-                let locking_script = verify_p2pkh_key_matches_address(dk, &item.address)
-                    .map_err(|e| format!("{e}{}", progress_suffix(total_swept, txs_sent)))?;
+                let mut item_for_sign = item.clone();
+                if item_for_sign
+                    .locking_script_hex
+                    .as_deref()
+                    .map(str::trim)
+                    .is_none_or(str::is_empty)
+                {
+                    if let Some(fetched_hex) = fetch_prevout_locking_script_hex(
+                        &client,
+                        net,
+                        &item.txid,
+                        item.vout,
+                        &woc_gate,
+                    ) {
+                        item_for_sign.locking_script_hex = Some(fetched_hex.clone());
+                        if let Some(stored) = src
+                            .item_utxos
+                            .iter_mut()
+                            .find(|u| u.txid == item.txid && u.vout == item.vout)
+                        {
+                            stored.locking_script_hex = Some(fetched_hex);
+                        }
+                    }
+                }
+                let locking_script = match resolve_item_signing_locking_script_strict(dk, &item_for_sign) {
+                    Ok(s) => s,
+                    Err(reason) => {
+                        let op = outpoint_key(item);
+                        if unspendable_seen.insert(op.clone()) {
+                            skipped_unspendable = skipped_unspendable.saturating_add(1);
+                            services.host_log.append(
+                                "warn",
+                                "legacy-import",
+                                &format!("skipping unspendable item {op}: {reason}"),
+                            );
+                        }
+                        continue;
+                    }
+                };
                 total_in = total_in.saturating_add(item.satoshis);
                 input_outpoints.push(outpoint_key(item));
                 inputs.push(SigningInputSpec {
@@ -4259,6 +4868,25 @@ where
                     satoshis: 1,
                     locking_script: dest_script.clone(),
                 });
+                valid_items.push(item_for_sign);
+            }
+            if paused {
+                let remaining_after = src
+                    .item_utxos
+                    .iter()
+                    .filter(|u| !src.checkpoint.swept_outpoints.contains(&outpoint_key(u)))
+                    .count();
+                src.last_sweep_summary = Some(format!(
+                    "Paused after sweeping {total_swept}/{total_items} 1-sat item(s) in {txs_sent} tx(s) ({remaining_after} remaining)"
+                ));
+                src.checkpoint.updated_at_ms = now_ms();
+                let _ = save_source_for_account_mode(services, scope, src.clone(), true);
+                items.clear();
+                break (String::new(), Vec::new(), Vec::new(), 0, None, None, remaining_after);
+            }
+            items = valid_items;
+            if items.is_empty() {
+                break (String::new(), Vec::new(), Vec::new(), 0, None, None, 0);
             }
             // Pick just enough verified funding cash UTXOs to cover the fee.
             // If a newly selected cash UTXO has not yet been probed in this run, probe it first
@@ -4345,10 +4973,19 @@ where
                         progress_suffix(total_swept, txs_sent)
                     ));
                 }
+                if !allow_main_wallet_fee_funding {
+                    let _ = save_source_for_account_mode(services, scope, src.clone(), true);
+                    return Err(format!(
+                        "Legacy source needs at least {} sats to cover fee ({fee} sats) for {} item(s){}. Main-wallet fee funding requires explicit user permission.",
+                        item_sats.saturating_add(fee),
+                        items.len(),
+                        progress_suffix(total_swept, txs_sent)
+                    ));
+                }
                 tried_main_wallet_funding = true;
                 let funding_addr = items[0].address.clone();
                 let existing_cash_sats: u64 = src.cash_utxos.iter().map(|u| u.satoshis).sum();
-                let remaining_lens: Vec<usize> = batches[batch_idx + 1..]
+                let remaining_lens: Vec<usize> = queue
                     .iter()
                     .map(|b| b.len())
                     .collect();
@@ -4433,6 +5070,11 @@ where
                 .to_bytes()
                 .map_err(|e| format!("Could not serialize item sweep tx: {e}"))?;
             let raw_hex = encode_hex(&raw_bytes);
+            let ef_prevouts: Vec<(u64, &[u8])> = inputs
+                .iter()
+                .map(|inp| (inp.satoshis, inp.locking_script.as_slice()))
+                .collect();
+            let ef_hex = tx.to_ef_bytes(&ef_prevouts).ok().map(|b| encode_hex(&b));
             let txid = tx
                 .txid_hex()
                 .map_err(|e| format!("Could not compute item sweep txid: {e}"))?;
@@ -4458,21 +5100,66 @@ where
 
             on_progress(SweepProgress {
                 message: format!(
-                    "Batch {}/{total_batches} · broadcasting {} item(s) ({total_swept}/{total_items} swept)…",
-                    batch_idx + 1,
+                    "Batch {batch_num}/{total_batches} · broadcasting {} item(s) ({total_swept}/{total_items} swept)…",
                     items.len()
                 ),
                 percent: Some(pct),
                 swept_items: total_swept,
                 total_items,
                 txs_sent,
-                batch: batch_idx + 1,
+                batch: batch_num,
                 total_batches,
             });
 
-            match broadcast_raw_tx_with_client(&client, net, &raw_hex, &woc_gate) {
-                Ok(()) => break (txid, input_outpoints, change, change_vout, funding_change_addr, remaining_after),
+            let mut retryable_retries = 0u8;
+            let broadcast_res = loop {
+                match broadcast_sweep_tx_with_client(&client, net, &raw_hex, ef_hex.as_deref(), &woc_gate) {
+                    Err(SweepBroadcastError::Retryable(reason))
+                        if retryable_retries < 2
+                            && !stop_flag.is_some_and(|f| f.load(Ordering::Relaxed)) =>
+                    {
+                        retryable_retries = retryable_retries.saturating_add(1);
+                        if let Some(last) = src.checkpoint.signed_sweeps.iter_mut().rev().find(|r| r.txid == txid) {
+                            last.attempt_count = last.attempt_count.saturating_add(1);
+                            last.last_attempt_ms = now_ms();
+                            last.last_error = Some(reason.clone());
+                        }
+                        src.checkpoint.updated_at_ms = now_ms();
+                        let _ = save_source_for_account_mode(services, scope, src.clone(), false);
+                        let wait_secs = 2u64.saturating_mul(u64::from(retryable_retries));
+                        on_progress(SweepProgress {
+                            message: format!(
+                                "Batch {batch_num}/{total_batches} · broadcast timed out, retrying ({retryable_retries}/2) in {wait_secs}s…",
+                            ),
+                            percent: Some(pct),
+                            swept_items: total_swept,
+                            total_items,
+                            txs_sent,
+                            batch: batch_num,
+                            total_batches,
+                        });
+                        if sleep_with_stop(Duration::from_secs(wait_secs), stop_flag) {
+                            break Err(SweepBroadcastError::Retryable(reason));
+                        }
+                    }
+                    other => break other,
+                }
+            };
+            match broadcast_res {
+                Ok(provider) => {
+                    services.host_log.append(
+                        "info",
+                        "legacy-import",
+                        &format!("batch {batch_num} ({} items) broadcast via {provider}: {}", items.len(), &txid[..txid.len().min(12)]),
+                    );
+                    break (txid, raw_bytes, input_outpoints, change, change_vout, funding_change_addr, remaining_after);
+                }
                 Err(SweepBroadcastError::MissingOrSpent(reason)) => {
+                    services.host_log.append(
+                        "warn",
+                        "legacy-import",
+                        &format!("batch {batch_num} ({} items) MissingOrSpent: {reason}", items.len()),
+                    );
                     rollback_rejected_sweep(&mut src, &txid, &input_outpoints);
                     // Re-probe every input in this rejected batch against BOTH Teranode and WoC
                     // (including unconfirmed spends) so we can drop the bad input(s) and retry.
@@ -4505,12 +5192,11 @@ where
                             let _ = save_source_for_account_mode(services, scope, src.clone(), false);
                             missing_retries = missing_retries.saturating_add(1);
                             if items.is_empty() {
-                                break (String::new(), Vec::new(), 0, None, None, remaining_after);
+                                break (String::new(), Vec::new(), Vec::new(), 0, None, None, remaining_after);
                             }
                             on_progress(SweepProgress {
                                 message: format!(
-                                    "Batch {}/{total_batches} · skipped {} spent/missing input(s), retrying {} item(s)…",
-                                    batch_idx + 1,
+                                    "Batch {batch_num}/{total_batches} · skipped {} spent/missing input(s), retrying {} item(s)…",
                                     dropped_items.saturating_add(dropped_cash),
                                     items.len()
                                 ),
@@ -4518,52 +5204,171 @@ where
                                 swept_items: total_swept,
                                 total_items,
                                 txs_sent,
-                                batch: batch_idx + 1,
+                                batch: batch_num,
                                 total_batches,
                             });
                             continue;
                         }
                     }
-                    let sample_ops = format_short_outpoints(&input_outpoints, 4);
-                    src.last_sweep_summary = Some(format!(
-                        "Stopped after {total_swept}/{total_items} 1-sat item(s): missing/spent input on batch {}/{total_batches}",
-                        batch_idx + 1
-                    ));
-                    src.checkpoint.updated_at_ms = now_ms();
-                    let _ = save_source_for_account_mode(services, scope, src, true);
-                    return Err(format!(
-                        "{reason} — cleared the rejected sweep{} (inputs: {sample_ops}; dual-source re-check did not mark them spent — wait for unconfirmed inputs or explorer sync, then retry).",
-                        progress_suffix(total_swept, txs_sent)
-                    ));
+                    if let Some(bad_idx) = parse_rejected_input_index(&reason) {
+                        if bad_idx < items.len() && items.len() > 1 {
+                            let bad = items.remove(bad_idx);
+                            let op = outpoint_key(&bad);
+                            src.item_utxos.retain(|u| outpoint_key(u) != op);
+                            if stale_seen.insert(op.clone()) {
+                                skipped_stale = skipped_stale.saturating_add(1);
+                            }
+                            services.host_log.append(
+                                "warn",
+                                "legacy-import",
+                                &format!("dropped rejected input #{bad_idx} ({op}), retrying {} item(s)", items.len()),
+                            );
+                            src.checkpoint.updated_at_ms = now_ms();
+                            let _ = save_source_for_account_mode(services, scope, src.clone(), false);
+                            continue;
+                        }
+                    }
+                    if items.len() > 1 {
+                        let mid = items.len() / 2;
+                        adaptive_batch_cap = mid.max(10).min(adaptive_batch_cap);
+                        let right = items.split_off(mid);
+                        let left = std::mem::take(&mut items);
+                        let split_count = left.len().saturating_add(right.len());
+                        queue.push_front(right);
+                        queue.push_front(left);
+                        src.checkpoint.updated_at_ms = now_ms();
+                        let _ = save_source_for_account_mode(services, scope, src.clone(), false);
+                        on_progress(SweepProgress {
+                            message: format!(
+                                "Batch {batch_num} hit spent/missing input ({reason}) — splitting {split_count} item(s) to isolate and keep going…"
+                            ),
+                            percent: Some(pct),
+                            swept_items: total_swept,
+                            total_items,
+                            txs_sent,
+                            batch: batch_num,
+                            total_batches: batch_num.saturating_add(queue.len()),
+                        });
+                        break (String::new(), Vec::new(), Vec::new(), 0, None, None, remaining_after);
+                    }
+                    // Single item left: if we used a cash UTXO and another cash UTXO exists, drop the used cash UTXO and retry once.
+                    let input_set: HashSet<String> = input_outpoints.iter().cloned().collect();
+                    if src.cash_utxos.len() > 1 && missing_retries < 3 {
+                        let before = src.cash_utxos.len();
+                        src.cash_utxos.retain(|u| !input_set.contains(&outpoint_key(u)));
+                        if src.cash_utxos.len() < before && !src.cash_utxos.is_empty() {
+                            missing_retries = missing_retries.saturating_add(1);
+                            continue;
+                        }
+                    }
+                    if let Some(bad) = items.pop() {
+                        let op = outpoint_key(&bad);
+                        if unspendable_seen.insert(op.clone()) {
+                            skipped_unspendable = skipped_unspendable.saturating_add(1);
+                        }
+                        src.checkpoint.updated_at_ms = now_ms();
+                        let _ = save_source_for_account_mode(services, scope, src.clone(), false);
+                        on_progress(SweepProgress {
+                            message: format!(
+                                "Skipped 1 unavailable item ({}); continuing…",
+                                format_short_outpoints(&[op], 1)
+                            ),
+                            percent: Some(pct),
+                            swept_items: total_swept,
+                            total_items,
+                            txs_sent,
+                            batch: batch_num,
+                            total_batches,
+                        });
+                    }
+                    break (String::new(), Vec::new(), Vec::new(), 0, None, None, remaining_after);
                 }
                 Err(SweepBroadcastError::PermanentInvalid(reason)) => {
+                    services.host_log.append(
+                        "warn",
+                        "legacy-import",
+                        &format!("batch {batch_num} ({} items) PermanentInvalid: {reason}", items.len()),
+                    );
                     rollback_rejected_sweep(&mut src, &txid, &input_outpoints);
-                    src.last_sweep_summary = Some(format!(
-                        "Stopped after {total_swept}/{total_items} 1-sat item(s): invalid tx rejected on batch {}/{total_batches}",
-                        batch_idx + 1
-                    ));
-                    src.checkpoint.updated_at_ms = now_ms();
-                    let _ = save_source_for_account_mode(services, scope, src, true);
-                    return Err(format!(
-                        "{reason} — cleared the invalid sweep{} so it will not retry.",
-                        progress_suffix(total_swept, txs_sent)
-                    ));
+                    if let Some(bad_idx) = parse_rejected_input_index(&reason) {
+                        if bad_idx < items.len() && items.len() > 1 {
+                            let bad = items.remove(bad_idx);
+                            let op = outpoint_key(&bad);
+                            if unspendable_seen.insert(op.clone()) {
+                                skipped_unspendable = skipped_unspendable.saturating_add(1);
+                            }
+                            services.host_log.append(
+                                "warn",
+                                "legacy-import",
+                                &format!("dropped invalid input #{bad_idx} ({op}), retrying {} item(s)", items.len()),
+                            );
+                            src.checkpoint.updated_at_ms = now_ms();
+                            let _ = save_source_for_account_mode(services, scope, src.clone(), false);
+                            continue;
+                        }
+                    }
+                    if items.len() > 1 {
+                        let mid = items.len() / 2;
+                        adaptive_batch_cap = mid.max(10).min(adaptive_batch_cap);
+                        let right = items.split_off(mid);
+                        let left = std::mem::take(&mut items);
+                        let split_count = left.len().saturating_add(right.len());
+                        queue.push_front(right);
+                        queue.push_front(left);
+                        src.checkpoint.updated_at_ms = now_ms();
+                        let _ = save_source_for_account_mode(services, scope, src.clone(), false);
+                        on_progress(SweepProgress {
+                            message: format!(
+                                "Batch {batch_num} rejected by network ({reason}) — splitting {split_count} item(s) to isolate the bad one…"
+                            ),
+                            percent: Some(pct),
+                            swept_items: total_swept,
+                            total_items,
+                            txs_sent,
+                            batch: batch_num,
+                            total_batches: batch_num.saturating_add(queue.len()),
+                        });
+                        break (String::new(), Vec::new(), Vec::new(), 0, None, None, remaining_after);
+                    }
+                    if let Some(bad) = items.pop() {
+                        let op = outpoint_key(&bad);
+                        if unspendable_seen.insert(op.clone()) {
+                            skipped_unspendable = skipped_unspendable.saturating_add(1);
+                        }
+                        src.checkpoint.updated_at_ms = now_ms();
+                        let _ = save_source_for_account_mode(services, scope, src.clone(), false);
+                        on_progress(SweepProgress {
+                            message: format!(
+                                "Skipped 1 unspendable item ({}); continuing…",
+                                format_short_outpoints(&[op], 1)
+                            ),
+                            percent: Some(pct),
+                            swept_items: total_swept,
+                            total_items,
+                            txs_sent,
+                            batch: batch_num,
+                            total_batches,
+                        });
+                    }
+                    break (String::new(), Vec::new(), Vec::new(), 0, None, None, remaining_after);
                 }
                 Err(SweepBroadcastError::ChainLimit(reason)) => {
-                    if let Some(last) = src.checkpoint.signed_sweeps.iter_mut().rev().find(|r| r.txid == txid) {
-                        last.attempt_count = last.attempt_count.saturating_add(1);
-                        last.last_attempt_ms = now_ms();
-                        last.last_error = Some(reason.clone());
-                    }
-                    src.last_sweep_summary = Some(format!(
-                        "Paused at unconfirmed chain limit after {total_swept}/{total_items} 1-sat item(s) in {txs_sent} tx(s) ({remaining_after} remaining)"
+                    services.host_log.append(
+                        "warn",
+                        "legacy-import",
+                        &format!("batch {batch_num} ({} items) ChainLimit: {reason}", items.len()),
+                    );
+                    // Both broadcasters rejected due to mempool chain limit, so the tx is not in the mempool.
+                    rollback_rejected_sweep(&mut src, &txid, &input_outpoints);
+                    paused = true;
+                    pause_note = Some(format!(
+                        "Paused at mempool chain limit after {total_swept}/{total_items} item(s) — wait for a block to confirm, then resume",
                     ));
+                    src.last_sweep_summary = pause_note.clone();
                     src.checkpoint.updated_at_ms = now_ms();
-                    let _ = save_source_for_account_mode(services, scope, src, true);
-                    return Err(format!(
-                        "{reason} — wait for earlier batches to confirm, then resume{}",
-                        progress_suffix(total_swept, txs_sent)
-                    ));
+                    let _ = save_source_for_account_mode(services, scope, src.clone(), true);
+                    items.clear();
+                    break (String::new(), Vec::new(), Vec::new(), 0, None, None, remaining_after);
                 }
                 Err(SweepBroadcastError::Retryable(reason)) => {
                     if let Some(last) = src.checkpoint.signed_sweeps.iter_mut().rev().find(|r| r.txid == txid) {
@@ -4583,16 +5388,18 @@ where
                 }
             }
         };
+        if paused {
+            break;
+        }
         if items.is_empty() {
             continue;
         }
 
         if let Some(last) = src.checkpoint.signed_sweeps.iter_mut().rev().find(|r| r.txid == txid) {
             last.broadcast_confirmed = true;
-            // Confirmed sweeps are never rebroadcast; drop raw hex to keep durable store small.
-            last.raw_tx_hex.clear();
             last.last_error = None;
         }
+        compact_legacy_checkpoint(&mut src.checkpoint);
         let swept_set: HashSet<String> = input_outpoints.into_iter().collect();
         src.item_utxos.retain(|u| !swept_set.contains(&outpoint_key(u)));
         src.cash_utxos.retain(|u| !swept_set.contains(&outpoint_key(u)));
@@ -4603,6 +5410,7 @@ where
                     vout,
                     satoshis: change,
                     address: addr,
+                    locking_script_hex: None,
                 };
                 let ckey = outpoint_key(&chg_utxo);
                 fresh_funding_outpoints.insert(ckey.clone());
@@ -4614,6 +5422,9 @@ where
         txs_sent += 1;
         last_txid = txid.clone();
         src.last_sweep_txid = Some(txid.clone());
+        if sync_swept_tx_into_wallet(services, &txid, Some(&raw_bytes), Some(&src.label)).is_err() {
+            sync_failed += 1;
+        }
         let stale_note = if skipped_stale > 0 {
             format!(", {skipped_stale} already spent")
         } else {
@@ -4629,31 +5440,50 @@ where
         } else {
             String::new()
         };
-        src.last_sweep_summary = Some(if remaining_after > 0 {
-            format!("Swept {total_swept} 1-sat item(s) in {txs_sent} tx(s) ({remaining_after} remaining{stale_note}{already_note}{funded_note}); last: {txid}")
+        let sync_note = if sync_failed > 0 {
+            format!(", {sync_failed} wallet sync(s) failed — run Recover from tx")
         } else {
-            format!("Swept {total_swept} 1-sat item(s) in {txs_sent} tx(s){stale_note}{already_note}{funded_note}; last: {txid}")
+            String::new()
+        };
+        src.last_sweep_summary = Some(if remaining_after > 0 {
+            format!("Swept {total_swept} 1-sat item(s) in {txs_sent} tx(s) ({remaining_after} remaining{stale_note}{already_note}{funded_note}{sync_note}); last: {txid}")
+        } else {
+            format!("Swept {total_swept} 1-sat item(s) in {txs_sent} tx(s){stale_note}{already_note}{funded_note}{sync_note}; last: {txid}")
         });
         src.checkpoint.updated_at_ms = now_ms();
-        let is_last = batch_idx + 1 == total_batches;
+        let is_last = queue.is_empty();
         let sync_now = is_last || txs_sent % SWEEP_METADATA_SYNC_EVERY_BATCHES == 0;
         save_source_for_account_mode(services, scope, src.clone(), sync_now)?;
 
-        let done_pct = ((total_swept.saturating_add(skipped_stale)).saturating_mul(100) / total_items.max(1)).min(100) as u8;
+        let done_pct = ((total_swept
+            .saturating_add(skipped_stale)
+            .saturating_add(skipped_unspendable))
+            .saturating_mul(100)
+            / total_items.max(1))
+            .min(100) as u8;
         on_progress(SweepProgress {
-            message: format!(
-                "Swept {total_swept}/{total_items} item(s) in {txs_sent} tx(s)"
-            ),
+            message: if skipped_unspendable > 0 {
+                format!(
+                    "Swept {total_swept}/{total_items} item(s) in {txs_sent} tx(s) ({skipped_unspendable} skipped)"
+                )
+            } else {
+                format!(
+                    "Swept {total_swept}/{total_items} item(s) in {txs_sent} tx(s)"
+                )
+            },
             percent: Some(done_pct),
             swept_items: total_swept,
             total_items,
             txs_sent,
-            batch: batch_idx + 1,
+            batch: batch_num,
             total_batches,
         });
 
         if !is_last && !SWEEP_INTER_BATCH_SPACING.is_zero() {
-            std::thread::sleep(SWEEP_INTER_BATCH_SPACING);
+            if sleep_with_stop(SWEEP_INTER_BATCH_SPACING, stop_flag) {
+                paused = true;
+                break;
+            }
         }
     }
 
@@ -4664,6 +5494,11 @@ where
         .count();
     if total_swept == 0 && !paused {
         let _ = save_source_for_account_mode(services, scope, src, true);
+        if skipped_unspendable > 0 && skipped_stale == 0 {
+            return Err(format!(
+                "None of the selected 1-sat item(s) could be swept ({skipped_unspendable} had unsupported or unspendable scripts)."
+            ));
+        }
         return Err("Selected 1-sat item(s) were already spent or unavailable on-chain. Rescan to refresh this wallet.".into());
     }
     Ok(SweepOutcome {
@@ -4671,10 +5506,68 @@ where
         swept_items: total_swept,
         skipped_already_swept,
         skipped_stale,
+        skipped_unspendable,
         txs_sent,
         remaining_items,
         paused,
+        note: pause_note,
     })
+}
+
+fn sleep_with_stop(duration: Duration, stop_flag: Option<&AtomicBool>) -> bool {
+    let step = Duration::from_millis(150);
+    let mut remaining = duration;
+    while !remaining.is_zero() {
+        if stop_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
+            return true;
+        }
+        let chunk = remaining.min(step);
+        std::thread::sleep(chunk);
+        remaining = remaining.saturating_sub(chunk);
+    }
+    stop_flag.is_some_and(|f| f.load(Ordering::Relaxed))
+}
+
+/// Sync a confirmed legacy sweep tx into the wallet engine (funding outputs -> activity,
+/// 1-sat outputs -> `1sat` basket, history backup dirty, UI patch bump).
+/// When raw tx bytes are available, internalizes directly without external indexer round-trips.
+fn sync_swept_tx_into_wallet(
+    services: &AppServices,
+    txid: &str,
+    raw_bytes: Option<&[u8]>,
+    source_label: Option<&str>,
+) -> Result<(), String> {
+    let txid = txid.trim();
+    if txid.len() != 64 {
+        return Err("invalid txid length".into());
+    }
+    if let Some(bytes) = raw_bytes.filter(|b| !b.is_empty()) {
+        match services
+            .engine
+            .block_on(services.internalize_raw_sweep_tx_async(txid, bytes, source_label))
+        {
+            Ok(_) => return Ok(()),
+            Err(e) => {
+                services.host_log.append(
+                    "warn",
+                    "legacy-import",
+                    &format!("internalize_raw_sweep_tx_async failed for {}: {e}", &txid[..txid.len().min(12)]),
+                );
+            }
+        }
+    }
+    let res = services
+        .engine
+        .block_on(services.recover_from_tx_async(txid))
+        .map(|_| ());
+    if let Err(ref e) = res {
+        services.host_log.append(
+            "warn",
+            "legacy-import",
+            &format!("recover_from_tx_async failed for {}: {e}", &txid[..txid.len().min(12)]),
+        );
+    }
+    res
 }
 
 fn progress_suffix(total_swept: usize, txs_sent: usize) -> String {
@@ -5457,9 +6350,9 @@ mod tests {
         )]);
         let gate = Mutex::new(None);
         let utxos = vec![
-            LegacyUtxo { txid: txid.clone(), vout: 0, satoshis: 100, address: addr0.clone() },
-            LegacyUtxo { txid: txid.clone(), vout: 1, satoshis: 200, address: addr0.clone() },
-            LegacyUtxo { txid: txid.clone(), vout: 2, satoshis: 300, address: addr0.clone() },
+            LegacyUtxo { txid: txid.clone(), vout: 0, satoshis: 100, address: addr0.clone(), locking_script_hex: None },
+            LegacyUtxo { txid: txid.clone(), vout: 1, satoshis: 200, address: addr0.clone(), locking_script_hex: None },
+            LegacyUtxo { txid: txid.clone(), vout: 2, satoshis: 300, address: addr0.clone(), locking_script_hex: None },
         ];
         let spent = confirmed_spent_outpoints_with_base(
             &client,
@@ -5481,6 +6374,7 @@ mod tests {
                 vout,
                 satoshis: 100,
                 address: addr0.clone(),
+                locking_script_hex: None,
             })
             .collect();
         let chunk_listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -5571,6 +6465,7 @@ mod tests {
             vout: 0x0403_0201,
             satoshis: 10,
             address: addr0.clone(),
+            locking_script_hex: None,
         }];
         let (req_body, req_keys) = teranode_utxo_request_body(&sample);
         assert_eq!(req_body.len(), 36);
@@ -5590,11 +6485,11 @@ mod tests {
         // 8. Combined Teranode + WoC probe catches mempool spends, dual not-found, and WoC confirmed spends,
         // while keeping unspent and single-source missing entries.
         let combo = vec![
-            LegacyUtxo { txid: txid.clone(), vout: 0, satoshis: 100, address: addr0.clone() },
-            LegacyUtxo { txid: txid.clone(), vout: 1, satoshis: 100, address: addr0.clone() },
-            LegacyUtxo { txid: txid.clone(), vout: 2, satoshis: 100, address: addr0.clone() },
-            LegacyUtxo { txid: txid.clone(), vout: 3, satoshis: 100, address: addr0.clone() },
-            LegacyUtxo { txid: txid.clone(), vout: 4, satoshis: 100, address: addr0.clone() },
+            LegacyUtxo { txid: txid.clone(), vout: 0, satoshis: 100, address: addr0.clone(), locking_script_hex: None },
+            LegacyUtxo { txid: txid.clone(), vout: 1, satoshis: 100, address: addr0.clone(), locking_script_hex: None },
+            LegacyUtxo { txid: txid.clone(), vout: 2, satoshis: 100, address: addr0.clone(), locking_script_hex: None },
+            LegacyUtxo { txid: txid.clone(), vout: 3, satoshis: 100, address: addr0.clone(), locking_script_hex: None },
+            LegacyUtxo { txid: txid.clone(), vout: 4, satoshis: 100, address: addr0.clone(), locking_script_hex: None },
         ];
         let (ta, th) = start_server(vec![(
             "200 OK",
@@ -5677,6 +6572,7 @@ mod tests {
                 vout,
                 satoshis: 1,
                 address: addr.clone(),
+                locking_script_hex: None,
             })
             .collect();
         let batches = plan_item_sweep_batches(&items, MAX_ITEMS_PER_SWEEP_TX);
@@ -5718,9 +6614,9 @@ mod tests {
         assert_eq!(filtered.len(), 1);
 
         let cash = vec![
-            LegacyUtxo { txid: txid.clone(), vout: 0, satoshis: 500, address: addr.clone() },
-            LegacyUtxo { txid: txid.clone(), vout: 1, satoshis: 50_000, address: addr.clone() },
-            LegacyUtxo { txid: txid.clone(), vout: 2, satoshis: 1_000, address: addr },
+            LegacyUtxo { txid: txid.clone(), vout: 0, satoshis: 500, address: addr.clone(), locking_script_hex: None },
+            LegacyUtxo { txid: txid.clone(), vout: 1, satoshis: 50_000, address: addr.clone(), locking_script_hex: None },
+            LegacyUtxo { txid: txid.clone(), vout: 2, satoshis: 1_000, address: addr, locking_script_hex: None },
         ];
         let out_script = address_to_locking_script("1LkcACs528gaqBWgvcEUVnYGwQQUKpuePQ").unwrap();
         let outputs = vec![TxOutput { satoshis: 1, locking_script: out_script.clone() }; 100];
@@ -5953,10 +6849,10 @@ mod tests {
             OutpointProbeStatus::Unknown
         );
 
-        let bad_item = LegacyUtxo { txid: "1".repeat(64), vout: 0, satoshis: 1, address: "1A".into() };
-        let good_item = LegacyUtxo { txid: "2".repeat(64), vout: 1, satoshis: 1, address: "1A".into() };
-        let bad_cash = LegacyUtxo { txid: "3".repeat(64), vout: 0, satoshis: 5000, address: "1A".into() };
-        let good_cash = LegacyUtxo { txid: "4".repeat(64), vout: 2, satoshis: 9000, address: "1A".into() };
+        let bad_item = LegacyUtxo { txid: "1".repeat(64), vout: 0, satoshis: 1, address: "1A".into(), locking_script_hex: None };
+        let good_item = LegacyUtxo { txid: "2".repeat(64), vout: 1, satoshis: 1, address: "1A".into(), locking_script_hex: None };
+        let bad_cash = LegacyUtxo { txid: "3".repeat(64), vout: 0, satoshis: 5000, address: "1A".into(), locking_script_hex: None };
+        let good_cash = LegacyUtxo { txid: "4".repeat(64), vout: 2, satoshis: 9000, address: "1A".into(), locking_script_hex: None };
         let mut src = StoredLegacySource {
             id: "src-prune".into(),
             kind: ImportSourceKind::Wif,
@@ -6171,5 +7067,291 @@ mod tests {
 
         svc.lock();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wrapped_one_sat_item_uses_full_locking_script_for_bip143_signing() {
+        let privkey = SecretKeyBytes::from_hex(&"11".repeat(32)).unwrap();
+        let address = privkey.p2pkh_address(false).unwrap();
+        let dk = DerivedLegacyKey {
+            address: address.clone(),
+            privkey: privkey.clone(),
+            path: "m/0/0".into(),
+        };
+        let bare_p2pkh = p2pkh_locking_script_from_pubkey(&privkey.public_key_compressed().unwrap());
+        // 1Sat Ordinal envelope (OP_FALSE OP_IF "ord" ... OP_ENDIF) followed by P2PKH.
+        let mut wrapped_script = decode_hex("0063036f7264510a746578742f706c61696e0002686968").unwrap();
+        wrapped_script.extend_from_slice(&bare_p2pkh);
+
+        let wrapped_item = LegacyUtxo {
+            txid: "aa".repeat(32),
+            vout: 0,
+            satoshis: 1,
+            address: address.clone(),
+            locking_script_hex: Some(encode_hex(&wrapped_script)),
+        };
+        let resolved = resolve_signing_locking_script(&dk, &wrapped_item).unwrap();
+        assert_eq!(resolved, wrapped_script);
+
+        let dest_script = address_to_locking_script(&address).unwrap();
+        let cash_input = SigningInputSpec {
+            prev_txid: "bb".repeat(32),
+            prev_vout: 1,
+            satoshis: 1_000,
+            locking_script: bare_p2pkh.clone(),
+            privkey: privkey.clone(),
+        };
+        let (tx_good, _, _) = build_and_sign_p2pkh_tx(
+            &[
+                SigningInputSpec {
+                    prev_txid: wrapped_item.txid.clone(),
+                    prev_vout: wrapped_item.vout,
+                    satoshis: wrapped_item.satoshis,
+                    locking_script: resolved,
+                    privkey: privkey.clone(),
+                },
+                cash_input,
+            ],
+            vec![TxOutput { satoshis: 1, locking_script: dest_script.clone() }],
+            None,
+            DEFAULT_SAT_PER_KB,
+        )
+        .unwrap();
+        assert!(handcash_bitcoin::signer::verify_p2pkh_input(&tx_good, 0, &wrapped_script, 1).unwrap());
+        assert!(handcash_bitcoin::signer::verify_p2pkh_input(&tx_good, 1, &bare_p2pkh, 1_000).unwrap());
+
+        // Signing a wrapped item with bare P2PKH fails verification against the real prevout script.
+        let (tx_bad, _, _) = build_and_sign_p2pkh_tx(
+            &[
+                SigningInputSpec {
+                    prev_txid: wrapped_item.txid.clone(),
+                    prev_vout: wrapped_item.vout,
+                    satoshis: wrapped_item.satoshis,
+                    locking_script: bare_p2pkh.clone(),
+                    privkey: privkey.clone(),
+                },
+                SigningInputSpec {
+                    prev_txid: "bb".repeat(32),
+                    prev_vout: 1,
+                    satoshis: 1_000,
+                    locking_script: bare_p2pkh,
+                    privkey,
+                },
+            ],
+            vec![TxOutput { satoshis: 1, locking_script: dest_script }],
+            None,
+            DEFAULT_SAT_PER_KB,
+        )
+        .unwrap();
+        assert!(!handcash_bitcoin::signer::verify_p2pkh_input(&tx_bad, 0, &wrapped_script, 1).unwrap());
+
+        // Refuse a locking script that does not pay the key's P2PKH address.
+        let other_pk = SecretKeyBytes::from_hex(&"22".repeat(32)).unwrap().public_key_compressed().unwrap();
+        let foreign_item = LegacyUtxo {
+            txid: "cc".repeat(32),
+            vout: 0,
+            satoshis: 1,
+            address,
+            locking_script_hex: Some(encode_hex(&p2pkh_locking_script_from_pubkey(&other_pk))),
+        };
+        assert!(resolve_signing_locking_script(&dk, &foreign_item).is_err());
+    }
+
+    #[test]
+    fn simulate_6265_item_sweep_end_to_end() {
+        let privkey = SecretKeyBytes::from_hex(&"11".repeat(32)).unwrap();
+        let pubkey = privkey.public_key_compressed().unwrap();
+        let address = privkey.p2pkh_address(false).unwrap();
+        let bare_p2pkh = p2pkh_locking_script_from_pubkey(&pubkey);
+        let dest_sk = SecretKeyBytes::from_hex(&"33".repeat(32)).unwrap();
+        let dest_pk = dest_sk.public_key_compressed().unwrap();
+        let dest_address = dest_sk.p2pkh_address(false).unwrap();
+        let dest_script = p2pkh_locking_script_from_pubkey(&dest_pk);
+        let dk = DerivedLegacyKey {
+            address: address.clone(),
+            privkey: privkey.clone(),
+            path: "m/44'/0'/0'/0/0".into(),
+        };
+
+        // Build a wrapped 1Sat ordinal envelope around the owner's bare P2PKH script.
+        let mut wrapped_script = vec![0x00, 0x63, 0x03, b'o', b'r', b'd', 0x51, 0x01, 0x74, 0x00, 0x01, b'x', 0x68];
+        wrapped_script.extend_from_slice(&bare_p2pkh);
+        let wrapped_hex = encode_hex(&wrapped_script);
+
+        let total_items = 6_265usize;
+        let mut raw_items = Vec::with_capacity(total_items + 3);
+        for i in 0..total_items {
+            let is_wrapped = i % 3 == 0;
+            raw_items.push(LegacyUtxo {
+                txid: format!("{i:064x}"),
+                vout: (i % 4) as u32,
+                satoshis: 1,
+                address: address.clone(),
+                locking_script_hex: if is_wrapped { Some(wrapped_hex.clone()) } else { None },
+            });
+        }
+        // Inject a duplicate and two already-swept outpoints to test filtering/dedup.
+        raw_items.push(raw_items[0].clone());
+        let already_swept_a = LegacyUtxo {
+            txid: "ff".repeat(32),
+            vout: 0,
+            satoshis: 1,
+            address: address.clone(),
+            locking_script_hex: None,
+        };
+        let already_swept_b = LegacyUtxo {
+            txid: "fe".repeat(32),
+            vout: 1,
+            satoshis: 1,
+            address: address.clone(),
+            locking_script_hex: Some(wrapped_hex.clone()),
+        };
+        raw_items.push(already_swept_a.clone());
+        raw_items.push(already_swept_b.clone());
+
+        let mut swept_outpoints: BTreeSet<String> = BTreeSet::new();
+        swept_outpoints.insert(outpoint_key(&already_swept_a));
+        swept_outpoints.insert(outpoint_key(&already_swept_b));
+
+        let (pending_items, skipped_swept) = filter_unswept_dedup_utxos(&raw_items, &swept_outpoints, None);
+        assert_eq!(pending_items.len(), total_items);
+        assert_eq!(skipped_swept, 2);
+
+        let batches = plan_item_sweep_batches(&pending_items, MAX_ITEMS_PER_SWEEP_TX);
+        assert_eq!(batches.len(), 63);
+        assert_eq!(batches[0].len(), 100);
+        assert_eq!(batches[62].len(), 65);
+
+        // Funding cash UTXO with headroom for fees across all 63 batches (~112k sats in fees).
+        let funding_sats = 200_000u64;
+        let mut cash_utxo = LegacyUtxo {
+            txid: "aa".repeat(32),
+            vout: 0,
+            satoshis: funding_sats,
+            address: address.clone(),
+            locking_script_hex: None,
+        };
+
+        let mut total_swept = 0usize;
+        let mut src = StoredLegacySource {
+            id: "sim-6265".into(),
+            kind: ImportSourceKind::Wif,
+            label: "Sim 6265".into(),
+            handle: None,
+            testnet: false,
+            created_at: 0,
+            updated_at: 0,
+            js_secret: None,
+            keys: vec![dk.clone()],
+            handcash_shares: None,
+            cash_utxos: vec![cash_utxo.clone()],
+            item_utxos: pending_items.clone(),
+            cached_cash_sats: funding_sats,
+            cached_item_count: total_items,
+            has_scan: true,
+            scan_complete: true,
+            scan_error: None,
+            last_sweep_txid: None,
+            last_sweep_summary: None,
+            checkpoint: ScanCheckpoint::default(),
+        };
+
+        for (batch_idx, batch) in batches.iter().enumerate() {
+            let mut inputs = Vec::with_capacity(batch.len() + 1);
+            let mut expected_scripts = Vec::with_capacity(batch.len() + 1);
+            let mut input_outpoints = Vec::with_capacity(batch.len() + 1);
+            let mut outputs = Vec::with_capacity(batch.len() + 1);
+            let mut total_in = 0u64;
+            let item_sats = batch.len() as u64;
+
+            for item in *batch {
+                let resolved = resolve_signing_locking_script(&dk, item).unwrap();
+                expected_scripts.push((resolved.clone(), item.satoshis));
+                inputs.push(SigningInputSpec {
+                    prev_txid: item.txid.clone(),
+                    prev_vout: item.vout,
+                    satoshis: item.satoshis,
+                    locking_script: resolved,
+                    privkey: privkey.clone(),
+                });
+                input_outpoints.push(outpoint_key(item));
+                outputs.push(TxOutput { satoshis: 1, locking_script: dest_script.clone() });
+                total_in += item.satoshis;
+            }
+
+            let cash_script = resolve_signing_locking_script(&dk, &cash_utxo).unwrap();
+            expected_scripts.push((cash_script.clone(), cash_utxo.satoshis));
+            inputs.push(SigningInputSpec {
+                prev_txid: cash_utxo.txid.clone(),
+                prev_vout: cash_utxo.vout,
+                satoshis: cash_utxo.satoshis,
+                locking_script: cash_script,
+                privkey: privkey.clone(),
+            });
+            input_outpoints.push(outpoint_key(&cash_utxo));
+            total_in += cash_utxo.satoshis;
+
+            let remaining_after = total_items - (total_swept + batch.len());
+            let change_script = if remaining_after > 0 { bare_p2pkh.clone() } else { dest_script.clone() };
+            let mut with_change = outputs.clone();
+            with_change.push(TxOutput { satoshis: 0, locking_script: change_script.clone() });
+            let fee_with_change = estimate_p2pkh_fee(inputs.len(), &with_change, DEFAULT_SAT_PER_KB);
+            let change = total_in.saturating_sub(item_sats + fee_with_change);
+            let change_vout = if change >= 1 {
+                let v = outputs.len() as u32;
+                outputs.push(TxOutput { satoshis: change, locking_script: change_script });
+                Some(v)
+            } else {
+                None
+            };
+
+            let (tx, _, _) = build_and_sign_p2pkh_tx(&inputs, outputs, None, DEFAULT_SAT_PER_KB).unwrap();
+            let txid = tx.txid_hex().unwrap();
+
+            // Verify every input signature on the first, middle, and last batches.
+            if batch_idx == 0 || batch_idx == 31 || batch_idx == 62 {
+                for (vin, (script, sats)) in expected_scripts.iter().enumerate() {
+                    assert!(
+                        handcash_bitcoin::signer::verify_p2pkh_input(&tx, vin, script, *sats).unwrap(),
+                        "batch {batch_idx} input {vin} failed signature verification"
+                    );
+                }
+            }
+
+            // Simulate a rejected broadcast rollback on batch 0 before accepting it.
+            if batch_idx == 0 {
+                for op in &input_outpoints {
+                    src.checkpoint.swept_outpoints.insert(op.clone());
+                }
+                src.checkpoint.signed_sweeps.push(SignedSweepRecord {
+                    txid: txid.clone(),
+                    raw_tx_hex: encode_hex(&tx.to_bytes().unwrap()),
+                    destination: dest_address.clone(),
+                    input_outpoints: input_outpoints.clone(),
+                    satoshis: item_sats + change,
+                    broadcast_confirmed: false,
+                    created_at_ms: 0,
+                    attempt_count: 1,
+                    last_attempt_ms: 0,
+                    last_error: Some("mandatory-script-verify-flag-failed".into()),
+                });
+                rollback_rejected_sweep(&mut src, &txid, &input_outpoints);
+                assert!(src.checkpoint.signed_sweeps.is_empty());
+                assert!(src.checkpoint.swept_outpoints.is_empty());
+            }
+
+            if remaining_after > 0 {
+                let vout = change_vout.expect("funding change exhausted before final batch");
+                cash_utxo = LegacyUtxo {
+                    txid,
+                    vout,
+                    satoshis: change,
+                    address: address.clone(),
+                    locking_script_hex: None,
+                };
+            }
+            total_swept += batch.len();
+        }
+        assert_eq!(total_swept, total_items);
     }
 }

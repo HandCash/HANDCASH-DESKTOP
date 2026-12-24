@@ -208,6 +208,12 @@ pub fn ImportSecretForm(
 
 pub use crate::ui_helpers::{ImportBrowserItem, ImportedSourceView};
 
+#[derive(Default, Clone)]
+struct ImportBrowserUiState {
+    query: String,
+    selected: std::collections::BTreeSet<String>,
+}
+
 /// 1:1 port of `src/components/import/ImportItemBrowser.tsx`.
 /// Paginates strictly at `IMPORT_PAGE_SIZE` (60 rows) so large wallets (e.g. 6,000+ 1-sat items)
 /// never mount thousands of DOM nodes or freeze layout in `aeon-native`.
@@ -221,8 +227,9 @@ pub fn ImportItemBrowser(
     let browser_chart = use_aeon_machine_with::<ImportItemBrowserMachine>(ImportItemBrowserInput {
         source_id: source_label.clone(),
     });
-    let mut query = use_signal(String::new);
-    let q = query.read().trim().to_ascii_lowercase();
+    let mut browser_ui = use_signal(ImportBrowserUiState::default);
+    let q = browser_ui.read().query.trim().to_ascii_lowercase();
+    let selected_set = browser_ui.read().selected.clone();
     let filtered: Vec<ImportBrowserItem> = items
         .into_iter()
         .filter(|it| {
@@ -248,8 +255,20 @@ pub fn ImportItemBrowser(
     } else {
         format!("{total} items")
     };
-    let import_outpoints: Vec<String> = filtered.iter().map(|it| it.outpoint.clone()).collect();
-    let import_disabled = total == 0 || on_import_items.is_none();
+    let all_filtered_outpoints: Vec<String> = filtered.iter().map(|it| it.outpoint.clone()).collect();
+    let page_outpoints: Vec<String> = visible.iter().map(|it| it.outpoint.clone()).collect();
+    let import_outpoints: Vec<String> = all_filtered_outpoints
+        .iter()
+        .filter(|op| selected_set.contains(*op))
+        .cloned()
+        .collect();
+    let selected_count = import_outpoints.len();
+    let import_disabled = selected_count == 0 || on_import_items.is_none();
+    let import_label = if selected_count > 0 {
+        format!("Import selected ({selected_count})")
+    } else {
+        "Import selected".to_string()
+    };
     let dock = crate::ui::chrome::WalletActionDock::try_use();
     let desired_dock = crate::ui::chrome::DockSpec {
         aria_label: "Import items",
@@ -259,9 +278,9 @@ pub fn ImportItemBrowser(
             crate::ui::chrome::ActionTone::Secondary,
             crate::ui::chrome::ActionIcon::Back,
         )),
-        primary: crate::ui::chrome::DockActionSpec::new(
+        primary: crate::ui::chrome::DockActionSpec::new_owned(
             "import",
-            "Import selected",
+            import_label,
             crate::ui::chrome::ActionTone::Primary,
             crate::ui::chrome::ActionIcon::Download,
         )
@@ -324,11 +343,53 @@ pub fn ImportItemBrowser(
                     id: "import-item-search".to_string(),
                     label: "Search items".to_string(),
                     placeholder: Some("Name, app or id".to_string()),
-                    value: query.read().clone(),
+                    value: browser_ui.read().query.clone(),
                     on_value_change: move |next: String| {
-                        query.set(next.clone());
+                        browser_ui.write().query = next.clone();
                         set_page(0, next);
                     },
+                }
+            }
+            if !visible.is_empty() {
+                div { class: "actions", "data-aeon-part": "selection-controls",
+                    button::Root {
+                        variant: button::ButtonVariant::Ghost,
+                        class: "btn btn-ghost",
+                        onclick: {
+                            let page_ops = page_outpoints.clone();
+                            move |_| {
+                                let mut st = browser_ui.write();
+                                for op in &page_ops {
+                                    st.selected.insert(op.clone());
+                                }
+                            }
+                        },
+                        button::Label { "Select page" }
+                    }
+                    button::Root {
+                        variant: button::ButtonVariant::Ghost,
+                        class: "btn btn-ghost",
+                        onclick: {
+                            let all_ops = all_filtered_outpoints.clone();
+                            move |_| {
+                                let mut st = browser_ui.write();
+                                for op in &all_ops {
+                                    st.selected.insert(op.clone());
+                                }
+                            }
+                        },
+                        button::Label { "Select all ({total})" }
+                    }
+                    if selected_count > 0 {
+                        button::Root {
+                            variant: button::ButtonVariant::Ghost,
+                            class: "btn btn-ghost",
+                            onclick: move |_| {
+                                browser_ui.write().selected.clear();
+                            },
+                            button::Label { "Clear ({selected_count})" }
+                        }
+                    }
                 }
             }
             if visible.is_empty() {
@@ -339,11 +400,59 @@ pub fn ImportItemBrowser(
                     }
                 }
             } else {
-                ul { class: "connected-app-list", "data-aeon-part": "items",
+                ul { class: "collection-grid collectables-grid", "data-aeon-part": "items",
                     for item in visible {
-                        li { key: "{item.outpoint}", class: "connected-app-row",
-                            strong { "{item.name}" }
-                            span { class: "settings-row-desc", "{item.shelf_label}" }
+                        {
+                            let op_key = item.outpoint.clone();
+                            let op_toggle = item.outpoint.clone();
+                            let is_selected = selected_set.contains(&op_key);
+                            rsx! {
+                                li {
+                                    key: "{op_key}",
+                                    class: if is_selected {
+                                        "collection-grid-card collectable-card is-selected"
+                                    } else {
+                                        "collection-grid-card collectable-card"
+                                    },
+                                    "data-selected": if is_selected { "true" } else { "false" },
+                                    onclick: move |_| {
+                                        let mut st = browser_ui.write();
+                                        if !st.selected.remove(&op_toggle) {
+                                            st.selected.insert(op_toggle.clone());
+                                        }
+                                    },
+                                    div { class: "collection-grid-main collectable-main",
+                                        div { class: "collectable-media",
+                                            div { class: "collectable-placeholder", aria_hidden: "true", "◆" }
+                                        }
+                                        span { class: "collection-grid-name", "{item.name}" }
+                                        span { class: "collection-grid-host", "{item.shelf_label}" }
+                                    }
+                                    div { class: "collectable-card-actions",
+                                        crate::ui::collectables::CollectSelect {
+                                            class: "collect-select--inline",
+                                            checked: is_selected,
+                                            disabled: false,
+                                            label: if is_selected {
+                                                format!("Deselect {}", item.name)
+                                            } else {
+                                                format!("Select {}", item.name)
+                                            },
+                                            on_change: {
+                                                let op_sel = op_key.clone();
+                                                move |on: bool| {
+                                                    let mut st = browser_ui.write();
+                                                    if on {
+                                                        st.selected.insert(op_sel.clone());
+                                                    } else {
+                                                        st.selected.remove(&op_sel);
+                                                    }
+                                                }
+                                            },
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -384,30 +493,6 @@ pub fn ImportItemBrowser(
 }
 
 const MIGRATE_LOGIN_URL: &str = "https://migrate.handcash.io/login";
-
-static SWEEP_STOP_FLAG: std::sync::OnceLock<std::sync::Mutex<Option<Arc<std::sync::atomic::AtomicBool>>>> =
-    std::sync::OnceLock::new();
-
-fn reset_sweep_stop_flag() -> Arc<std::sync::atomic::AtomicBool> {
-    let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let slot = SWEEP_STOP_FLAG.get_or_init(|| std::sync::Mutex::new(None));
-    if let Ok(mut guard) = slot.lock() {
-        if let Some(prev) = guard.replace(flag.clone()) {
-            prev.store(true, std::sync::atomic::Ordering::Relaxed);
-        }
-    }
-    flag
-}
-
-fn request_sweep_pause() {
-    if let Some(slot) = SWEEP_STOP_FLAG.get() {
-        if let Ok(guard) = slot.lock() {
-            if let Some(flag) = guard.as_ref() {
-                flag.store(true, std::sync::atomic::Ordering::Relaxed);
-            }
-        }
-    }
-}
 
 fn format_bsv_sats(sats: u64) -> String {
     let whole = sats / 100_000_000;
@@ -685,7 +770,7 @@ pub fn ImportSourceView(
             }
             if !busy && !confirming_remove && !removing && source.cash_sats == 0 && source.item_count > 0 {
                 p { class: "settings-hint", "data-aeon-part": "fee-note",
-                    "No BSV on this source — item sweep fees will be paid from your main wallet."
+                    "No BSV on this source — you will be asked before paying sweep fees from your main wallet."
                 }
             }
             if !busy && !confirming_remove && !removing && source.has_scan && source.cash_sats == 0 && source.item_count == 0 {
@@ -753,6 +838,7 @@ pub fn ImportSourceView(
 pub fn ImportPanel() -> Element {
     let import_chart = use_aeon_machine::<LegacyImportMachine>();
     let mut sources_rev = use_signal(|| 0u64);
+    let mut pending_fee_confirm = use_signal(|| None::<(String, Option<Vec<String>>, usize, u64)>);
     let _ = *sources_rev.read();
     use_hook(move || {
         import_chart.send(LegacyImportEvent::Loaded);
@@ -898,6 +984,7 @@ pub fn ImportPanel() -> Element {
                 handle: None,
                 cash_sats: 0,
                 item_count: 0,
+                pending_sweep_items: 0,
                 has_scan: false,
                 scan_complete: false,
                 last_sweep_summary: None,
@@ -907,86 +994,134 @@ pub fn ImportPanel() -> Element {
             let items = stored.as_ref().map(|s| s.browser_items()).unwrap_or_default();
             let sid_items = source_id.clone();
             let svc_items = services.clone();
-            let dest_items = active_dest_addr.clone();
+            let stored_for_fee = stored.clone();
+            let src_item_count = src.item_count;
+            let fee_confirm_now = pending_fee_confirm.read().clone().filter(|(sid, _, _, _)| sid == &source_id);
             return rsx! {
+                if let Some((confirm_sid, confirm_sel, confirm_count, confirm_sats)) = fee_confirm_now {
+                    div { class: "status-banner", "data-tone": "warn", "data-aeon-part": "fee-confirm",
+                        strong { "Pay ~{confirm_sats} sats from your main wallet?" }
+                        p { class: "settings-row-desc",
+                            "This legacy wallet does not have enough BSV to cover network fees for {confirm_count} item(s). Confirm to send up to {confirm_sats} sats from your main wallet to fund the sweep."
+                        }
+                        div { class: "actions",
+                            button::Root {
+                                variant: button::ButtonVariant::Solid,
+                                class: "btn btn-primary",
+                                onclick: {
+                                    let svc_confirm = services.clone();
+                                    move |_| {
+                                        crate::sound::click();
+                                        pending_fee_confirm.set(None);
+                                        let Some(svc) = svc_confirm.clone() else { return; };
+                                        match svc.start_legacy_item_import(confirm_sid.clone(), confirm_sel.clone(), true) {
+                                            Ok(()) => {
+                                                let next = *sources_rev.read() + 1;
+                                                sources_rev.set(next);
+                                                import_chart.send(LegacyImportEvent::Back);
+                                            }
+                                            Err(error) => {
+                                                import_chart.send(LegacyImportEvent::Fail {
+                                                    error,
+                                                    address_walk_available: false,
+                                                });
+                                            }
+                                        }
+                                    }
+                                },
+                                button::Label { "Pay fee & import" }
+                            }
+                            button::Root {
+                                variant: button::ButtonVariant::Ghost,
+                                class: "btn btn-ghost",
+                                onclick: move |_| {
+                                    crate::sound::click();
+                                    pending_fee_confirm.set(None);
+                                },
+                                button::Label { "Cancel" }
+                            }
+                        }
+                    }
+                }
                 ImportItemBrowser {
                     source_label: src.label,
                     items,
                     on_import_items: Some(EventHandler::new(move |outpoints: Vec<String>| {
-                        let (Some(svc), Some(dest)) = (svc_items.clone(), dest_items.clone()) else {
+                        let Some(svc) = svc_items.clone() else {
                             import_chart.send(LegacyImportEvent::Fail {
                                 error: "Unlock your wallet before sweeping 1-sat items.".into(),
                                 address_walk_available: false,
                             });
                             return;
                         };
-                        let Some(summary) = svc.current_session_summary() else {
-                            import_chart.send(LegacyImportEvent::Fail {
-                                error: "Unlock your wallet before sweeping 1-sat items.".into(),
-                                address_walk_available: false,
-                            });
+                        let sel = if outpoints.is_empty() { None } else { Some(outpoints) };
+                        let fee_needed = stored_for_fee
+                            .as_ref()
+                            .zip(svc.current_session_summary())
+                            .map(|(s, summary)| {
+                                crate::legacy_import::estimate_main_wallet_fee_needed(
+                                    s,
+                                    sel.as_deref(),
+                                    &summary.address,
+                                )
+                            })
+                            .unwrap_or(0);
+                        if fee_needed > 0 {
+                            let count = sel.as_ref().map(|v| v.len()).unwrap_or(src_item_count);
+                            pending_fee_confirm.set(Some((sid_items.clone(), sel, count, fee_needed)));
                             return;
-                        };
-                        let scope = crate::legacy_import::AccountScope::from_summary(&summary);
-                        let sid = sid_items.clone();
-                        // LegacyImportMachine only enters Sweeping via Viewing -> Reviewing -> Sweeping.
-                        import_chart.send(LegacyImportEvent::Back);
-                        import_chart.send(LegacyImportEvent::Review);
-                        import_chart.send(LegacyImportEvent::Confirm);
-                        let stop_flag = reset_sweep_stop_flag();
-                        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-                        let handle = tokio::task::spawn_blocking(move || {
-                            let sel = if outpoints.is_empty() { None } else { Some(outpoints.as_slice()) };
-                            crate::legacy_import::sweep_source_items_with_progress(
-                                &svc,
-                                &scope,
-                                &sid,
-                                sel,
-                                &dest,
-                                Some(stop_flag.as_ref()),
-                                |p| { let _ = tx.send(p); },
-                            )
-                        });
-                        spawn(async move {
-                            while let Some(p) = rx.recv().await {
-                                import_chart.send(LegacyImportEvent::Progress {
-                                    message: p.message,
-                                    percent: p.percent,
+                        }
+                        match svc.start_legacy_item_import(sid_items.clone(), sel, false) {
+                            Ok(()) => {
+                                let next = *sources_rev.read() + 1;
+                                sources_rev.set(next);
+                                import_chart.send(LegacyImportEvent::Back);
+                            }
+                            Err(error) => {
+                                import_chart.send(LegacyImportEvent::Fail {
+                                    error,
+                                    address_walk_available: false,
                                 });
                             }
-                            let res = handle.await;
-                            match res {
-                                Ok(Ok(_outcome)) => {
-                                    let next = *sources_rev.read() + 1;
-                                    sources_rev.set(next);
-                                    import_chart.send(LegacyImportEvent::Swept);
-                                }
-                                Ok(Err(error)) => {
-                                    let next = *sources_rev.read() + 1;
-                                    sources_rev.set(next);
-                                    import_chart.send(LegacyImportEvent::Fail {
-                                        error,
-                                        address_walk_available: false,
-                                    });
-                                }
-                                Err(e) => import_chart.send(LegacyImportEvent::Fail {
-                                    error: format!("Item sweep task failed: {e}"),
-                                    address_walk_available: false,
-                                }),
-                            }
-                        });
+                        }
                     })),
-                    on_back: move |_| import_chart.send(LegacyImportEvent::Back),
+                    on_back: move |_| {
+                        pending_fee_confirm.set(None);
+                        import_chart.send(LegacyImportEvent::Back);
+                    },
                 }
             };
         }
-        let busy = matches!(sub, LegacyImportSourceState::Scanning | LegacyImportSourceState::Sweeping);
+        let live_job = services
+            .as_ref()
+            .and_then(|s| s.legacy_migration_job(&source_id));
+        let job_running = live_job
+            .as_ref()
+            .is_some_and(|j| j.phase == "running" || j.phase == "waiting");
+        let busy = job_running
+            || matches!(sub, LegacyImportSourceState::Scanning | LegacyImportSourceState::Sweeping);
         let reviewing_sweep = sub == LegacyImportSourceState::Reviewing;
         let confirming_remove = sub == LegacyImportSourceState::ConfirmingRemove;
         let removing = sub == LegacyImportSourceState::Removing;
         let sid_rescan = source_id.clone();
         let sid_sweep = source_id.clone();
         let sid_remove = source_id.clone();
+        let sid_pause = source_id.clone();
+        let svc_pause = services.clone();
+        let effective_progress = live_job
+            .as_ref()
+            .filter(|j| j.phase == "running" || j.phase == "waiting" || j.phase == "paused")
+            .map(|j| j.detail.clone())
+            .or_else(|| import_ctx.progress.clone());
+        let effective_percent = live_job
+            .as_ref()
+            .and_then(|j| j.percent)
+            .or(import_ctx.percent);
+        let effective_error = live_job
+            .as_ref()
+            .filter(|j| j.phase == "error")
+            .map(|j| j.detail.clone())
+            .or_else(|| import_ctx.error.clone());
         return rsx! {
             ImportSourceView {
                 source: src,
@@ -995,14 +1130,15 @@ pub fn ImportPanel() -> Element {
                 sweep_destination: active_dest_addr.clone(),
                 confirming_remove,
                 removing,
-                error: import_ctx.error.clone(),
-                progress: import_ctx.progress.clone(),
-                percent: import_ctx.percent,
+                error: effective_error,
+                progress: effective_progress,
+                percent: effective_percent,
                 sweep_txid,
-                on_pause: (sub == LegacyImportSourceState::Sweeping).then(|| {
+                on_pause: job_running.then(|| {
                     EventHandler::new(move |_| {
-                        request_sweep_pause();
-                        import_chart.send(LegacyImportEvent::Pause);
+                        if let Some(ref svc) = svc_pause {
+                            svc.pause_legacy_item_import(&sid_pause);
+                        }
                     })
                 }),
                 on_rescan: {

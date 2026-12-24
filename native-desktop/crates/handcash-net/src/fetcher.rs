@@ -14,7 +14,6 @@ use std::time::Duration;
 use tokio::sync::{broadcast, Mutex};
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
-const HEDGE_DELAY: Duration = Duration::from_millis(1_200);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -174,47 +173,12 @@ impl ChainFetcher {
         txid: &str,
         allow_raw: bool,
     ) -> Result<FetchedTxSource, FetchError> {
-        // 1. Primary: GorillaPool BEEF (fast for 1Sat/ordinals) hedged with WhatsOnChain BEEF.
-        if self.chain == "main" {
-            let gp = self.fetch_gorillapool_beef(txid);
-            tokio::pin!(gp);
-
-            tokio::select! {
-                res = &mut gp => {
-                    if let Ok(found) = res {
-                        return Ok(found);
-                    }
-                }
-                _ = tokio::time::sleep(HEDGE_DELAY) => {
-                    // Hedge against WhatsOnChain through its strict rate limiter.
-                    let woc = self.fetch_woc_beef(txid);
-                    tokio::pin!(woc);
-                    tokio::select! {
-                        res = &mut gp => {
-                            if let Ok(found) = res { return Ok(found); }
-                            if let Ok(found) = woc.await { return Ok(found); }
-                        }
-                        res = &mut woc => {
-                            if let Ok(found) = res { return Ok(found); }
-                            if let Ok(found) = gp.await { return Ok(found); }
-                        }
-                    }
-                    if allow_raw {
-                        if let Ok(raw) = self.fetch_raw_fallback(txid).await {
-                            return Ok(raw);
-                        }
-                    }
-                    return Err(FetchError::NotFound(txid.to_string()));
-                }
-            }
-        }
-
-        // 2. Fallback: WhatsOnChain BEEF.
+        // 1. Primary: WhatsOnChain BEEF.
         if let Ok(found) = self.fetch_woc_beef(txid).await {
             return Ok(found);
         }
 
-        // 3. Optional raw fallback: Bitails -> JungleBus (main) -> WhatsOnChain /hex.
+        // 2. Optional raw fallback: Bitails -> WhatsOnChain /hex.
         if allow_raw {
             if let Ok(raw) = self.fetch_raw_fallback(txid).await {
                 return Ok(raw);
@@ -224,54 +188,54 @@ impl ChainFetcher {
         Err(FetchError::NotFound(txid.to_string()))
     }
 
+    /// Fetch a raw transaction directly from non-GorillaPool chain providers
+    /// (Bitails -> WhatsOnChain), deduplicated via singleflight.
+    pub async fn fetch_raw_tx_direct(&self, txid: &str) -> Result<FetchedTxSource, FetchError> {
+        let key = txid.trim().to_ascii_lowercase();
+        if key.len() != 64 || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(FetchError::InvalidTxid(txid.to_string()));
+        }
+
+        let inflight_key = format!("{key}:raw_direct");
+        let mut rx_opt = None;
+        let tx_slot = {
+            let mut map = self.inflight.lock().await;
+            if let Some(existing) = map.get(&inflight_key) {
+                rx_opt = Some(existing.subscribe());
+                None
+            } else {
+                let (tx, _) = broadcast::channel(1);
+                map.insert(inflight_key.clone(), tx.clone());
+                Some(tx)
+            }
+        };
+
+        if let Some(mut rx) = rx_opt {
+            return rx
+                .recv()
+                .await
+                .map_err(|_| FetchError::Transport("singleflight cancelled".into()))?;
+        }
+
+        let res = match self.fetch_bitails_raw(&key).await {
+            Ok(raw) => Ok(raw),
+            Err(_) => self.fetch_woc_raw(&key).await,
+        };
+        {
+            let mut map = self.inflight.lock().await;
+            map.remove(&inflight_key);
+        }
+        if let Some(tx) = tx_slot {
+            let _ = tx.send(res.clone());
+        }
+        res
+    }
+
     async fn fetch_raw_fallback(&self, txid: &str) -> Result<FetchedTxSource, FetchError> {
         if let Ok(raw) = self.fetch_bitails_raw(txid).await {
             return Ok(raw);
         }
-        if self.chain == "main" {
-            if let Ok(raw) = self.fetch_junglebus_raw(txid).await {
-                return Ok(raw);
-            }
-        }
         self.fetch_woc_raw(txid).await
-    }
-
-    async fn fetch_gorillapool_beef(&self, txid: &str) -> Result<FetchedTxSource, FetchError> {
-        let host = "ordinals.gorillapool.io";
-        let _permit = self
-            .limiter
-            .acquire(host, Duration::from_secs(6))
-            .await
-            .map_err(|_| FetchError::Transport("gorillapool rate-limited".into()))?;
-        let url = format!("https://{host}/api/tx/{txid}/beef");
-        let resp = self
-            .client
-            .get(&url)
-            .send()
-            .await
-            .map_err(|e| FetchError::Transport(e.to_string()))?;
-        if resp.status().as_u16() == 429 || resp.status().is_server_error() {
-            self.limiter.note_rate_limited(host, None).await;
-            return Err(FetchError::Transport(format!("gorillapool {}", resp.status())));
-        }
-        if !resp.status().is_success() {
-            return Err(FetchError::NotFound(txid.to_string()));
-        }
-        self.limiter.note_success(host).await;
-        let bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| FetchError::Transport(e.to_string()))?
-            .to_vec();
-        if bytes.is_empty() {
-            return Err(FetchError::NotFound(txid.to_string()));
-        }
-        Ok(FetchedTxSource {
-            txid: txid.to_string(),
-            kind: TxSourceKind::Beef,
-            bytes,
-            provider: "gorillapool",
-        })
     }
 
     async fn fetch_woc_beef(&self, txid: &str) -> Result<FetchedTxSource, FetchError> {
@@ -361,53 +325,6 @@ impl ChainFetcher {
             kind: TxSourceKind::RawTx,
             bytes,
             provider: "bitails",
-        })
-    }
-
-    async fn fetch_junglebus_raw(&self, txid: &str) -> Result<FetchedTxSource, FetchError> {
-        let host = "junglebus.gorillapool.io";
-        let _permit = self
-            .limiter
-            .acquire(host, Duration::from_secs(8))
-            .await
-            .map_err(|_| FetchError::Transport("junglebus rate-limited".into()))?;
-        let url = format!("https://{host}/v1/transaction/get/{txid}");
-        let resp = self
-            .client
-            .get(&url)
-            .header("Accept", "application/json")
-            .send()
-            .await
-            .map_err(|e| FetchError::Transport(e.to_string()))?;
-        if resp.status().as_u16() == 429 || resp.status().is_server_error() {
-            self.limiter.note_rate_limited(host, None).await;
-            return Err(FetchError::Transport(format!("junglebus {}", resp.status())));
-        }
-        if !resp.status().is_success() {
-            return Err(FetchError::NotFound(txid.to_string()));
-        }
-        self.limiter.note_success(host).await;
-        let body: serde_json::Value = resp
-            .json()
-            .await
-            .map_err(|e| FetchError::Transport(e.to_string()))?;
-        let b64 = body
-            .get("transaction")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| FetchError::NotFound(txid.to_string()))?;
-        let bytes = BASE64
-            .decode(b64)
-            .map_err(|e| FetchError::Transport(e.to_string()))?;
-        if bytes.is_empty() {
-            return Err(FetchError::NotFound(txid.to_string()));
-        }
-        Ok(FetchedTxSource {
-            txid: txid.to_string(),
-            kind: TxSourceKind::RawTx,
-            bytes,
-            provider: "junglebus",
         })
     }
 

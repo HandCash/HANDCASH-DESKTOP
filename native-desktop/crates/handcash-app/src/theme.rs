@@ -3525,9 +3525,46 @@ textarea,
   border-radius: var(--hc-radius);
   background: var(--hc-surface-2, var(--hc-surface));
   overflow: hidden;
+  transition: border-color 350ms ease, background 350ms ease, box-shadow 350ms ease;
 }}
 .collect-collection[data-selected] {{
   border-color: color-mix(in srgb, var(--hc-accent) 65%, var(--hc-border));
+}}
+.collect-collection[data-populating="true"] {{
+  border-color: var(--hc-accent);
+  background: color-mix(in srgb, var(--hc-accent) 12%, var(--hc-surface-2, var(--hc-surface)));
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--hc-accent) 45%, transparent);
+}}
+.collect-pending-scan-pill {{
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  border: var(--hc-border-w) solid color-mix(in srgb, var(--hc-accent) 40%, var(--hc-border));
+  background: color-mix(in srgb, var(--hc-accent) 10%, var(--hc-surface-2, var(--hc-surface)));
+  color: var(--hc-fg);
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+}}
+.collect-pending-scan-dot {{
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--hc-accent);
+  flex-shrink: 0;
+}}
+.collect-collection-delta {{
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  margin-left: 6px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--hc-accent) 18%, transparent);
+  color: var(--hc-accent);
+  font-size: 11px;
+  font-weight: 600;
 }}
 .collect-collection-head {{
   display: grid;

@@ -525,6 +525,8 @@ impl ToolboxDb {
                 displayed_sats: spendable,
                 spendable_utxo_count: spendable_utxo_count.max(0) as u64,
                 item_count: item_count.max(0) as u64,
+                pending_ingestion_sats: 0,
+                pending_ingestion_count: 0,
             };
 
             Ok((

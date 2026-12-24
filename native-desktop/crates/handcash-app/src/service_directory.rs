@@ -37,6 +37,10 @@ pub const HANDCASH_TRUST_ROOT_PROTOCOL: (u8, &str) = (2, "handcash trust root");
 pub const HANDCASH_TRUST_ROOT_KEY_ID: &str = "1";
 
 pub const HANDCASH_BACKUP_SERVICE_ID: &str = "handcash-brc39-backup";
+pub const HANDCASH_MESSAGEBOX_SERVICE_ID: &str = "handcash-messagebox";
+
+/// Canonical HandCash official BRC-33 messagebox endpoint via `https://handcash.io/services`.
+pub const DEFAULT_HANDCASH_MESSAGEBOX_URL: &str = "https://handcash.io/services/v1/messagebox";
 
 /// BRC-211 service ids for HandCash-hosted Toolbox wallet storage (main / test).
 pub const HANDCASH_WALLET_STORAGE_SERVICE_ID_MAIN: &str = "handcash-wallet-storage";
@@ -113,6 +117,8 @@ const STORAGE_KEY: &str = "handcash.serviceDirectory.v1";
 const REACHABILITY_STORAGE_KEY: &str = "handcash.reachabilityManifests.v1";
 const SERVICES_OVERLAY_URL_STORAGE_KEY: &str = "handcash.servicesOverlayUrl.v1";
 const SERVICES_OVERLAY_CACHE_STORAGE_KEY: &str = "handcash.servicesOverlayCache.v1";
+const WALLET_STORAGE_PROVIDER_OVERRIDE_KEY: &str = "handcash.services.walletStorage.v1";
+const MESSAGEBOX_PROVIDER_OVERRIDE_KEY: &str = "handcash.services.messageboxUrl.v1";
 const DIRECTORY_PATH: &str = "/.well-known/handcash-service.json";
 const REACHABILITY_DOMAIN: &str = "bsv-reachability-v1";
 const REACHABILITY_READER_VERSION: i64 = 1;
@@ -1203,6 +1209,143 @@ pub fn set_services_overlay_url(
     let norm = normalize_https_service_base_url(trimmed).ok_or("invalid-url")?;
     let _ = services.durable.set(SERVICES_OVERLAY_URL_STORAGE_KEY, &norm, false);
     Ok(norm)
+}
+
+pub fn is_compressed_pubkey_hex(raw: &str) -> bool {
+    let s = raw.trim();
+    s.len() == 66
+        && (s.starts_with("02") || s.starts_with("03"))
+        && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// True when `url` points to a known HandCash BRC-CLOUD / services origin
+/// (with or without the `/v1/messagebox` suffix).
+pub fn is_known_handcash_messagebox_url(url: &str) -> bool {
+    let Some(norm) = normalize_https_service_base_url(url) else {
+        return false;
+    };
+    let stripped = norm
+        .trim_end_matches('/')
+        .strip_suffix("/v1/messagebox")
+        .unwrap_or(norm.trim_end_matches('/'));
+    KNOWN_HANDCASH_BACKUP_ORIGINS
+        .iter()
+        .any(|origin| stripped.eq_ignore_ascii_case(origin.trim_end_matches('/')))
+}
+
+/// Return the configured wallet-storage provider override (custom identity key or HTTPS URL),
+/// or `None` when using the default HandCash official wallet storage identity & endpoint.
+pub fn configured_wallet_storage_override(services: &AppServices) -> Option<String> {
+    services
+        .durable
+        .get(WALLET_STORAGE_PROVIDER_OVERRIDE_KEY)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// Persist a custom wallet-storage provider (compressed 66-hex identity public key or HTTPS URL),
+/// or clear (`None` / empty) to revert to HandCash's official wallet storage.
+pub fn set_wallet_storage_provider(
+    services: &AppServices,
+    raw: Option<&str>,
+) -> Result<Option<String>, &'static str> {
+    let trimmed = raw.map(str::trim).unwrap_or("");
+    if trimmed.is_empty() {
+        let _ = services.durable.remove(WALLET_STORAGE_PROVIDER_OVERRIDE_KEY);
+        return Ok(None);
+    }
+    if is_compressed_pubkey_hex(trimmed) {
+        let lower = trimmed.to_ascii_lowercase();
+        if lower == HANDCASH_WALLET_STORAGE_IDENTITY_KEY_MAIN
+            || lower == HANDCASH_WALLET_STORAGE_IDENTITY_KEY_TEST
+        {
+            let _ = services.durable.remove(WALLET_STORAGE_PROVIDER_OVERRIDE_KEY);
+            return Ok(None);
+        }
+        let _ = services.durable.set(WALLET_STORAGE_PROVIDER_OVERRIDE_KEY, &lower, false);
+        return Ok(Some(lower));
+    }
+    let norm = normalize_https_service_base_url(trimmed).ok_or("Enter an https:// URL or 66-char compressed identity key.")?;
+    if known_wallet_storage_identity_key_for_url(&norm).is_some() {
+        let _ = services.durable.remove(WALLET_STORAGE_PROVIDER_OVERRIDE_KEY);
+        return Ok(None);
+    }
+    let _ = services.durable.set(WALLET_STORAGE_PROVIDER_OVERRIDE_KEY, &norm, false);
+    Ok(Some(norm))
+}
+
+/// Return a custom messagebox override (compressed 66-hex identity key or HTTPS URL),
+/// or `None` when using HandCash's official identity & `https://handcash.io/services/v1/messagebox`.
+pub fn configured_messagebox_provider(services: &AppServices) -> Option<String> {
+    let raw = services.durable.get(MESSAGEBOX_PROVIDER_OVERRIDE_KEY)?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if is_compressed_pubkey_hex(trimmed) {
+        let lower = trimmed.to_ascii_lowercase();
+        if lower == HANDCASH_SERVICE_ROOT_KEY {
+            return None;
+        }
+        return Some(lower);
+    }
+    let norm = normalize_https_service_base_url(trimmed)?;
+    if is_known_handcash_messagebox_url(&norm) {
+        return None;
+    }
+    Some(norm)
+}
+
+/// Persist a custom messagebox provider (compressed 66-hex identity public key or HTTPS URL),
+/// or clear (`None` / empty) to revert to HandCash's official identity (`handcash.io/services`).
+pub fn set_messagebox_provider(
+    services: &AppServices,
+    raw: Option<&str>,
+) -> Result<Option<String>, &'static str> {
+    let trimmed = raw.map(str::trim).unwrap_or("");
+    if trimmed.is_empty() {
+        let _ = services.durable.remove(MESSAGEBOX_PROVIDER_OVERRIDE_KEY);
+        return Ok(None);
+    }
+    if is_compressed_pubkey_hex(trimmed) {
+        let lower = trimmed.to_ascii_lowercase();
+        if lower == HANDCASH_SERVICE_ROOT_KEY {
+            let _ = services.durable.remove(MESSAGEBOX_PROVIDER_OVERRIDE_KEY);
+            return Ok(None);
+        }
+        let _ = services.durable.set(MESSAGEBOX_PROVIDER_OVERRIDE_KEY, &lower, false);
+        return Ok(Some(lower));
+    }
+    let norm = normalize_https_service_base_url(trimmed)
+        .ok_or("Enter an https:// URL or 66-char compressed identity key.")?;
+    if is_known_handcash_messagebox_url(&norm) {
+        let _ = services.durable.remove(MESSAGEBOX_PROVIDER_OVERRIDE_KEY);
+        return Ok(None);
+    }
+    let _ = services.durable.set(MESSAGEBOX_PROVIDER_OVERRIDE_KEY, &norm, false);
+    Ok(Some(norm))
+}
+
+/// Resolve a messagebox endpoint for a service identity key via reachability manifests,
+/// the services overlay, or the canonical HandCash proxy (`https://handcash.io/services/v1/messagebox`).
+pub fn resolve_messagebox_endpoint(
+    services: &AppServices,
+    identity_key: &str,
+) -> ResolvedServiceEndpoint {
+    let fallback = if identity_key.trim().eq_ignore_ascii_case(HANDCASH_SERVICE_ROOT_KEY) {
+        Some(DEFAULT_HANDCASH_MESSAGEBOX_URL.to_string())
+    } else {
+        None
+    };
+    resolve_service_endpoint(
+        services,
+        &ServiceEndpointQuery {
+            identity_key: identity_key.trim().to_ascii_lowercase(),
+            service_type: HANDCASH_MESSAGEBOX_SERVICE_ID.to_string(),
+            chain: None,
+            fallback_url: fallback,
+        },
+    )
 }
 
 /// Persist normalized HTTPS endpoint mappings fetched from a services overlay,

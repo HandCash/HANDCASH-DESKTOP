@@ -10,7 +10,6 @@
 //! Every step yields immediately when Lane 0 (`Spend`) is active and terminates
 //! immediately when the account switches or locks.
 
-use crate::bills::BillPolicy;
 use crate::layers::HoldingFreshness;
 use crate::projector::{DirtySlices, ViewProjector};
 use crate::scheduler::WorkScheduler;
@@ -35,6 +34,8 @@ use tokio::sync::watch;
 
 const PROOF_POLL_SECS: u64 = 20;
 const BRC150_IDLE_SECS: u64 = 30;
+const BRC150_BACKLOG_SECS: u64 = 4;
+const BRC150_BATCH_SIZE: usize = 8;
 const INBOX_SWEEP_IDLE_SECS: u64 = 25;
 const DELTA_SEAL_SECS: u64 = 45;
 const MAX_BRC150_FETCH_HOPS_PER_ITEM: usize = 32;
@@ -174,10 +175,17 @@ pub fn spawn_background_runtime(
                     if *cancel_rx.borrow() || ctx.scheduler.is_spend_active() {
                         continue;
                     }
-                    let proven = run_brc150_pass(&ctx, 2).await;
+                    let (proven, checked) = run_brc150_pass_detailed(&ctx, BRC150_BATCH_SIZE).await;
                     if proven > 0 {
                         items_proven.fetch_add(proven, Ordering::AcqRel);
                     }
+                    let next_secs = if checked >= BRC150_BATCH_SIZE && !ctx.scheduler.is_spend_active() {
+                        BRC150_BACKLOG_SECS
+                    } else {
+                        BRC150_IDLE_SECS
+                    };
+                    brc150_tick = tokio::time::interval(Duration::from_secs(next_secs));
+                    brc150_tick.reset();
                 }
                 _ = sweep_tick.tick() => {
                     // Automatic background consolidation/inbox sweep is disabled.
@@ -428,13 +436,7 @@ pub(crate) async fn sync_tip_header_with_reorg_check(
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AddressIngestSummary {
-    pub scanned: usize,
-    pub imported: usize,
-    pub imported_sats: u64,
-}
+pub use crate::ingestion::AddressIngestSummary;
 
 /// Inspect unproven ancestors embedded in `beef_bytes` and return the first one
 /// that is already marked permanently rejected (`TX_INVALID`, `invalidated`, etc.)
@@ -1205,6 +1207,11 @@ pub async fn run_lane2_sync_pass(ctx: &BackgroundContext) -> Lane2SyncSummary {
                 out.address_sats_ingested = out.address_sats_ingested.saturating_add(ing.imported_sats);
             }
         }
+        if !ctx.scheduler.is_spend_active() {
+            let drained = crate::ingestion::drain_pending_ingestions(ctx).await;
+            out.address_utxos_ingested = out.address_utxos_ingested.saturating_add(drained.imported);
+            out.address_sats_ingested = out.address_sats_ingested.saturating_add(drained.imported_sats);
+        }
     }
 
     // 3c. Recover any pre-fix self-sent BRC-29 PeerPay outputs whose derivation nonce was
@@ -1221,6 +1228,7 @@ pub async fn run_lane2_sync_pass(ctx: &BackgroundContext) -> Lane2SyncSummary {
         || out.broadcasts_rejected > 0
         || out.txs_seen > 0
         || out.txs_orphaned > 0
+        || out.address_utxos_ingested > 0
     {
         let bal = ctx.store.balance_summary().ok();
         ctx.projector.mark_dirty(
@@ -1230,7 +1238,8 @@ pub async fn run_lane2_sync_pass(ctx: &BackgroundContext) -> Lane2SyncSummary {
                 balance: expired_reservations_released > 0
                     || out.proofs_settled > 0
                     || out.broadcasts_rejected > 0
-                    || out.txs_orphaned > 0,
+                    || out.txs_orphaned > 0
+                    || out.address_utxos_ingested > 0,
                 items: false,
                 activity: true,
                 sync: true,
@@ -1264,7 +1273,7 @@ pub fn ingest_discovered_address_output(
     source_bytes: &[u8],
     now_ms: i64,
 ) -> Result<bool, String> {
-    ingest_discovered_address_output_with_derivation(
+    crate::ingestion::verify_and_persist_output(
         store,
         address,
         expected_script,
@@ -1295,131 +1304,19 @@ pub fn ingest_discovered_address_output_with_derivation(
     derivation_json: Option<String>,
     now_ms: i64,
 ) -> Result<bool, String> {
-    let txid_low = txid.trim().to_ascii_lowercase();
-    if expected_satoshis <= 1 {
-        return Ok(false);
-    }
-    let outpoint = format!("{txid_low}.{vout}");
-    if !store
-        .get_utxos_by_outpoints(std::slice::from_ref(&outpoint))
-        .map_err(|e| e.to_string())?
-        .is_empty()
-    {
-        return Ok(false);
-    }
-
-    let network = if address.trim().starts_with(['m', 'n', '2']) {
-        Network::Testnet
-    } else {
-        Network::Mainnet
-    };
-
-    let (tx, verified_mined): (handcash_bitcoin::tx::Transaction, Option<(u64, String, Vec<u8>)>) =
-        match source_kind {
-            TxSourceKind::Beef => {
-                let mut beef = Beef::from_bytes(source_bytes)
-                    .map_err(|e| format!("invalid BEEF for {txid_low}: {e}"))?;
-                beef.link_matching_bumps();
-                let verified = crate::spend_pipeline::verify_beef_spv_in_store(
-                    store,
-                    &beef,
-                    Some(&txid_low),
-                    network,
-                    std::collections::HashMap::new(),
-                )
-                .map_err(|e| format!("BEEF SPV verification failed for {txid_low}: {e}"))?;
-                let tx = beef
-                    .find_tx(&txid_low)
-                    .cloned()
-                    .ok_or_else(|| format!("tx {txid_low} missing from BEEF"))?;
-                let mined = verified
-                    .mined_block_height
-                    .zip(verified.mined_merkle_root)
-                    .and_then(|(h, mr)| {
-                        beef.find_bump(&txid_low)
-                            .map(|b| (h, mr, b.to_bytes()))
-                    });
-                (tx, mined)
-            }
-            TxSourceKind::RawTx => {
-                let tx = handcash_bitcoin::tx::Transaction::from_bytes(source_bytes)
-                    .map_err(|e| format!("invalid raw tx for {txid_low}: {e}"))?;
-                // Raw tx has no verified BUMP — never credit as mined (`HC-S13-04`).
-                (tx, None)
-            }
-        };
-    let actual_txid = tx.txid_hex().map_err(|e| format!("txid calc failed: {e}"))?;
-    if !actual_txid.eq_ignore_ascii_case(&txid_low) {
-        return Err(format!("fetched txid mismatch: expected {txid_low}, got {actual_txid}"));
-    }
-    let Some(tx_out) = tx.outputs.get(vout as usize) else {
-        return Err(format!("output {outpoint} out of range"));
-    };
-    if tx_out.satoshis != expected_satoshis {
-        return Err(format!(
-            "output {outpoint} satoshis mismatch: indexer={}, tx={}",
-            expected_satoshis, tx_out.satoshis
-        ));
-    }
-    if tx_out.locking_script != expected_script {
-        return Err(format!("output {outpoint} locking script does not pay {address}"));
-    }
-
-    let kind_str = match source_kind {
-        TxSourceKind::Beef => "beef",
-        TxSourceKind::RawTx => "raw",
-    };
-    store
-        .upsert_tx_blob(&txid_low, kind_str, source_bytes, now_ms)
-        .map_err(|e| e.to_string())?;
-    let script_hash = store
-        .put_blob("script", expected_script, now_ms)
-        .map_err(|e| e.to_string())?;
-    let rec = handcash_storage::UtxoRecord {
-        outpoint: outpoint.clone(),
-        txid: txid_low.clone(),
+    crate::ingestion::verify_and_persist_output(
+        store,
+        address,
+        expected_script,
+        txid,
         vout,
-        satoshis: tx_out.satoshis,
-        basket: "default".into(),
-        state: handcash_storage::UtxoState::Spendable,
-        is_change: true,
+        expected_satoshis,
+        _indexer_confirmed,
+        source_kind,
+        source_bytes,
         derivation_json,
-        script_blob_hash: Some(script_hash),
-        spent_by_txid: None,
-    };
-    store.upsert_utxo(&rec, now_ms).map_err(|e| e.to_string())?;
-
-    if let Some(pkh) = handcash_storage::pub_key_hash_hex_from_p2pkh(expected_script) {
-        if let Ok(key_state) = store.record_incoming_key_funding(
-            &pkh,
-            "tier1_counterparty_hash_locked",
-            "identity_rooted",
-            Some("receive_address"),
-            Some("identity_self"),
-            now_ms,
-        ) {
-            let policy = BillPolicy::default();
-            if key_state == "exposed" && tx_out.satoshis < policy.dust_threshold_sats {
-                let _ = store.quarantine_utxo(&outpoint, now_ms);
-            }
-        }
-    }
-
-    let title = format!("Received {} sats", tx_out.satoshis);
-    let _ = store.record_received_activity_if_missing(
-        &txid_low,
-        tx_out.satoshis,
-        &title,
-        Some(address),
-        verified_mined.is_some(),
         now_ms,
-    );
-    if let Some((height, merkle_root, bump_bytes)) = verified_mined {
-        let _ = store.mark_tx_mined(&txid_low, height, &merkle_root, &bump_bytes, now_ms);
-    } else {
-        let _ = store.enqueue_proof_request(&txid_low, now_ms);
-    }
-    Ok(true)
+    )
 }
 
 /// Ingest a discovered receive-address output with safe `TxSourceKind::RawTx` fallback when
@@ -1439,48 +1336,18 @@ pub fn ingest_discovered_address_output_with_fallback(
     derivation_json: Option<String>,
     now_ms: i64,
 ) -> Result<bool, String> {
-    match ingest_discovered_address_output_with_derivation(
+    crate::ingestion::verify_and_persist_output_with_fallback(
         store,
         address,
         expected_script,
         txid,
         vout,
         expected_satoshis,
-        false,
         source_kind,
         source_bytes,
-        derivation_json.clone(),
+        derivation_json,
         now_ms,
-    ) {
-        Ok(inserted) => Ok(inserted),
-        Err(err) if source_kind == TxSourceKind::Beef => {
-            eprintln!(
-                "[address-scan] BEEF ingest failed for {} ({err}); falling back to unconfirmed raw tx + proof poll",
-                &txid[..txid.len().min(12)]
-            );
-            let Some(raw_bytes) = Beef::from_bytes(source_bytes)
-                .ok()
-                .and_then(|b| b.find_tx(txid).cloned())
-                .and_then(|tx| tx.to_bytes().ok())
-            else {
-                return Err(err);
-            };
-            ingest_discovered_address_output_with_derivation(
-                store,
-                address,
-                expected_script,
-                txid,
-                vout,
-                expected_satoshis,
-                false,
-                TxSourceKind::RawTx,
-                &raw_bytes,
-                derivation_json,
-                now_ms,
-            )
-        }
-        Err(err) => Err(err),
-    }
+    )
 }
 
 /// Ingest one known receive-address funding output (`satoshis > 1`) from an already-fetched
@@ -1497,52 +1364,27 @@ pub async fn ingest_single_tx_address_output_with_context(
     source_bytes: &[u8],
     derivation_json: Option<String>,
 ) -> Result<bool, String> {
-    let addr = address.trim();
-    let expected_script = handcash_bitcoin::signer::address_to_locking_script(addr)
-        .map_err(|e| format!("invalid receive address {addr}: {e}"))?;
-    if source_kind == TxSourceKind::Beef {
-        if let Ok(parsed) = Beef::from_bytes(source_bytes) {
-            for bump in &parsed.bumps {
-                let _ = load_or_fetch_verified_header(ctx, bump.block_height).await;
-            }
-        }
-    }
-    let inserted = ingest_discovered_address_output_with_fallback(
-        &ctx.store,
-        addr,
-        &expected_script,
+    crate::ingestion::ingest_single_tx_address_output(
+        ctx,
+        address,
         txid,
         vout,
         expected_satoshis,
         source_kind,
         source_bytes,
         derivation_json,
-        now_ms(),
-    )?;
-    if inserted {
-        let bal = ctx.store.balance_summary().ok();
-        ctx.projector.mark_dirty(
-            &ctx.account_id,
-            ctx.generation,
-            DirtySlices {
-                balance: true,
-                items: false,
-                activity: true,
-                sync: true,
-            },
-            bal,
-        );
-    }
-    Ok(inserted)
+    )
+    .await
 }
 
 /// Scan `address` for unspent BSV funding UTXOs (`satoshis > 1`) not yet in local SQLite,
-/// hydrate each from BEEF/raw tx, verify its script and value, and ingest into `AccountStore`.
+/// durably enqueue them into `pending_ingestion`, hydrate each from BEEF/raw tx, verify its
+/// script and value, and ingest into `AccountStore`.
 pub async fn ingest_receive_address_utxos_with_context(
     ctx: &BackgroundContext,
     address: &str,
 ) -> Result<AddressIngestSummary, String> {
-    ingest_receive_address_utxos_with_derivation(ctx, address, None).await
+    crate::ingestion::ingest_receive_address_utxos(ctx, address, None).await
 }
 
 /// Same as [`ingest_receive_address_utxos_with_context`] with optional BRC-42 `derivation_json`.
@@ -1551,106 +1393,7 @@ pub async fn ingest_receive_address_utxos_with_derivation(
     address: &str,
     derivation_json: Option<String>,
 ) -> Result<AddressIngestSummary, String> {
-    let addr = address.trim();
-    if addr.is_empty() {
-        return Ok(AddressIngestSummary::default());
-    }
-    let expected_script = handcash_bitcoin::signer::address_to_locking_script(addr)
-        .map_err(|e| format!("invalid receive address {addr}: {e}"))?;
-    let is_testnet = ctx.account_id.starts_with("test:") || ctx.fetcher.is_testnet();
-    let fetcher = ctx.fetcher.with_testnet(is_testnet);
-    let rows = fetcher
-        .fetch_address_unspent(addr)
-        .await
-        .map_err(|e| e.to_string())?;
-    let mut summary = AddressIngestSummary {
-        scanned: rows.len(),
-        imported: 0,
-        imported_sats: 0,
-    };
-    if rows.is_empty() {
-        return Ok(summary);
-    }
-
-    let candidates: Vec<_> = rows.into_iter().filter(|r| r.satoshis > 1).collect();
-    if candidates.is_empty() {
-        return Ok(summary);
-    }
-    let candidate_ops: Vec<String> = candidates
-        .iter()
-        .map(|r| format!("{}.{}", r.txid, r.vout))
-        .collect();
-    let existing_ops: HashSet<String> = ctx
-        .store
-        .get_utxos_by_outpoints(&candidate_ops)
-        .unwrap_or_default()
-        .into_iter()
-        .map(|u| u.outpoint)
-        .collect();
-    let missing: Vec<_> = candidates
-        .into_iter()
-        .filter(|r| !existing_ops.contains(&format!("{}.{}", r.txid, r.vout)))
-        .collect();
-    if missing.is_empty() {
-        return Ok(summary);
-    }
-
-    let now = now_ms();
-    for row in missing {
-        if ctx.scheduler.is_spend_active() {
-            break;
-        }
-        let Ok(src) = fetcher.fetch_tx_source(&row.txid, true).await else {
-            eprintln!("[address-scan] failed to fetch tx source");
-            continue;
-        };
-        // Pre-fetch verified headers for any BUMPs in the fetched BEEF so SPV verification
-        // can cryptographically confirm mined status without trusting indexer height assertions.
-        if src.kind == TxSourceKind::Beef {
-            if let Ok(parsed) = Beef::from_bytes(&src.bytes) {
-                for bump in &parsed.bumps {
-                    let _ = load_or_fetch_verified_header(ctx, bump.block_height).await;
-                }
-            }
-        }
-        match ingest_discovered_address_output_with_fallback(
-            &ctx.store,
-            addr,
-            &expected_script,
-            &row.txid,
-            row.vout,
-            row.satoshis,
-            src.kind,
-            &src.bytes,
-            derivation_json.clone(),
-            now,
-        ) {
-            Ok(true) => {
-                summary.imported += 1;
-                summary.imported_sats = summary.imported_sats.saturating_add(row.satoshis);
-            }
-            Ok(false) => {}
-            Err(err) => {
-                eprintln!("[address-scan] output ingest failed: {err}");
-            }
-        }
-    }
-
-    if summary.imported > 0 {
-        let bal = ctx.store.balance_summary().ok();
-        ctx.projector.mark_dirty(
-            &ctx.account_id,
-            ctx.generation,
-            DirtySlices {
-                balance: true,
-                items: false,
-                activity: true,
-                sync: true,
-            },
-            bal,
-        );
-    }
-    Ok(summary)
+    crate::ingestion::ingest_receive_address_utxos(ctx, address, derivation_json).await
 }
 
 fn legacy_self_peerpay_scanned() -> &'static Mutex<HashSet<String>> {
@@ -2032,10 +1775,16 @@ pub async fn load_or_fetch_verified_header(
 
 /// One Lane 3 idle pass: verify up to `max_items` unproven 1Sat items via BRC-150 off-thread.
 pub async fn run_brc150_pass(ctx: &BackgroundContext, max_items: usize) -> u64 {
+    run_brc150_pass_detailed(ctx, max_items).await.0
+}
+
+async fn run_brc150_pass_detailed(ctx: &BackgroundContext, max_items: usize) -> (u64, usize) {
     let Ok(items) = ctx.store.list_unproven_items(max_items) else {
-        return 0;
+        return (0, 0);
     };
+    let checked = items.len();
     let mut proven_count = 0u64;
+    let mut unproven_count = 0u64;
 
     for item in items {
         if ctx.scheduler.is_spend_active() {
@@ -2048,48 +1797,58 @@ pub async fn run_brc150_pass(ctx: &BackgroundContext, max_items: usize) -> u64 {
             None,
         )
         .await;
-        if let Brc150Verdict::Proven {
-            origin_outpoint,
-            content_type,
-            name,
-            issuer,
-            body_bytes,
-            ..
-        } = verdict
-        {
-            if ctx
-                .store
-                .mark_item_proven_brc150(
-                    &item.outpoint,
-                    &origin_outpoint,
-                    &content_type,
-                    name.as_deref(),
-                    issuer.as_deref(),
-                    Some(&body_bytes),
-                    now_ms(),
-                )
-                .is_ok()
-            {
-                proven_count += 1;
+        match verdict {
+            Brc150Verdict::Proven {
+                origin_outpoint,
+                content_type,
+                name,
+                issuer,
+                body_bytes,
+                ..
+            } => {
+                if ctx
+                    .store
+                    .mark_item_proven_brc150(
+                        &item.outpoint,
+                        &origin_outpoint,
+                        &content_type,
+                        name.as_deref(),
+                        issuer.as_deref(),
+                        Some(&body_bytes),
+                        now_ms(),
+                    )
+                    .is_ok()
+                {
+                    proven_count += 1;
+                    ctx.projector.mark_dirty(
+                        &ctx.account_id,
+                        ctx.generation,
+                        DirtySlices {
+                            balance: false,
+                            items: true,
+                            activity: false,
+                            sync: false,
+                        },
+                        None,
+                    );
+                }
+            }
+            Brc150Verdict::Unproven { reason, .. } => {
+                unproven_count += 1;
+                let _ = ctx
+                    .store
+                    .mark_item_brc150_attempted(&item.outpoint, &reason, now_ms());
             }
         }
     }
 
-    if proven_count > 0 {
-        ctx.projector.mark_dirty(
-            &ctx.account_id,
-            ctx.generation,
-            DirtySlices {
-                balance: false,
-                items: true,
-                activity: false,
-                sync: false,
-            },
-            None,
+    if checked > 0 {
+        eprintln!(
+            "[brc150] pass: checked={checked} proven={proven_count} unproven={unproven_count}"
         );
     }
 
-    proven_count
+    (proven_count, checked)
 }
 
 /// Verify BRC-150 lineage for `tip_outpoint`, hydrating any missing hop transactions

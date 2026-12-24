@@ -2,7 +2,7 @@
 
 pkgname=handcash-bin
 _name=handcash
-pkgver=1.3.725
+pkgver=2.1.7
 pkgrel=1
 pkgdesc="Official HandCash Desktop wallet (BETA) — self-custodial BRC-100 wallet"
 arch=('x86_64' 'aarch64')
@@ -37,10 +37,8 @@ source=("$_name.desktop")
 source_x86_64=("$url/releases/download/v$pkgver/HandCash-$pkgver-x64-linux.zip")
 source_aarch64=("$url/releases/download/v$pkgver/HandCash-$pkgver-arm64-linux.zip")
 sha256sums=('4c979049d7bb897cda24961a76c43bfe542214808d010e61835619927f0a85b2')
-# Placeholder for x86_64 until the fresh GitHub Release publishes both x64 and arm64 zips.
-# Run ./packaging/omarchy/update-from-release.sh vX.Y.Z once the new release tag is live.
-sha256sums_x86_64=('0000000000000000000000000000000000000000000000000000000000000000')
-sha256sums_aarch64=('236a087fe72b193614337f41bd701b3832e61192ac8a2b81b029de1bcf2a2d5c')
+sha256sums_x86_64=('d739a817c1a2ff7ca6f7221ef082465bfa5be81f1bab0e960114acafeeb8ba5b')
+sha256sums_aarch64=('ad4733243e7f2435509847a9d8ed8a1c46a469980d0b59a0ba259cc5e7173c7c')
 
 package() {
   cd "$srcdir/HandCash"
@@ -53,9 +51,15 @@ package() {
   install -Dm755 HandCash "$pkgdir/opt/$_name/HandCash"
   install -Dm644 handcash.png "$pkgdir/opt/$_name/handcash.png"
   install -Dm644 handcash.svg "$pkgdir/opt/$_name/handcash.svg"
-  install -Dm644 STUBS.txt "$pkgdir/opt/$_name/STUBS.txt"
-  install -Dm644 sbom.cdx.json "$pkgdir/opt/$_name/sbom.cdx.json"
-  install -Dm644 THIRD_PARTY_NOTICES.txt "$pkgdir/opt/$_name/THIRD_PARTY_NOTICES.txt"
+  if [[ -f STUBS.txt ]]; then
+    install -Dm644 STUBS.txt "$pkgdir/opt/$_name/STUBS.txt"
+  fi
+  if [[ -f sbom.cdx.json ]]; then
+    install -Dm644 sbom.cdx.json "$pkgdir/opt/$_name/sbom.cdx.json"
+  fi
+  if [[ -f THIRD_PARTY_NOTICES.txt ]]; then
+    install -Dm644 THIRD_PARTY_NOTICES.txt "$pkgdir/opt/$_name/THIRD_PARTY_NOTICES.txt"
+  fi
 
   # Wrapper in /usr/bin (not a symlink so /opt/handcash/HandCash resolves its own directory)
   install -dm755 "$pkgdir/usr/bin"
@@ -71,7 +75,9 @@ EOF
   install -Dm644 handcash.png "$pkgdir/usr/share/pixmaps/$_name.png"
 
   # Third-party notices and bundled license texts
-  install -Dm644 THIRD_PARTY_NOTICES.txt "$pkgdir/usr/share/licenses/$pkgname/THIRD_PARTY_NOTICES.txt"
+  if [[ -f THIRD_PARTY_NOTICES.txt ]]; then
+    install -Dm644 THIRD_PARTY_NOTICES.txt "$pkgdir/usr/share/licenses/$pkgname/THIRD_PARTY_NOTICES.txt"
+  fi
   if [[ -d LICENSES ]]; then
     while IFS= read -r -d '' f; do
       install -Dm644 "$f" "$pkgdir/usr/share/licenses/$pkgname/$f"

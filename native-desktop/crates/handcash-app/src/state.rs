@@ -12,7 +12,7 @@ use handcash_bitcoin::issuer::{
     verify_issuer_identity_package, verify_verified_issuer_list, VerifiedBapIdentity,
     VerifiedIssuerEntry,
 };
-use handcash_bitcoin::ord::parse_ord_envelope;
+use handcash_bitcoin::ord::{parse_map_fields, parse_ord_envelope};
 use handcash_bitcoin::recover::{find_recoverable_outputs, parse_recover_txid, RecoverableOutput};
 use handcash_bitcoin::signer::{address_to_locking_script, estimate_p2pkh_fee};
 use handcash_bitcoin::tx::{Transaction, TxOutput};
@@ -133,10 +133,11 @@ pub enum LabFeature {
     P2pAtomicSwaps,
     DeveloperTools,
     NightlyUpdater,
+    VaultRotation,
 }
 
 impl LabFeature {
-    pub const ALL: [LabFeature; 8] = [
+    pub const ALL: [LabFeature; 9] = [
         Self::LocalHandCashHosts,
         Self::ArcUsdc,
         Self::Solana,
@@ -145,6 +146,7 @@ impl LabFeature {
         Self::P2pAtomicSwaps,
         Self::DeveloperTools,
         Self::NightlyUpdater,
+        Self::VaultRotation,
     ];
 
     pub const fn key(self) -> &'static str {
@@ -157,6 +159,7 @@ impl LabFeature {
             Self::P2pAtomicSwaps => "p2pAtomicSwaps",
             Self::DeveloperTools => "developerTools",
             Self::NightlyUpdater => "nightlyUpdater",
+            Self::VaultRotation => "vaultRotation",
         }
     }
 
@@ -170,6 +173,7 @@ impl LabFeature {
             Self::P2pAtomicSwaps => "P2P atomic swaps",
             Self::DeveloperTools => "Developer tools",
             Self::NightlyUpdater => "Nightly updates",
+            Self::VaultRotation => "Cycle account (Vault rotation)",
         }
     }
 
@@ -183,6 +187,7 @@ impl LabFeature {
             Self::P2pAtomicSwaps => "Experimental: direct wallet-to-wallet HTLC swap offer book and standing offers. Standard Exolix swaps stay in core.",
             Self::DeveloperTools => "Internal diagnostics: live statechart inspector and signed chart apps in Settings.",
             Self::NightlyUpdater => "Receive prerelease builds from the nightly dev branch in addition to stable releases. Off by default; on this device only.",
+            Self::VaultRotation => "Experimental & high-risk: rotate vault root keys and move funds/items to a new vault. Hidden and disabled by default.",
         }
     }
 }
@@ -862,13 +867,19 @@ impl<'a> IssuerDisplayContext<'a> {
             })
             .cloned()
             .collect();
-        let trust = compute_issuer_trust_state(
-            &prof.identity_key,
-            &prof.name,
-            resolved_bap,
-            verified_list,
-            &filtered_known,
-        );
+        let trust = if norm_key.eq_ignore_ascii_case(
+            handcash_bitcoin::issuer::HANDCASH_VERIFIED_ISSUERS_CERTIFIER,
+        ) {
+            "listed"
+        } else {
+            compute_issuer_trust_state(
+                &prof.identity_key,
+                &prof.name,
+                resolved_bap,
+                verified_list,
+                &filtered_known,
+            )
+        };
         // Core identity key is always the primary issuer identifier; any linked BAP ID
         // acts strictly as an optional attestation (e.g. for verified-list matching).
         let core_ik = prof.identity_key;
@@ -907,13 +918,19 @@ impl<'a> IssuerDisplayContext<'a> {
             })
             .cloned()
             .collect();
-        let trust = compute_issuer_trust_state(
-            &bap.bap_id,
-            &bap.name,
-            Some(&bap.bap_id),
-            verified_list,
-            &filtered_known,
-        );
+        let trust = if norm_key.eq_ignore_ascii_case(
+            handcash_bitcoin::issuer::HANDCASH_VERIFIED_ISSUERS_CERTIFIER,
+        ) {
+            "listed"
+        } else {
+            compute_issuer_trust_state(
+                &bap.bap_id,
+                &bap.name,
+                Some(&bap.bap_id),
+                verified_list,
+                &filtered_known,
+            )
+        };
         ResolvedIssuerDisplay {
             identity_key: norm_key,
             label: bap.name,
@@ -978,6 +995,26 @@ pub struct ActivityDisplayMeta {
     pub assets: Vec<ActivityAssetDetail>,
 }
 
+/// Live or recently finished legacy wallet migration/import job shown as an Activity row
+/// with a visual progress bar so navigating away or hitting Back never stops the import.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LegacyMigrationJob {
+    pub id: String,
+    pub account_id: String,
+    pub source_id: String,
+    pub source_label: String,
+    /// `"running"` | `"waiting"` | `"paused"` | `"done"` | `"error"`
+    pub phase: String,
+    pub title: String,
+    pub detail: String,
+    pub swept_items: usize,
+    pub total_items: usize,
+    pub txs_sent: usize,
+    pub pending_retry_items: usize,
+    pub percent: Option<u8>,
+    pub updated_at_ms: i64,
+}
+
 #[derive(Clone, Debug, Default, Eq)]
 pub struct WalletSnapshot {
     pub balance: BalanceSummary,
@@ -991,6 +1028,7 @@ pub struct WalletSnapshot {
     pub activity_meta: Arc<HashMap<String, ActivityDisplayMeta>>,
     pub activity_total: u64,
     pub activity_next_cursor: Option<(i64, String)>,
+    pub migration_jobs: Arc<Vec<LegacyMigrationJob>>,
     pub own_profile: Option<AccountProfileView>,
     pub vault_accounts: Arc<Vec<VaultAccountRow>>,
     pub bridge_online: bool,
@@ -1020,6 +1058,8 @@ impl PartialEq for WalletSnapshot {
             && (Arc::ptr_eq(&self.activity, &other.activity) || self.activity == other.activity)
             && (Arc::ptr_eq(&self.activity_meta, &other.activity_meta)
                 || self.activity_meta == other.activity_meta)
+            && (Arc::ptr_eq(&self.migration_jobs, &other.migration_jobs)
+                || self.migration_jobs == other.migration_jobs)
             && (Arc::ptr_eq(&self.vault_accounts, &other.vault_accounts)
                 || self.vault_accounts == other.vault_accounts)
     }
@@ -1224,9 +1264,17 @@ pub fn apply_inscription_resolutions(
             .get("traits")
             .and_then(Value::as_array)
             .is_some_and(|a| !a.is_empty());
-        // Skip GorillaPool unindexed self-origin placeholders (TS `isPlaceholderResolution`).
+        // Skip GorillaPool unindexed self-origin placeholders (TS `isPlaceholderResolution`),
+        // but never drop records that carry issuer, signer, app, collection, name, or content.
+        let has_meta_fields = rec.get("name").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty())
+            || rec.get("issuer").or_else(|| rec.get("issuerKey")).or_else(|| rec.get("issuerIdentityKey")).and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty())
+            || rec.get("signer").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty())
+            || rec.get("app").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty())
+            || rec.get("collectionId").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty())
+            || rec.get("bapId").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty())
+            || rec.get("content").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty());
         if let Some(ro) = rec_origin {
-            if origin_art_key(ro) == out_us && rec_mime.is_none() && !has_traits {
+            if origin_art_key(ro) == out_us && rec_mime.is_none() && !has_traits && !has_meta_fields {
                 continue;
             }
             if origin_art_key(&item.origin_outpoint) == out_us && origin_art_key(ro) != out_us {
@@ -1496,51 +1544,44 @@ pub fn fill_item_art_from_cache(
     fill_item_art_from_cache_with_meta(raw, items, &HashMap::new(), item_art);
 }
 
-/// Last resort for items whose bytes never reached this device (legacy-address sweeps):
-/// GorillaPool `/content/{origin}` (TS `contentUrlForOrigin`). Only for image or
-/// unknown mime so a non-image inscription keeps the placeholder tile.
-pub fn fill_item_art_remote(
-    chain: &str,
-    items: &[ItemCardRow],
-    item_art: &mut HashMap<String, String>,
-) {
-    fill_item_art_remote_with_meta(chain, items, &HashMap::new(), item_art);
-}
-
-fn fill_item_art_remote_with_meta(
-    chain: &str,
-    items: &[ItemCardRow],
-    item_meta: &HashMap<String, ItemDisplayMeta>,
-    item_art: &mut HashMap<String, String>,
-) {
-    let base = if chain == "main" {
-        "https://ordinals.gorillapool.io"
+/// Extract an inscribed `image/*` payload directly from a transaction's locking script
+/// (`raw_tx` or `beef` bytes), using zero external image-hosting services.
+pub fn extract_ord_image_from_tx_source(
+    kind: &str,
+    bytes: &[u8],
+    txid: &str,
+    vout: u32,
+) -> Option<(String, Vec<u8>)> {
+    let txid_low = txid.trim().to_ascii_lowercase();
+    let tx: Transaction = if kind == "beef" {
+        if let Ok(beef) = Beef::from_bytes(bytes) {
+            beef.txs
+                .get(&txid_low)
+                .and_then(|bt| bt.tx.clone())
+                .or_else(|| {
+                    beef.txs
+                        .values()
+                        .find_map(|bt| bt.tx.as_ref().filter(|t| t.txid_hex().is_ok_and(|id| id.eq_ignore_ascii_case(&txid_low))).cloned())
+                })?
+        } else {
+            Transaction::from_bytes(bytes).ok()?
+        }
     } else {
-        "https://testnet.ordinals.gorillapool.io"
+        Transaction::from_bytes(bytes).ok()?
     };
-    for item in items {
-        if item_art.get(&item.outpoint).is_some_and(|src| !src.starts_with(&format!("{base}/content/"))) {
-            continue;
-        }
-        let mime = item.mime.to_ascii_lowercase();
-        if !(mime.starts_with("image/") || mime.is_empty() || mime == "application/octet-stream") {
-            continue;
-        }
-        let origin = origin_art_key(item_meta.get(&item.outpoint)
-            .and_then(|meta| meta.media_origin.as_deref())
-            .unwrap_or(&item.origin_outpoint));
-        let Some((txid, vout)) = origin.rsplit_once('_') else {
-            continue;
-        };
-        if txid.len() != 64
-            || !txid.bytes().all(|b| b.is_ascii_hexdigit())
-            || vout.is_empty()
-            || !vout.bytes().all(|b| b.is_ascii_digit())
-        {
-            continue;
-        }
-        item_art.insert(item.outpoint.clone(), format!("{base}/content/{origin}"));
+    let out = tx.outputs.get(vout as usize)?;
+    let ord = parse_ord_envelope(&out.locking_script)?;
+    let base_ct = ord
+        .content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if !base_ct.starts_with("image/") || ord.body.is_empty() || ord.body.len() > 1_048_576 {
+        return None;
     }
+    Some((base_ct, ord.body))
 }
 
 /// Format an integer token amount string with `dec` decimals and optional symbol
@@ -1582,25 +1623,6 @@ pub fn format_token_amount_str(raw_amt: &str, dec: u32, symbol: Option<&str>) ->
         Some(sym) => format!("{num} {sym}"),
         None => num,
     }
-}
-
-/// Build a GorillaPool `/content/{origin}` URL for a valid `txid_vout` / `txid.vout` outpoint.
-pub fn content_url_for_origin(chain: &str, raw_origin: &str) -> Option<String> {
-    let origin = origin_art_key(raw_origin);
-    let (txid, vout) = origin.rsplit_once('_')?;
-    if txid.len() != 64
-        || !txid.bytes().all(|b| b.is_ascii_hexdigit())
-        || vout.is_empty()
-        || !vout.bytes().all(|b| b.is_ascii_digit())
-    {
-        return None;
-    }
-    let base = if chain == "main" {
-        "https://ordinals.gorillapool.io"
-    } else {
-        "https://testnet.ordinals.gorillapool.io"
-    };
-    Some(format!("{base}/content/{origin}"))
 }
 
 /// Look up cached inscription resolution (`origin`, `name`, `app`, `media_origin`)
@@ -1658,14 +1680,14 @@ fn lookup_inscription_meta(
 }
 
 /// Resolve an activity item/token image across explicit URL, local snapshot art map,
-/// in-memory art cache, durable `handcash.itemArt.v1`, and GorillaPool `/content/{origin}`.
+/// in-memory art cache, and durable `handcash.itemArt.v1` (inscribed tx data only).
 fn resolve_activity_image(
     explicit: Option<&str>,
     candidate_keys: &[Option<&str>],
     art_by_key: &HashMap<String, String>,
     mem_art: Option<&HashMap<String, Option<String>>>,
     durable_art: Option<&serde_json::Map<String, Value>>,
-    chain: &str,
+    _chain: &str,
 ) -> Option<String> {
     if let Some(url) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
         return Some(url.to_string());
@@ -1711,12 +1733,6 @@ fn resolve_activity_image(
                     return Some(format!("data:{mime};base64,{b64}"));
                 }
             }
-        }
-    }
-    // 4. Remote GorillaPool `/content/{origin}` fallback.
-    for k in &norm_keys {
-        if let Some(url) = content_url_for_origin(chain, k) {
-            return Some(url);
         }
     }
     None
@@ -1958,7 +1974,7 @@ fn series_batch_label(names: &[String]) -> Option<String> {
 
 /// Parse a decrypted BRC-38 JSON document purely in memory into a read-only `WalletSnapshot`.
 /// Never touches SQLite or activates any signing engine.
-pub fn parse_brc38_readonly_snapshot(json: &str, chain: &str) -> Result<WalletSnapshot, String> {
+pub fn parse_brc38_readonly_snapshot(json: &str, _chain: &str) -> Result<WalletSnapshot, String> {
     let root: Value =
         serde_json::from_str(json).map_err(|e| format!("Invalid BRC-38 JSON: {e}"))?;
     let tables = root
@@ -2162,7 +2178,6 @@ pub fn parse_brc38_readonly_snapshot(json: &str, chain: &str) -> Result<WalletSn
     }
 
     let items_total = items.len() as u64;
-    fill_item_art_remote(chain, &items, &mut item_art);
 
     Ok(WalletSnapshot {
         balance: BalanceSummary {
@@ -2171,6 +2186,8 @@ pub fn parse_brc38_readonly_snapshot(json: &str, chain: &str) -> Result<WalletSn
             displayed_sats: spendable_sats,
             spendable_utxo_count,
             item_count: items_total,
+            pending_ingestion_sats: 0,
+            pending_ingestion_count: 0,
         },
         items: Arc::new(items),
         items_total,
@@ -2190,6 +2207,10 @@ pub struct BalanceSummary {
     pub displayed_sats: u64,
     pub spendable_utxo_count: u64,
     pub item_count: u64,
+    #[serde(default)]
+    pub pending_ingestion_sats: u64,
+    #[serde(default)]
+    pub pending_ingestion_count: u64,
 }
 
 impl From<BalanceBreakdown> for BalanceSummary {
@@ -2200,6 +2221,8 @@ impl From<BalanceBreakdown> for BalanceSummary {
             displayed_sats: b.displayed_sats,
             spendable_utxo_count: b.spendable_utxo_count,
             item_count: b.item_count,
+            pending_ingestion_sats: b.pending_ingestion_sats,
+            pending_ingestion_count: b.pending_ingestion_count,
         }
     }
 }
@@ -2255,6 +2278,8 @@ pub struct AppServices {
     item_art_inflight: Mutex<HashSet<String>>,
     /// Origins already queried against GorillaPool `/api/txos/outpoints` this session.
     meta_backfill_asked: Mutex<HashSet<String>>,
+    /// True while a background inscription-metadata backfill pass is actively running.
+    meta_backfill_running: std::sync::atomic::AtomicBool,
     /// Read-only in-memory cloud BRC-39 snapshots for viewed elsewhere-held accounts (`account_id -> WalletSnapshot`).
     /// Never activates a signing engine, never mutates holding, never writes signing SQLite.
     viewed_cloud_snapshots: Mutex<HashMap<String, WalletSnapshot>>,
@@ -2262,6 +2287,10 @@ pub struct AppServices {
     viewed_cloud_inflight: Mutex<HashSet<String>>,
     /// In-memory cache of remote developer server-wallet summaries & refresh state.
     pub dev_wallet_cache: Mutex<HashMap<String, crate::dev_keys::DevWalletCacheEntry>>,
+    /// Live background legacy-import migration jobs keyed by `source_id`.
+    legacy_migration_jobs: Mutex<HashMap<String, LegacyMigrationJob>>,
+    /// Cooperative pause flags for running legacy-import migration jobs keyed by `source_id`.
+    legacy_migration_stops: Mutex<HashMap<String, Arc<std::sync::atomic::AtomicBool>>>,
     /// Epoch ms of the last automatic peer identity sync attempt (30 s cooldown).
     last_peer_identity_sync_ms: std::sync::atomic::AtomicI64,
     /// Guard ensuring at most one BRC-249 background holding service loop runs per unlock session.
@@ -2397,9 +2426,12 @@ impl AppServices {
             activity_pages_loaded: Mutex::new(HashMap::new()),
             item_art_inflight: Mutex::new(HashSet::new()),
             meta_backfill_asked: Mutex::new(HashSet::new()),
+            meta_backfill_running: std::sync::atomic::AtomicBool::new(false),
             viewed_cloud_snapshots: Mutex::new(HashMap::new()),
             viewed_cloud_inflight: Mutex::new(HashSet::new()),
             dev_wallet_cache: Mutex::new(HashMap::new()),
+            legacy_migration_jobs: Mutex::new(HashMap::new()),
+            legacy_migration_stops: Mutex::new(HashMap::new()),
             last_peer_identity_sync_ms: std::sync::atomic::AtomicI64::new(0),
             holding_service_running: std::sync::atomic::AtomicBool::new(false),
             vault_discovery_inflight: std::sync::atomic::AtomicBool::new(false),
@@ -5157,16 +5189,30 @@ impl AppServices {
             ) {
                 snap.balance = bal.into();
             }
-            if let Ok(items) = self.engine.block_on(self.engine.read_items_page(
-                &summary.account_id,
-                summary.generation,
-                "1sat".to_string(),
-                None,
-                100,
-            )) {
-                snap.items = Arc::new(items.items);
-                snap.items_total = items.total;
+            let mut all_items = Vec::new();
+            let mut item_cursor: Option<(i64, String)> = None;
+            let mut total_items = 0u64;
+            for _ in 0..200 {
+                match self.engine.block_on(self.engine.read_items_page(
+                    &summary.account_id,
+                    summary.generation,
+                    "1sat".to_string(),
+                    item_cursor.clone(),
+                    100,
+                )) {
+                    Ok(page) => {
+                        total_items = page.total;
+                        all_items.extend(page.items);
+                        item_cursor = page.next_cursor;
+                        if item_cursor.is_none() {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
             }
+            snap.items = Arc::new(all_items);
+            snap.items_total = total_items;
             // Item art for the engine-store path: resolve each card's art blob and keep only
             // bounded `image/*` inscriptions, cached in memory by immutable `art_blob_hash`.
             let mut item_art = HashMap::new();
@@ -5261,10 +5307,6 @@ impl AppServices {
             );
         }
 
-        if !self.is_network_disabled() {
-            fill_item_art_remote_with_meta(&summary.chain, &snap.items, &snap.item_meta, Arc::make_mut(&mut snap.item_art));
-        }
-
         // 2d. BNT/IPT token & item holdings (native ledger + AccountStore + legacy ToolboxDb)
         //     and other-coin balances (read-only) from the shared TS coin-wallet records.
         snap.bnt_assets = Arc::new(crate::bnt_native::read_bnt_assets_for_snapshot(self, &summary));
@@ -5300,6 +5342,15 @@ impl AppServices {
             );
         }
         snap.activity_total = snap.activity_total.max(snap.activity.len() as u64);
+        if let Ok(jobs) = self.legacy_migration_jobs.lock() {
+            let mut list: Vec<LegacyMigrationJob> = jobs
+                .values()
+                .filter(|j| j.account_id == summary.account_id)
+                .cloned()
+                .collect();
+            list.sort_by(|a, b| b.updated_at_ms.cmp(&a.updated_at_ms));
+            snap.migration_jobs = Arc::new(list);
+        }
 
         // 5. Hydrate displayed balance from account-scoped `lastTrusted` durable cache ONLY when
         //    local wallet storage has no authoritative state yet (never resurrect a stale balance
@@ -5728,9 +5779,6 @@ impl AppServices {
                 Arc::make_mut(&mut snap.item_art),
             );
         }
-        if !self.is_network_disabled() {
-            fill_item_art_remote_with_meta(&summary.chain, &snap.items, &snap.item_meta, Arc::make_mut(&mut snap.item_art));
-        }
 
         snap.held_coins = self.read_held_coins(summary);
         snap.own_profile =
@@ -5779,28 +5827,28 @@ impl AppServices {
         (snap, balance_known)
     }
 
-    /// Prefetch missing collectable artwork in bounded parallel batches, storing results in
-    /// session memory and persisting bounded entries to the shared `handcash.itemArt.v1` cache.
+    /// Prefetch missing collectable artwork directly from inscribed transaction data
+    /// (local SQLite tx blobs first, then non-GorillaPool raw tx providers), persisting
+    /// extracted image blobs into SQLite `blobs`/`items.art_blob_hash` and `handcash.itemArt.v1`.
     pub fn prefetch_missing_item_art(self: &Arc<Self>, chain: &str, snap: &WalletSnapshot) {
         if snap.items.is_empty() || self.is_network_disabled() {
             return;
         }
         let svc = Arc::clone(self);
         let snap = snap.clone();
-        let base = if chain == "main" {
-            "https://ordinals.gorillapool.io"
-        } else {
-            "https://testnet.ordinals.gorillapool.io"
-        };
+        let chain = chain.to_string();
+        let session_target = self
+            .current_session_summary()
+            .map(|s| (s.account_id, s.generation));
         self.engine.runtime_handle().spawn(async move {
-            let mut missing: Vec<String> = Vec::new();
-            let mut seen: HashSet<String> = HashSet::new();
+            // Group missing origins by txid so batch-minted collections hydrate in a single tx read.
+            let mut by_txid: HashMap<String, Vec<(String, u32, Vec<String>)>> = HashMap::new();
+            let mut origin_index: HashMap<String, (String, usize)> = HashMap::new();
+            let mut all_origins: Vec<String> = Vec::new();
             {
                 let mem_guard = svc.item_art_mem.lock().ok();
                 let mut inflight_guard = svc.item_art_inflight.lock().ok();
                 for item in snap.items.iter() {
-                    // Skip only items that already have locally derived/cached bytes;
-                    // remote /content/ fallback URLs still need prefetching into local cache.
                     if snap
                         .item_art
                         .get(&item.outpoint)
@@ -5820,13 +5868,29 @@ impl AppServices {
                         .get(&item.outpoint)
                         .and_then(|m| m.media_origin.clone())
                         .unwrap_or_else(|| origin_art_key(&item.origin_outpoint));
-                    if !is_valid_origin_key(&origin) || !seen.insert(origin.clone()) {
+                    if !is_valid_origin_key(&origin) {
                         continue;
                     }
+                    if let Some((txid, idx)) = origin_index.get(&origin) {
+                        if let Some(entries) = by_txid.get_mut(txid) {
+                            entries[*idx].2.push(item.outpoint.clone());
+                        }
+                        continue;
+                    }
+                    let Some((txid_str, vout_str)) = origin.rsplit_once('_') else {
+                        continue;
+                    };
+                    let Ok(vout) = vout_str.parse::<u32>() else {
+                        continue;
+                    };
                     if mem_guard
                         .as_ref()
                         .is_some_and(|m| m.contains_key(&origin))
                     {
+                        continue;
+                    }
+                    let txid = txid_str.to_string();
+                    if !by_txid.contains_key(&txid) && by_txid.len() >= 32 {
                         continue;
                     }
                     if let Some(ref mut inflight) = inflight_guard {
@@ -5834,91 +5898,108 @@ impl AppServices {
                             continue;
                         }
                     }
-                    missing.push(origin);
-                    if missing.len() >= 32 {
-                        break;
-                    }
+                    let entries = by_txid.entry(txid.clone()).or_default();
+                    let idx = entries.len();
+                    entries.push((origin.clone(), vout, vec![item.outpoint.clone()]));
+                    origin_index.insert(origin.clone(), (txid, idx));
+                    all_origins.push(origin);
                 }
             }
-            if missing.is_empty() {
+            if by_txid.is_empty() {
                 return;
             }
-            let client = match reqwest::Client::builder()
-                .timeout(std::time::Duration::from_secs(8))
-                .build()
-            {
-                Ok(c) => c,
-                Err(_) => {
-                    if let Ok(mut inf) = svc.item_art_inflight.lock() {
-                        for o in &missing {
-                            inf.remove(o);
-                        }
-                    }
-                    return;
-                }
-            };
+            let tx_work: Vec<(String, Vec<(String, u32, Vec<String>)>)> =
+                by_txid.into_iter().collect();
             let mut new_durable: Vec<(String, String, String)> = Vec::new();
             let mut any_hit = false;
-            for chunk in missing.chunks(6) {
+            for chunk in tx_work.chunks(6) {
                 let mut handles = Vec::with_capacity(chunk.len());
-                for origin in chunk {
-                    let client = client.clone();
-                    let origin = origin.clone();
-                    let url = format!("{base}/content/{origin}");
+                for (txid, targets) in chunk {
+                    let svc_c = Arc::clone(&svc);
+                    let chain_c = chain.clone();
+                    let session_c = session_target.clone();
+                    let txid_c = txid.clone();
+                    let targets_c = targets.clone();
                     handles.push(tokio::spawn(async move {
-                        let resp = client.get(&url).send().await.ok()?;
-                        if !resp.status().is_success() {
-                            return Some((origin, None));
+                        let tx_source = if let Some((ref account_id, generation)) = session_c {
+                            svc_c
+                                .engine
+                                .hydrate_tx_bytes_direct(account_id, generation, &txid_c)
+                                .await
+                                .ok()
+                                .flatten()
+                        } else {
+                            svc_c
+                                .engine
+                                .fetch_raw_tx_direct(&chain_c, &txid_c)
+                                .await
+                                .ok()
+                                .flatten()
+                                .map(|b| ("raw_tx".to_string(), b))
+                        };
+                        let Some((kind, bytes)) = tx_source else {
+                            return (targets_c, None);
+                        };
+                        let mut extracted: Vec<(String, Option<(String, Vec<u8>)>, Vec<String>)> =
+                            Vec::with_capacity(targets_c.len());
+                        for (origin, vout, item_ops) in targets_c {
+                            let art = extract_ord_image_from_tx_source(&kind, &bytes, &txid_c, vout);
+                            extracted.push((origin, art, item_ops));
                         }
-                        let ct = resp
-                            .headers()
-                            .get(reqwest::header::CONTENT_TYPE)
-                            .and_then(|v| v.to_str().ok())
-                            .unwrap_or("")
-                            .split(';')
-                            .next()
-                            .unwrap_or("")
-                            .trim()
-                            .to_ascii_lowercase();
-                        if !ct.starts_with("image/") {
-                            return Some((origin, None));
-                        }
-                        let bytes = resp.bytes().await.ok()?;
-                        if bytes.is_empty() || bytes.len() > 1_048_576 {
-                            return Some((origin, None));
-                        }
-                        let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
-                        Some((origin, Some((ct, b64))))
+                        (Vec::new(), Some(extracted))
                     }));
                 }
                 for h in handles {
-                    if let Ok(Some((origin, res))) = h.await {
-                        if let Ok(mut inf) = svc.item_art_inflight.lock() {
-                            inf.remove(&origin);
+                    let Ok((unfetched_targets, extracted_opt)) = h.await else {
+                        continue;
+                    };
+                    if let Some(extracted) = extracted_opt {
+                        for (origin, art_opt, item_ops) in extracted {
+                            if let Ok(mut inf) = svc.item_art_inflight.lock() {
+                                inf.remove(&origin);
+                            }
+                            match art_opt {
+                                Some((mime, body)) => {
+                                    let b64 = base64::engine::general_purpose::STANDARD.encode(&body);
+                                    let uri = format!("data:{mime};base64,{b64}");
+                                    if let Ok(mut mem) = svc.item_art_mem.lock() {
+                                        mem.insert(origin.clone(), Some(uri));
+                                    }
+                                    if b64.len() <= 350_000 {
+                                        new_durable.push((origin, mime.clone(), b64));
+                                    }
+                                    if let Some((ref account_id, generation)) = session_target {
+                                        for op in item_ops {
+                                            let _ = svc
+                                                .engine
+                                                .attach_item_art_blob(
+                                                    account_id,
+                                                    generation,
+                                                    op,
+                                                    mime.clone(),
+                                                    body.clone(),
+                                                )
+                                                .await;
+                                        }
+                                    }
+                                    any_hit = true;
+                                }
+                                None => {
+                                    if let Ok(mut mem) = svc.item_art_mem.lock() {
+                                        mem.insert(origin, None);
+                                    }
+                                }
+                            }
                         }
-                        match res {
-                            Some((mime, b64)) => {
-                                let uri = format!("data:{mime};base64,{b64}");
-                                if let Ok(mut mem) = svc.item_art_mem.lock() {
-                                    mem.insert(origin.clone(), Some(uri));
-                                }
-                                // Keep durable itemArt cache within TS 256 KB per-item budget.
-                                if b64.len() <= 350_000 {
-                                    new_durable.push((origin, mime, b64));
-                                }
-                                any_hit = true;
-                            }
-                            None => {
-                                if let Ok(mut mem) = svc.item_art_mem.lock() {
-                                    mem.insert(origin, None);
-                                }
-                            }
+                    } else if let Ok(mut inf) = svc.item_art_inflight.lock() {
+                        for (origin, _, _) in unfetched_targets {
+                            inf.remove(&origin);
                         }
                     }
                 }
             }
             if let Ok(mut inf) = svc.item_art_inflight.lock() {
-                for o in &missing {
+                for o in &all_origins {
                     inf.remove(o);
                 }
             }
@@ -6166,8 +6247,16 @@ impl AppServices {
         }
     }
 
-    /// Bulk-resolve missing origin/app/signer/name metadata from GorillaPool once per session
-    /// (mirrors TS `src/wallet/originSigners.ts`), persisting hits to `handcash.inscriptionResolution.v1`.
+    /// True while a background inscription-metadata backfill pass is actively running.
+    pub fn is_meta_backfill_running(&self) -> bool {
+        self.meta_backfill_running
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Bulk-resolve missing origin/app/signer/issuer/name metadata directly from local SQLite
+    /// tx blobs and chain raw-tx providers (walking 1-sat FIFO parent lineage back to the
+    /// inscription origin when the current UTXO is a plain transfer/sweep output), persisting
+    /// hits to `handcash.inscriptionResolution.v1`.
     pub fn backfill_missing_inscription_metadata(
         self: &Arc<Self>,
         chain: &str,
@@ -6176,15 +6265,38 @@ impl AppServices {
         if snap.items.is_empty() || self.is_network_disabled() {
             return;
         }
+        if self
+            .meta_backfill_running
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            )
+            .is_err()
+        {
+            return;
+        }
         let svc = Arc::clone(self);
         let snap = snap.clone();
-        let base = if chain == "main" {
-            "https://ordinals.gorillapool.io"
-        } else {
-            "https://testnet.ordinals.gorillapool.io"
-        };
+        let chain = chain.to_string();
+        let session_target = self
+            .current_session_summary()
+            .map(|s| (s.account_id, s.generation));
         self.engine.runtime_handle().spawn(async move {
-            let mut candidates: Vec<String> = Vec::new();
+            struct MetaBackfillGuard(Arc<AppServices>);
+            impl Drop for MetaBackfillGuard {
+                fn drop(&mut self) {
+                    self.0
+                        .meta_backfill_running
+                        .store(false, std::sync::atomic::Ordering::Release);
+                    self.0.bump_patch();
+                }
+            }
+            let _meta_backfill_guard = MetaBackfillGuard(Arc::clone(&svc));
+
+            // Group ALL candidate outpoints by txid so batch transfers/mints parse each tx once.
+            let mut by_txid: HashMap<String, Vec<(String, u32, String)>> = HashMap::new();
             let mut seen: HashSet<String> = HashSet::new();
             {
                 let Ok(mut asked) = svc.meta_backfill_asked.lock() else {
@@ -6193,7 +6305,9 @@ impl AppServices {
                 for item in snap.items.iter() {
                     let meta = snap.item_meta.get(&item.outpoint);
                     let has_attribution = item.issuer_key.is_some()
-                        || meta.is_some_and(|m| m.signer.is_some() || m.app.is_some());
+                        || meta.is_some_and(|m| {
+                            m.signer.is_some() || m.app.is_some() || m.collection_id.is_some()
+                        });
                     let has_local_art = snap
                         .item_art
                         .get(&item.outpoint)
@@ -6203,150 +6317,229 @@ impl AppServices {
                     if has_attribution && !is_bare_item_name(item) && !needs_media_meta {
                         continue;
                     }
-                    for cand in [
-                        origin_art_key(&item.origin_outpoint),
-                        origin_art_key(&item.outpoint),
-                    ] {
-                        if is_valid_origin_key(&cand) && !asked.contains(&cand) && seen.insert(cand.clone()) {
-                            asked.insert(cand.clone());
-                            candidates.push(cand);
-                        }
+                    let tip_us = origin_art_key(&item.outpoint);
+                    let orig_us = origin_art_key(&item.origin_outpoint);
+                    // Prefer origin_outpoint when already distinct from tip; otherwise start at tip
+                    // and walk 1-sat FIFO ancestry back to the mint/inscription origin.
+                    let start = if is_valid_origin_key(&orig_us) && orig_us != tip_us {
+                        orig_us
+                    } else if is_valid_origin_key(&tip_us) {
+                        tip_us.clone()
+                    } else {
+                        continue;
+                    };
+                    if asked.contains(&start) || !seen.insert(start.clone()) {
+                        continue;
                     }
-                    if candidates.len() >= 100 {
-                        break;
-                    }
+                    let Some((txid_str, vout_str)) = start.rsplit_once('_') else {
+                        continue;
+                    };
+                    let Ok(vout) = vout_str.parse::<u32>() else {
+                        continue;
+                    };
+                    asked.insert(start.clone());
+                    by_txid
+                        .entry(txid_str.to_string())
+                        .or_default()
+                        .push((start, vout, tip_us));
                 }
             }
-            if candidates.is_empty() {
+            if by_txid.is_empty() {
                 return;
             }
-            let Ok(client) = reqwest::Client::builder()
-                .timeout(std::time::Duration::from_secs(12))
-                .build()
-            else {
-                return;
-            };
-            let url = format!("{base}/api/txos/outpoints?script=false");
-            let Ok(resp) = client
-                .post(&url)
-                .header("content-type", "application/json")
-                .header("accept", "application/json")
-                .json(&candidates)
-                .send()
-                .await
-            else {
-                return;
-            };
-            if !resp.status().is_success() {
-                return;
+
+            async fn fetch_parsed_tx(
+                svc: &Arc<AppServices>,
+                chain: &str,
+                session_target: &Option<(String, u64)>,
+                tx_cache: &Arc<tokio::sync::Mutex<HashMap<String, Option<Arc<Transaction>>>>>,
+                txid: &str,
+            ) -> Option<Arc<Transaction>> {
+                let txid_low = txid.trim().to_ascii_lowercase();
+                if txid_low.len() != 64 {
+                    return None;
+                }
+                {
+                    let guard = tx_cache.lock().await;
+                    if let Some(cached) = guard.get(&txid_low) {
+                        return cached.clone();
+                    }
+                }
+                let tx_source = if let Some((ref account_id, generation)) = session_target {
+                    svc.engine
+                        .hydrate_tx_bytes_direct(account_id, *generation, &txid_low)
+                        .await
+                        .ok()
+                        .flatten()
+                } else {
+                    svc.engine
+                        .fetch_raw_tx_direct(chain, &txid_low)
+                        .await
+                        .ok()
+                        .flatten()
+                        .map(|b| ("raw_tx".to_string(), b))
+                };
+                let parsed = tx_source.and_then(|(kind, bytes)| {
+                    if kind == "beef" {
+                        Beef::from_bytes(&bytes)
+                            .ok()
+                            .and_then(|beef| {
+                                beef.txs
+                                    .get(&txid_low)
+                                    .and_then(|bt| bt.tx.clone())
+                                    .or_else(|| {
+                                        beef.txs.values().find_map(|bt| {
+                                            bt.tx
+                                                .as_ref()
+                                                .filter(|t| {
+                                                    t.txid_hex()
+                                                        .is_ok_and(|id| id.eq_ignore_ascii_case(&txid_low))
+                                                })
+                                                .cloned()
+                                        })
+                                    })
+                            })
+                            .or_else(|| Transaction::from_bytes(&bytes).ok())
+                    } else {
+                        Transaction::from_bytes(&bytes).ok()
+                    }
+                }).map(Arc::new);
+                {
+                    let mut guard = tx_cache.lock().await;
+                    if guard.len() > 512 {
+                        guard.clear();
+                    }
+                    guard.insert(txid_low, parsed.clone());
+                }
+                parsed
             }
-            let Ok(Value::Array(rows)) = resp.json::<Value>().await else {
-                return;
-            };
-            let mut updates: Vec<(String, Value)> = Vec::new();
-            for row in rows {
-                let Some(obj) = row.as_object() else {
-                    continue;
-                };
-                let Some(outpoint) = obj.get("outpoint").and_then(Value::as_str) else {
-                    continue;
-                };
-                let origin_obj = obj.get("origin").and_then(Value::as_object);
-                let origin_op = origin_obj
-                    .and_then(|o| o.get("outpoint").and_then(Value::as_str))
-                    .unwrap_or(outpoint);
-                let data = origin_obj
-                    .and_then(|o| o.get("data"))
-                    .or_else(|| obj.get("data"))
-                    .and_then(Value::as_object);
-                let Some(data) = data else {
-                    continue;
-                };
-                let map = data.get("map").and_then(Value::as_object);
-                let insc_file = data
-                    .get("insc")
-                    .and_then(|i| i.get("file"))
-                    .and_then(Value::as_object);
-                let mime = insc_file
-                    .and_then(|f| f.get("type"))
-                    .and_then(Value::as_str)
-                    .map(str::trim)
+
+            fn extract_meta_record(
+                tx: &Transaction,
+                vout: u32,
+                origin_us: &str,
+                tip_us: &str,
+            ) -> Option<serde_json::Map<String, Value>> {
+                let tx_out = tx.outputs.get(vout as usize)?;
+                let ord = parse_ord_envelope(&tx_out.locking_script);
+                let map_fields = ord
+                    .as_ref()
+                    .map(|o| o.map_fields.clone())
+                    .unwrap_or_else(|| parse_map_fields(&tx_out.locking_script));
+                let sub_json = map_fields
+                    .get("subTypeData")
+                    .and_then(|raw| serde_json::from_str::<Value>(raw).ok());
+                let sub_obj = sub_json.as_ref().and_then(Value::as_object);
+                let ex = extract_issuer_from_tx(tx, vout as usize);
+                let tape = issuer_metadata_from_script(&tx_out.locking_script);
+                let mime = ord
+                    .as_ref()
+                    .map(|o| o.content_type.trim().to_string())
                     .filter(|s| !s.is_empty());
-                let name = map
-                    .and_then(|m| {
-                        m.get("name")
-                            .or_else(|| m.get("subTypeData").and_then(|s| s.get("name")))
+                let name = map_fields
+                    .get("name")
+                    .or_else(|| map_fields.get("subTypeData.name"))
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        sub_obj
+                            .and_then(|o| o.get("name").and_then(Value::as_str))
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                    });
+                let app = map_fields
+                    .get("app")
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                let collection_id = map_fields
+                    .get("subTypeData.collectionId")
+                    .or_else(|| map_fields.get("collectionId"))
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        sub_obj
+                            .and_then(|o| o.get("collectionId").and_then(Value::as_str))
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                    });
+                let content = map_fields
+                    .get("content")
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                let item_type = map_fields
+                    .get("type")
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                let sub_type = map_fields
+                    .get("subType")
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                let signer = ex.signer;
+                let issuer = ex
+                    .issuer_key
+                    .or(tape.issuer)
+                    .or_else(|| {
+                        map_fields
+                            .get("issuer")
+                            .or_else(|| map_fields.get("issuerKey"))
+                            .or_else(|| map_fields.get("issuerIdentityKey"))
+                            .and_then(|s| normalize_issuer_identity_key(s))
                     })
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty());
-                let app = map
-                    .and_then(|m| m.get("app"))
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty());
-                let collection_id = map
-                    .and_then(|m| {
-                        m.get("subTypeData")
-                            .and_then(|s| s.get("collectionId"))
-                            .or_else(|| m.get("collectionId"))
+                    .or_else(|| {
+                        sub_obj
+                            .and_then(|o| {
+                                o.get("issuer")
+                                    .or_else(|| o.get("issuerKey"))
+                                    .or_else(|| o.get("issuerIdentityKey"))
+                                    .and_then(Value::as_str)
+                            })
+                            .and_then(normalize_issuer_identity_key)
+                    });
+                let bap_id = ex
+                    .bap_id
+                    .or(tape.bap_id)
+                    .or_else(|| {
+                        map_fields
+                            .get("bapId")
+                            .and_then(|s| normalize_bap_id(s))
                     })
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty());
-                let signer = data
-                    .get("sigma")
-                    .and_then(Value::as_array)
-                    .and_then(|arr| arr.first())
-                    .and_then(|s| s.get("address"))
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty());
-                let issuer = map
-                    .and_then(|m| {
-                        m.get("issuer")
-                            .or_else(|| m.get("issuerKey"))
-                            .or_else(|| m.get("issuerIdentityKey"))
-                    })
-                    .and_then(Value::as_str)
-                    .and_then(normalize_issuer_identity_key);
-                let content = map
-                    .and_then(|m| m.get("content"))
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty());
-                let bap_id = map
-                    .and_then(|m| m.get("bapId"))
-                    .and_then(Value::as_str)
-                    .and_then(normalize_bap_id);
-                if name.is_none()
+                    .or_else(|| {
+                        sub_obj
+                            .and_then(|o| o.get("bapId").and_then(Value::as_str))
+                            .and_then(normalize_bap_id)
+                    });
+                let traits_val = sub_obj.and_then(|o| o.get("traits")).cloned();
+                if ord.is_none()
+                    && name.is_none()
                     && app.is_none()
+                    && collection_id.is_none()
                     && signer.is_none()
                     && issuer.is_none()
                     && mime.is_none()
                     && content.is_none()
                 {
-                    continue;
+                    return None;
                 }
                 let mut rec = serde_json::Map::new();
-                rec.insert("origin".into(), Value::String(origin_op.to_string()));
+                rec.insert("outpoint".into(), Value::String(tip_us.replace('_', ".")));
+                rec.insert("origin".into(), Value::String(origin_us.to_string()));
                 if let Some(n) = name {
-                    rec.insert("name".into(), Value::String(n.to_string()));
+                    rec.insert("name".into(), Value::String(n));
                 }
                 if let Some(a) = app {
-                    rec.insert("app".into(), Value::String(a.to_string()));
+                    rec.insert("app".into(), Value::String(a));
                 }
                 if let Some(c) = collection_id {
-                    rec.insert("collectionId".into(), Value::String(c.to_string()));
+                    rec.insert("collectionId".into(), Value::String(c));
                 }
                 if let Some(s) = signer {
-                    rec.insert("signer".into(), Value::String(s.to_string()));
+                    rec.insert("signer".into(), Value::String(s));
                 }
                 if let Some(m) = mime {
-                    rec.insert("mimeType".into(), Value::String(m.to_string()));
+                    rec.insert("mimeType".into(), Value::String(m));
                 }
                 if let Some(cnt) = content {
-                    rec.insert("content".into(), Value::String(cnt.to_string()));
+                    rec.insert("content".into(), Value::String(cnt));
                 }
                 if let Some(iss) = issuer {
                     rec.insert("issuer".into(), Value::String(iss));
@@ -6354,29 +6547,180 @@ impl AppServices {
                 if let Some(bid) = bap_id {
                     rec.insert("bapId".into(), Value::String(bid));
                 }
-                let rec_val = Value::Object(rec);
-                updates.push((origin_art_key(outpoint), rec_val.clone()));
-                if origin_art_key(origin_op) != origin_art_key(outpoint) {
-                    updates.push((origin_art_key(origin_op), rec_val));
+                if ex.issuer_attested {
+                    rec.insert("issuerAttested".into(), Value::Bool(true));
                 }
+                if let Some(t) = item_type {
+                    rec.insert("type".into(), Value::String(t));
+                }
+                if let Some(st) = sub_type {
+                    rec.insert("subType".into(), Value::String(st));
+                }
+                if let Some(tr) = traits_val {
+                    if tr.as_array().is_some_and(|a| !a.is_empty()) {
+                        rec.insert("traits".into(), tr);
+                    }
+                }
+                Some(rec)
             }
-            if updates.is_empty() {
-                return;
+
+            fn record_has_attribution(v: &Value) -> bool {
+                let Some(o) = v.as_object() else {
+                    return false;
+                };
+                o.get("issuer").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty())
+                    || o.get("signer").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty())
+                    || o.get("app").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty())
+                    || o.get("collectionId").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty())
             }
+
             let mut cache = svc
                 .durable
                 .get(INSCRIPTION_RESOLUTION_KEY)
                 .and_then(|raw| serde_json::from_str::<serde_json::Map<String, Value>>(&raw).ok())
                 .unwrap_or_default();
-            let mut changed = false;
-            for (k, v) in updates {
-                if !cache.contains_key(&k) {
-                    cache.insert(k, v);
-                    changed = true;
+            let tx_cache: Arc<tokio::sync::Mutex<HashMap<String, Option<Arc<Transaction>>>>> =
+                Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+            let mut dirty_since_flush = false;
+            let mut any_written = false;
+            let tx_work: Vec<(String, Vec<(String, u32, String)>)> = by_txid.into_iter().collect();
+            let total_chunks = tx_work.len().div_ceil(6);
+            const MAX_ORIGIN_HOPS: usize = 24;
+            for (chunk_idx, chunk) in tx_work.chunks(6).enumerate() {
+                let mut handles = Vec::with_capacity(chunk.len());
+                for (txid, targets) in chunk {
+                    let svc_c = Arc::clone(&svc);
+                    let chain_c = chain.clone();
+                    let session_c = session_target.clone();
+                    let tx_cache_c = Arc::clone(&tx_cache);
+                    let txid_c = txid.clone();
+                    let targets_c = targets.clone();
+                    handles.push(tokio::spawn(async move {
+                        let Some(start_tx) =
+                            fetch_parsed_tx(&svc_c, &chain_c, &session_c, &tx_cache_c, &txid_c).await
+                        else {
+                            return Vec::new();
+                        };
+                        let mut out_updates: Vec<(String, Value)> = Vec::new();
+                        for (cand, start_vout, tip_us) in targets_c {
+                            let mut cur_txid = txid_c.clone();
+                            let mut cur_vout = start_vout;
+                            let mut cur_tx = Arc::clone(&start_tx);
+                            let mut visited: HashSet<String> = HashSet::new();
+                            let mut resolved: Option<(String, serde_json::Map<String, Value>)> = None;
+                            for _hop in 0..MAX_ORIGIN_HOPS {
+                                let cur_us = format!("{cur_txid}_{cur_vout}");
+                                if !visited.insert(cur_us.clone()) {
+                                    break;
+                                }
+                                if let Some(rec) = extract_meta_record(&cur_tx, cur_vout, &cur_us, &tip_us) {
+                                    resolved = Some((cur_us, rec));
+                                    break;
+                                }
+                                // Plain 1-sat transfer/sweep output: walk 1-sat FIFO parent input.
+                                let Some(cur_out) = cur_tx.outputs.get(cur_vout as usize) else {
+                                    break;
+                                };
+                                if cur_out.satoshis != 1 {
+                                    break;
+                                }
+                                let mut preceding_out: u64 = 0;
+                                for prev_out in cur_tx.outputs.iter().take(cur_vout as usize) {
+                                    preceding_out = preceding_out.saturating_add(prev_out.satoshis);
+                                }
+                                let mut preceding_in: u64 = 0;
+                                let mut next_hop: Option<(String, u32)> = None;
+                                for inp in cur_tx.inputs.iter() {
+                                    let Some(prev_tx) = fetch_parsed_tx(
+                                        &svc_c,
+                                        &chain_c,
+                                        &session_c,
+                                        &tx_cache_c,
+                                        &inp.prev_txid,
+                                    )
+                                    .await
+                                    else {
+                                        break;
+                                    };
+                                    let Some(prev_out) = prev_tx.outputs.get(inp.prev_vout as usize) else {
+                                        break;
+                                    };
+                                    let in_sats = prev_out.satoshis;
+                                    if in_sats == 1 && preceding_in == preceding_out {
+                                        next_hop = Some((inp.prev_txid.to_ascii_lowercase(), inp.prev_vout));
+                                        break;
+                                    }
+                                    preceding_in = preceding_in.saturating_add(in_sats);
+                                    if preceding_in > preceding_out {
+                                        break;
+                                    }
+                                }
+                                let Some((parent_txid, parent_vout)) = next_hop else {
+                                    break;
+                                };
+                                let Some(parent_tx) = fetch_parsed_tx(
+                                    &svc_c,
+                                    &chain_c,
+                                    &session_c,
+                                    &tx_cache_c,
+                                    &parent_txid,
+                                )
+                                .await
+                                else {
+                                    break;
+                                };
+                                cur_txid = parent_txid;
+                                cur_vout = parent_vout;
+                                cur_tx = parent_tx;
+                            }
+                            if let Some((orig_us, rec)) = resolved {
+                                let val = Value::Object(rec);
+                                out_updates.push((tip_us.clone(), val.clone()));
+                                if cand != tip_us {
+                                    out_updates.push((cand, val.clone()));
+                                }
+                                if orig_us != tip_us {
+                                    out_updates.push((orig_us, val));
+                                }
+                            }
+                        }
+                        out_updates
+                    }));
+                }
+                for h in handles {
+                    let Ok(updates) = h.await else {
+                        continue;
+                    };
+                    for (k, v) in updates {
+                        let should_write = match cache.get(&k) {
+                            None => true,
+                            Some(existing) => !record_has_attribution(existing) && record_has_attribution(&v),
+                        };
+                        if should_write {
+                            cache.insert(k, v);
+                            dirty_since_flush = true;
+                            any_written = true;
+                        }
+                    }
+                }
+                let is_flush_point = chunk_idx == 0 || (chunk_idx + 1) % 3 == 0 || chunk_idx + 1 == total_chunks;
+                if dirty_since_flush && is_flush_point {
+                    while cache.len() > 25_000 {
+                        if let Some(first_key) = cache.keys().next().cloned() {
+                            cache.remove(&first_key);
+                        } else {
+                            break;
+                        }
+                    }
+                    if let Ok(body) = serde_json::to_string(&Value::Object(cache.clone())) {
+                        let _ = svc.durable.set(INSCRIPTION_RESOLUTION_KEY, &body, false);
+                    }
+                    dirty_since_flush = false;
+                    svc.bump_patch();
                 }
             }
-            if changed {
-                while cache.len() > 2000 {
+            if dirty_since_flush {
+                while cache.len() > 25_000 {
                     if let Some(first_key) = cache.keys().next().cloned() {
                         cache.remove(&first_key);
                     } else {
@@ -6387,6 +6731,11 @@ impl AppServices {
                     let _ = svc.durable.set(INSCRIPTION_RESOLUTION_KEY, &body, false);
                 }
                 svc.bump_patch();
+            }
+            if any_written {
+                let refreshed = svc.read_snapshot();
+                svc.prefetch_missing_item_art(&chain, &refreshed);
+                svc.maybe_sync_missing_identities_from_peers(&chain, &refreshed);
             }
         });
     }
@@ -7549,7 +7898,7 @@ impl AppServices {
                         any_proven = true;
                     }
 
-                    // Resolve image: local art map -> engine blob cache -> item_art_mem -> durable cache -> GorillaPool content URL.
+                    // Resolve image: local art map -> engine blob cache -> item_art_mem -> durable cache.
                     let mut img = resolve_activity_image(
                         None,
                         &[
@@ -10495,6 +10844,8 @@ impl AppServices {
                 Ok(snap) => {
                     if !snap.items.is_empty() {
                         svc.prefetch_missing_item_art(&chain, &snap);
+                        svc.backfill_missing_inscription_metadata(&chain, &snap);
+                        svc.maybe_sync_missing_identities_from_peers(&chain, &snap);
                     }
                     svc.save_persisted_viewed_snapshot(&account_id, &snap);
                     if let Ok(mut cache) = svc.viewed_cloud_snapshots.lock() {
@@ -10781,12 +11132,450 @@ impl AppServices {
             .run_brc150_pass(&summary.account_id, summary.generation, 10)
             .await
             .unwrap_or(0);
+        self.mark_history_backup_dirty();
+        self.bump_patch();
         Ok(format!(
             "Claimed {} item output(s) from {} ({} BRC-150 proven).",
             stats.items.max(scan.outputs.len()),
             truncate_mid(&scan.txid, 8),
             proven
         ))
+    }
+
+    /// Directly internalize a signed & broadcast legacy sweep transaction from its raw bytes
+    /// (no external indexer round-trip required) so every batch of imported 1-sat NFTs and any
+    /// BSV outputs immediately land in `AccountStore`, Collectables, and Activity.
+    pub async fn internalize_raw_sweep_tx_async(
+        &self,
+        raw_txid: &str,
+        raw_bytes: &[u8],
+        source_label: Option<&str>,
+    ) -> Result<usize, String> {
+        let txid = parse_recover_txid(raw_txid)?;
+        let summary = self
+            .current_session_summary()
+            .ok_or_else(|| "Unlock the wallet first.".to_string())?;
+        let tx = Transaction::from_bytes(raw_bytes).map_err(|e| e.to_string())?;
+        let computed_txid = tx.txid_hex().map_err(|e| e.to_string())?;
+        if computed_txid != txid {
+            return Err("Raw sweep transaction bytes do not match txid.".into());
+        }
+
+        let root_lock = address_to_locking_script(&summary.address).map_err(|e| e.to_string())?;
+        let mut targets: Vec<(String, Vec<u8>, Option<String>)> =
+            vec![(summary.address.clone(), root_lock.clone(), None)];
+        if let Ok(issued) = crate::coin_wallet::list_issued_bsv_receive_addresses(
+            self,
+            crate::coin_wallet::BSV_RECEIVE_LOOKAHEAD,
+        ) {
+            for (idx, addr, _) in issued {
+                if let Ok(script) = address_to_locking_script(&addr) {
+                    targets.push((
+                        addr,
+                        script,
+                        Some(handcash_engine::background::bsv_receive_derivation_json(idx)),
+                    ));
+                }
+            }
+        }
+
+        let mut funding_imported = 0usize;
+        let mut one_sat_vouts: Vec<u32> = Vec::new();
+        for (vout, out) in tx.outputs.iter().enumerate() {
+            if out.satoshis == 1
+                && targets
+                    .iter()
+                    .any(|(_, script, _)| handcash_bitcoin::recover::script_pays_lock(&out.locking_script, script))
+            {
+                one_sat_vouts.push(vout as u32);
+                continue;
+            }
+            if out.satoshis <= 1 {
+                continue;
+            }
+            if let Some((addr, _, deriv)) =
+                targets.iter().find(|(_, script, _)| *script == out.locking_script)
+            {
+                if matches!(
+                    self.engine
+                        .ingest_tx_address_output_with_derivation(
+                            &summary.account_id,
+                            summary.generation,
+                            addr,
+                            &txid,
+                            vout as u32,
+                            out.satoshis,
+                            handcash_net::TxSourceKind::RawTx,
+                            raw_bytes,
+                            deriv.clone(),
+                        )
+                        .await,
+                    Ok(true)
+                ) {
+                    funding_imported += 1;
+                }
+            }
+        }
+
+        if funding_imported > 0 {
+            if let Ok(bal) = self
+                .engine
+                .read_balance(&summary.account_id, summary.generation)
+                .await
+            {
+                self.persist_last_trusted_balance(&summary, bal.displayed_sats);
+            }
+        }
+
+        let one_sat_count = one_sat_vouts.len();
+        if one_sat_count > 0 {
+            let now = now_ms();
+            let raw_b64 = base64::engine::general_purpose::STANDARD.encode(raw_bytes);
+            let mut outs = Vec::with_capacity(one_sat_count);
+            let mut recovered_items: Vec<(ItemCardRow, Option<Vec<u8>>)> =
+                Vec::with_capacity(one_sat_count);
+            for (i, vout) in one_sat_vouts.iter().copied().enumerate() {
+                let Some(tx_out) = tx.outputs.get(vout as usize) else {
+                    continue;
+                };
+                let script_b64 =
+                    base64::engine::general_purpose::STANDARD.encode(&tx_out.locking_script);
+                let mut ci = serde_json::Map::new();
+                let mut item_origin = format!("{txid}.{vout}");
+                let mut item_name = String::new();
+                let mut item_mime = String::new();
+                let mut item_art_bytes: Option<Vec<u8>> = None;
+                let mut extracted_issuer = extract_issuer_from_tx(&tx, vout as usize);
+                if let Some(po) = extracted_issuer.provenance_origin.take() {
+                    item_origin = po;
+                }
+                if extracted_issuer.issuer_key.is_none() || extracted_issuer.bap_id.is_none() {
+                    let tape = issuer_metadata_from_script(&tx_out.locking_script);
+                    if extracted_issuer.issuer_key.is_none() {
+                        extracted_issuer.issuer_key = tape.issuer;
+                    }
+                    if extracted_issuer.bap_id.is_none() {
+                        extracted_issuer.bap_id = tape.bap_id;
+                    }
+                }
+                ci.insert("origin".into(), Value::from(item_origin.clone()));
+                if let Some(ref iss) = extracted_issuer.issuer_key {
+                    ci.insert("issuer".into(), Value::from(iss.clone()));
+                }
+                if let Some(ref bap) = extracted_issuer.bap_id {
+                    ci.insert("bapId".into(), Value::from(bap.clone()));
+                }
+                if let Some(ord) = parse_ord_envelope(&tx_out.locking_script) {
+                    if !ord.content_type.is_empty() {
+                        item_mime = ord.content_type.clone();
+                        ci.insert("contentType".into(), Value::from(ord.content_type));
+                        let ct_low = item_mime.trim().to_ascii_lowercase();
+                        let base_ct = ct_low.split(';').next().unwrap_or("").trim();
+                        if !ord.body.is_empty() {
+                            let is_img =
+                                base_ct.starts_with("image/") && ord.body.len() <= 262_144;
+                            let is_glb = (base_ct == "model/gltf-binary"
+                                && ord.body.starts_with(b"glTF")
+                                && ord.body.len() <= crate::bnt_native::BNT_MAX_CONTENT_BYTES)
+                                || (base_ct == "model/gltf+json"
+                                    && ord.body.len() <= crate::bnt_native::BNT_MAX_CONTENT_BYTES);
+                            if is_img || is_glb {
+                                item_art_bytes = Some(ord.body);
+                            }
+                        }
+                    }
+                    if let Some(name) = ord
+                        .map_fields
+                        .get("name")
+                        .or_else(|| ord.map_fields.get("subTypeData.name"))
+                        .filter(|s| !s.trim().is_empty())
+                    {
+                        item_name = name.trim().to_string();
+                        ci.insert("name".into(), Value::from(name.trim()));
+                    }
+                }
+                recovered_items.push((
+                    ItemCardRow {
+                        outpoint: format!("{txid}.{vout}"),
+                        origin_outpoint: item_origin,
+                        basket: "1sat".to_string(),
+                        authenticity_status: "unproven".to_string(),
+                        authenticity_reason: None,
+                        verified_at_ms: None,
+                        issuer_key: extracted_issuer.issuer_key,
+                        name: item_name,
+                        mime: item_mime,
+                        art_blob_hash: None,
+                        sort_key: now + (i as i64) + 1,
+                    },
+                    item_art_bytes,
+                ));
+                outs.push(serde_json::json!({
+                    "outputId": now + (i as i64) + 1,
+                    "transactionId": 1,
+                    "txid": txid,
+                    "vout": vout,
+                    "satoshis": tx_out.satoshis,
+                    "basketId": 2,
+                    "spendable": true,
+                    "change": false,
+                    "lockingScript": script_b64,
+                    "customInstructions": Value::Object(ci).to_string(),
+                }));
+            }
+
+            let noun = if one_sat_count == 1 { "item" } else { "items" };
+            let desc = match source_label.map(str::trim).filter(|s| !s.is_empty()) {
+                Some(lbl) => format!("Imported {one_sat_count} {noun} from {lbl}"),
+                None => format!("Imported {one_sat_count} {noun}"),
+            };
+            let mut tx_obj = serde_json::Map::new();
+            tx_obj.insert("transactionId".into(), Value::from(1));
+            tx_obj.insert("txid".into(), Value::from(txid.clone()));
+            tx_obj.insert("status".into(), Value::from("completed"));
+            tx_obj.insert("isOutgoing".into(), Value::from(false));
+            tx_obj.insert("satoshis".into(), Value::from(one_sat_count as i64));
+            tx_obj.insert("description".into(), Value::from(desc));
+            tx_obj.insert("created_at".into(), Value::from(now));
+            tx_obj.insert("rawTx".into(), Value::from(raw_b64));
+
+            let doc = serde_json::json!({
+                "brc": 38,
+                "schema": "brc-38",
+                "tables": {
+                    "outputBaskets": [
+                        { "basketId": 1, "name": "default" },
+                        { "basketId": 2, "name": "1sat" }
+                    ],
+                    "provenTxs": [],
+                    "provenTxReqs": [],
+                    "transactions": [Value::Object(tx_obj)],
+                    "outputs": outs,
+                }
+            });
+            let _ = self
+                .engine
+                .import_brc38(&summary.account_id, summary.generation, doc.to_string())
+                .await
+                .map_err(|e| e.to_string())?;
+            for (item_row, art_bytes) in recovered_items {
+                let _ = self
+                    .engine
+                    .upsert_item_with_art(&summary.account_id, summary.generation, item_row, art_bytes)
+                    .await;
+            }
+        }
+
+        if funding_imported > 0 || one_sat_count > 0 {
+            self.mark_history_backup_dirty();
+            self.bump_patch();
+        }
+        Ok(one_sat_count.saturating_add(funding_imported))
+    }
+
+    pub fn is_legacy_migration_running(&self, source_id: &str) -> bool {
+        self.legacy_migration_stops
+            .lock()
+            .ok()
+            .is_some_and(|g| g.contains_key(source_id))
+    }
+
+    pub fn legacy_migration_job(&self, source_id: &str) -> Option<LegacyMigrationJob> {
+        self.legacy_migration_jobs
+            .lock()
+            .ok()
+            .and_then(|g| g.get(source_id).cloned())
+    }
+
+    pub fn pause_legacy_item_import(&self, source_id: &str) {
+        let was_running = self
+            .legacy_migration_stops
+            .lock()
+            .ok()
+            .and_then(|stops| stops.get(source_id).cloned())
+            .map(|flag| {
+                flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                true
+            })
+            .unwrap_or(false);
+        if let Ok(mut jobs) = self.legacy_migration_jobs.lock() {
+            if let Some(job) = jobs.get_mut(source_id) {
+                if was_running {
+                    job.detail = "Pausing…".to_string();
+                } else {
+                    job.phase = "paused".to_string();
+                    job.detail = "Paused.".to_string();
+                }
+                job.updated_at_ms = now_ms();
+            }
+        }
+        self.bump_patch();
+    }
+
+    pub fn dismiss_legacy_migration_job(&self, source_id: &str) {
+        if let Ok(stops) = self.legacy_migration_stops.lock() {
+            if let Some(flag) = stops.get(source_id) {
+                flag.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        if let Ok(mut jobs) = self.legacy_migration_jobs.lock() {
+            jobs.remove(source_id);
+        }
+        self.bump_patch();
+    }
+
+    /// Launch a batched 1-sat legacy item migration on the engine runtime so it survives
+    /// Back navigation and tab switches and renders live as a progress-bar row in Activity.
+    pub fn start_legacy_item_import(
+        self: &Arc<Self>,
+        source_id: String,
+        selected_outpoints: Option<Vec<String>>,
+        allow_main_wallet_fee_funding: bool,
+    ) -> Result<(), String> {
+        let summary = self
+            .current_session_summary()
+            .ok_or_else(|| "Unlock your wallet before importing items.".to_string())?;
+        let scope = crate::legacy_import::AccountScope::from_summary(&summary);
+        let src = crate::legacy_import::get_source_for_account(self, &scope, &source_id)
+            .ok_or_else(|| "Imported source not found.".to_string())?;
+        let stop_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        {
+            let mut stops = self
+                .legacy_migration_stops
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if stops.contains_key(&source_id) {
+                return Err("An import is already running for this wallet.".into());
+            }
+            stops.insert(source_id.clone(), Arc::clone(&stop_flag));
+        }
+        let initial_total = selected_outpoints
+            .as_ref()
+            .map(|v| v.len())
+            .unwrap_or_else(|| src.item_count());
+        let source_label = src.label.clone();
+        let job_id = format!("legacy-import:{source_id}");
+        {
+            let mut jobs = self
+                .legacy_migration_jobs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            jobs.insert(
+                source_id.clone(),
+                LegacyMigrationJob {
+                    id: job_id,
+                    account_id: summary.account_id.clone(),
+                    source_id: source_id.clone(),
+                    source_label: source_label.clone(),
+                    phase: "running".to_string(),
+                    title: format!("Migrating items from {source_label}"),
+                    detail: format!("Starting import of {initial_total} item(s)…"),
+                    swept_items: 0,
+                    total_items: initial_total,
+                    txs_sent: 0,
+                    pending_retry_items: src.pending_sweep_item_count(),
+                    percent: Some(0),
+                    updated_at_ms: now_ms(),
+                },
+            );
+        }
+        self.bump_patch();
+
+        let svc = Arc::clone(self);
+        let dest = summary.address.clone();
+        let sid = source_id.clone();
+        let rt = self.engine.runtime_handle().clone();
+        rt.spawn_blocking(move || {
+            struct StopCleanup {
+                svc: Arc<AppServices>,
+                sid: String,
+            }
+            impl Drop for StopCleanup {
+                fn drop(&mut self) {
+                    if let Ok(mut stops) = self.svc.legacy_migration_stops.lock() {
+                        stops.remove(&self.sid);
+                    }
+                }
+            }
+            let _cleanup = StopCleanup {
+                svc: Arc::clone(&svc),
+                sid: sid.clone(),
+            };
+            let svc_prog = Arc::clone(&svc);
+            let sid_prog = sid.clone();
+            let res = crate::legacy_import::sweep_source_items_with_progress(
+                &svc,
+                &scope,
+                &sid,
+                selected_outpoints.as_deref(),
+                &dest,
+                Some(stop_flag.as_ref()),
+                allow_main_wallet_fee_funding,
+                move |p| {
+                    if let Ok(mut jobs) = svc_prog.legacy_migration_jobs.lock() {
+                        if let Some(job) = jobs.get_mut(&sid_prog) {
+                            job.detail = p.message;
+                            job.swept_items = p.swept_items;
+                            if p.total_items > 0 {
+                                job.total_items = p.total_items;
+                            }
+                            job.txs_sent = p.txs_sent;
+                            job.percent = p.percent;
+                            job.phase = "running".to_string();
+                            job.updated_at_ms = now_ms();
+                        }
+                    }
+                    svc_prog.bump_patch();
+                },
+            );
+            drop(_cleanup);
+            let pending_after = crate::legacy_import::get_source_for_account(&svc, &scope, &sid)
+                .map(|s| s.pending_sweep_item_count())
+                .unwrap_or(0);
+            if let Ok(mut jobs) = svc.legacy_migration_jobs.lock() {
+                if let Some(job) = jobs.get_mut(&sid) {
+                    job.pending_retry_items = pending_after;
+                    job.updated_at_ms = now_ms();
+                    match res {
+                        Ok(outcome) => {
+                            job.swept_items = outcome.swept_items;
+                            job.txs_sent = outcome.txs_sent;
+                            let skip_note = if outcome.skipped_unspendable > 0 {
+                                format!(", {} skipped", outcome.skipped_unspendable)
+                            } else {
+                                String::new()
+                            };
+                            if outcome.paused {
+                                job.phase = "paused".to_string();
+                                job.detail = outcome.note.unwrap_or_else(|| {
+                                    format!(
+                                        "Paused after {} item(s) in {} tx(s) ({} remaining{skip_note})",
+                                        outcome.swept_items, outcome.txs_sent, outcome.remaining_items
+                                    )
+                                });
+                            } else {
+                                job.phase = "done".to_string();
+                                job.percent = Some(100);
+                                job.detail = format!(
+                                    "Imported {} item(s) in {} tx(s){skip_note}",
+                                    outcome.swept_items, outcome.txs_sent
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            job.phase = if pending_after > 0 {
+                                "paused".to_string()
+                            } else {
+                                "error".to_string()
+                            };
+                            job.detail = err;
+                        }
+                    }
+                }
+            }
+            svc.bump_patch();
+        });
+        Ok(())
     }
 
     // ── Wallet Health — UTXO Heal (`src/wallet/utxoHealFromHistory.ts`) ──
@@ -14127,32 +14916,39 @@ mod tests {
     }
 
     #[test]
-    fn remote_art_is_last_resort_for_image_origins() {
-        let txid = "AB".repeat(32);
-        let mut text = item("t.0", &format!("{txid}.1"));
-        text.mime = "text/plain".to_string();
-        let items = vec![
-            item("o.0", &format!("{txid}.0")),
-            text,
-            item("bad.0", "nope"),
-            item("have.0", &format!("{txid}.2")),
-        ];
-        let mut art = HashMap::new();
-        art.insert("have.0".to_string(), "data:keep".to_string());
-        fill_item_art_remote("main", &items, &mut art);
-        assert_eq!(
-            art.get("o.0").map(String::as_str),
-            Some(
-                format!(
-                    "https://ordinals.gorillapool.io/content/{}_0",
-                    txid.to_lowercase()
-                )
-                .as_str()
-            )
-        );
-        assert!(!art.contains_key("t.0"));
-        assert!(!art.contains_key("bad.0"));
-        assert_eq!(art.get("have.0").map(String::as_str), Some("data:keep"));
+    fn extract_ord_image_from_tx_source_reads_raw_tx_inscription() {
+        let png = [0x89u8, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x01, 0x02];
+        let mut ord_script = vec![0x00, 0x63, 3];
+        ord_script.extend_from_slice(b"ord");
+        ord_script.push(0x51); // field 1 = content-type
+        ord_script.push(9);
+        ord_script.extend_from_slice(b"image/png");
+        ord_script.push(0x00); // body separator
+        ord_script.push(png.len() as u8);
+        ord_script.extend_from_slice(&png);
+        ord_script.push(0x68); // OP_ENDIF
+        let tx = Transaction {
+            version: 1,
+            inputs: Vec::new(),
+            outputs: vec![
+                TxOutput {
+                    satoshis: 1,
+                    locking_script: ord_script,
+                },
+                TxOutput {
+                    satoshis: 1000,
+                    locking_script: vec![0x51],
+                },
+            ],
+            lock_time: 0,
+        };
+        let raw = tx.to_bytes().expect("raw tx");
+        let txid = tx.txid_hex().expect("txid");
+        let (mime, body) =
+            extract_ord_image_from_tx_source("raw_tx", &raw, &txid, 0).expect("png extracted");
+        assert_eq!(mime, "image/png");
+        assert_eq!(body, png);
+        assert!(extract_ord_image_from_tx_source("raw_tx", &raw, &txid, 1).is_none());
     }
 
     #[test]
@@ -14193,10 +14989,6 @@ mod tests {
         })
         .to_string();
         let mut art = HashMap::new();
-        fill_item_art_remote("main", &items, &mut art);
-        assert!(art.get(&tip).unwrap().starts_with("https://"));
-        fill_item_art_remote_with_meta("main", &items, &meta, &mut art);
-        assert_eq!(art.get(&tip).unwrap(), &format!("https://ordinals.gorillapool.io/content/{tx_media}_0"));
         fill_item_art_from_cache_with_meta(&art_raw, &items, &meta, &mut art);
         assert_eq!(
             art.get(&tip).map(String::as_str),
@@ -14705,6 +15497,8 @@ mod tests {
                     displayed_sats: 42_000,
                     spendable_utxo_count: 1,
                     item_count: 0,
+                    pending_ingestion_sats: 0,
+                    pending_ingestion_count: 0,
                 },
                 ..Default::default()
             };
@@ -14756,11 +15550,6 @@ mod tests {
         assert_eq!(format_token_amount_str("1000", 0, Some("REF")), "1,000 REF");
         assert_eq!(format_token_amount_str("12500000", 6, Some("USDC")), "12.5 USDC");
         assert_eq!(format_token_amount_str("50", 4, Some("TOK")), "0.005 TOK");
-        let tx = "aa".repeat(32);
-        assert_eq!(
-            content_url_for_origin("main", &format!("{tx}.0")).as_deref(),
-            Some(format!("https://ordinals.gorillapool.io/content/{tx}_0").as_str())
-        );
         assert_eq!(
             series_batch_label(&["Pixel Fox #1".into(), "Pixel Fox #42".into()]).as_deref(),
             Some("Pixel Foxes")
@@ -14807,10 +15596,7 @@ mod tests {
         assert!(tok_meta.is_token);
         assert_eq!(tok_meta.token_symbol.as_deref(), Some("REF"));
         assert_eq!(tok_meta.token_amount_display.as_deref(), Some("1,000 REF"));
-        assert_eq!(
-            tok_meta.item_image.as_deref(),
-            Some(format!("https://ordinals.gorillapool.io/content/{icon_tx}_0").as_str())
-        );
+        assert_eq!(tok_meta.item_image.as_deref(), None);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

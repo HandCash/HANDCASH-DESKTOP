@@ -405,6 +405,24 @@ pub fn Dashboard(
     } else {
         format!("Show in {}", cur_fiat.name())
     };
+    let pending_ingestion_label: Option<String> = if selected_coin == MarketCoin::Bsv
+        && display_snap.balance.pending_ingestion_sats > 0
+    {
+        let amt = match cur {
+            DisplayCurrency::Bsv => format_bsv(display_snap.balance.pending_ingestion_sats),
+            DisplayCurrency::Usd => fx
+                .format_sats(display_snap.balance.pending_ingestion_sats, cur_fiat)
+                .unwrap_or_else(|| format_bsv(display_snap.balance.pending_ingestion_sats)),
+        };
+        let count = display_snap.balance.pending_ingestion_count;
+        if count > 1 {
+            Some(format!("+{amt} pending ingestion ({count} outputs)"))
+        } else {
+            Some(format!("+{amt} pending ingestion"))
+        }
+    } else {
+        None
+    };
     let browser_foreground = matches!(active_child, Some(NavChild::AppBrowser { .. }));
     let browser_snapshot = browser_tabs.read().clone();
     let embedded_browser = browser_snapshot.active_tab().cloned();
@@ -556,6 +574,14 @@ pub fn Dashboard(
                                         }
                                     }
                                     span { class: "sr-only", ". {balance_toggle_title}" }
+                                }
+                                if let Some(ref pending_lbl) = pending_ingestion_label {
+                                    span {
+                                        class: "wallet-hero-pending-ingestion",
+                                        "data-aeon-part": "pending-ingestion-badge",
+                                        style: "display:block;font-size:12px;opacity:0.85;margin-top:4px;",
+                                        "{pending_lbl}"
+                                    }
                                 }
                             }
                         }

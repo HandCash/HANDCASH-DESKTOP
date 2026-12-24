@@ -214,6 +214,25 @@ pub fn project_dashboard(
         DisplayCurrency::Bsv => active_coin_label.clone(),
         DisplayCurrency::Usd => active_fiat_label.clone(),
     };
+    let pending_ingestion_label: Option<String> = if vm.selected_coin == MarketCoin::Bsv
+        && vm.snap.balance.pending_ingestion_sats > 0
+    {
+        let amt = match vm.currency {
+            DisplayCurrency::Bsv => format_bsv(vm.snap.balance.pending_ingestion_sats),
+            DisplayCurrency::Usd => vm
+                .fx
+                .format_sats(vm.snap.balance.pending_ingestion_sats, vm.fiat_code)
+                .unwrap_or_else(|| format_bsv(vm.snap.balance.pending_ingestion_sats)),
+        };
+        let count = vm.snap.balance.pending_ingestion_count;
+        if count > 1 {
+            Some(format!("+{amt} pending ingestion ({count} outputs)"))
+        } else {
+            Some(format!("+{amt} pending ingestion"))
+        }
+    } else {
+        None
+    };
     let has_child = vm.nav_child.is_some();
 
     builder
@@ -284,13 +303,24 @@ pub fn project_dashboard(
                                             .class("wallet-hero-main")
                                             .inline_style("display:flex;flex-direction:row;align-items:center;justify-content:space-between;gap:12px;width:100%;min-width:0;")
                                             .children(|b, main| {
-                                                let bal_id = b
-                                                    .button(main)
-                                                    .class("balance-hero-btn")
-                                                    .clickable()
-                                                    .text(primary_balance.clone())
-                                                    .finish();
-                                                actions.on_click(bal_id, TreeAction::ToggleCurrency);
+                                                b.div(main)
+                                                    .inline_style("display:flex;flex-direction:column;align-items:flex-start;gap:4px;min-width:0;")
+                                                    .children(|b, bal_col| {
+                                                        let bal_id = b
+                                                            .button(bal_col)
+                                                            .class("balance-hero-btn")
+                                                            .clickable()
+                                                            .text(primary_balance.clone())
+                                                            .finish();
+                                                        actions.on_click(bal_id, TreeAction::ToggleCurrency);
+                                                        if let Some(ref pending_lbl) = pending_ingestion_label {
+                                                            b.span(bal_col)
+                                                                .class("wallet-hero-pending-ingestion")
+                                                                .attr("data-aeon-part", "pending-ingestion-badge")
+                                                                .inline_style("font-size:12px;opacity:0.85;")
+                                                                .text(pending_lbl.clone());
+                                                        }
+                                                    });
 
                                                 b.div(main)
                                                     .class("actions wallet-actions")
@@ -969,7 +999,8 @@ fn project_section(
     builder.div(parent).class("wallet-nav-panel").children(|b, panel| match vm.nav_section {
         NavSection::Activity => {
             b.h2(panel).inline_style("margin:0;font-size:16px;").text("Your activity");
-            if vm.snap.activity.is_empty() {
+            let migration_jobs = &vm.snap.migration_jobs;
+            if vm.snap.activity.is_empty() && migration_jobs.is_empty() {
                 b.p(panel)
                     .class("empty-state")
                     .inline_style("opacity:0.75;font-size:13px;")
@@ -983,6 +1014,93 @@ fn project_section(
                 let total_rows = grouped_rows.len();
                 let visible_limit = 25usize;
                 b.ul(panel).class("history-list").children(|b, ul| {
+                    for job in migration_jobs.iter() {
+                        let pct = job.percent.unwrap_or_else(|| {
+                            if job.total_items > 0 {
+                                ((job.swept_items.min(job.total_items) * 100) / job.total_items) as u8
+                            } else {
+                                0
+                            }
+                        });
+                        let count_label = match job.phase.as_str() {
+                            "done" => "Done".to_string(),
+                            "paused" => "Paused".to_string(),
+                            "error" => "Retry".to_string(),
+                            _ if job.total_items > 0 => format!("{}/{}", job.swept_items, job.total_items),
+                            _ => format!("{pct}%"),
+                        };
+                        let is_live = job.phase == "running" || job.phase == "waiting";
+                        b.li(ul)
+                            .scope("wallet-job")
+                            .state(&job.phase)
+                            .attr("data-aeon-part", "legacy-import")
+                            .inline_style("display:flex;flex-direction:column;align-items:stretch;width:100%;min-width:0;box-sizing:border-box;")
+                            .children(|b, li| {
+                                b.div(li)
+                                    .class("history-row")
+                                    .inline_style("display:grid;grid-template-columns:minmax(0, 1fr) auto;align-items:center;gap:12px;width:100%;min-width:0;box-sizing:border-box;")
+                                    .children(|b, row_el| {
+                                        let open_id = b.div(row_el)
+                                            .class("history-body history-progress-body")
+                                            .clickable()
+                                            .inline_style("display:flex;flex-direction:column;gap:4px;min-width:0;")
+                                            .children(|b, body| {
+                                                b.span(body)
+                                                    .class("history-title")
+                                                    .inline_style("font-size:13px;font-weight:600;")
+                                                    .text(job.title.clone());
+                                                b.div(body)
+                                                    .class("history-progress-track")
+                                                    .inline_style("width:100%;height:6px;border-radius:999px;background:var(--hc-surface-3, #23232c);overflow:hidden;")
+                                                    .children(|b, track| {
+                                                        b.div(track)
+                                                            .class("history-progress-range")
+                                                            .inline_style(format!("height:100%;border-radius:999px;background:var(--hc-accent, #38cb7c);width:{pct}%;"));
+                                                    });
+                                                b.span(body)
+                                                    .class("history-when")
+                                                    .inline_style("font-size:12px;opacity:0.75;")
+                                                    .text(job.detail.clone());
+                                            })
+                                            .finish();
+                                        actions.on_click(
+                                            open_id,
+                                            TreeAction::OpenLegacyMigrationJob(job.source_id.clone()),
+                                        );
+                                        b.div(row_el)
+                                            .inline_style("display:flex;align-items:center;gap:8px;flex-shrink:0;")
+                                            .children(|b, right| {
+                                                b.span(right)
+                                                    .class("history-amount history-amount-item")
+                                                    .inline_style("font-size:12px;font-weight:600;opacity:0.9;")
+                                                    .text(count_label);
+                                                if is_live {
+                                                    let pause_id = b
+                                                        .button(right)
+                                                        .class("btn btn-ghost")
+                                                        .clickable()
+                                                        .text("Pause")
+                                                        .finish();
+                                                    actions.on_click(
+                                                        pause_id,
+                                                        TreeAction::PauseLegacyItemSweep(job.source_id.clone()),
+                                                    );
+                                                } else {
+                                                    let dismiss_id = b
+                                                        .button(right)
+                                                        .class("btn btn-ghost")
+                                                        .clickable()
+                                                        .text("Dismiss")
+                                                        .finish();
+                                                    actions.on_click(
+                                                        dismiss_id,
+                                                        TreeAction::DismissLegacyMigrationJob(job.source_id.clone()),
+                                                    );
+                                                }
+                                            });
+                                    });
+                            });
+                    }
                     for row in grouped_rows.into_iter().take(visible_limit) {
                         let meta = vm.snap.activity_meta.get(&row.activity_id);
                         let subtitle = crate::activity_display::activity_row_subtitle(row, meta);

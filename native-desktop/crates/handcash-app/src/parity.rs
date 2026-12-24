@@ -1349,7 +1349,7 @@ mod tests {
                 ImportPanel {}
                 ImportSecretForm { kind: ImportSourceKind::HandCash, on_submit: move |_| {}, on_back: move |_| {} }
                 ImportSourceView {
-                    source: ImportedSourceView { id: "s1".to_string(), kind: ImportSourceKind::Phrase, label: "Old".to_string(), handle: None, cash_sats: 1000, item_count: 1, has_scan: true, scan_complete: true, last_sweep_summary: None },
+                    source: ImportedSourceView { id: "s1".to_string(), kind: ImportSourceKind::Phrase, label: "Old".to_string(), handle: None, cash_sats: 1000, item_count: 1, pending_sweep_items: 0, has_scan: true, scan_complete: true, last_sweep_summary: None },
                     on_open_items: move |_| {},
                     on_back: move |_| {},
                 }

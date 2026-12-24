@@ -189,7 +189,7 @@ pub struct OnboardServiceInfo {
     pub role: &'static str,
 }
 
-pub const DEFAULT_ONBOARD_SERVICES: [OnboardServiceInfo; 5] = [
+pub const DEFAULT_ONBOARD_SERVICES: [OnboardServiceInfo; 4] = [
     OnboardServiceInfo {
         id: "handcash-chain",
         name: "HandCash Cloud",
@@ -209,11 +209,6 @@ pub const DEFAULT_ONBOARD_SERVICES: [OnboardServiceInfo; 5] = [
         id: "bananablocks",
         name: "BananaBlocks",
         role: "Redundant chain & header verification",
-    },
-    OnboardServiceInfo {
-        id: "gorillapool",
-        name: "Ordinals",
-        role: "1Sat ordinals & collectables media",
     },
 ];
 
@@ -549,6 +544,7 @@ pub enum SettingSubpage {
     Backup,
     HistoryBackup,
     DeviceHandoff,
+    Services,
     VaultRotation,
     Import,
     Unlock,
@@ -572,7 +568,8 @@ impl SettingSubpage {
             Self::Backup => "Recovery backup",
             Self::HistoryBackup => "History",
             Self::DeviceHandoff => "Device backup",
-            Self::VaultRotation => "Vault rotation",
+            Self::Services => "Services",
+            Self::VaultRotation => "Cycle account",
             Self::Import => "Import",
             Self::Unlock => "Unlock",
             Self::WipeWallet => "Wipe wallet",

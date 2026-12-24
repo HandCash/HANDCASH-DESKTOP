@@ -9,7 +9,7 @@ use crate::icons::{
 };
 use crate::machines::{
     DisplayCurrency, FiatCode, NavChild, NavSection, PaymentFilters, PaymentKindFilter,
-    PaymentStatusFilter, PaymentTimeFilter, ToastNotice,
+    PaymentStatusFilter, PaymentTimeFilter, SettingSubpage, ToastNotice,
 };
 use crate::state::{
     copy_to_clipboard, format_bsv, now_ms, open_external_url, truncate_mid,
@@ -1712,7 +1712,7 @@ pub fn ActivityFeed(
         if show_filters && is_filters_open {
             PaymentFiltersPanel { filters, origins }
         }
-        if filtered_rows.is_empty() {
+        if filtered_rows.is_empty() && snap.migration_jobs.is_empty() {
             if show_filters && active_filter_count > 0 {
                 EmptyState {
                     icon: Some(rsx! { FilterIcon { size: 28 } }),
@@ -1736,6 +1736,68 @@ pub fn ActivityFeed(
             }
         } else {
             ul { class: "history-list",
+                for job in snap.migration_jobs.iter() {
+                    {
+                        let face: &'static str = match job.phase.as_str() {
+                            "running" => "running",
+                            "waiting" => "waiting",
+                            "paused" => "paused",
+                            "done" => "done",
+                            _ => "error",
+                        };
+                        let count = match job.phase.as_str() {
+                            "done" => Some("Done".to_string()),
+                            "paused" => Some("Paused".to_string()),
+                            "error" => Some("Retry".to_string()),
+                            _ if job.total_items > 0 => Some(format!("{}/{}", job.swept_items, job.total_items)),
+                            _ => job.percent.map(|p| format!("{p}%")),
+                        };
+                        let (progress_value, progress_max) = if let Some(p) = job.percent {
+                            (Some(p as u64), Some(100u64))
+                        } else if job.total_items > 0 {
+                            (Some(job.swept_items as u64), Some(job.total_items as u64))
+                        } else {
+                            (None, None)
+                        };
+                        let sid_open = job.source_id.clone();
+                        let sid_pause = job.source_id.clone();
+                        let sid_dismiss = job.source_id.clone();
+                        let is_live = face == "running" || face == "waiting";
+                        let svc_pause = services_ctx.clone();
+                        let svc_dismiss = services_ctx.clone();
+                        let view = WalletJobView {
+                            id: job.id.clone(),
+                            kind: "legacy-import",
+                            face,
+                            title: job.title.clone(),
+                            count,
+                            detail: Some(job.detail.clone()),
+                            progress_value,
+                            progress_max,
+                        };
+                        rsx! {
+                            WalletJobRow {
+                                key: "{job.id}",
+                                job: view,
+                                on_open: Some(EventHandler::new(move |_| {
+                                    crate::legacy_import::request_imported_source(sid_open.clone());
+                                    nav_section.set(NavSection::Settings);
+                                    nav_child.set(Some(NavChild::Setting(SettingSubpage::Import)));
+                                })),
+                                on_pause: is_live.then(|| EventHandler::new(move |_| {
+                                    if let Some(ref svc) = svc_pause {
+                                        svc.pause_legacy_item_import(&sid_pause);
+                                    }
+                                })),
+                                on_dismiss: (!is_live).then(|| EventHandler::new(move |_| {
+                                    if let Some(ref svc) = svc_dismiss {
+                                        svc.dismiss_legacy_migration_job(&sid_dismiss);
+                                    }
+                                })),
+                            }
+                        }
+                    }
+                }
                 for row in filtered_rows.iter() {
                     {
                         let aid = row.activity_id.clone();
@@ -3028,6 +3090,8 @@ pub struct WalletJobView {
 pub fn WalletJobRow(
     job: WalletJobView,
     #[props(default)] on_open: Option<EventHandler<()>>,
+    #[props(default)] on_pause: Option<EventHandler<()>>,
+    #[props(default)] on_dismiss: Option<EventHandler<()>>,
 ) -> Element {
     let live = job.face == "running" || job.face == "waiting";
     let mut aria_parts = vec![job.title.clone()];
@@ -3104,6 +3168,31 @@ pub fn WalletJobRow(
                     div { class: "history-amount-block",
                         span { class: "history-amount history-amount-item", "data-aeon-part": "count", "{count}" }
                     }
+                }
+            }
+            if let Some(cb) = on_pause {
+                button {
+                    r#type: "button",
+                    class: "btn btn-ghost btn-sm",
+                    style: "margin-top:6px;align-self:flex-end;",
+                    onclick: move |evt| {
+                        evt.stop_propagation();
+                        crate::sound::click();
+                        cb.call(());
+                    },
+                    "Pause"
+                }
+            } else if let Some(cb) = on_dismiss {
+                button {
+                    r#type: "button",
+                    class: "btn btn-ghost btn-sm",
+                    style: "margin-top:6px;align-self:flex-end;",
+                    onclick: move |evt| {
+                        evt.stop_propagation();
+                        crate::sound::click();
+                        cb.call(());
+                    },
+                    "Dismiss"
                 }
             }
         }

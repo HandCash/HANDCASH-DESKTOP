@@ -21,7 +21,8 @@ use crate::brc100_native::{
 };
 use crate::css_scope::{PLATFORM, ROOT_CLASSES, SCOPED_SHEETS};
 use crate::legacy_import::{
-    parse_import_secret, remove_source_for_account, save_source_for_account, AccountScope,
+    estimate_main_wallet_fee_needed, get_source_for_account, parse_import_secret,
+    remove_source_for_account, save_source_for_account, scan_source_on_chain, AccountScope,
 };
 use crate::machines::{
     session_to_wallet_profile, AuthFormMode, DisplayCurrency, FiatCode, MarketCoin, NavChild,
@@ -132,6 +133,7 @@ pub enum InputField {
     ImportPrimary,
     ImportSecondary,
     ImportLabel,
+    ImportItemSearch,
     DevicePairJson,
     BackupRevealPassword,
     HistoryBackupUrl,
@@ -140,6 +142,9 @@ pub enum InputField {
     DevKeyFundAmount,
     BuyHandle,
     SolanaRpcUrl,
+    ServiceWalletStorage,
+    ServiceMessagebox,
+    ServiceOverlay,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -242,6 +247,20 @@ pub enum TreeAction {
     SetImportKind(ImportSourceKind),
     SubmitLegacyImport,
     RemoveLegacySource(String),
+    ScanLegacySource(String),
+    OpenLegacyItemBrowser(String),
+    CloseLegacyItemBrowser,
+    ToggleLegacyItem(String),
+    SelectLegacyItemsPage(Vec<String>),
+    SelectAllLegacyItems(String),
+    ClearLegacyItemSelection,
+    SetLegacyItemPage(usize),
+    ImportSelectedLegacyItems(String),
+    ConfirmLegacyFeeFunding,
+    CancelLegacyFeeFunding,
+    PauseLegacyItemSweep(String),
+    DismissLegacyMigrationJob(String),
+    OpenLegacyMigrationJob(String),
     // Devices
     LinkPeerDevice,
     RemovePeerDevice(String),
@@ -264,6 +283,12 @@ pub enum TreeAction {
     ToggleLab(LabFeature),
     SaveSolanaRpcUrl,
     ResetSolanaRpcUrl,
+    SaveServiceWalletStorage,
+    ResetServiceWalletStorage,
+    SaveServiceMessagebox,
+    ResetServiceMessagebox,
+    SaveServiceOverlay,
+    ResetServiceOverlay,
     ToggleWipeRecoveryAck,
     CheckWipeReadiness,
     VaultRotationPause,
@@ -574,6 +599,7 @@ enum SwapAsyncEvent {
     BuyHandleFailed(String),
     ResumeHandlePurchasesDone { issued: Vec<String>, errors: Vec<String> },
     HandleCardPreviewLoaded { gen: u64, handle: String, glb: Vec<u8> },
+    LegacyImportScanDone(Result<String, String>),
 }
 
 impl HandCashTreeApp {
@@ -1611,6 +1637,13 @@ impl HandCashTreeApp {
                         self.rerender_handle_card_preview();
                     }
                 }
+                SwapAsyncEvent::LegacyImportScanDone(res) => {
+                    self.legacy_import.busy = false;
+                    self.legacy_import.status = Some(match res {
+                        Ok(msg) => msg,
+                        Err(err) => err,
+                    });
+                }
             }
         }
         changed
@@ -2578,6 +2611,11 @@ impl HandCashTreeApp {
                         {
                             return false;
                         }
+                        NavChild::Setting(SettingSubpage::VaultRotation)
+                            if !svc.lab_enabled(LabFeature::VaultRotation) =>
+                        {
+                            return false;
+                        }
                         _ => {}
                     }
                 }
@@ -3438,12 +3476,194 @@ impl HandCashTreeApp {
                 let scope = AccountScope::from_summary(prof);
                 match remove_source_for_account(svc, &scope, &id) {
                     Ok(_) => {
+                        svc.dismiss_legacy_migration_job(&id);
+                        if self.legacy_import.browsing_source_id.as_deref() == Some(id.as_str()) {
+                            self.legacy_import.browsing_source_id = None;
+                            self.legacy_import.selected_items.clear();
+                        }
                         self.legacy_import.status = Some("Removed imported source.".to_string());
+                        self.snap = svc.read_snapshot();
                     }
                     Err(err) => {
                         self.legacy_import.status = Some(err);
                     }
                 }
+                true
+            }
+            TreeAction::ScanLegacySource(id) => {
+                if self.legacy_import.busy {
+                    return false;
+                }
+                let (Some(svc), Some(ref prof)) = (self.services.clone(), &self.session) else {
+                    return false;
+                };
+                let scope = AccountScope::from_summary(prof);
+                self.legacy_import.busy = true;
+                self.legacy_import.status = Some("Scanning source on-chain...".to_string());
+                let tx = self.swap_async_tx.clone();
+                let wake = self.wake_handle.clone();
+                let rt = svc.engine.runtime_handle().clone();
+                rt.spawn_blocking(move || {
+                    let res = scan_source_on_chain(&svc, &scope, &id).map(|src| {
+                        format!(
+                            "Scanned '{}': {} sats · {} items.",
+                            src.label,
+                            src.cash_sats(),
+                            src.item_count()
+                        )
+                    });
+                    let _ = tx.send(SwapAsyncEvent::LegacyImportScanDone(res));
+                    if let Some(w) = wake {
+                        w.wake();
+                    }
+                });
+                true
+            }
+            TreeAction::OpenLegacyItemBrowser(id) => {
+                self.legacy_import.browsing_source_id = Some(id);
+                self.legacy_import.item_search.clear();
+                self.legacy_import.item_page = 0;
+                self.legacy_import.selected_items.clear();
+                self.legacy_import.status = None;
+                true
+            }
+            TreeAction::CloseLegacyItemBrowser => {
+                self.legacy_import.browsing_source_id = None;
+                self.legacy_import.item_search.clear();
+                self.legacy_import.item_page = 0;
+                self.legacy_import.selected_items.clear();
+                true
+            }
+            TreeAction::ToggleLegacyItem(op) => {
+                if !self.legacy_import.selected_items.remove(&op) {
+                    self.legacy_import.selected_items.insert(op);
+                }
+                true
+            }
+            TreeAction::SelectLegacyItemsPage(ops) => {
+                for op in ops {
+                    self.legacy_import.selected_items.insert(op);
+                }
+                true
+            }
+            TreeAction::SelectAllLegacyItems(id) => {
+                let (Some(ref svc), Some(ref prof)) = (&self.services, &self.session) else {
+                    return false;
+                };
+                let scope = AccountScope::from_summary(prof);
+                if let Some(src) = get_source_for_account(svc, &scope, &id) {
+                    let (items, _) = src.browser_items_page(
+                        &self.legacy_import.item_search,
+                        0,
+                        src.item_utxos.len(),
+                    );
+                    for it in items {
+                        self.legacy_import.selected_items.insert(it.outpoint);
+                    }
+                }
+                true
+            }
+            TreeAction::ClearLegacyItemSelection => {
+                self.legacy_import.selected_items.clear();
+                true
+            }
+            TreeAction::SetLegacyItemPage(page) => {
+                self.legacy_import.item_page = page;
+                true
+            }
+            TreeAction::PauseLegacyItemSweep(id) => {
+                if let Some(ref svc) = self.services {
+                    svc.pause_legacy_item_import(&id);
+                    self.snap = svc.read_snapshot();
+                }
+                true
+            }
+            TreeAction::DismissLegacyMigrationJob(id) => {
+                if let Some(ref svc) = self.services {
+                    svc.dismiss_legacy_migration_job(&id);
+                    self.snap = svc.read_snapshot();
+                }
+                true
+            }
+            TreeAction::OpenLegacyMigrationJob(id) => {
+                self.nav_section = NavSection::Settings;
+                self.nav_child = Some(NavChild::Setting(SettingSubpage::Import));
+                self.legacy_import.browsing_source_id = Some(id);
+                self.legacy_import.item_search.clear();
+                self.legacy_import.item_page = 0;
+                self.legacy_import.selected_items.clear();
+                self.legacy_import.pending_fee_confirm = None;
+                self.legacy_import.status = None;
+                true
+            }
+            TreeAction::ImportSelectedLegacyItems(id) => {
+                if self.legacy_import.busy {
+                    return false;
+                }
+                let (Some(svc), Some(ref prof)) = (self.services.clone(), &self.session) else {
+                    return false;
+                };
+                let scope = AccountScope::from_summary(prof);
+                let Some(src) = get_source_for_account(&svc, &scope, &id) else {
+                    self.legacy_import.status = Some("Imported source not found.".to_string());
+                    return true;
+                };
+                let (matching, _) = src.browser_items_page(
+                    &self.legacy_import.item_search,
+                    0,
+                    src.item_utxos.len(),
+                );
+                let outpoints: Vec<String> = matching
+                    .into_iter()
+                    .map(|it| it.outpoint)
+                    .filter(|op| self.legacy_import.selected_items.contains(op))
+                    .collect();
+                if outpoints.is_empty() {
+                    self.legacy_import.status =
+                        Some("Select at least one item to import.".to_string());
+                    return true;
+                }
+                let fee_needed =
+                    estimate_main_wallet_fee_needed(&src, Some(&outpoints), &prof.address);
+                if fee_needed > 0 {
+                    self.legacy_import.pending_fee_confirm = Some((id, outpoints, fee_needed));
+                    self.legacy_import.status = None;
+                    return true;
+                }
+                match svc.start_legacy_item_import(id, Some(outpoints), false) {
+                    Ok(()) => {
+                        self.legacy_import.selected_items.clear();
+                        self.legacy_import.pending_fee_confirm = None;
+                        self.legacy_import.status = None;
+                        self.snap = svc.read_snapshot();
+                    }
+                    Err(err) => {
+                        self.legacy_import.status = Some(err);
+                    }
+                }
+                true
+            }
+            TreeAction::ConfirmLegacyFeeFunding => {
+                let Some((id, outpoints, _)) = self.legacy_import.pending_fee_confirm.take() else {
+                    return false;
+                };
+                let Some(svc) = self.services.clone() else {
+                    return false;
+                };
+                match svc.start_legacy_item_import(id, Some(outpoints), true) {
+                    Ok(()) => {
+                        self.legacy_import.selected_items.clear();
+                        self.legacy_import.status = None;
+                        self.snap = svc.read_snapshot();
+                    }
+                    Err(err) => {
+                        self.legacy_import.status = Some(err);
+                    }
+                }
+                true
+            }
+            TreeAction::CancelLegacyFeeFunding => {
+                self.legacy_import.pending_fee_confirm = None;
                 true
             }
             TreeAction::LinkPeerDevice => {
@@ -3867,6 +4087,75 @@ impl HandCashTreeApp {
                             self.settings_sub.solana_rpc_status = Some(err);
                         }
                     }
+                    return true;
+                }
+                false
+            }
+            TreeAction::SaveServiceWalletStorage => {
+                if let Some(ref svc) = self.services {
+                    let val = self.settings_sub.service_wallet_storage_draft.trim().to_string();
+                    match crate::service_directory::set_wallet_storage_provider(svc, Some(&val)) {
+                        Ok(saved) => {
+                            self.settings_sub.service_wallet_storage_draft = saved.unwrap_or_default();
+                            self.settings_sub.service_status = Some("Saved wallet storage provider.".to_string());
+                        }
+                        Err(e) => self.settings_sub.service_status = Some(e.to_string()),
+                    }
+                    return true;
+                }
+                false
+            }
+            TreeAction::ResetServiceWalletStorage => {
+                if let Some(ref svc) = self.services {
+                    let _ = crate::service_directory::set_wallet_storage_provider(svc, None);
+                    self.settings_sub.service_wallet_storage_draft.clear();
+                    self.settings_sub.service_status = Some("Wallet storage reset to HandCash official.".to_string());
+                    return true;
+                }
+                false
+            }
+            TreeAction::SaveServiceMessagebox => {
+                if let Some(ref svc) = self.services {
+                    let val = self.settings_sub.service_messagebox_draft.trim().to_string();
+                    match crate::service_directory::set_messagebox_provider(svc, Some(&val)) {
+                        Ok(saved) => {
+                            self.settings_sub.service_messagebox_draft = saved.unwrap_or_default();
+                            self.settings_sub.service_status = Some("Saved messagebox provider.".to_string());
+                        }
+                        Err(e) => self.settings_sub.service_status = Some(e.to_string()),
+                    }
+                    return true;
+                }
+                false
+            }
+            TreeAction::ResetServiceMessagebox => {
+                if let Some(ref svc) = self.services {
+                    let _ = crate::service_directory::set_messagebox_provider(svc, None);
+                    self.settings_sub.service_messagebox_draft.clear();
+                    self.settings_sub.service_status = Some("Messagebox reset to HandCash official.".to_string());
+                    return true;
+                }
+                false
+            }
+            TreeAction::SaveServiceOverlay => {
+                if let Some(ref svc) = self.services {
+                    let val = self.settings_sub.service_overlay_draft.trim().to_string();
+                    match crate::service_directory::set_services_overlay_url(svc, Some(&val)) {
+                        Ok(norm) => {
+                            self.settings_sub.service_overlay_draft = norm;
+                            self.settings_sub.service_status = Some("Saved services directory URL.".to_string());
+                        }
+                        Err(_) => self.settings_sub.service_status = Some("Enter a valid https:// URL.".to_string()),
+                    }
+                    return true;
+                }
+                false
+            }
+            TreeAction::ResetServiceOverlay => {
+                if let Some(ref svc) = self.services {
+                    let _ = crate::service_directory::set_services_overlay_url(svc, None);
+                    self.settings_sub.service_overlay_draft.clear();
+                    self.settings_sub.service_status = Some("Services directory reset to HandCash official.".to_string());
                     return true;
                 }
                 false
@@ -4847,6 +5136,10 @@ impl AeonTreeApp for HandCashTreeApp {
                         InputField::ImportPrimary => self.legacy_import.primary = value,
                         InputField::ImportSecondary => self.legacy_import.secondary = value,
                         InputField::ImportLabel => self.legacy_import.label = value,
+                        InputField::ImportItemSearch => {
+                            self.legacy_import.item_search = value;
+                            self.legacy_import.item_page = 0;
+                        }
                         InputField::DevicePairJson => self.devices.pair_input = value,
                         InputField::BackupRevealPassword => {
                             self.settings_sub.reveal_password_draft = value;
@@ -4882,6 +5175,18 @@ impl AeonTreeApp for HandCashTreeApp {
                         InputField::SolanaRpcUrl => {
                             self.settings_sub.solana_rpc_draft = value;
                             self.settings_sub.solana_rpc_status = None;
+                        }
+                        InputField::ServiceWalletStorage => {
+                            self.settings_sub.service_wallet_storage_draft = value;
+                            self.settings_sub.service_status = None;
+                        }
+                        InputField::ServiceMessagebox => {
+                            self.settings_sub.service_messagebox_draft = value;
+                            self.settings_sub.service_status = None;
+                        }
+                        InputField::ServiceOverlay => {
+                            self.settings_sub.service_overlay_draft = value;
+                            self.settings_sub.service_status = None;
                         }
                     }
                 }
@@ -6346,8 +6651,8 @@ mod tests {
         crate::brc100_native::cancel_all_pending_permissions();
         let (dir, svc, mut host) = setup_unlocked_host("m3_labs_cut_list");
 
-        // 1. All 8 LabFeature flags default off in clean handcash.labs.v1.
-        assert_eq!(LabFeature::ALL.len(), 8);
+        // 1. All 9 LabFeature flags default off in clean handcash.labs.v1.
+        assert_eq!(LabFeature::ALL.len(), 9);
         for feat in LabFeature::ALL {
             assert!(!svc.lab_enabled(feat), "{feat:?} must default off");
             assert!(!crate::state::lab_flag_in(None, feat));

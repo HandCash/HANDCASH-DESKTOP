@@ -8,7 +8,6 @@
 use crate::device_peer::{
     export_local_identity_bundle_with_limit, merge_remote_identity_bundle, IdentityMergeStats,
 };
-use crate::health::PUBLIC_BRC_CLOUD_ORIGIN;
 use crate::state::{AppServices, SessionSummary};
 use base64::Engine as _;
 use handcash_bitcoin::issuer::{
@@ -129,9 +128,30 @@ fn parse_iso_utc_ms(s: &str) -> Option<i64> {
     Some((((days * 24 + hour) * 60 + min) * 60 + sec) * 1000 + millis)
 }
 
-/// Resolve default BRC-33 messagebox base URL from `walletConfig.v1` or `PUBLIC_BRC_CLOUD_ORIGIN`.
+/// Resolve default BRC-33 messagebox base URL from custom Services override (identity key or URL),
+/// custom `walletConfig.v1` host, or HandCash's official identity (`https://handcash.io/services/v1/messagebox`).
 pub fn default_messagebox_base(services: &AppServices) -> String {
-    let raw_origin = services
+    let ensure_suffix = |raw: &str| -> String {
+        let trimmed = raw.trim().trim_end_matches('/');
+        if trimmed.ends_with("/messagebox") {
+            trimmed.to_string()
+        } else {
+            format!("{trimmed}/v1/messagebox")
+        }
+    };
+
+    if let Some(custom) = crate::service_directory::configured_messagebox_provider(services) {
+        if crate::service_directory::is_compressed_pubkey_hex(&custom) {
+            let resolved = crate::service_directory::resolve_messagebox_endpoint(services, &custom);
+            if !resolved.url.is_empty() {
+                return ensure_suffix(&resolved.url);
+            }
+            return crate::service_directory::DEFAULT_HANDCASH_MESSAGEBOX_URL.to_string();
+        }
+        return ensure_suffix(&custom);
+    }
+
+    let custom_wallet_config_origin = services
         .durable
         .get(WALLET_CONFIG_KEY)
         .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
@@ -140,21 +160,21 @@ pub fn default_messagebox_base(services: &AppServices) -> String {
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| handcash_shell::bridge_protocol::is_allowed_https_or_loopback_url(s))
+                .filter(|s| !crate::service_directory::is_known_handcash_messagebox_url(s))
                 .map(ToString::to_string)
-        })
-        .unwrap_or_else(|| PUBLIC_BRC_CLOUD_ORIGIN.to_string());
-    let resolved = crate::service_directory::resolve_history_backup_url(services, &raw_origin);
-    let origin = if resolved.is_empty() {
-        raw_origin
-    } else {
-        resolved
-    };
-    let trimmed = origin.trim_end_matches('/');
-    if trimmed.ends_with("/messagebox") {
-        trimmed.to_string()
-    } else {
-        format!("{trimmed}/v1/messagebox")
+        });
+    if let Some(origin) = custom_wallet_config_origin {
+        return ensure_suffix(&origin);
     }
+
+    let resolved = crate::service_directory::resolve_messagebox_endpoint(
+        services,
+        crate::service_directory::HANDCASH_SERVICE_ROOT_KEY,
+    );
+    if !resolved.url.is_empty() {
+        return ensure_suffix(&resolved.url);
+    }
+    crate::service_directory::DEFAULT_HANDCASH_MESSAGEBOX_URL.to_string()
 }
 
 /// True when `base_url` is a known HandCash BRC-CLOUD origin (`https://handcash.io/services`,
@@ -5514,8 +5534,37 @@ mod tests {
         let svc = AppServices::open_in(dir.clone(), false).unwrap();
         assert_eq!(
             default_messagebox_base(&svc),
-            "https://brc-cloud.bcryderman.workers.dev/v1/messagebox"
+            "https://handcash.io/services/v1/messagebox"
         );
+        // Setting HandCash's official identity key or legacy workers.dev URL heals to handcash.io/services.
+        assert_eq!(
+            crate::service_directory::set_messagebox_provider(
+                &svc,
+                Some(crate::service_directory::HANDCASH_SERVICE_ROOT_KEY)
+            )
+            .unwrap(),
+            None
+        );
+        assert_eq!(
+            crate::service_directory::set_messagebox_provider(
+                &svc,
+                Some("https://brc-cloud.bcryderman.workers.dev/v1/messagebox")
+            )
+            .unwrap(),
+            None
+        );
+        assert_eq!(
+            default_messagebox_base(&svc),
+            "https://handcash.io/services/v1/messagebox"
+        );
+        // Custom HTTPS override is honored and resettable.
+        assert_eq!(
+            crate::service_directory::set_messagebox_provider(&svc, Some("https://mb.example"))
+                .unwrap(),
+            Some("https://mb.example".to_string())
+        );
+        assert_eq!(default_messagebox_base(&svc), "https://mb.example/v1/messagebox");
+        assert_eq!(crate::service_directory::set_messagebox_provider(&svc, None).unwrap(), None);
         let _ = std::fs::remove_dir_all(&dir);
 
         let fb = "https://brc-cloud.bcryderman.workers.dev/v1/messagebox";

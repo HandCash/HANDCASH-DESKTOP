@@ -15,6 +15,7 @@ pub mod collectable_send_run;
 pub mod engine;
 pub mod handle_market;
 pub mod inbox_sweep;
+pub mod ingestion;
 pub mod layers;
 pub mod projector;
 pub mod scheduler;
@@ -22,8 +23,13 @@ pub mod send;
 pub mod spend_pipeline;
 
 pub use background::{
-    apply_verified_reorg_branch, detect_reorg_orphans_for_header, AddressIngestSummary,
-    BackgroundHandle, BackgroundStats, Lane2SyncSummary,
+    apply_verified_reorg_branch, detect_reorg_orphans_for_header, BackgroundHandle,
+    BackgroundStats, Lane2SyncSummary,
+};
+pub use ingestion::{
+    discover_address_utxos, drain_pending_ingestions, ingest_receive_address_utxos,
+    ingest_single_tx_address_output, verify_and_persist_output,
+    verify_and_persist_output_with_fallback, AddressIngestSummary,
 };
 pub use bills::{
     brc100_output_hygiene_tags, classify_utxo_hygiene, decompose_into_bills, extract_p2pkh_hash,

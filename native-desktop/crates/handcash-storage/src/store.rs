@@ -114,6 +114,27 @@ pub struct BalanceBreakdown {
     pub displayed_sats: u64,
     pub spendable_utxo_count: u64,
     pub item_count: u64,
+    #[serde(default)]
+    pub pending_ingestion_sats: u64,
+    #[serde(default)]
+    pub pending_ingestion_count: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingIngestionRecord {
+    pub outpoint: String,
+    pub txid: String,
+    pub vout: u32,
+    pub address: String,
+    pub satoshis: u64,
+    pub derivation_json: Option<String>,
+    pub state: String,
+    pub attempts: u32,
+    pub last_error: Option<String>,
+    pub next_retry_at_ms: i64,
+    pub discovered_at_ms: i64,
+    pub updated_at_ms: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1408,6 +1429,16 @@ impl AccountStore {
                 [],
                 |r| r.get(0),
             )?;
+            let (pending_ing_sats, pending_ing_count): (i64, i64) = conn
+                .query_row(
+                    "SELECT COALESCE(SUM(p.satoshis), 0), COUNT(*)
+                     FROM pending_ingestion p
+                     LEFT JOIN utxos u ON u.outpoint = p.outpoint
+                     WHERE p.state != 'failed' AND u.outpoint IS NULL",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap_or((0, 0));
             let spendable_u64 = spendable.max(0) as u64;
             let pending_u64 = pending_change.max(0) as u64;
             let reserved_u64 = reserved.max(0) as u64;
@@ -1419,6 +1450,8 @@ impl AccountStore {
                     .saturating_add(reserved_u64),
                 spendable_utxo_count: spendable_count.max(0) as u64,
                 item_count: item_count.max(0) as u64,
+                pending_ingestion_sats: pending_ing_sats.max(0) as u64,
+                pending_ingestion_count: pending_ing_count.max(0) as u64,
             })
         })
     }
@@ -1469,6 +1502,16 @@ impl AccountStore {
                 |r| r.get(0),
             )
             .ok()?;
+        let (pending_ing_sats, pending_ing_count): (i64, i64) = conn
+            .query_row(
+                "SELECT COALESCE(SUM(p.satoshis), 0), COUNT(*)
+                 FROM pending_ingestion p
+                 LEFT JOIN utxos u ON u.outpoint = p.outpoint
+                 WHERE p.state != 'failed' AND u.outpoint IS NULL",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap_or((0, 0));
         let spendable_u64 = spendable.max(0) as u64;
         let pending_u64 = pending_change.max(0) as u64;
         let reserved_u64 = reserved.max(0) as u64;
@@ -1480,6 +1523,160 @@ impl AccountStore {
                 .saturating_add(reserved_u64),
             spendable_utxo_count: spendable_count.max(0) as u64,
             item_count: item_count.max(0) as u64,
+            pending_ingestion_sats: pending_ing_sats.max(0) as u64,
+            pending_ingestion_count: pending_ing_count.max(0) as u64,
+        })
+    }
+
+    /// Enqueue a discovered receive-address output into `pending_ingestion` if it is not
+    /// already present in `utxos` or `pending_ingestion`. Returns `true` if newly queued.
+    pub fn enqueue_pending_ingestion(&self, rec: &PendingIngestionRecord) -> Result<bool, StorageError> {
+        let txid_low = rec.txid.trim().to_ascii_lowercase();
+        let outpoint = format!("{txid_low}.{}", rec.vout);
+        self.with_writer(|conn| {
+            let already_utxo: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM utxos WHERE outpoint = ?1",
+                params![&outpoint],
+                |r| r.get(0),
+            )?;
+            if already_utxo > 0 {
+                return Ok(false);
+            }
+            let changed = conn.execute(
+                "INSERT OR IGNORE INTO pending_ingestion
+                 (outpoint, txid, vout, address, satoshis, derivation_json, state, attempts, last_error, next_retry_at_ms, discovered_at_ms, updated_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                params![
+                    &outpoint,
+                    &txid_low,
+                    rec.vout as i64,
+                    rec.address.trim(),
+                    rec.satoshis as i64,
+                    &rec.derivation_json,
+                    if rec.state.is_empty() { "discovered" } else { rec.state.as_str() },
+                    rec.attempts as i64,
+                    &rec.last_error,
+                    rec.next_retry_at_ms,
+                    rec.discovered_at_ms,
+                    rec.updated_at_ms,
+                ],
+            )?;
+            Ok(changed > 0)
+        })
+    }
+
+    /// List due pending-ingestion rows (`state != 'failed'` and `next_retry_at_ms <= now_ms`)
+    /// that are not already persisted in `utxos`.
+    pub fn list_due_pending_ingestions(
+        &self,
+        now_ms: i64,
+        limit: usize,
+    ) -> Result<Vec<PendingIngestionRecord>, StorageError> {
+        let lim = limit.clamp(1, 200) as i64;
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT p.outpoint, p.txid, p.vout, p.address, p.satoshis, p.derivation_json,
+                        p.state, p.attempts, p.last_error, p.next_retry_at_ms,
+                        p.discovered_at_ms, p.updated_at_ms
+                 FROM pending_ingestion p
+                 LEFT JOIN utxos u ON u.outpoint = p.outpoint
+                 WHERE p.state != 'failed'
+                   AND p.next_retry_at_ms <= ?1
+                   AND u.outpoint IS NULL
+                 ORDER BY p.discovered_at_ms ASC, p.outpoint ASC
+                 LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![now_ms, lim], |r| {
+                Ok(PendingIngestionRecord {
+                    outpoint: r.get(0)?,
+                    txid: r.get(1)?,
+                    vout: r.get::<_, i64>(2)?.max(0) as u32,
+                    address: r.get(3)?,
+                    satoshis: r.get::<_, i64>(4)?.max(0) as u64,
+                    derivation_json: r.get(5)?,
+                    state: r.get(6)?,
+                    attempts: r.get::<_, i64>(7)?.max(0) as u32,
+                    last_error: r.get(8)?,
+                    next_retry_at_ms: r.get(9)?,
+                    discovered_at_ms: r.get(10)?,
+                    updated_at_ms: r.get(11)?,
+                })
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
+    }
+
+    /// Schedule a retry for a pending-ingestion row after a transient fetch/network error.
+    pub fn mark_pending_ingestion_retry(
+        &self,
+        outpoint: &str,
+        err: &str,
+        next_retry_at_ms: i64,
+        now_ms: i64,
+    ) -> Result<(), StorageError> {
+        self.with_writer(|conn| {
+            conn.execute(
+                "UPDATE pending_ingestion
+                 SET state = 'retry_wait',
+                     attempts = attempts + 1,
+                     last_error = ?2,
+                     next_retry_at_ms = ?3,
+                     updated_at_ms = ?4
+                 WHERE outpoint = ?1",
+                params![outpoint, err, next_retry_at_ms, now_ms],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Permanently mark a pending-ingestion row as failed (verification mismatch or max retries).
+    pub fn mark_pending_ingestion_failed(
+        &self,
+        outpoint: &str,
+        err: &str,
+        now_ms: i64,
+    ) -> Result<(), StorageError> {
+        self.with_writer(|conn| {
+            conn.execute(
+                "UPDATE pending_ingestion
+                 SET state = 'failed',
+                     attempts = attempts + 1,
+                     last_error = ?2,
+                     updated_at_ms = ?3
+                 WHERE outpoint = ?1",
+                params![outpoint, err, now_ms],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Remove a pending-ingestion row once it has been verified and persisted into `utxos`.
+    pub fn remove_pending_ingestion(&self, outpoint: &str) -> Result<(), StorageError> {
+        self.with_writer(|conn| {
+            conn.execute(
+                "DELETE FROM pending_ingestion WHERE outpoint = ?1",
+                params![outpoint],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Return `(pending_ingestion_sats, pending_ingestion_count)` for active queued rows.
+    pub fn pending_ingestion_totals(&self) -> Result<(u64, u64), StorageError> {
+        self.with_reader(|conn| {
+            let (sats, count): (i64, i64) = conn.query_row(
+                "SELECT COALESCE(SUM(p.satoshis), 0), COUNT(*)
+                 FROM pending_ingestion p
+                 LEFT JOIN utxos u ON u.outpoint = p.outpoint
+                 WHERE p.state != 'failed' AND u.outpoint IS NULL",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            Ok((sats.max(0) as u64, count.max(0) as u64))
         })
     }
 
@@ -4190,6 +4387,8 @@ impl AccountStore {
     }
 
     /// List held `1sat` items whose BRC-150 provenance is still `unproven` (Lane 3 worker).
+    /// Never-attempted items scan first (newest first); previously attempted unproven items
+    /// rotate round-robin by oldest `updated_at_ms` so no single failing item can deadlock the queue.
     pub fn list_unproven_items(&self, limit: usize) -> Result<Vec<ItemCardRow>, StorageError> {
         let cap = limit.clamp(1, 50) as i64;
         self.with_reader(|conn| {
@@ -4202,7 +4401,10 @@ impl AccountStore {
                  WHERE i.basket = '1sat'
                    AND i.authenticity_status != 'proven_brc150'
                    AND u.state IN ('spendable', 'reserved', 'unconfirmed_change')
-                 ORDER BY i.sort_key DESC
+                 ORDER BY
+                   CASE WHEN i.authenticity_reason IS NULL OR i.authenticity_reason = '' THEN 0 ELSE 1 END ASC,
+                   CASE WHEN i.authenticity_reason IS NULL OR i.authenticity_reason = '' THEN -i.sort_key ELSE i.updated_at_ms END ASC,
+                   i.sort_key DESC
                  LIMIT ?1",
             )?;
             let mut out = Vec::new();
@@ -4210,6 +4412,74 @@ impl AccountStore {
                 out.push(row?);
             }
             Ok(out)
+        })
+    }
+
+    /// Record an unsuccessful BRC-150 verification attempt so the item rotates to the back
+    /// of the unproven queue instead of head-of-line blocking subsequent items.
+    pub fn mark_item_brc150_attempted(
+        &self,
+        outpoint: &str,
+        reason: &str,
+        now_ms: i64,
+    ) -> Result<(), StorageError> {
+        let trimmed = reason.trim();
+        let stored_reason = if trimmed.is_empty() {
+            "unproven"
+        } else {
+            trimmed
+        };
+        self.with_writer(|conn| {
+            conn.execute(
+                "UPDATE items
+                 SET authenticity_reason = ?1,
+                     updated_at_ms = ?2
+                 WHERE outpoint = ?3
+                   AND authenticity_status != 'proven_brc150'",
+                params![stored_reason, now_ms, outpoint],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Attach extracted inscription artwork bytes to an existing item row without changing its
+    /// authenticity status, persisting the blob in SQLite so future loads need zero network.
+    pub fn attach_item_art_blob(
+        &self,
+        outpoint: &str,
+        content_type: &str,
+        art_bytes: &[u8],
+        now_ms: i64,
+    ) -> Result<bool, StorageError> {
+        let base_ct = content_type
+            .trim()
+            .to_ascii_lowercase()
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if art_bytes.is_empty() || art_bytes.len() > 1_048_576 || !base_ct.starts_with("image/") {
+            return Ok(false);
+        }
+        self.with_writer(|conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let h = encode_hex(&sha256(art_bytes));
+            tx.execute(
+                "INSERT OR IGNORE INTO blobs (sha256, kind, byte_len, data, created_at_ms)
+                 VALUES (?1, 'art', ?2, ?3, ?4)",
+                params![h, art_bytes.len() as i64, art_bytes, now_ms],
+            )?;
+            let changed = tx.execute(
+                "UPDATE items
+                 SET art_blob_hash = COALESCE(art_blob_hash, ?1),
+                     mime = CASE WHEN mime = '' OR mime = 'application/octet-stream' THEN ?2 ELSE mime END,
+                     updated_at_ms = ?3
+                 WHERE outpoint = ?4 AND art_blob_hash IS NULL",
+                params![h, base_ct, now_ms, outpoint],
+            )?;
+            tx.commit()?;
+            Ok(changed > 0)
         })
     }
 
@@ -6370,6 +6640,80 @@ mod tests {
         assert_eq!(ob_err, None);
         assert_eq!(chg_state, "unconfirmed_change");
         assert!(store.requeue_outbox_broadcast_now(&parent_low_fee, now + 2_000).unwrap().is_none());
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+    }
+
+    #[test]
+    fn list_unproven_items_rotates_past_attempted_failures() {
+        let path = std::env::temp_dir().join(format!(
+            "handcash-brc150-unproven-rotate-{}.sqlite",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let store = AccountStore::open(&path, 2).unwrap();
+        let now = 1_700_000_000_000i64;
+        for (ch, sort_key) in [('a', 300i64), ('b', 200), ('c', 100)] {
+            let txid = ch.to_string().repeat(64);
+            let op = format!("{txid}.0");
+            store
+                .upsert_utxo(
+                    &UtxoRecord {
+                        outpoint: op.clone(),
+                        txid,
+                        vout: 0,
+                        satoshis: 1,
+                        basket: "1sat".into(),
+                        state: UtxoState::Spendable,
+                        is_change: false,
+                        derivation_json: None,
+                        script_blob_hash: None,
+                        spent_by_txid: None,
+                    },
+                    now,
+                )
+                .unwrap();
+            store
+                .upsert_item(
+                    &ItemCardRow {
+                        outpoint: op.clone(),
+                        origin_outpoint: op,
+                        basket: "1sat".into(),
+                        authenticity_status: "unproven".into(),
+                        authenticity_reason: None,
+                        verified_at_ms: None,
+                        issuer_key: None,
+                        name: String::new(),
+                        mime: String::new(),
+                        art_blob_hash: None,
+                        sort_key,
+                    },
+                    now,
+                )
+                .unwrap();
+        }
+
+        let first = store.list_unproven_items(2).unwrap();
+        assert_eq!(first.len(), 2);
+        assert!(first[0].outpoint.starts_with("aaaa"));
+        assert!(first[1].outpoint.starts_with("bbbb"));
+
+        store
+            .mark_item_brc150_attempted(&first[0].outpoint, "missing parent", now + 1_000)
+            .unwrap();
+        store
+            .mark_item_brc150_attempted(&first[1].outpoint, "missing parent", now + 2_000)
+            .unwrap();
+
+        let second = store.list_unproven_items(2).unwrap();
+        assert_eq!(second.len(), 2);
+        assert!(second[0].outpoint.starts_with("cccc"), "never-attempted item must not be starved");
+        assert!(second[1].outpoint.starts_with("aaaa"), "oldest attempted item should rotate next");
 
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(format!("{}-wal", path.display()));

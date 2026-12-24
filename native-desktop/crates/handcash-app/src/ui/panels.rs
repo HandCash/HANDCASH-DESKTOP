@@ -297,11 +297,26 @@ pub fn LogViewerPanel(mut toast: Signal<Option<ToastNotice>>) -> Element {
     let services = use_context::<Arc<AppServices>>();
     let mut log_rev = use_signal(|| 0u64);
     let mut filter = use_signal(String::new);
-    let mut upload_url = use_signal(String::new);
+    let svc_init = Arc::clone(&services);
+    let mut upload_url = use_signal(move || {
+        let key = "handcash.logs.uploadUrl";
+        if let Some(existing) = svc_init.durable.get(key).map(|v| v.trim().to_string()).filter(|v| !v.is_empty()) {
+            return existing;
+        }
+        let mut raw = [0u8; 10];
+        rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut raw);
+        let url = format!(
+            "https://handcash.io/services/v1/logs/hc-{}",
+            handcash_primitives::encoding::encode_hex(&raw),
+        );
+        let _ = svc_init.durable.set(key, &url, false);
+        url
+    });
     let _ = *log_rev.read();
     let payload = services.host_log.read_logs(Some(256 * 1024));
     let raw_text = payload
-        .get("content")
+        .get("text")
+        .or_else(|| payload.get("content"))
         .and_then(|v| v.as_str())
         .unwrap_or("No log lines yet.")
         .to_string();
@@ -345,7 +360,14 @@ pub fn LogViewerPanel(mut toast: Signal<Option<ToastNotice>>) -> Element {
                             "data-aeon-part": "log-upload-url",
                             placeholder: "https://…/v1/logs/hc-…",
                             value: "{cur_upload}",
-                            oninput: move |e| upload_url.set(e.value()),
+                            oninput: {
+                                let svc_save = Arc::clone(&services);
+                                move |e| {
+                                    let val = e.value();
+                                    let _ = svc_save.durable.set("handcash.logs.uploadUrl", val.trim(), false);
+                                    upload_url.set(val);
+                                }
+                            },
                         }
                         p { class: "field-hint", "Logs are privacy-scrubbed before uploading to the support URL." }
                     }
@@ -2162,8 +2184,8 @@ fn vault_rotation_status(services: &AppServices) -> SettingRowStatus {
         };
     }
     SettingRowStatus {
-        text: "Ready".into(),
-        tone: "ok",
+        text: "Unavailable".into(),
+        tone: "muted",
     }
 }
 
@@ -2318,6 +2340,57 @@ pub fn SettingsPanel(
                             description: "Each device keeps a full copy",
                             icon: setting_icon(SettingSubpage::HandCashRecovery),
                             onclick: move |_| { crate::sound::click(); open(SettingSubpage::HandCashRecovery) },
+                        }
+                    }
+                }
+
+                // Services section
+                {
+                    let hist_prefs = services.load_history_backup_prefs();
+                    let hist_url = hist_prefs.effective_base_url();
+                    let hist_custom = !hist_url.is_empty()
+                        && !crate::service_directory::KNOWN_HANDCASH_BACKUP_ORIGINS
+                            .iter()
+                            .any(|o| hist_url.eq_ignore_ascii_case(o));
+                    let ws_custom = crate::service_directory::configured_wallet_storage_override(&services).is_some();
+                    let mb_custom = crate::service_directory::configured_messagebox_provider(&services).is_some();
+                    let ov_custom = crate::service_directory::configured_services_overlay_url(&services)
+                        != crate::service_directory::DEFAULT_SERVICES_OVERLAY_URL;
+                    let custom_count = usize::from(hist_custom)
+                        + usize::from(ws_custom)
+                        + usize::from(mb_custom)
+                        + usize::from(ov_custom);
+                    let svc_desc = if custom_count == 0 {
+                        "HandCash official IDs & endpoints".to_string()
+                    } else {
+                        format!("{custom_count} custom provider{} configured", if custom_count == 1 { "" } else { "s" })
+                    };
+                    rsx! {
+                        section { class: "settings-group", "data-aeon-part": "services",
+                            h3 { class: "settings-group-title", "Services" }
+                            ul { class: "settings-list",
+                                SettingsNavRow {
+                                    label: "Services",
+                                    description: svc_desc,
+                                    icon: setting_icon(SettingSubpage::Services),
+                                    onclick: move |_| { crate::sound::click(); open(SettingSubpage::Services) },
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Account cycling section (high-risk, gated behind Labs)
+                if services.lab_enabled(LabFeature::VaultRotation) {
+                    section { class: "settings-group", "data-aeon-part": "account-cycling",
+                        h3 { class: "settings-group-title", "Account cycling" }
+                        ul { class: "settings-list",
+                            SettingsNavRow {
+                                label: "Cycle account",
+                                description: "Experimental vault key rotation (Labs)",
+                                icon: setting_icon(SettingSubpage::VaultRotation),
+                                onclick: move |_| { crate::sound::click(); open(SettingSubpage::VaultRotation) },
+                            }
                         }
                     }
                 }
@@ -2911,7 +2984,7 @@ const CHART_APPS_DESCRIPTION: &str =
     "Small single-purpose apps your wallet runs itself. Not a replacement for websites.";
 
 /// 1:1 port of `SECURITY_ITEMS` in `src/components/SettingsPanel.tsx`.
-const SECURITY_ITEMS: [(SettingSubpage, &str, &str); 7] = [
+const SECURITY_ITEMS: [(SettingSubpage, &str, &str); 6] = [
     (
         SettingSubpage::Backup,
         "Recovery backup",
@@ -2926,11 +2999,6 @@ const SECURITY_ITEMS: [(SettingSubpage, &str, &str); 7] = [
         SettingSubpage::DeviceHandoff,
         "Device backup",
         "Keep a copy on your other device",
-    ),
-    (
-        SettingSubpage::VaultRotation,
-        "Vault rotation",
-        "Rotate root keys or review pending account transfers",
     ),
     (
         SettingSubpage::Import,
@@ -2967,6 +3035,7 @@ fn setting_icon(sub: SettingSubpage) -> Element {
         SettingSubpage::DeviceHandoff => {
             rsx! { DevicesIcon { size: 20 } }
         }
+        SettingSubpage::Services => rsx! { AppsIcon { size: 20 } },
         SettingSubpage::VaultRotation => rsx! { RefreshIcon { size: 20 } },
         SettingSubpage::Import | SettingSubpage::RecoverTx => rsx! { RefreshIcon { size: 20 } },
         SettingSubpage::Unlock => rsx! { LockIcon { size: 20 } },
@@ -4202,6 +4271,13 @@ pub fn SettingSubpagePanel(
         SettingSubpage::DeviceHandoff => rsx! {
             DeviceHandoffPanel { nav_child, toast }
         },
+        SettingSubpage::Services => rsx! {
+            ServicesSettingsPanel {
+                profile,
+                nav_child,
+                toast,
+            }
+        },
         SettingSubpage::VaultRotation => rsx! {
             VaultRotationPanel {
                 profile,
@@ -4269,6 +4345,319 @@ fn apply_vault_rotation_event(
     }
 }
 
+/// Connected wallet services — HandCash official IDs & URLs by default, with per-service provider overrides.
+#[component]
+fn ServicesSettingsPanel(
+    profile: SessionSummary,
+    mut nav_child: Signal<Option<NavChild>>,
+    mut toast: Signal<Option<ToastNotice>>,
+) -> Element {
+    let services = use_context::<Arc<AppServices>>();
+    let mut rev = use_signal(|| 0u64);
+    let _ = *rev.read();
+
+    let chain = if profile.chain.eq_ignore_ascii_case("test") { "test" } else { "main" };
+    let root_id = crate::service_directory::HANDCASH_SERVICE_ROOT_KEY;
+    let default_storage_id = crate::service_directory::default_handcash_wallet_storage_identity_key(chain);
+    let default_storage_url = if chain == "main" {
+        crate::service_directory::BOOTSTRAP_WALLET_STORAGE_URL_MAIN
+    } else {
+        crate::service_directory::BOOTSTRAP_WALLET_STORAGE_URL_TEST
+    };
+
+    let hist_prefs = services.load_history_backup_prefs();
+    let hist_cur = hist_prefs.effective_base_url().to_string();
+    let hist_is_default = hist_cur.is_empty()
+        || crate::service_directory::KNOWN_HANDCASH_BACKUP_ORIGINS
+            .iter()
+            .any(|o| hist_cur.eq_ignore_ascii_case(o));
+    let ws_override = crate::service_directory::configured_wallet_storage_override(&services);
+    let ws_is_default = ws_override.is_none();
+    let mb_override = crate::service_directory::configured_messagebox_provider(&services);
+    let mb_cur = crate::messagebox::default_messagebox_base(&services);
+    let mb_is_default = mb_override.is_none();
+    let ov_cur = crate::service_directory::configured_services_overlay_url(&services);
+    let ov_is_default = ov_cur == crate::service_directory::DEFAULT_SERVICES_OVERLAY_URL;
+
+    let mut hist_draft = use_signal(move || {
+        if hist_cur.is_empty() {
+            crate::state::SUGGESTED_HISTORY_BACKUP_BASE_URL.to_string()
+        } else {
+            hist_cur.clone()
+        }
+    });
+    let mut ws_draft = use_signal(move || ws_override.unwrap_or_else(|| default_storage_id.to_string()));
+    let mut mb_draft = use_signal(move || mb_override.unwrap_or_else(|| root_id.to_string()));
+    let mut ov_draft = use_signal(move || ov_cur.clone());
+
+    rsx! {
+        div { class: "nav-section-body settings-detail settings-scroll", "data-aeon-scope": "services",
+            p { class: "settings-hint",
+                "Connected wallet services use HandCash's verified official identity keys and handcash.io/services endpoints by default."
+            }
+            div {
+                "data-aeon-part": "services-change-warning",
+                style: "display:flex;flex-direction:column;gap:4px;padding:10px 12px;border-radius:10px;border:1px solid rgba(245,158,11,0.45);background:rgba(245,158,11,0.12);margin-bottom:12px;",
+                span { style: "font-size:12px;font-weight:700;color:#f59e0b;", "Warning: changing service providers" }
+                span { style: "font-size:11px;line-height:1.45;opacity:0.86;",
+                    "Only override these if you run or trust your own BRC-100 infrastructure. Misconfigured or untrusted endpoints can break history sync, peer messaging, and payments, or expose metadata. Keep the verified HandCash identities unless you know what you are doing."
+                }
+            }
+
+            // 1. History backup
+            crate::ui::primitives::SettingsSection { title: "History backup".to_string(), part: "service-history",
+                div { class: "settings-form settings-form-compact",
+                    div { style: "display:flex;align-items:center;gap:8px;flex-wrap:wrap;",
+                        if hist_is_default {
+                            crate::ui::primitives::ProfileFingerprint { id: root_id.to_string() }
+                            span { class: "field-hint", "✓ HandCash official" }
+                        } else {
+                            span { class: "field-hint", "Provider: Custom endpoint" }
+                        }
+                    }
+                    input {
+                        class: "settings-control-input settings-control-input-block",
+                        r#type: "url",
+                        placeholder: crate::state::SUGGESTED_HISTORY_BACKUP_BASE_URL,
+                        value: "{hist_draft.read()}",
+                        oninput: move |e| hist_draft.set(e.value()),
+                    }
+                    div { class: "actions",
+                        button::Root {
+                            variant: button::ButtonVariant::Solid,
+                            class: "btn btn-primary",
+                            onclick: {
+                                let svc = Arc::clone(&services);
+                                move |_| {
+                                    let val = hist_draft.read().trim().to_string();
+                                    match crate::native_services::validate_history_backup_url(&val) {
+                                        Ok(norm) => {
+                                            let mut p = svc.load_history_backup_prefs();
+                                            p.base_url = norm.clone();
+                                            svc.save_history_backup_prefs(&p);
+                                            hist_draft.set(norm);
+                                            let next = *rev.read() + 1;
+                                            rev.set(next);
+                                            toast.set(Some(ToastNotice { title: "History backup updated".into(), body: None, tone: "success" }));
+                                        }
+                                        Err(e) => toast.set(Some(ToastNotice { title: "Invalid URL".into(), body: Some(e), tone: "error" })),
+                                    }
+                                }
+                            },
+                            button::Label { "Save" }
+                        }
+                        if !hist_is_default {
+                            button::Root {
+                                variant: button::ButtonVariant::Ghost,
+                                class: "btn btn-ghost",
+                                onclick: {
+                                    let svc = Arc::clone(&services);
+                                    move |_| {
+                                        let mut p = svc.load_history_backup_prefs();
+                                        p.base_url = crate::state::SUGGESTED_HISTORY_BACKUP_BASE_URL.to_string();
+                                        svc.save_history_backup_prefs(&p);
+                                        hist_draft.set(crate::state::SUGGESTED_HISTORY_BACKUP_BASE_URL.to_string());
+                                        let next = *rev.read() + 1;
+                                        rev.set(next);
+                                        toast.set(Some(ToastNotice { title: "Reset to HandCash".into(), body: None, tone: "info" }));
+                                    }
+                                },
+                                button::Label { "Use HandCash" }
+                            }
+                        }
+                        button::Root {
+                            variant: button::ButtonVariant::Ghost,
+                            class: "btn btn-ghost",
+                            onclick: move |_| nav_child.set(Some(NavChild::Setting(SettingSubpage::HistoryBackup))),
+                            button::Label { "Backup options" }
+                        }
+                    }
+                }
+            }
+
+            // 2. Wallet storage
+            crate::ui::primitives::SettingsSection { title: "Wallet storage".to_string(), part: "service-wallet-storage",
+                div { class: "settings-form settings-form-compact",
+                    div { style: "display:flex;align-items:center;gap:8px;flex-wrap:wrap;",
+                        if ws_is_default {
+                            crate::ui::primitives::ProfileFingerprint { id: default_storage_id.to_string() }
+                            span { class: "field-hint", "✓ HandCash · {default_storage_url}" }
+                        } else {
+                            span { class: "field-hint", "Provider: Custom identity key or URL" }
+                        }
+                    }
+                    input {
+                        class: "settings-control-input settings-control-input-block",
+                        r#type: "text",
+                        placeholder: "Identity pubkey (02/03…) or https://…",
+                        value: "{ws_draft.read()}",
+                        oninput: move |e| ws_draft.set(e.value()),
+                    }
+                    div { class: "actions",
+                        button::Root {
+                            variant: button::ButtonVariant::Solid,
+                            class: "btn btn-primary",
+                            onclick: {
+                                let svc = Arc::clone(&services);
+                                move |_| {
+                                    let val = ws_draft.read().trim().to_string();
+                                    match crate::service_directory::set_wallet_storage_provider(&svc, Some(&val)) {
+                                        Ok(saved) => {
+                                            ws_draft.set(saved.unwrap_or_else(|| default_storage_id.to_string()));
+                                            let next = *rev.read() + 1;
+                                            rev.set(next);
+                                            toast.set(Some(ToastNotice { title: "Wallet storage updated".into(), body: None, tone: "success" }));
+                                        }
+                                        Err(e) => toast.set(Some(ToastNotice { title: "Invalid provider".into(), body: Some(e.into()), tone: "error" })),
+                                    }
+                                }
+                            },
+                            button::Label { "Save" }
+                        }
+                        if !ws_is_default {
+                            button::Root {
+                                variant: button::ButtonVariant::Ghost,
+                                class: "btn btn-ghost",
+                                onclick: {
+                                    let svc = Arc::clone(&services);
+                                    move |_| {
+                                        let _ = crate::service_directory::set_wallet_storage_provider(&svc, None);
+                                        ws_draft.set(default_storage_id.to_string());
+                                        let next = *rev.read() + 1;
+                                        rev.set(next);
+                                        toast.set(Some(ToastNotice { title: "Reset to HandCash".into(), body: None, tone: "info" }));
+                                    }
+                                },
+                                button::Label { "Use HandCash" }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 3. Messagebox
+            crate::ui::primitives::SettingsSection { title: "Messagebox".to_string(), part: "service-messagebox",
+                div { class: "settings-form settings-form-compact",
+                    div { style: "display:flex;align-items:center;gap:8px;flex-wrap:wrap;",
+                        if mb_is_default {
+                            crate::ui::primitives::ProfileFingerprint { id: root_id.to_string() }
+                            span { class: "field-hint", "✓ HandCash · {mb_cur}" }
+                        } else {
+                            span { class: "field-hint", "Provider: Custom · {mb_cur}" }
+                        }
+                    }
+                    input {
+                        class: "settings-control-input settings-control-input-block",
+                        r#type: "text",
+                        placeholder: "Identity pubkey (02/03…) or https://handcash.io/services/v1/messagebox",
+                        value: "{mb_draft.read()}",
+                        oninput: move |e| mb_draft.set(e.value()),
+                    }
+                    div { class: "actions",
+                        button::Root {
+                            variant: button::ButtonVariant::Solid,
+                            class: "btn btn-primary",
+                            onclick: {
+                                let svc = Arc::clone(&services);
+                                move |_| {
+                                    let val = mb_draft.read().trim().to_string();
+                                    match crate::service_directory::set_messagebox_provider(&svc, Some(&val)) {
+                                        Ok(saved) => {
+                                            mb_draft.set(saved.unwrap_or_else(|| root_id.to_string()));
+                                            let next = *rev.read() + 1;
+                                            rev.set(next);
+                                            toast.set(Some(ToastNotice { title: "Messagebox updated".into(), body: None, tone: "success" }));
+                                        }
+                                        Err(e) => toast.set(Some(ToastNotice { title: "Invalid provider".into(), body: Some(e.into()), tone: "error" })),
+                                    }
+                                }
+                            },
+                            button::Label { "Save" }
+                        }
+                        if !mb_is_default {
+                            button::Root {
+                                variant: button::ButtonVariant::Ghost,
+                                class: "btn btn-ghost",
+                                onclick: {
+                                    let svc = Arc::clone(&services);
+                                    move |_| {
+                                        let _ = crate::service_directory::set_messagebox_provider(&svc, None);
+                                        mb_draft.set(root_id.to_string());
+                                        let next = *rev.read() + 1;
+                                        rev.set(next);
+                                        toast.set(Some(ToastNotice { title: "Reset to HandCash".into(), body: None, tone: "info" }));
+                                    }
+                                },
+                                button::Label { "Use HandCash" }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 4. Services directory
+            crate::ui::primitives::SettingsSection { title: "Services directory".to_string(), part: "service-overlay",
+                div { class: "settings-form settings-form-compact",
+                    div { style: "display:flex;align-items:center;gap:8px;flex-wrap:wrap;",
+                        if ov_is_default {
+                            crate::ui::primitives::ProfileFingerprint { id: root_id.to_string() }
+                            span { class: "field-hint", "✓ HandCash official (maps service IDs to URLs)" }
+                        } else {
+                            span { class: "field-hint", "Provider: Custom directory URL" }
+                        }
+                    }
+                    input {
+                        class: "settings-control-input settings-control-input-block",
+                        r#type: "url",
+                        placeholder: crate::service_directory::DEFAULT_SERVICES_OVERLAY_URL,
+                        value: "{ov_draft.read()}",
+                        oninput: move |e| ov_draft.set(e.value()),
+                    }
+                    div { class: "actions",
+                        button::Root {
+                            variant: button::ButtonVariant::Solid,
+                            class: "btn btn-primary",
+                            onclick: {
+                                let svc = Arc::clone(&services);
+                                move |_| {
+                                    let val = ov_draft.read().trim().to_string();
+                                    match crate::service_directory::set_services_overlay_url(&svc, Some(&val)) {
+                                        Ok(norm) => {
+                                            ov_draft.set(norm);
+                                            let next = *rev.read() + 1;
+                                            rev.set(next);
+                                            toast.set(Some(ToastNotice { title: "Services directory updated".into(), body: None, tone: "success" }));
+                                        }
+                                        Err(_) => toast.set(Some(ToastNotice { title: "Invalid URL".into(), body: Some("Enter a valid https:// URL.".into()), tone: "error" })),
+                                    }
+                                }
+                            },
+                            button::Label { "Save" }
+                        }
+                        if !ov_is_default {
+                            button::Root {
+                                variant: button::ButtonVariant::Ghost,
+                                class: "btn btn-ghost",
+                                onclick: {
+                                    let svc = Arc::clone(&services);
+                                    move |_| {
+                                        let _ = crate::service_directory::set_services_overlay_url(&svc, None);
+                                        ov_draft.set(crate::service_directory::DEFAULT_SERVICES_OVERLAY_URL.to_string());
+                                        let next = *rev.read() + 1;
+                                        rev.set(next);
+                                        toast.set(Some(ToastNotice { title: "Reset to HandCash".into(), body: None, tone: "info" }));
+                                    }
+                                },
+                                button::Label { "Use HandCash" }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Vault root key rotation status, retired vaults, and pending incoming account transfers.
 #[component]
 fn VaultRotationPanel(
@@ -4281,6 +4670,24 @@ fn VaultRotationPanel(
     };
 
     let services = use_context::<Arc<AppServices>>();
+    if !services.lab_enabled(LabFeature::VaultRotation) {
+        return rsx! {
+            div { class: "nav-section-body settings-detail settings-scroll", "data-aeon-scope": "vault-rotation",
+                h2 { "Cycle account" }
+                p { class: "settings-hint",
+                    "Cycle account (vault key rotation) is high-risk and disabled by default. Enable \"Cycle account (Vault rotation)\" in Settings → Labs to inspect it."
+                }
+                div { class: "actions",
+                    button::Root {
+                        variant: button::ButtonVariant::Ghost,
+                        class: "btn btn-ghost",
+                        onclick: move |_| nav_child.set(Some(NavChild::Setting(SettingSubpage::Labs))),
+                        button::Label { "Open Labs" }
+                    }
+                }
+            }
+        };
+    }
     let mut rev = use_signal(|| 0u64);
     let _ = *rev.read();
 
@@ -4308,8 +4715,7 @@ fn VaultRotationPanel(
         Some(j) if j.state.phase == VaultRotationPhase::Aborted => ("Aborted", "muted"),
         Some(j) => (j.state.phase.label(), "ok"),
         None if active_retired => ("Read-only", "error"),
-        None if !backup_confirmed => ("Backup required", "warn"),
-        None => ("Ready", "ok"),
+        None => ("Unavailable", "muted"),
     };
     let is_paused = active_journal.as_ref().is_some_and(|j| j.state.is_paused());
     let is_terminal = active_journal.as_ref().is_some_and(|j| j.state.is_terminal());
@@ -4375,7 +4781,7 @@ fn VaultRotationPanel(
             "data-aeon-scope": "vault-rotation",
             "data-aeon-state": "{scope_state}",
             p { class: "settings-hint",
-                "Rotate your vault root key with mandatory backup, holding, and chain-confirmation gates. Incoming account transfers never auto-activate and always require explicit approval."
+                "Vault rotation is temporarily unavailable while we finish the automated sweep flow. Your wallet and recovery backups work as normal."
             }
 
             section { class: "settings-group", "data-aeon-part": "rotation-status",

@@ -419,7 +419,7 @@ fn trace_collect_select(msg: &str) {
 
 /// Collect's select box, 1:1 port of `src/components/SelectionCheckbox.tsx`.
 #[component]
-fn CollectSelect(
+pub(crate) fn CollectSelect(
     checked: bool,
     disabled: bool,
     #[props(default)] mixed: bool,
@@ -537,6 +537,7 @@ struct IdentityShelf {
 /// Cached grouped inventory shared across tab switches and background computation.
 struct GroupedInventory {
     filtered_empty: bool,
+    pending_scan_count: u64,
     visible_outpoints: Vec<String>,
     shelves: Vec<IdentityShelf>,
     ungrouped: Vec<String>,
@@ -956,6 +957,40 @@ fn group_by_identity(
     (shelves, loose, ungrouped_bnt)
 }
 
+/// An item is ready to display when it has a verified BRC-150 proof, artwork, attribution/metadata,
+/// or a non-empty name. Completely empty unscanned placeholders stay hidden behind the pending counter.
+fn is_item_ready_for_display(item: &ItemCardRow, snap: &WalletSnapshot) -> bool {
+    if authenticity_display(&item.authenticity_status).1 == "brc150" {
+        return true;
+    }
+    if item.art_blob_hash.is_some() {
+        return true;
+    }
+    if snap
+        .item_art
+        .get(&item.outpoint)
+        .is_some_and(|src| !src.trim().is_empty())
+    {
+        return true;
+    }
+    if item
+        .issuer_key
+        .as_deref()
+        .is_some_and(|k| !k.trim().is_empty())
+    {
+        return true;
+    }
+    if snap.item_meta.get(&item.outpoint).is_some_and(|m| {
+        m.signer.is_some()
+            || m.app.is_some()
+            || m.collection_id.is_some()
+            || m.content.is_some()
+    }) {
+        return true;
+    }
+    !item.name.trim().is_empty()
+}
+
 fn compute_grouped_inventory(
     snap: &WalletSnapshot,
     services: &AppServices,
@@ -963,6 +998,13 @@ fn compute_grouped_inventory(
     q: &str,
 ) -> Arc<GroupedInventory> {
     let searching = !q.trim().is_empty();
+    let unready_in_snap = snap
+        .items
+        .iter()
+        .filter(|item| !is_item_ready_for_display(item, snap))
+        .count() as u64;
+    let unloaded = snap.items_total.saturating_sub(snap.items.len() as u64);
+    let pending_scan_count = unready_in_snap.saturating_add(unloaded);
     let filtered: Vec<usize> = if searching {
         snap.items
             .iter()
@@ -971,7 +1013,12 @@ fn compute_grouped_inventory(
             .map(|(idx, _)| idx)
             .collect()
     } else {
-        (0..snap.items.len()).collect()
+        snap.items
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| is_item_ready_for_display(item, snap))
+            .map(|(idx, _)| idx)
+            .collect()
     };
     let filtered_bnt: Vec<usize> = if searching {
         snap.bnt_assets
@@ -992,6 +1039,7 @@ fn compute_grouped_inventory(
         group_by_identity(&filtered, &filtered_bnt, snap, services, chain);
     Arc::new(GroupedInventory {
         filtered_empty,
+        pending_scan_count,
         visible_outpoints,
         shelves,
         ungrouped,
@@ -1477,6 +1525,10 @@ pub fn InventoryPanel(
     let local_selected_bnt = use_signal(BTreeSet::<String>::new);
     let mut selected_bnt = selected_bnt_ext.unwrap_or(local_selected_bnt);
     let mut shelf_view = use_signal(|| (Option::<String>::None, BTreeMap::<String, usize>::new()));
+    let prev_shelf_counts =
+        use_hook(|| std::rc::Rc::new(std::cell::RefCell::new(Option::<BTreeMap<String, usize>>::None)));
+    let lit_seq = use_hook(|| std::rc::Rc::new(std::cell::Cell::new(0u64)));
+    let mut lit_shelves = use_signal(BTreeMap::<String, (u64, usize)>::new);
     let last_prefetch_key =
         use_hook(|| std::rc::Rc::new(std::cell::RefCell::new((String::new(), 0usize))));
     type GroupCacheKey = (usize, usize, usize, usize, String, String);
@@ -1744,6 +1796,71 @@ pub fn InventoryPanel(
         });
     });
 
+    // Light up any shelf whose item count grows as background scans populate it.
+    if let Some(ref grouped) = active_grouped {
+        let current_counts: BTreeMap<String, usize> = grouped
+            .shelves
+            .iter()
+            .map(|s| (s.key.clone(), s.items.len()))
+            .collect();
+        let mut grown: Vec<(String, usize)> = Vec::new();
+        {
+            let mut prev_guard = prev_shelf_counts.borrow_mut();
+            if let Some(ref prev) = *prev_guard {
+                for (k, &cnt) in &current_counts {
+                    let before = prev.get(k).copied().unwrap_or(0);
+                    if cnt > before {
+                        grown.push((k.clone(), cnt - before));
+                    }
+                }
+            }
+            *prev_guard = Some(current_counts);
+        }
+        if !grown.is_empty() {
+            let next_seq = lit_seq.get().wrapping_add(1);
+            lit_seq.set(next_seq);
+            {
+                let mut next_lit = lit_shelves.peek().clone();
+                for (k, delta) in &grown {
+                    let prev_delta = next_lit.get(k).map(|(_, d)| *d).unwrap_or(0);
+                    next_lit.insert(k.clone(), (next_seq, prev_delta + *delta));
+                }
+                lit_shelves.set(next_lit);
+            }
+            let keys_to_clear: Vec<String> = grown.into_iter().map(|(k, _)| k).collect();
+            let clear_handle = services.engine.runtime_handle().clone();
+            spawn(async move {
+                let _ = clear_handle
+                    .spawn(async { tokio::time::sleep(std::time::Duration::from_millis(2400)).await })
+                    .await;
+                let mut cur = lit_shelves.peek().clone();
+                let mut changed = false;
+                for k in keys_to_clear {
+                    if cur.get(&k).is_some_and(|(s, _)| *s == next_seq) {
+                        cur.remove(&k);
+                        changed = true;
+                    }
+                }
+                if changed {
+                    lit_shelves.set(cur);
+                }
+            });
+        }
+    }
+
+    let pending_scan_count: u64 = active_grouped.as_ref().map_or_else(
+        || {
+            let unready = snap
+                .items
+                .iter()
+                .filter(|it| !is_item_ready_for_display(it, &snap))
+                .count() as u64;
+            unready.saturating_add(snap.items_total.saturating_sub(snap.items.len() as u64))
+        },
+        |g| g.pending_scan_count,
+    );
+    let lit_snapshot = lit_shelves.read().clone();
+
     let shelves_len = active_grouped.as_ref().map_or(0, |g| g.shelves.len());
     let shelves_shown = shelf_view
         .read()
@@ -1763,7 +1880,19 @@ pub fn InventoryPanel(
             "data-view": cur_view.as_str(),
 
             div { class: "connected-panel-head",
-                h2 { "Collect" }
+                div {
+                    style: "display:flex;align-items:center;gap:8px;min-width:0;",
+                    h2 { "Collect" }
+                    if pending_scan_count > 0 {
+                        span {
+                            class: "collect-pending-scan-pill",
+                            "data-aeon-part": "collect-pending-scan-pill",
+                            "data-active": "true",
+                            span { class: "collect-pending-scan-dot", "aria-hidden": "true" }
+                            "{group_thousands(pending_scan_count)} pending scan"
+                        }
+                    }
+                }
                 crate::ui::primitives::TitlebarActions {
                     section: crate::machines::NavSection::Collectables,
                     class: "connected-panel-head-actions",
@@ -1794,9 +1923,16 @@ pub fn InventoryPanel(
                 div { class: "nav-section-scroll-body",
                     if let Some(ref grouped) = active_grouped {
                         if grouped.filtered_empty {
-                            div { class: "friends-empty",
-                                strong { "No collectables found" }
-                                span { "Try another name, trait, origin, or id." }
+                            if !searching && grouped.pending_scan_count > 0 {
+                                div { class: "friends-empty",
+                                    strong { "Scanning {group_thousands(grouped.pending_scan_count)} collectables…" }
+                                    span { "Items appear automatically as their proofs and artwork finish scanning." }
+                                }
+                            } else {
+                                div { class: "friends-empty",
+                                    strong { "No collectables found" }
+                                    span { "Try another name, trait, origin, or id." }
+                                }
                             }
                         } else {
                             section { class: "collect-items-section", aria_label: "Issuers and items",
@@ -1836,12 +1972,14 @@ pub fn InventoryPanel(
                                             let faces = shelf.faces.clone();
                                             let collections = &shelf.collections;
                                             let uncollected = &shelf.loose;
+                                            let lit_delta = lit_snapshot.get(&shelf.key).map(|(_, d)| *d);
                                             rsx! {
                                                 div {
                                                     class: "collect-collection",
                                                     key: "{shelf.key}",
                                                     "data-state": if open { "open" } else { "closed" },
                                                     "data-selected": if all_selected { Some("all") } else if some_selected { Some("some") } else { None },
+                                                    "data-populating": if lit_delta.is_some() { Some("true") } else { None },
                                                     div { class: "collect-collection-head",
                                                         button {
                                                             r#type: "button",
@@ -1891,6 +2029,13 @@ pub fn InventoryPanel(
                                                                     }
                                                                 }
                                                                 "{shelf.quantity_label}"
+                                                                if let Some(delta) = lit_delta {
+                                                                    span {
+                                                                        class: "collect-collection-delta",
+                                                                        "data-aeon-part": "collect-collection-delta",
+                                                                        "+{delta}"
+                                                                    }
+                                                                }
                                                                 if let Some((short_hint, _, _)) = issuer_caution_explanation(shelf.trust_state, &shelf.label) {
                                                                     span {
                                                                         class: "collect-issuer-caution-hint",
@@ -4700,6 +4845,73 @@ mod burn_economics_ts_port_tests {
         let d4 = observed_dock.lock().unwrap().clone().expect("dock spec");
         assert_eq!(d4.aria_label, "Collectable send failure actions");
         assert_eq!(d4.primary.id, "back");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn empty_unscanned_items_are_hidden_and_counted_as_pending() {
+        let tmp = std::env::temp_dir().join(format!(
+            "hc-pending-scan-count-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let services = AppServices::open_in(tmp.clone(), false).expect("open services");
+
+        let ready_op = format!("{}.0", "11".repeat(32));
+        let empty_1 = format!("{}.0", "22".repeat(32));
+        let empty_2 = format!("{}.0", "33".repeat(32));
+        let mut snap = WalletSnapshot::default();
+        snap.items_total = 10;
+        snap.items = Arc::new(vec![
+            ItemCardRow {
+                outpoint: ready_op.clone(),
+                origin_outpoint: ready_op.clone(),
+                basket: "1sat".into(),
+                name: "Dragon Shield".into(),
+                mime: "image/png".into(),
+                authenticity_status: "proven_brc150".into(),
+                authenticity_reason: None,
+                verified_at_ms: Some(1),
+                issuer_key: None,
+                art_blob_hash: None,
+                sort_key: 3,
+            },
+            ItemCardRow {
+                outpoint: empty_1.clone(),
+                origin_outpoint: empty_1,
+                basket: "1sat".into(),
+                name: String::new(),
+                mime: String::new(),
+                authenticity_status: "unproven".into(),
+                authenticity_reason: None,
+                verified_at_ms: None,
+                issuer_key: None,
+                art_blob_hash: None,
+                sort_key: 2,
+            },
+            ItemCardRow {
+                outpoint: empty_2.clone(),
+                origin_outpoint: empty_2,
+                basket: "1sat".into(),
+                name: String::new(),
+                mime: String::new(),
+                authenticity_status: "unproven".into(),
+                authenticity_reason: None,
+                verified_at_ms: None,
+                issuer_key: None,
+                art_blob_hash: None,
+                sort_key: 1,
+            },
+        ]);
+
+        let grouped = compute_grouped_inventory(&snap, &services, "main", "");
+        assert_eq!(grouped.visible_outpoints, vec![ready_op]);
+        assert_eq!(grouped.pending_scan_count, 9);
+        assert!(!grouped.filtered_empty);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

@@ -130,13 +130,26 @@ pub async fn upload_support_logs_guarded(
     if services.is_network_disabled() {
         return Err("Network access is disabled.".into());
     }
-    upload_support_logs(upload_url, raw_logs, app_version).await
+    let root = {
+        let guard = services.session.lock().unwrap_or_else(|e| e.into_inner());
+        guard.as_ref().map(|a| a.deriver.root_key().clone())
+    };
+    upload_support_logs_signed(upload_url, raw_logs, app_version, root.as_ref()).await
 }
 
 pub async fn upload_support_logs(
     upload_url: &str,
     raw_logs: &str,
     app_version: &str,
+) -> Result<LogUploadReceipt, String> {
+    upload_support_logs_signed(upload_url, raw_logs, app_version, None).await
+}
+
+pub async fn upload_support_logs_signed(
+    upload_url: &str,
+    raw_logs: &str,
+    app_version: &str,
+    root: Option<&SecretKeyBytes>,
 ) -> Result<LogUploadReceipt, String> {
     let url = validate_log_upload_url(upload_url)?;
     let (body, lines_sent) = prepare_scrubbed_log_payload(raw_logs);
@@ -148,10 +161,28 @@ pub async fn upload_support_logs(
         .timeout(Duration::from_secs(15))
         .build()
         .map_err(|e| format!("HTTP client error: {e}"))?;
-    let resp = client
+    let mut req = client
         .post(&url)
         .header("Content-Type", "text/plain; charset=utf-8")
-        .header("X-HandCash-Version", app_version)
+        .header("X-HandCash-Version", app_version);
+    if let Some(sk) = root {
+        let headers = signed_identity_request_headers(
+            sk,
+            "logs",
+            "POST",
+            &url,
+            "text/plain; charset=utf-8",
+            body.as_bytes(),
+            now_ms(),
+            "",
+            "",
+            "",
+        )?;
+        for (k, v) in headers {
+            req = req.header(k, v);
+        }
+    }
+    let resp = req
         .body(body)
         .send()
         .await
@@ -1426,6 +1457,8 @@ pub fn spawn_fetch_viewed_account_readonly_snapshot(
         if cloud_ok || overlay_sats > 0 {
             if !snap.items.is_empty() {
                 svc.prefetch_missing_item_art(&chain, &snap);
+                svc.backfill_missing_inscription_metadata(&chain, &snap);
+                svc.maybe_sync_missing_identities_from_peers(&chain, &snap);
             }
             persist_viewed_readonly_snapshot(&svc, &account_id, &snap);
             if let Ok(mut cache) = viewed_readonly_cache().lock() {

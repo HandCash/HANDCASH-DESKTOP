@@ -3,7 +3,7 @@
 
 use rusqlite::Connection;
 
-pub const CURRENT_SCHEMA_VERSION: u32 = 4;
+pub const CURRENT_SCHEMA_VERSION: u32 = 5;
 
 /// Apply high-concurrency WAL pragmas for a writer connection.
 /// Uses `synchronous = FULL` (HC-S06-01) so point-of-no-return spend commits
@@ -227,6 +227,25 @@ pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
         );
         CREATE INDEX IF NOT EXISTS idx_validated_tokens_asset
             ON validated_tokens (asset_id);
+
+        -- Durable pending-ingestion queue for discovered receive-address outputs
+        -- awaiting tx fetch, SPV/script verification, and persistence into utxos.
+        CREATE TABLE IF NOT EXISTS pending_ingestion (
+            outpoint TEXT PRIMARY KEY NOT NULL,
+            txid TEXT NOT NULL,
+            vout INTEGER NOT NULL,
+            address TEXT NOT NULL,
+            satoshis INTEGER NOT NULL,
+            derivation_json TEXT,
+            state TEXT NOT NULL DEFAULT 'discovered',
+            attempts INTEGER NOT NULL DEFAULT 0,
+            last_error TEXT,
+            next_retry_at_ms INTEGER NOT NULL DEFAULT 0,
+            discovered_at_ms INTEGER NOT NULL,
+            updated_at_ms INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_pending_ingestion_due
+            ON pending_ingestion (state, next_retry_at_ms ASC);
         ",
     )?;
     ensure_column(conn, "transactions", "failure_reason", "TEXT")?;
