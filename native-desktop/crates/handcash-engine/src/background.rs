@@ -1794,6 +1794,7 @@ async fn run_brc150_pass_detailed(ctx: &BackgroundContext, max_items: usize) -> 
     // still decides `proven_brc150`; on miss/unavailable we fall back seamlessly to local/WoC.
     let mut overlay_seeds: std::collections::HashMap<String, Vec<u8>> =
         std::collections::HashMap::new();
+    let mut overlay_hydrating: HashSet<String> = HashSet::new();
     if !items.is_empty() && !ctx.scheduler.is_spend_active() {
         let outpoints: Vec<String> = items
             .iter()
@@ -1812,6 +1813,10 @@ async fn run_brc150_pass_detailed(ctx: &BackgroundContext, max_items: usize) -> 
                 }
             }
             for row in batch.items {
+                if row.status == ProvenanceBatchStatus::Hydrating {
+                    overlay_hydrating.insert(row.outpoint.replace('_', "."));
+                    continue;
+                }
                 if row.status != ProvenanceBatchStatus::Ready {
                     continue;
                 }
@@ -1853,6 +1858,9 @@ async fn run_brc150_pass_detailed(ctx: &BackgroundContext, max_items: usize) -> 
     for item in items {
         if ctx.scheduler.is_spend_active() {
             break;
+        }
+        if overlay_hydrating.contains(&item.outpoint) {
+            continue;
         }
         let seed_beef = overlay_seeds.get(&item.outpoint).map(|b| b.as_slice());
         let verdict = verify_brc150_with_hydration(

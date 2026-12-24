@@ -443,7 +443,7 @@ impl ChainFetcher {
         (found, missing)
     }
 
-    /// Batch-fetch BRC-150 provenance BEEF bundles from the BRC-CLOUD provenance overlay.
+    /// Batch-fetch BRC-150 provenance BEEF bundles from the HandCash provenance overlay.
     /// Returns an empty response on testnet or when `outpoints` is empty.
     pub async fn fetch_provenance_beef_batch(
         &self,
@@ -452,11 +452,8 @@ impl ChainFetcher {
         if outpoints.is_empty() || self.is_testnet() {
             return Ok(ProvenanceBatchResponse::default());
         }
-        self.fetch_brc_cloud_provenance_beef_batch(
-            handcash_primitives::PUBLIC_BRC_CLOUD_ORIGIN,
-            outpoints,
-        )
-        .await
+        self.fetch_brc_cloud_provenance_beef_batch("https://handcash.io/services", outpoints)
+            .await
     }
 
     pub async fn fetch_brc_cloud_provenance_beef_batch(
