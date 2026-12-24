@@ -14831,7 +14831,7 @@ pub(crate) mod tests {
             }),
             ctype: Some("model/gltf-binary".to_string()),
             c: Some(glb_bytes.clone()),
-            col: Some("golden-ladybug".to_string()),
+            col: Some("bb".repeat(32)),
             hdl: None,
         };
         let (prefix, suffix) = fresh_derivation("ladybug-holder");

@@ -1984,6 +1984,7 @@ impl WalletEngine {
         let owned_out_sats: u64 = req.extra_new_outputs.iter().map(|o| o.satoshis).sum();
         let tx_type = req.tx_type.unwrap_or_else(|| "send".to_string());
         let is_self_send = tx_type == "send" && owned_out_sats > 0;
+        let is_self_transfer = tx_type == "transfer" && owned_out_sats > 0;
         let net_satoshis = if is_self_send {
             -((selection.total_out.saturating_add(actual_fee_sats)) as i64)
         } else {
@@ -1993,6 +1994,7 @@ impl WalletEngine {
                 .saturating_add(actual_fee_sats)) as i64)
         };
         let recv_counterparty = req.counterparty.clone();
+        let recv_desc = req.description.clone();
         let signed = verified
             .commit_signed_with_options(
                 txid.clone(),
@@ -2012,6 +2014,20 @@ impl WalletEngine {
             .map_err(map_spend_err)?;
         if is_self_send {
             let recv_title = format!("Received {} sats", owned_out_sats);
+            let _ = store.record_received_activity_if_missing(
+                &signed.txid,
+                owned_out_sats,
+                &recv_title,
+                recv_counterparty.as_deref(),
+                false,
+                ts.saturating_add(1),
+            );
+        } else if is_self_transfer {
+            let item_label = recv_desc
+                .strip_prefix("Send ")
+                .or_else(|| recv_desc.strip_prefix("Transfer "))
+                .unwrap_or(&recv_desc);
+            let recv_title = format!("Received {item_label}");
             let _ = store.record_received_activity_if_missing(
                 &signed.txid,
                 owned_out_sats,

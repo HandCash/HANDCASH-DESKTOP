@@ -980,7 +980,7 @@ impl HandCashTreeApp {
                     }
                     _ = ticker.tick() => {}
                 }
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
                 let _ = rx.borrow_and_update();
                 let svc_bg = Arc::clone(&svc_refresh);
                 // A failed blocking read keeps the last UI snapshot; it never falls back to a UI-thread read.
@@ -1337,6 +1337,9 @@ impl HandCashTreeApp {
                     self.collectables.send_status = Some(format!(
                         "Sent {count} item(s) to {recipient} ({short_txid})."
                     ));
+                    if let Some(ref svc) = self.services {
+                        self.snap = svc.read_snapshot();
+                    }
                     self.toast = Some(ToastNotice {
                         title: if count == 1 {
                             "Collectable sent".into()
@@ -5524,17 +5527,17 @@ mod tests {
             24
         );
 
-        // 5 services configured screen.
+        // 4 services configured screen.
         host.app.seed_onboarding_rsi(OnboardingRsiSeed {
             onboard_step: Some((OnboardRoute::Create, OnboardStep::Services)),
             force_locked: true,
             ..Default::default()
         });
         host.rebuild_view();
-        assert!(tree_contains_text(&host, "5 services configured"));
+        assert!(tree_contains_text(&host, "4 services configured"));
         assert_eq!(
             host.session.tree.nodes.iter().flatten().filter(|n| n.attr("class") == Some("onboard-service-row")).count(),
-            5
+            4
         );
 
         // Backup options screen defaults to HandCash Recommended and shows warning on LocalOnly.

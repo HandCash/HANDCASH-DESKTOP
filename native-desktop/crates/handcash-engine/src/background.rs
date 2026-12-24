@@ -39,7 +39,9 @@ use tokio::sync::watch;
 const PROOF_POLL_SECS: u64 = 20;
 const BRC150_IDLE_SECS: u64 = 30;
 const BRC150_BACKLOG_SECS: u64 = 4;
-const BRC150_ACTIVE_BACKLOG_MS: u64 = 250;
+const BRC150_ACTIVE_BACKLOG_MS: u64 = 1500;
+const BRC150_DIRTY_EMIT_SECS: u64 = 2;
+const BRC150_WAVE_YIELD_MS: u64 = 25;
 const BRC150_BATCH_SIZE: usize = 50;
 const INBOX_SWEEP_IDLE_SECS: u64 = 25;
 const DELTA_SEAL_SECS: u64 = 45;
@@ -1943,6 +1945,8 @@ async fn run_brc150_pass_detailed(
     let mut attempted_net: HashSet<String> = HashSet::new();
     let mut waves_run: usize = 0;
     let mut total_net_fetches: usize = 0;
+    let mut unflushed_proven: u64 = 0;
+    let mut last_dirty_emit = Instant::now();
 
     for _wave in 0..MAX_BRC150_PASS_WAVES {
         if pending.is_empty() {
@@ -1952,101 +1956,144 @@ async fn run_brc150_pass_detailed(
             yielded_for_spend = true;
             break;
         }
+        if waves_run > 0 {
+            tokio::time::sleep(Duration::from_millis(BRC150_WAVE_YIELD_MS)).await;
+            if ctx.scheduler.is_spend_active() {
+                yielded_for_spend = true;
+                break;
+            }
+        }
         if shared_beef.txs.len() > 256 {
             shared_beef.txs.clear();
             shared_beef.bumps.clear();
         }
         waves_run += 1;
 
-        let mut wave_proven = 0u64;
-        let mut waiting_net: Vec<(PendingBrc150Item, Vec<String>, String)> = Vec::new();
+        let ctx_bg = ctx.clone();
+        let wave_pending = std::mem::take(&mut pending);
+        let wave_beef = std::mem::take(&mut shared_beef);
+        let Ok((next_beef, wave_proven, wave_unproven, wave_yielded, waiting_net)) =
+            tokio::task::spawn_blocking(move || {
+                let mut shared_beef = wave_beef;
+                let mut wave_proven = 0u64;
+                let mut wave_unproven = 0u64;
+                let mut wave_yielded = false;
+                let mut waiting_net: Vec<(PendingBrc150Item, Vec<String>, String)> = Vec::new();
 
-        for mut entry in pending.drain(..) {
-            if ctx.scheduler.is_spend_active() {
-                yielded_for_spend = true;
-                break;
-            }
-            for _local_step in 0..64 {
-                let verdict = verify_lineage(
-                    &entry.outpoint,
-                    entry.expected_origin.as_deref(),
-                    &shared_beef,
-                    DEFAULT_MAX_HOPS,
-                );
-                match verdict {
-                    Brc150Verdict::Proven {
-                        origin_outpoint,
-                        content_type,
-                        name,
-                        issuer,
-                        body_bytes,
-                        ..
-                    } => {
-                        if ctx
-                            .store
-                            .mark_item_proven_brc150(
-                                &entry.outpoint,
-                                &origin_outpoint,
-                                &content_type,
-                                name.as_deref(),
-                                issuer.as_deref(),
-                                Some(&body_bytes),
-                                now_ms(),
-                            )
-                            .is_ok()
-                        {
-                            proven_count += 1;
-                            wave_proven += 1;
-                        }
+                for mut entry in wave_pending {
+                    if ctx_bg.scheduler.is_spend_active() {
+                        wave_yielded = true;
                         break;
                     }
-                    Brc150Verdict::Unproven {
-                        reason,
-                        missing_txid: None,
-                    } => {
-                        unproven_count += 1;
-                        let _ = ctx
-                            .store
-                            .mark_item_brc150_attempted(&entry.outpoint, &reason, now_ms());
-                        break;
-                    }
-                    Brc150Verdict::Unproven {
-                        reason,
-                        missing_txid: Some(first_missing),
-                    } => {
-                        let mut needed = missing_txids_for_current_hop(
+                    for _local_step in 0..64 {
+                        let verdict = verify_lineage(
                             &entry.outpoint,
+                            entry.expected_origin.as_deref(),
                             &shared_beef,
                             DEFAULT_MAX_HOPS,
-                            MAX_BRC150_HOP_PREFETCH_BATCH,
                         );
-                        if needed.is_empty() {
-                            needed.push(first_missing);
-                        }
-                        let mut local_progress = false;
-                        for id in &needed {
-                            if entry.local_hydrated >= MAX_LOCAL_CLOSURE_TXS {
+                        match verdict {
+                            Brc150Verdict::Proven {
+                                origin_outpoint,
+                                content_type,
+                                name,
+                                issuer,
+                                body_bytes,
+                                ..
+                            } => {
+                                if ctx_bg
+                                    .store
+                                    .mark_item_proven_brc150(
+                                        &entry.outpoint,
+                                        &origin_outpoint,
+                                        &content_type,
+                                        name.as_deref(),
+                                        issuer.as_deref(),
+                                        Some(&body_bytes),
+                                        now_ms(),
+                                    )
+                                    .is_ok()
+                                {
+                                    wave_proven += 1;
+                                }
                                 break;
                             }
-                            if shared_beef.find_tx(id).is_none()
-                                && hydrate_tx_from_local_store(ctx, &mut shared_beef, id)
-                                && shared_beef.find_tx(id).is_some()
-                            {
-                                entry.local_hydrated += 1;
-                                local_progress = true;
+                            Brc150Verdict::Unproven {
+                                reason,
+                                missing_txid: None,
+                            } => {
+                                wave_unproven += 1;
+                                let _ = ctx_bg.store.mark_item_brc150_attempted(
+                                    &entry.outpoint,
+                                    &reason,
+                                    now_ms(),
+                                );
+                                break;
+                            }
+                            Brc150Verdict::Unproven {
+                                reason,
+                                missing_txid: Some(first_missing),
+                            } => {
+                                let mut needed = missing_txids_for_current_hop(
+                                    &entry.outpoint,
+                                    &shared_beef,
+                                    DEFAULT_MAX_HOPS,
+                                    MAX_BRC150_HOP_PREFETCH_BATCH,
+                                );
+                                if needed.is_empty() {
+                                    needed.push(first_missing);
+                                }
+                                let mut local_progress = false;
+                                for id in &needed {
+                                    if entry.local_hydrated >= MAX_LOCAL_CLOSURE_TXS {
+                                        break;
+                                    }
+                                    if shared_beef.find_tx(id).is_none()
+                                        && hydrate_tx_from_local_store(
+                                            &ctx_bg,
+                                            &mut shared_beef,
+                                            id,
+                                        )
+                                        && shared_beef.find_tx(id).is_some()
+                                    {
+                                        entry.local_hydrated += 1;
+                                        local_progress = true;
+                                    }
+                                }
+                                if local_progress {
+                                    continue;
+                                }
+                                waiting_net.push((entry, needed, reason));
+                                break;
                             }
                         }
-                        if local_progress {
-                            continue;
-                        }
-                        waiting_net.push((entry, needed, reason));
-                        break;
                     }
                 }
-            }
+                (
+                    shared_beef,
+                    wave_proven,
+                    wave_unproven,
+                    wave_yielded,
+                    waiting_net,
+                )
+            })
+            .await
+        else {
+            break;
+        };
+        shared_beef = next_beef;
+        proven_count += wave_proven;
+        unflushed_proven += wave_proven;
+        unproven_count += wave_unproven;
+        if wave_yielded {
+            yielded_for_spend = true;
         }
 
-        if wave_proven > 0 {
+        if unflushed_proven > 0
+            && last_dirty_emit.elapsed() >= Duration::from_secs(BRC150_DIRTY_EMIT_SECS)
+        {
+            unflushed_proven = 0;
+            last_dirty_emit = Instant::now();
             ctx.projector.mark_dirty(
                 &ctx.account_id,
                 ctx.generation,
@@ -2130,6 +2177,20 @@ async fn run_brc150_pass_detailed(
                 .store
                 .mark_item_brc150_attempted(&entry.outpoint, &reason, now_ms());
         }
+    }
+
+    if unflushed_proven > 0 {
+        ctx.projector.mark_dirty(
+            &ctx.account_id,
+            ctx.generation,
+            DirtySlices {
+                balance: false,
+                items: true,
+                activity: false,
+                sync: false,
+            },
+            None,
+        );
     }
 
     if checked > 0 {

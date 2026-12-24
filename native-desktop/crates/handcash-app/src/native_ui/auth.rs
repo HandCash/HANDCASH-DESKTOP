@@ -894,7 +894,7 @@ fn project_services_step(
         .children(|b, wrap| {
             b.h2(wrap)
                 .inline_style("margin:0;font-size:18px;")
-                .text("5 services configured");
+                .text(format!("{} services configured", DEFAULT_ONBOARD_SERVICES.len()));
             b.p(wrap)
                 .class("auth-subtitle")
                 .inline_style("margin:0;opacity:0.82;font-size:13px;line-height:1.45;")

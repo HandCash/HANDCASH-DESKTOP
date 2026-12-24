@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.2.1] - 2026-12-24
+
+### Fixed
+
+- **Client lag during BRC-150 provenance waves:** Offloaded per-wave `verify_lineage` and SQLite hydration/writes in `background.rs` to `tokio::task::spawn_blocking`, added a 25 ms inter-wave yield and 1.5 s backlog cadence, throttled `projector.mark_dirty` emissions to at most once every 2 s per pass, and widened the UI patch-watcher coalesce window to 250 ms.
+- **Collectable self-transfer Activity injection:** Record the received Activity row (`Received <item>`) for `tx_type == "transfer"` self-transfers in `send_bsv_with_bill_root` and refresh `self.snap` immediately on `SwapAsyncEvent::CollectableSendDone`.
+
 ## [2.2.0] - 2026-12-24
 
 ### Fixed
