@@ -950,6 +950,8 @@ pub fn is_definite_permanent_consensus_rejection(reason: &str) -> bool {
         "failed to parse transaction",
         "tx-decode-failed",
         "script failed",
+        "signature must be zero",
+        "check(multi)sig",
         "op_equalverify",
         "mandatory-script-verify",
         "non-mandatory-script-verify",

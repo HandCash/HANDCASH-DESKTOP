@@ -1,5 +1,17 @@
 # Changelog
 
+## [2.2.0] - 2026-12-24
+
+### Fixed
+
+- **BRC-150 background scanning starvation:** Decoupled `brc150_tick` into its own Tokio task in `spawn_background_runtime` so long Lane 2 chain-sync passes can no longer starve Collectables provenance verification, with adaptive backlog pacing.
+- **BRC-150 high-throughput wave scanning & overlay fallback:** Advance up to 50 unproven items simultaneously in shared wave-frontier passes using raw-first dual-provider bulk hydration (20-tx WhatsOnChain `POST /txs/hex` batches + 6-way parallel Bitails fallback) instead of serial per-item WoC `/beef` round-trips, never skip local verification when the BRC-CLOUD provenance overlay reports `hydrating`, prioritize hidden no-art items first in `list_unproven_items`, hydrate wide multi-input batch hops concurrently without hitting the old 32-step cap, and avoid tripping the WhatsOnChain circuit breaker on tx-not-found HTTP 500 responses.
+- **Legacy item sweep broadcast & script fidelity:** Poll Arcade V2 `GET /tx/{txid}` to confirm async validation before accepting or chaining sweep batches onto change outputs, fetch untruncated raw on-chain locking scripts and re-sign batches when legacy 25-byte P2PKH stubs fail `CHECK(MULTI)SIG` on origin inscriptions, classify Teranode `has no output` / `parent rejected` errors as `MissingOrSpent`, and internalize freshly broadcast sweeps as unconfirmed with a pending `proof_requests` row instead of `mined`.
+
+### Added
+
+- **Durable ingestion & live Collect progress:** Durable wallet ingestion pipeline and visible pending-scan progress bar in Collectables.
+
 ## [2.1.6] - 2026-12-23
 
 ### Fixed

@@ -270,6 +270,102 @@ pub fn required_lineage_txids(tip_outpoint: &str, beef: &Beef, max_hops: usize) 
     ordered
 }
 
+/// Collect up to `limit` unique missing transaction IDs needed to advance the current
+/// BRC-150 lineage hop from `tip_outpoint` in `beef`.
+///
+/// Walks already-present hops from `tip_outpoint` until it hits either a missing hop tx
+/// (returns `[cur_txid]`) or a hop whose `find_ordinal_parent_vin` is blocked on missing
+/// preceding input source transactions (returns up to `limit` unique missing `prev_txid`s
+/// among inputs that can still precede or carry the target satoshi offset).
+pub fn missing_txids_for_current_hop(
+    tip_outpoint: &str,
+    beef: &Beef,
+    max_hops: usize,
+    limit: usize,
+) -> Vec<String> {
+    let Some((mut cur_txid, mut cur_vout)) = parse_outpoint(tip_outpoint) else {
+        return Vec::new();
+    };
+    let cap = max_hops.clamp(1, 512);
+    let max_missing = limit.clamp(1, 256);
+    let mut seen_ops = HashSet::new();
+
+    for _hop in 0..cap {
+        let cur_op = format!("{cur_txid}.{cur_vout}");
+        if !seen_ops.insert(cur_op) {
+            return Vec::new();
+        }
+        let Some(tx) = beef.find_tx(&cur_txid) else {
+            return vec![cur_txid];
+        };
+        let Some(output) = tx.outputs.get(cur_vout as usize) else {
+            return Vec::new();
+        };
+        if output.satoshis != 1 {
+            return Vec::new();
+        }
+
+        let mut preceding_out: u64 = 0;
+        for prev_out in tx.outputs.iter().take(cur_vout as usize) {
+            preceding_out = preceding_out.saturating_add(prev_out.satoshis);
+        }
+
+        let mut preceding_in: u64 = 0;
+        let mut saw_missing = false;
+        let mut missing = Vec::new();
+        let mut missing_set = HashSet::new();
+        let mut advanced = None;
+
+        for inp in &tx.inputs {
+            if let Some(parent) = beef.find_tx(&inp.prev_txid) {
+                let Some(prev_out) = parent.outputs.get(inp.prev_vout as usize) else {
+                    return Vec::new();
+                };
+                if !saw_missing {
+                    if prev_out.satoshis == 1 && preceding_in == preceding_out {
+                        advanced = Some((inp.prev_txid.trim().to_ascii_lowercase(), inp.prev_vout));
+                        break;
+                    }
+                    preceding_in = preceding_in.saturating_add(prev_out.satoshis);
+                    if preceding_in > preceding_out {
+                        return Vec::new();
+                    }
+                } else {
+                    preceding_in = preceding_in.saturating_add(prev_out.satoshis);
+                    if preceding_in > preceding_out {
+                        break;
+                    }
+                }
+            } else {
+                saw_missing = true;
+                let id = inp.prev_txid.trim().to_ascii_lowercase();
+                if id.len() == 64
+                    && id.bytes().all(|b| b.is_ascii_hexdigit())
+                    && missing_set.insert(id.clone())
+                {
+                    missing.push(id);
+                    if missing.len() >= max_missing {
+                        break;
+                    }
+                }
+                if preceding_in >= preceding_out {
+                    break;
+                }
+                preceding_in = preceding_in.saturating_add(1);
+            }
+        }
+
+        if let Some((next_txid, next_vout)) = advanced {
+            cur_txid = next_txid;
+            cur_vout = next_vout;
+            continue;
+        }
+        return missing;
+    }
+
+    Vec::new()
+}
+
 fn build_proven(
     origin_outpoint: String,
     tip_outpoint: String,
@@ -523,5 +619,48 @@ mod tests {
             verify_lineage(&tip_op, Some(&origin_op), &wrong_atomic, DEFAULT_MAX_HOPS),
             Brc150Verdict::Unproven { .. }
         ));
+    }
+
+    #[test]
+    fn missing_txids_for_current_hop_collects_batch_inputs_without_overfetching() {
+        let mut inputs = Vec::new();
+        let mut outputs = Vec::new();
+        for i in 0u8..48 {
+            inputs.push(TxInput {
+                prev_txid: format!("{:02x}", i + 1).repeat(32),
+                prev_vout: 0,
+                unlocking_script: vec![],
+                sequence: u32::MAX,
+            });
+        }
+        for _ in 0..47 {
+            outputs.push(TxOutput {
+                satoshis: 1,
+                locking_script: vec![0x76, 0xa9],
+            });
+        }
+        outputs.push(TxOutput {
+            satoshis: 50_000,
+            locking_script: vec![0x76, 0xa9],
+        });
+        let batch_tx = Transaction {
+            version: 1,
+            inputs,
+            outputs,
+            lock_time: 0,
+        };
+        let txid = batch_tx.txid_hex().unwrap();
+        let mut beef = Beef::default();
+        beef.merge_raw_tx(&batch_tx.to_bytes().unwrap()).unwrap();
+
+        // vout 0 only needs input 0.
+        let m0 = missing_txids_for_current_hop(&format!("{txid}.0"), &beef, DEFAULT_MAX_HOPS, 24);
+        assert_eq!(m0, vec!["01".repeat(32)]);
+
+        // vout 46 collects up to `limit` missing preceding inputs without pulling fee input 47.
+        let m46 = missing_txids_for_current_hop(&format!("{txid}.46"), &beef, DEFAULT_MAX_HOPS, 64);
+        assert_eq!(m46.len(), 47);
+        assert_eq!(m46.first().map(String::as_str), Some("01".repeat(32).as_str()));
+        assert_eq!(m46.last().map(String::as_str), Some("2f".repeat(32).as_str()));
     }
 }

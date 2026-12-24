@@ -4387,7 +4387,8 @@ impl AccountStore {
     }
 
     /// List held `1sat` items whose BRC-150 provenance is still `unproven` (Lane 3 worker).
-    /// Never-attempted items scan first (newest first); previously attempted unproven items
+    /// Never-locally-verified items scan first (hidden no-art items ahead of already-visible
+    /// art-cached items, newest first within each group); previously attempted unproven items
     /// rotate round-robin by oldest `updated_at_ms` so no single failing item can deadlock the queue.
     pub fn list_unproven_items(&self, limit: usize) -> Result<Vec<ItemCardRow>, StorageError> {
         let cap = limit.clamp(1, 50) as i64;
@@ -4402,8 +4403,9 @@ impl AccountStore {
                    AND i.authenticity_status != 'proven_brc150'
                    AND u.state IN ('spendable', 'reserved', 'unconfirmed_change')
                  ORDER BY
-                   CASE WHEN i.authenticity_reason IS NULL OR i.authenticity_reason = '' THEN 0 ELSE 1 END ASC,
-                   CASE WHEN i.authenticity_reason IS NULL OR i.authenticity_reason = '' THEN -i.sort_key ELSE i.updated_at_ms END ASC,
+                   CASE WHEN i.authenticity_reason IS NULL OR i.authenticity_reason IN ('', 'imported_brc38', 'overlay_hydrating') THEN 0 ELSE 1 END ASC,
+                   CASE WHEN (i.authenticity_reason IS NULL OR i.authenticity_reason IN ('', 'imported_brc38', 'overlay_hydrating')) AND i.art_blob_hash IS NULL THEN 0 ELSE 1 END ASC,
+                   CASE WHEN i.authenticity_reason IS NULL OR i.authenticity_reason IN ('', 'imported_brc38', 'overlay_hydrating') THEN -i.sort_key ELSE i.updated_at_ms END ASC,
                    i.sort_key DESC
                  LIMIT ?1",
             )?;
@@ -6714,6 +6716,74 @@ mod tests {
         assert_eq!(second.len(), 2);
         assert!(second[0].outpoint.starts_with("cccc"), "never-attempted item must not be starved");
         assert!(second[1].outpoint.starts_with("aaaa"), "oldest attempted item should rotate next");
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+    }
+
+    #[test]
+    fn list_unproven_items_prioritizes_hidden_no_art_and_unverified_overlay_rows() {
+        let path = std::env::temp_dir().join(format!(
+            "handcash-brc150-unproven-noart-{}.sqlite",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let store = AccountStore::open(&path, 2).unwrap();
+        let now = 1_700_000_000_000i64;
+        let rows = [
+            ('a', 500i64, Some("art-a"), None),
+            ('b', 400, None, Some("overlay_hydrating")),
+            ('c', 300, None, Some("imported_brc38")),
+            ('d', 200, None, None),
+            ('e', 100, None, Some("missing parent")),
+        ];
+        for (ch, sort_key, art, reason) in rows {
+            let txid = ch.to_string().repeat(64);
+            let op = format!("{txid}.0");
+            store
+                .upsert_utxo(
+                    &UtxoRecord {
+                        outpoint: op.clone(),
+                        txid,
+                        vout: 0,
+                        satoshis: 1,
+                        basket: "1sat".into(),
+                        state: UtxoState::Spendable,
+                        is_change: false,
+                        derivation_json: None,
+                        script_blob_hash: None,
+                        spent_by_txid: None,
+                    },
+                    now,
+                )
+                .unwrap();
+            store
+                .upsert_item(
+                    &ItemCardRow {
+                        outpoint: op.clone(),
+                        origin_outpoint: op,
+                        basket: "1sat".into(),
+                        authenticity_status: "unproven".into(),
+                        authenticity_reason: reason.map(str::to_string),
+                        verified_at_ms: None,
+                        issuer_key: None,
+                        name: String::new(),
+                        mime: String::new(),
+                        art_blob_hash: art.map(str::to_string),
+                        sort_key,
+                    },
+                    now,
+                )
+                .unwrap();
+        }
+
+        let ordered = store.list_unproven_items(5).unwrap();
+        let prefixes: Vec<&str> = ordered.iter().map(|r| &r.outpoint[..4]).collect();
+        assert_eq!(prefixes, vec!["bbbb", "cccc", "dddd", "aaaa", "eeee"]);
 
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(format!("{}-wal", path.display()));

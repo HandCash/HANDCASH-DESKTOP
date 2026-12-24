@@ -11332,7 +11332,10 @@ impl AppServices {
             let mut tx_obj = serde_json::Map::new();
             tx_obj.insert("transactionId".into(), Value::from(1));
             tx_obj.insert("txid".into(), Value::from(txid.clone()));
-            tx_obj.insert("status".into(), Value::from("completed"));
+            // Keep newly broadcast sweeps unconfirmed (`signed`) with a pending proof request
+            // so Lane 2 polls Arcade V2 and settles real `block_height` + BUMP (or flags rejection)
+            // instead of falsely marking unconfirmed sweeps as `mined`.
+            tx_obj.insert("status".into(), Value::from("unproven"));
             tx_obj.insert("isOutgoing".into(), Value::from(false));
             tx_obj.insert("satoshis".into(), Value::from(one_sat_count as i64));
             tx_obj.insert("description".into(), Value::from(desc));
@@ -11348,7 +11351,14 @@ impl AppServices {
                         { "basketId": 2, "name": "1sat" }
                     ],
                     "provenTxs": [],
-                    "provenTxReqs": [],
+                    "provenTxReqs": [
+                        {
+                            "provenTxReqId": 1,
+                            "txid": txid,
+                            "status": "unmined",
+                            "notified": false
+                        }
+                    ],
                     "transactions": [Value::Object(tx_obj)],
                     "outputs": outs,
                 }

@@ -110,6 +110,15 @@ fn parse_retry_after_header(resp: &reqwest::Response) -> Option<Duration> {
     Some(Duration::from_secs(secs.min(60)))
 }
 
+/// WhatsOnChain `/beef` returns HTTP 500 with `No such mempool or blockchain transaction`
+/// when queried for an unknown/unmined txid. Treat that as `NotFound` rather than tripping
+/// the global rate-limit/outage circuit breaker.
+fn is_woc_tx_not_found_body(body: &str) -> bool {
+    let lower = body.to_ascii_lowercase();
+    lower.contains("no such mempool or blockchain transaction")
+        || lower.contains("transaction not found")
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutpointSpentInfo {
     pub txid: String,
@@ -287,9 +296,21 @@ impl ChainFetcher {
             .send()
             .await
             .map_err(|e| FetchError::Transport(e.to_string()))?;
-        if resp.status().as_u16() == 429 || resp.status().is_server_error() {
-            self.limiter.note_rate_limited(host, None).await;
+        if resp.status().as_u16() == 429 {
+            let retry_after = parse_retry_after_header(&resp);
+            self.limiter.note_rate_limited(host, retry_after).await;
             return Err(FetchError::Transport(format!("woc {}", resp.status())));
+        }
+        if resp.status().is_server_error() {
+            let status = resp.status();
+            let retry_after = parse_retry_after_header(&resp);
+            let body = resp.text().await.unwrap_or_default();
+            if is_woc_tx_not_found_body(&body) {
+                self.limiter.note_success(host).await;
+                return Err(FetchError::NotFound(txid.to_string()));
+            }
+            self.limiter.note_rate_limited(host, retry_after).await;
+            return Err(FetchError::Transport(format!("woc {status}")));
         }
         if !resp.status().is_success() {
             return Err(FetchError::NotFound(txid.to_string()));
@@ -377,9 +398,21 @@ impl ChainFetcher {
             .send()
             .await
             .map_err(|e| FetchError::Transport(e.to_string()))?;
-        if resp.status().as_u16() == 429 || resp.status().is_server_error() {
-            self.limiter.note_rate_limited(host, None).await;
+        if resp.status().as_u16() == 429 {
+            let retry_after = parse_retry_after_header(&resp);
+            self.limiter.note_rate_limited(host, retry_after).await;
             return Err(FetchError::Transport(format!("woc hex {}", resp.status())));
+        }
+        if resp.status().is_server_error() {
+            let status = resp.status();
+            let retry_after = parse_retry_after_header(&resp);
+            let body = resp.text().await.unwrap_or_default();
+            if is_woc_tx_not_found_body(&body) {
+                self.limiter.note_success(host).await;
+                return Err(FetchError::NotFound(txid.to_string()));
+            }
+            self.limiter.note_rate_limited(host, retry_after).await;
+            return Err(FetchError::Transport(format!("woc hex {status}")));
         }
         if !resp.status().is_success() {
             return Err(FetchError::NotFound(txid.to_string()));
@@ -400,6 +433,224 @@ impl ChainFetcher {
             bytes,
             provider: "whatsonchain-raw",
         })
+    }
+
+    /// Bulk-fetch up to 8 raw transactions from WhatsOnChain in a single POST `/txs/hex` call.
+    async fn fetch_woc_raw_batch(
+        &self,
+        txids: &[String],
+    ) -> Result<HashMap<String, FetchedTxSource>, FetchError> {
+        if txids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let capped: Vec<&str> = txids.iter().take(20).map(|s| s.as_str()).collect();
+        let host = "api.whatsonchain.com";
+        // Short wait so an active WoC 429 backoff spills immediately to Bitails.
+        let _permit = self
+            .limiter
+            .acquire(host, Duration::from_secs(3))
+            .await
+            .map_err(|_| FetchError::Transport("whatsonchain rate-limited".into()))?;
+        let url = format!("https://{host}/v1/bsv/{}/txs/hex", self.chain);
+        let resp = self
+            .client
+            .post(&url)
+            .timeout(Duration::from_secs(25))
+            .json(&serde_json::json!({ "txids": capped }))
+            .send()
+            .await
+            .map_err(|e| FetchError::Transport(e.to_string()))?;
+        if resp.status().as_u16() == 429 {
+            let retry_after = parse_retry_after_header(&resp);
+            self.limiter.note_rate_limited(host, retry_after).await;
+            return Err(FetchError::Transport("woc bulk hex 429".into()));
+        }
+        if resp.status().is_server_error() {
+            let retry_after = parse_retry_after_header(&resp);
+            self.limiter.note_rate_limited(host, retry_after).await;
+            return Err(FetchError::Transport(format!("woc bulk hex {}", resp.status())));
+        }
+        if !resp.status().is_success() {
+            return Err(FetchError::Transport(format!("woc bulk hex {}", resp.status())));
+        }
+        self.limiter.note_success(host).await;
+        #[derive(serde::Deserialize)]
+        struct WocRawBatchRow {
+            txid: Option<String>,
+            hex: Option<String>,
+        }
+        let rows: Vec<WocRawBatchRow> = resp
+            .json()
+            .await
+            .map_err(|e| FetchError::Transport(format!("woc bulk hex json: {e}")))?;
+        let mut out = HashMap::with_capacity(rows.len());
+        for row in rows {
+            let Some(txid) = row.txid.map(|s| s.trim().to_ascii_lowercase()) else {
+                continue;
+            };
+            if txid.len() != 64 || !txid.bytes().all(|b| b.is_ascii_hexdigit()) {
+                continue;
+            }
+            let Some(hex) = row.hex else {
+                continue;
+            };
+            let trimmed = hex.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(bytes) = decode_hex(trimmed) else {
+                continue;
+            };
+            if bytes.is_empty() {
+                continue;
+            }
+            out.insert(
+                txid.clone(),
+                FetchedTxSource {
+                    txid,
+                    kind: TxSourceKind::RawTx,
+                    bytes,
+                    provider: "whatsonchain-raw",
+                },
+            );
+        }
+        Ok(out)
+    }
+
+    /// Fetch raw transactions from WoC in small batches (8 txs) and fall back to
+    /// individual `/tx/{txid}/hex` calls if a batch fails due to large (~1 MB) transactions
+    /// timing out or exceeding payload limits (skipping fallback on 429 rate-limits).
+    async fn fetch_woc_raw_batch_resilient(
+        &self,
+        txids: &[String],
+    ) -> HashMap<String, FetchedTxSource> {
+        let mut out = HashMap::new();
+        for chunk in txids.chunks(8) {
+            match self.fetch_woc_raw_batch(chunk).await {
+                Ok(part) => out.extend(part),
+                Err(FetchError::Transport(msg))
+                    if msg.contains("429") || msg.contains("rate-limited") =>
+                {
+                    break;
+                }
+                Err(_) => {
+                    for txid in chunk {
+                        if let Ok(src) = self.fetch_woc_raw(txid).await {
+                            out.insert(txid.clone(), src);
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    async fn fetch_bitails_raw_parallel(&self, txids: &[String]) -> HashMap<String, FetchedTxSource> {
+        if txids.is_empty() {
+            return HashMap::new();
+        }
+        let sem = Arc::new(tokio::sync::Semaphore::new(6));
+        let mut handles = Vec::with_capacity(txids.len());
+        for txid in txids {
+            let txid = txid.clone();
+            let fetcher = self.clone();
+            let sem = Arc::clone(&sem);
+            handles.push(tokio::spawn(async move {
+                let _permit = sem.acquire_owned().await.ok()?;
+                let src = fetcher.fetch_bitails_raw(&txid).await.ok()?;
+                Some((txid, src))
+            }));
+        }
+        let mut found = HashMap::new();
+        for handle in handles {
+            if let Ok(Some((txid, src))) = handle.await {
+                found.insert(txid, src);
+            }
+        }
+        found
+    }
+
+    /// Bulk-fetch raw transactions for BRC-150 lineage walking without hitting WoC `/beef`.
+    ///
+    /// Uses 6-way parallel Bitails for small batches (<= 6 txids, leaving WoC quota untouched)
+    /// and dual-provider bulk dispatch (20-tx WoC POST `/txs/hex` + concurrent 6-way Bitails)
+    /// with cross-provider fallback for larger waves.
+    pub async fn fetch_raw_tx_batch(
+        &self,
+        txids: &[String],
+    ) -> (HashMap<String, FetchedTxSource>, Vec<String>) {
+        let mut unique: Vec<String> = txids
+            .iter()
+            .map(|t| t.trim().to_ascii_lowercase())
+            .filter(|t| t.len() == 64 && t.bytes().all(|b| b.is_ascii_hexdigit()))
+            .collect();
+        unique.sort();
+        unique.dedup();
+        if unique.is_empty() {
+            return (HashMap::new(), Vec::new());
+        }
+
+        let mut found = HashMap::new();
+        if unique.len() <= 6 {
+            found.extend(self.fetch_bitails_raw_parallel(&unique).await);
+            let still_missing: Vec<String> = unique
+                .iter()
+                .filter(|id| !found.contains_key(*id))
+                .cloned()
+                .collect();
+            if !still_missing.is_empty() {
+                found.extend(self.fetch_woc_raw_batch_resilient(&still_missing).await);
+            }
+        } else {
+            let woc_end = unique.len().min(32);
+            let woc_slice = &unique[..woc_end];
+            let bitails_slice = &unique[woc_end..];
+
+            let woc_fut = async {
+                let mut handles = Vec::new();
+                for chunk in woc_slice.chunks(8) {
+                    let chunk_vec = chunk.to_vec();
+                    let fetcher = self.clone();
+                    handles.push(tokio::spawn(async move {
+                        fetcher.fetch_woc_raw_batch_resilient(&chunk_vec).await
+                    }));
+                }
+                let mut map = HashMap::new();
+                for handle in handles {
+                    if let Ok(part) = handle.await {
+                        map.extend(part);
+                    }
+                }
+                map
+            };
+            let bitails_fut = self.fetch_bitails_raw_parallel(bitails_slice);
+            let (woc_map, bitails_map) = tokio::join!(woc_fut, bitails_fut);
+            found.extend(woc_map);
+            found.extend(bitails_map);
+
+            let woc_misses: Vec<String> = woc_slice
+                .iter()
+                .filter(|id| !found.contains_key(*id))
+                .cloned()
+                .collect();
+            let bitails_misses: Vec<String> = bitails_slice
+                .iter()
+                .filter(|id| !found.contains_key(*id))
+                .cloned()
+                .collect();
+
+            let fb_bitails = self.fetch_bitails_raw_parallel(&woc_misses);
+            let fb_woc = self.fetch_woc_raw_batch_resilient(&bitails_misses);
+            let (fb_b, fb_w) = tokio::join!(fb_bitails, fb_woc);
+            found.extend(fb_b);
+            found.extend(fb_w);
+        }
+
+        let missing: Vec<String> = unique
+            .into_iter()
+            .filter(|id| !found.contains_key(id))
+            .collect();
+        (found, missing)
     }
 
     /// Hydrate a batch of unique txids with bounded concurrency (max 3 in flight).
@@ -486,7 +737,7 @@ impl ChainFetcher {
         let resp = self
             .client
             .post(&url)
-            .timeout(Duration::from_secs(15))
+            .timeout(Duration::from_secs(6))
             .json(&body)
             .send()
             .await
@@ -505,6 +756,7 @@ impl ChainFetcher {
                 resp.status()
             )));
         }
+        self.limiter.note_success(host).await;
         let parsed: ProvenanceBatchResponse = resp
             .json()
             .await
@@ -855,6 +1107,47 @@ pub fn parse_woc_unspent_json(val: &serde_json::Value) -> Vec<AddressUnspentRow>
     dedup_unspent_rows(rows)
 }
 
+pub fn parse_woc_raw_batch_json(val: &serde_json::Value) -> HashMap<String, FetchedTxSource> {
+    let Some(arr) = val.as_array() else {
+        return HashMap::new();
+    };
+    let mut out = HashMap::new();
+    for row in arr {
+        let Some(txid) = row
+            .get("txid")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_ascii_lowercase())
+        else {
+            continue;
+        };
+        if txid.len() != 64 || !txid.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        let Some(hex) = row.get("hex").and_then(|v| v.as_str()).map(str::trim) else {
+            continue;
+        };
+        if hex.is_empty() {
+            continue;
+        }
+        let Ok(bytes) = decode_hex(hex) else {
+            continue;
+        };
+        if bytes.is_empty() {
+            continue;
+        }
+        out.insert(
+            txid.clone(),
+            FetchedTxSource {
+                txid,
+                kind: TxSourceKind::RawTx,
+                bytes,
+                provider: "whatsonchain-bulk",
+            },
+        );
+    }
+    out
+}
+
 #[cfg(test)]
 mod unspent_tests {
     use super::*;
@@ -916,5 +1209,22 @@ mod unspent_tests {
 
         assert!(parse_woc_outpoint_spent_json(&serde_json::json!({})).is_none());
         assert!(parse_woc_outpoint_spent_json(&serde_json::json!({ "txid": "not-hex", "status": "confirmed" })).is_none());
+    }
+
+    #[test]
+    fn parses_woc_raw_batch_json_and_skips_errors() {
+        let tx1 = "a".repeat(64);
+        let tx2 = "b".repeat(64);
+        let payload = serde_json::json!([
+            { "txid": tx1.to_uppercase(), "hex": "01000000" },
+            { "txid": tx2, "error": "unknown" },
+            { "txid": "bad", "hex": "01000000" }
+        ]);
+        let parsed = parse_woc_raw_batch_json(&payload);
+        assert_eq!(parsed.len(), 1);
+        let row = parsed.get(&tx1).expect("tx1 parsed");
+        assert_eq!(row.kind, TxSourceKind::RawTx);
+        assert_eq!(row.bytes, vec![1, 0, 0, 0]);
+        assert_eq!(row.provider, "whatsonchain-bulk");
     }
 }

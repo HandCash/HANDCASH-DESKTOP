@@ -15,7 +15,8 @@ use crate::projector::{DirtySlices, ViewProjector};
 use crate::scheduler::WorkScheduler;
 use handcash_bitcoin::beef::Beef;
 use handcash_bitcoin::brc150::{
-    required_lineage_txids, verify_lineage, Brc150Verdict, DEFAULT_MAX_HOPS,
+    missing_txids_for_current_hop, parse_outpoint, required_lineage_txids, verify_lineage,
+    Brc150Verdict, DEFAULT_MAX_HOPS,
 };
 use handcash_bitcoin::bump::Bump;
 use handcash_bitcoin::header::{
@@ -38,11 +39,15 @@ use tokio::sync::watch;
 const PROOF_POLL_SECS: u64 = 20;
 const BRC150_IDLE_SECS: u64 = 30;
 const BRC150_BACKLOG_SECS: u64 = 4;
-const BRC150_BATCH_SIZE: usize = 32;
+const BRC150_ACTIVE_BACKLOG_MS: u64 = 250;
+const BRC150_BATCH_SIZE: usize = 50;
 const INBOX_SWEEP_IDLE_SECS: u64 = 25;
 const DELTA_SEAL_SECS: u64 = 45;
-const MAX_BRC150_FETCH_HOPS_PER_ITEM: usize = 32;
 const MAX_LOCAL_CLOSURE_TXS: usize = 1024;
+const MAX_BRC150_PHASE1_NET_FETCHES: usize = 256;
+const MAX_BRC150_HOP_PREFETCH_BATCH: usize = 24;
+const MAX_BRC150_WAVE_FRONTIER_TXS: usize = 60;
+const MAX_BRC150_PASS_WAVES: usize = 128;
 const MAX_BRC150_CLOSURE_FETCH_TXS: usize = 256;
 const MAX_BRC150_CLOSURE_NET_SECS: u64 = 25;
 
@@ -136,15 +141,61 @@ pub fn spawn_background_runtime(
         suspension_gaps: Arc::clone(&suspension_gaps),
     };
 
+    let brc150_ctx = ctx.clone();
+    let mut brc150_cancel_rx = cancel_rx.clone();
+    let brc150_items_proven = Arc::clone(&items_proven);
+    handle.spawn(async move {
+        // Run BRC-150 provenance verification on its own task so long Lane 2 sync passes
+        // (address scans, pending ingestions, proof polling) can never starve Collectables scanning.
+        let mut brc150_tick = tokio::time::interval(Duration::from_secs(BRC150_BACKLOG_SECS));
+        brc150_tick.reset();
+        loop {
+            tokio::select! {
+                _ = brc150_cancel_rx.changed() => {
+                    if *brc150_cancel_rx.borrow() {
+                        break;
+                    }
+                }
+                _ = brc150_tick.tick() => {
+                    if *brc150_cancel_rx.borrow() || brc150_ctx.scheduler.is_spend_active() {
+                        continue;
+                    }
+                    let (proven, checked, had_unattempted, yielded) =
+                        run_brc150_pass_detailed(&brc150_ctx, BRC150_BATCH_SIZE).await;
+                    if proven > 0 {
+                        brc150_items_proven.fetch_add(proven, Ordering::AcqRel);
+                    }
+                    let next_wait = if yielded {
+                        Duration::from_secs(BRC150_BACKLOG_SECS)
+                    } else if checked >= BRC150_BATCH_SIZE
+                        && !brc150_ctx.scheduler.is_spend_active()
+                    {
+                        if proven > 0 {
+                            Duration::from_millis(BRC150_ACTIVE_BACKLOG_MS)
+                        } else if had_unattempted {
+                            Duration::from_secs(1)
+                        } else {
+                            Duration::from_secs(BRC150_IDLE_SECS)
+                        }
+                    } else if proven > 0 && !brc150_ctx.scheduler.is_spend_active() {
+                        Duration::from_millis(BRC150_ACTIVE_BACKLOG_MS)
+                    } else {
+                        Duration::from_secs(BRC150_IDLE_SECS)
+                    };
+                    brc150_tick = tokio::time::interval(next_wait);
+                    brc150_tick.reset();
+                }
+            }
+        }
+    });
+
     handle.spawn(async move {
         let mut proof_tick = tokio::time::interval(Duration::from_secs(PROOF_POLL_SECS));
-        let mut brc150_tick = tokio::time::interval(Duration::from_secs(BRC150_IDLE_SECS));
         let mut sweep_tick = tokio::time::interval(Duration::from_secs(INBOX_SWEEP_IDLE_SECS));
         let mut seal_tick = tokio::time::interval(Duration::from_secs(DELTA_SEAL_SECS));
 
         // Skip immediate burst on boot so unlock/paint gets full priority.
         proof_tick.reset();
-        brc150_tick.reset();
         sweep_tick.reset();
         seal_tick.reset();
         let _ = &suspension_gaps;
@@ -173,22 +224,6 @@ pub fn spawn_background_runtime(
                     if summary.broadcasts_accepted > 0 {
                         broadcasts_accepted.fetch_add(summary.broadcasts_accepted, Ordering::AcqRel);
                     }
-                }
-                _ = brc150_tick.tick() => {
-                    if *cancel_rx.borrow() || ctx.scheduler.is_spend_active() {
-                        continue;
-                    }
-                    let (proven, checked) = run_brc150_pass_detailed(&ctx, BRC150_BATCH_SIZE).await;
-                    if proven > 0 {
-                        items_proven.fetch_add(proven, Ordering::AcqRel);
-                    }
-                    let next_secs = if checked >= BRC150_BATCH_SIZE && !ctx.scheduler.is_spend_active() {
-                        BRC150_BACKLOG_SECS
-                    } else {
-                        BRC150_IDLE_SECS
-                    };
-                    brc150_tick = tokio::time::interval(Duration::from_secs(next_secs));
-                    brc150_tick.reset();
                 }
                 _ = sweep_tick.tick() => {
                     // Automatic background consolidation/inbox sweep is disabled.
@@ -1781,20 +1816,30 @@ pub async fn run_brc150_pass(ctx: &BackgroundContext, max_items: usize) -> u64 {
     run_brc150_pass_detailed(ctx, max_items).await.0
 }
 
-async fn run_brc150_pass_detailed(ctx: &BackgroundContext, max_items: usize) -> (u64, usize) {
+async fn run_brc150_pass_detailed(
+    ctx: &BackgroundContext,
+    max_items: usize,
+) -> (u64, usize, bool, bool) {
     let Ok(items) = ctx.store.list_unproven_items(max_items) else {
-        return (0, 0);
+        return (0, 0, false, false);
     };
     let checked = items.len();
+    let had_unattempted = items.iter().any(|it| {
+        matches!(
+            it.authenticity_reason.as_deref(),
+            None | Some("") | Some("imported_brc38") | Some("overlay_hydrating")
+        )
+    });
     let mut proven_count = 0u64;
     let mut unproven_count = 0u64;
+    let mut hydrating_count = 0u64;
+    let mut yielded_for_spend = false;
 
     // Pre-fetch deduplicated provenance BEEF bundles in one batch from the BRC-CLOUD
-    // 1Sat provenance overlay. Local cryptographic verification in `verify_brc150_with_hydration`
-    // still decides `proven_brc150`; on miss/unavailable we fall back seamlessly to local/WoC.
+    // 1Sat provenance overlay. Local cryptographic verification in `verify_brc150_inner_with_cache`
+    // still decides `proven_brc150`; on miss/hydrating/unavailable we fall back seamlessly to local/WoC.
     let mut overlay_seeds: std::collections::HashMap<String, Vec<u8>> =
         std::collections::HashMap::new();
-    let mut overlay_hydrating: HashSet<String> = HashSet::new();
     if !items.is_empty() && !ctx.scheduler.is_spend_active() {
         let outpoints: Vec<String> = items
             .iter()
@@ -1814,7 +1859,7 @@ async fn run_brc150_pass_detailed(ctx: &BackgroundContext, max_items: usize) -> 
             }
             for row in batch.items {
                 if row.status == ProvenanceBatchStatus::Hydrating {
-                    overlay_hydrating.insert(row.outpoint.replace('_', "."));
+                    hydrating_count += 1;
                     continue;
                 }
                 if row.status != ProvenanceBatchStatus::Ready {
@@ -1855,73 +1900,245 @@ async fn run_brc150_pass_detailed(ctx: &BackgroundContext, max_items: usize) -> 
         }
     }
 
+    // Share hydrated transactions across all items in this pass and advance every pending item
+    // together in bulk raw-tx frontier waves (WoC /txs/hex 20-tx batches + 6-way parallel Bitails)
+    // instead of serial item-by-item WoC /beef round-trips.
+    let mut shared_beef = Beef::default();
+
+    struct PendingBrc150Item {
+        outpoint: String,
+        expected_origin: Option<String>,
+        net_fetches: usize,
+        local_hydrated: usize,
+    }
+
+    let mut pending: Vec<PendingBrc150Item> = Vec::with_capacity(items.len());
     for item in items {
-        if ctx.scheduler.is_spend_active() {
-            break;
-        }
-        if overlay_hydrating.contains(&item.outpoint) {
-            continue;
-        }
-        let seed_beef = overlay_seeds.get(&item.outpoint).map(|b| b.as_slice());
-        let verdict = verify_brc150_with_hydration(
-            ctx,
-            &item.outpoint,
-            (item.origin_outpoint != item.outpoint).then_some(item.origin_outpoint.as_str()),
-            seed_beef,
-        )
-        .await;
-        match verdict {
-            Brc150Verdict::Proven {
-                origin_outpoint,
-                content_type,
-                name,
-                issuer,
-                body_bytes,
-                ..
-            } => {
-                if ctx
-                    .store
-                    .mark_item_proven_brc150(
-                        &item.outpoint,
-                        &origin_outpoint,
-                        &content_type,
-                        name.as_deref(),
-                        issuer.as_deref(),
-                        Some(&body_bytes),
-                        now_ms(),
-                    )
-                    .is_ok()
-                {
-                    proven_count += 1;
-                    ctx.projector.mark_dirty(
-                        &ctx.account_id,
-                        ctx.generation,
-                        DirtySlices {
-                            balance: false,
-                            items: true,
-                            activity: false,
-                            sync: false,
-                        },
-                        None,
-                    );
+        if let Some(seed_bytes) = overlay_seeds.get(&item.outpoint) {
+            if let Ok(mut seed) = Beef::from_bytes(seed_bytes) {
+                let subject_ok = match (&seed.atomic_txid, parse_outpoint(&item.outpoint)) {
+                    (Some(atomic), Some((tip_txid, _))) => {
+                        atomic.trim().eq_ignore_ascii_case(&tip_txid)
+                    }
+                    (Some(_), None) => false,
+                    (None, _) => true,
+                };
+                if subject_ok {
+                    seed.atomic_txid = None;
+                    shared_beef.merge_beef(seed);
                 }
             }
-            Brc150Verdict::Unproven { reason, .. } => {
+        }
+        let expected_origin =
+            (item.origin_outpoint != item.outpoint).then_some(item.origin_outpoint);
+        pending.push(PendingBrc150Item {
+            outpoint: item.outpoint,
+            expected_origin,
+            net_fetches: 0,
+            local_hydrated: 0,
+        });
+    }
+    shared_beef.link_matching_bumps();
+
+    let mut attempted_net: HashSet<String> = HashSet::new();
+    let mut waves_run: usize = 0;
+    let mut total_net_fetches: usize = 0;
+
+    for _wave in 0..MAX_BRC150_PASS_WAVES {
+        if pending.is_empty() {
+            break;
+        }
+        if ctx.scheduler.is_spend_active() {
+            yielded_for_spend = true;
+            break;
+        }
+        if shared_beef.txs.len() > 256 {
+            shared_beef.txs.clear();
+            shared_beef.bumps.clear();
+        }
+        waves_run += 1;
+
+        let mut wave_proven = 0u64;
+        let mut waiting_net: Vec<(PendingBrc150Item, Vec<String>, String)> = Vec::new();
+
+        for mut entry in pending.drain(..) {
+            if ctx.scheduler.is_spend_active() {
+                yielded_for_spend = true;
+                break;
+            }
+            for _local_step in 0..64 {
+                let verdict = verify_lineage(
+                    &entry.outpoint,
+                    entry.expected_origin.as_deref(),
+                    &shared_beef,
+                    DEFAULT_MAX_HOPS,
+                );
+                match verdict {
+                    Brc150Verdict::Proven {
+                        origin_outpoint,
+                        content_type,
+                        name,
+                        issuer,
+                        body_bytes,
+                        ..
+                    } => {
+                        if ctx
+                            .store
+                            .mark_item_proven_brc150(
+                                &entry.outpoint,
+                                &origin_outpoint,
+                                &content_type,
+                                name.as_deref(),
+                                issuer.as_deref(),
+                                Some(&body_bytes),
+                                now_ms(),
+                            )
+                            .is_ok()
+                        {
+                            proven_count += 1;
+                            wave_proven += 1;
+                        }
+                        break;
+                    }
+                    Brc150Verdict::Unproven {
+                        reason,
+                        missing_txid: None,
+                    } => {
+                        unproven_count += 1;
+                        let _ = ctx
+                            .store
+                            .mark_item_brc150_attempted(&entry.outpoint, &reason, now_ms());
+                        break;
+                    }
+                    Brc150Verdict::Unproven {
+                        reason,
+                        missing_txid: Some(first_missing),
+                    } => {
+                        let mut needed = missing_txids_for_current_hop(
+                            &entry.outpoint,
+                            &shared_beef,
+                            DEFAULT_MAX_HOPS,
+                            MAX_BRC150_HOP_PREFETCH_BATCH,
+                        );
+                        if needed.is_empty() {
+                            needed.push(first_missing);
+                        }
+                        let mut local_progress = false;
+                        for id in &needed {
+                            if entry.local_hydrated >= MAX_LOCAL_CLOSURE_TXS {
+                                break;
+                            }
+                            if shared_beef.find_tx(id).is_none()
+                                && hydrate_tx_from_local_store(ctx, &mut shared_beef, id)
+                                && shared_beef.find_tx(id).is_some()
+                            {
+                                entry.local_hydrated += 1;
+                                local_progress = true;
+                            }
+                        }
+                        if local_progress {
+                            continue;
+                        }
+                        waiting_net.push((entry, needed, reason));
+                        break;
+                    }
+                }
+            }
+        }
+
+        if wave_proven > 0 {
+            ctx.projector.mark_dirty(
+                &ctx.account_id,
+                ctx.generation,
+                DirtySlices {
+                    balance: false,
+                    items: true,
+                    activity: false,
+                    sync: false,
+                },
+                None,
+            );
+        }
+
+        if yielded_for_spend || waiting_net.is_empty() {
+            break;
+        }
+
+        let mut frontier: Vec<String> = Vec::new();
+        let mut frontier_set: HashSet<String> = HashSet::new();
+        let mut next_pending: Vec<PendingBrc150Item> = Vec::with_capacity(waiting_net.len());
+
+        for (mut entry, needed, reason) in waiting_net {
+            let unattempted: Vec<String> = needed
+                .into_iter()
+                .filter(|id| shared_beef.find_tx(id).is_none() && !attempted_net.contains(id))
+                .collect();
+            if unattempted.is_empty() {
                 unproven_count += 1;
                 let _ = ctx
                     .store
-                    .mark_item_brc150_attempted(&item.outpoint, &reason, now_ms());
+                    .mark_item_brc150_attempted(&entry.outpoint, &reason, now_ms());
+                continue;
             }
+            if entry.net_fetches >= MAX_BRC150_PHASE1_NET_FETCHES {
+                unproven_count += 1;
+                let cap_reason =
+                    format!("exceeded {MAX_BRC150_PHASE1_NET_FETCHES} hydration fetches");
+                let _ = ctx
+                    .store
+                    .mark_item_brc150_attempted(&entry.outpoint, &cap_reason, now_ms());
+                continue;
+            }
+            for id in unattempted {
+                if frontier_set.contains(&id) {
+                    continue;
+                }
+                if frontier.len() >= MAX_BRC150_WAVE_FRONTIER_TXS
+                    || entry.net_fetches >= MAX_BRC150_PHASE1_NET_FETCHES
+                {
+                    break;
+                }
+                frontier_set.insert(id.clone());
+                frontier.push(id);
+                entry.net_fetches += 1;
+            }
+            next_pending.push(entry);
+        }
+
+        pending = next_pending;
+        if pending.is_empty() || frontier.is_empty() {
+            break;
+        }
+        if ctx.scheduler.is_spend_active() {
+            yielded_for_spend = true;
+            break;
+        }
+
+        for id in &frontier {
+            attempted_net.insert(id.clone());
+        }
+        total_net_fetches += frontier.len();
+        let (found, _missing) = ctx.fetcher.fetch_raw_tx_batch(&frontier).await;
+        merge_fetched_sources(ctx, &mut shared_beef, found);
+    }
+
+    if !yielded_for_spend && !pending.is_empty() {
+        let reason = format!("exceeded {MAX_BRC150_PASS_WAVES} hydration waves");
+        for entry in pending {
+            unproven_count += 1;
+            let _ = ctx
+                .store
+                .mark_item_brc150_attempted(&entry.outpoint, &reason, now_ms());
         }
     }
 
     if checked > 0 {
         eprintln!(
-            "[brc150] pass: checked={checked} proven={proven_count} unproven={unproven_count}"
+            "[brc150] pass: checked={checked} proven={proven_count} unproven={unproven_count} hydrating={hydrating_count} waves={waves_run} net_txs={total_net_fetches} yielded={yielded_for_spend}"
         );
     }
 
-    (proven_count, checked)
+    (proven_count, checked, had_unattempted, yielded_for_spend)
 }
 
 /// Verify BRC-150 lineage for `tip_outpoint`, hydrating any missing hop transactions
@@ -2101,10 +2318,15 @@ async fn hydrate_tx_into_beef(
     }
 
     // 2. Try rate-limited, singleflight ChainFetcher.
-    // If we already have a local raw fallback (or tx in beef), only ask the network for a BEEF
-    // upgrade so we don't waste requests re-fetching raw bytes.
+    // When BEEF/BUMP is not required (`!prefer_beef && allow_raw`), fetch raw tx directly
+    // (Bitails -> WoC /hex) so lineage walking never stalls behind WoC `/beef` 429s.
     let net_allow_raw = allow_raw && local_raw_fallback.is_none() && beef.find_tx(txid).is_none();
-    if let Ok(src) = ctx.fetcher.fetch_tx_source(txid, net_allow_raw).await {
+    let fetched = if !prefer_beef && net_allow_raw {
+        ctx.fetcher.fetch_raw_tx_direct(txid).await
+    } else {
+        ctx.fetcher.fetch_tx_source(txid, net_allow_raw).await
+    };
+    if let Ok(src) = fetched {
         let kind_label = match src.kind {
             TxSourceKind::Beef => "beef",
             TxSourceKind::RawTx => "raw_tx",
@@ -2148,29 +2370,113 @@ async fn verify_brc150_inner(
     seed_beef_bytes: Option<&[u8]>,
     require_structural_beef: bool,
 ) -> (Brc150Verdict, Vec<u8>) {
-    let mut beef = match seed_beef_bytes {
-        Some(bytes) if !bytes.is_empty() => match Beef::from_bytes(bytes) {
-            Ok(mut b) => {
-                b.link_matching_bumps();
-                b
+    verify_brc150_inner_with_cache(
+        ctx,
+        tip_outpoint,
+        expected_origin,
+        seed_beef_bytes,
+        require_structural_beef,
+        None,
+    )
+    .await
+}
+
+async fn verify_brc150_inner_with_cache(
+    ctx: &BackgroundContext,
+    tip_outpoint: &str,
+    expected_origin: Option<&str>,
+    seed_beef_bytes: Option<&[u8]>,
+    require_structural_beef: bool,
+    shared_cache: Option<&mut Beef>,
+) -> (Brc150Verdict, Vec<u8>) {
+    let mut local_beef = Beef::default();
+    let beef: &mut Beef = if let Some(cache) = shared_cache {
+        if cache.txs.len() > MAX_LOCAL_CLOSURE_TXS {
+            cache.txs.clear();
+            cache.bumps.clear();
+        }
+        cache.atomic_txid = None;
+        if let Some(bytes) = seed_beef_bytes.filter(|b| !b.is_empty()) {
+            match Beef::from_bytes(bytes) {
+                Ok(mut seed) => {
+                    // Enforce AtomicBEEF subject binding (`HC-S04-04`) before merging into shared cache.
+                    if let Some(ref atomic) = seed.atomic_txid {
+                        let Some((tip_txid, _)) = parse_outpoint(tip_outpoint) else {
+                            return (
+                                Brc150Verdict::Unproven {
+                                    reason: "invalid tip outpoint".into(),
+                                    missing_txid: None,
+                                },
+                                Vec::new(),
+                            );
+                        };
+                        if !atomic.trim().eq_ignore_ascii_case(&tip_txid) {
+                            return (
+                                Brc150Verdict::Unproven {
+                                    reason: format!(
+                                        "AtomicBEEF subject {atomic} does not match tip txid {tip_txid}"
+                                    ),
+                                    missing_txid: None,
+                                },
+                                Vec::new(),
+                            );
+                        }
+                    }
+                    seed.atomic_txid = None;
+                    cache.merge_beef(seed);
+                    cache.link_matching_bumps();
+                }
+                Err(e) => {
+                    return (
+                        Brc150Verdict::Unproven {
+                            reason: format!("invalid seed BEEF: {e}"),
+                            missing_txid: None,
+                        },
+                        Vec::new(),
+                    );
+                }
             }
-            Err(e) => {
-                return (
-                    Brc150Verdict::Unproven {
-                        reason: format!("invalid seed BEEF: {e}"),
-                        missing_txid: None,
-                    },
-                    Vec::new(),
-                );
+        }
+        cache
+    } else {
+        if let Some(bytes) = seed_beef_bytes.filter(|b| !b.is_empty()) {
+            match Beef::from_bytes(bytes) {
+                Ok(mut b) => {
+                    b.link_matching_bumps();
+                    local_beef = b;
+                }
+                Err(e) => {
+                    return (
+                        Brc150Verdict::Unproven {
+                            reason: format!("invalid seed BEEF: {e}"),
+                            missing_txid: None,
+                        },
+                        Vec::new(),
+                    );
+                }
             }
-        },
-        _ => Beef::default(),
+        }
+        &mut local_beef
     };
 
     let mut proven_verdict: Option<Brc150Verdict> = None;
-    for _step in 0..MAX_BRC150_FETCH_HOPS_PER_ITEM {
-        let verdict = verify_lineage(tip_outpoint, expected_origin, &beef, DEFAULT_MAX_HOPS);
-        let missing_txid = match &verdict {
+    let mut local_hydrated: usize = 0;
+    let mut net_fetched: usize = 0;
+    let mut attempted_net: HashSet<String> = HashSet::new();
+    let max_phase1_steps = DEFAULT_MAX_HOPS.saturating_mul(4);
+
+    for _step in 0..max_phase1_steps {
+        if !require_structural_beef && ctx.scheduler.is_spend_active() {
+            return (
+                Brc150Verdict::Unproven {
+                    reason: "yielded_for_spend".into(),
+                    missing_txid: None,
+                },
+                Vec::new(),
+            );
+        }
+        let verdict = verify_lineage(tip_outpoint, expected_origin, beef, DEFAULT_MAX_HOPS);
+        let first_missing = match &verdict {
             Brc150Verdict::Proven { .. } => {
                 if !require_structural_beef {
                     return (verdict, Vec::new());
@@ -2185,17 +2491,72 @@ async fn verify_brc150_inner(
             Brc150Verdict::Unproven { .. } => return (verdict, Vec::new()),
         };
 
-        // Use local SQLite blobs immediately in Phase 1 (microseconds); network fallback
-        // in fetch_tx_source still prefers BEEF first, and Phase 2 closes any BUMP frontier.
-        if !hydrate_tx_into_beef(ctx, &mut beef, &missing_txid, false, true).await {
+        let mut needed = missing_txids_for_current_hop(
+            tip_outpoint,
+            beef,
+            DEFAULT_MAX_HOPS,
+            MAX_BRC150_HOP_PREFETCH_BATCH,
+        );
+        if needed.is_empty() {
+            needed.push(first_missing);
+        }
+
+        // Step A: Drain any locally cached SQLite blobs first (microseconds, free of net budget).
+        let mut local_progress = false;
+        for id in &needed {
+            if local_hydrated >= MAX_LOCAL_CLOSURE_TXS {
+                break;
+            }
+            if beef.find_tx(id).is_none()
+                && hydrate_tx_from_local_store(ctx, beef, id)
+                && beef.find_tx(id).is_some()
+            {
+                local_hydrated += 1;
+                local_progress = true;
+            }
+        }
+        if local_progress {
+            continue;
+        }
+
+        // Step B: Hydrate remaining missing txids for this hop from network (concurrently when batched).
+        let budget_left = MAX_BRC150_PHASE1_NET_FETCHES.saturating_sub(net_fetched);
+        if budget_left == 0 {
+            return (
+                Brc150Verdict::Unproven {
+                    reason: format!("exceeded {MAX_BRC150_PHASE1_NET_FETCHES} hydration fetches"),
+                    missing_txid: None,
+                },
+                Vec::new(),
+            );
+        }
+        let batch: Vec<String> = needed
+            .into_iter()
+            .filter(|id| beef.find_tx(id).is_none() && attempted_net.insert(id.clone()))
+            .take(budget_left)
+            .collect();
+        if batch.is_empty() {
             return (verdict, Vec::new());
+        }
+        net_fetched += batch.len();
+
+        if batch.len() == 1 {
+            if !hydrate_tx_into_beef(ctx, beef, &batch[0], false, true).await {
+                return (verdict, Vec::new());
+            }
+        } else {
+            let (found, _) = ctx.fetcher.fetch_raw_tx_batch(&batch).await;
+            if found.is_empty() {
+                return (verdict, Vec::new());
+            }
+            merge_fetched_sources(ctx, beef, found);
         }
     }
 
     let Some(verdict) = proven_verdict else {
         return (
             Brc150Verdict::Unproven {
-                reason: format!("exceeded {MAX_BRC150_FETCH_HOPS_PER_ITEM} hydration hops"),
+                reason: format!("exceeded {max_phase1_steps} hydration steps"),
                 missing_txid: None,
             },
             Vec::new(),
@@ -2208,14 +2569,14 @@ async fn verify_brc150_inner(
     // 3. Otherwise, upgrade only `frontier_unproven` txs (those directly referencing missing inputs)
     //    and fetch `missing` txs in bounded-concurrency batches via `ChainFetcher::fetch_batch`,
     //    draining local SQLite after each batch until the closure terminates in BUMPs.
-    let required = required_lineage_txids(tip_outpoint, &beef, DEFAULT_MAX_HOPS);
+    let required = required_lineage_txids(tip_outpoint, beef, DEFAULT_MAX_HOPS);
     let mut attempted_beef: HashSet<String> = HashSet::new();
     let mut attempted_any: HashSet<String> = HashSet::new();
     let mut local_checked: HashSet<String> = HashSet::new();
     let mut net_fetches: usize = 0;
     let net_deadline = Instant::now() + Duration::from_secs(MAX_BRC150_CLOSURE_NET_SECS);
     loop {
-        drain_closure_from_local_store(ctx, &mut beef, &required, &mut local_checked);
+        drain_closure_from_local_store(ctx, beef, &required, &mut local_checked);
         let (frontier_unproven, missing) = beef.closure_frontier_and_missing(&required);
         if missing.is_empty() || net_fetches >= MAX_BRC150_CLOSURE_FETCH_TXS {
             break;
@@ -2247,7 +2608,7 @@ async fn verify_brc150_inner(
             }
             net_fetches += upgrade_batch.len();
             match tokio::time::timeout(remaining, ctx.fetcher.fetch_batch(&upgrade_batch, false)).await {
-                Ok((found, _)) => merge_fetched_sources(ctx, &mut beef, found),
+                Ok((found, _)) => merge_fetched_sources(ctx, beef, found),
                 Err(_) => break,
             }
             continue;
@@ -2267,7 +2628,7 @@ async fn verify_brc150_inner(
         }
         net_fetches += fetch_batch_ids.len();
         match tokio::time::timeout(remaining, ctx.fetcher.fetch_batch(&fetch_batch_ids, true)).await {
-            Ok((found, _)) => merge_fetched_sources(ctx, &mut beef, found),
+            Ok((found, _)) => merge_fetched_sources(ctx, beef, found),
             Err(_) => break,
         }
     }
@@ -2550,6 +2911,93 @@ mod tests {
         let parsed = Beef::from_bytes(&beef_bytes).unwrap();
         assert!(parsed.verify_structural(false).is_ok());
         assert_eq!(parsed.txs.len(), 43); // origin + base_fund + 40 unconfirmed + tip
+    }
+
+    #[tokio::test]
+    async fn verify_brc150_proves_tail_output_of_45_input_batch_transfer_locally() {
+        let db_path = std::env::temp_dir().join(format!(
+            "handcash-brc150-wide-batch-{}-{}.sqlite",
+            std::process::id(),
+            now_ms()
+        ));
+        let store = Arc::new(AccountStore::open(&db_path, 2).unwrap());
+        let ctx = test_ctx(Arc::clone(&store));
+        let ts = now_ms();
+
+        let mut batch_inputs = Vec::new();
+        let mut batch_outputs = Vec::new();
+        let mut origin_ids = Vec::new();
+        for i in 0u8..45 {
+            let origin = Transaction {
+                version: 1,
+                inputs: vec![TxInput {
+                    prev_txid: format!("{:02x}", i + 1).repeat(32),
+                    prev_vout: 0,
+                    unlocking_script: vec![i],
+                    sequence: 0xffff_ffff,
+                }],
+                outputs: vec![TxOutput {
+                    satoshis: 1,
+                    locking_script: make_ord_script(),
+                }],
+                lock_time: 0,
+            };
+            let oid = origin.txid_hex().unwrap();
+            store
+                .upsert_tx_blob(&oid, "raw_tx", &origin.to_bytes().unwrap(), ts)
+                .unwrap();
+            batch_inputs.push(TxInput {
+                prev_txid: oid.clone(),
+                prev_vout: 0,
+                unlocking_script: vec![0x30, i],
+                sequence: 0xffff_ffff,
+            });
+            batch_outputs.push(TxOutput {
+                satoshis: 1,
+                locking_script: vec![0x76, 0xa9],
+            });
+            origin_ids.push(oid);
+        }
+        let batch_tx = Transaction {
+            version: 1,
+            inputs: batch_inputs,
+            outputs: batch_outputs,
+            lock_time: 0,
+        };
+        let batch_txid = batch_tx.txid_hex().unwrap();
+        store
+            .upsert_tx_blob(&batch_txid, "raw_tx", &batch_tx.to_bytes().unwrap(), ts)
+            .unwrap();
+
+        let mut shared = Beef::default();
+        // Tail output #44 needs all 45 preceding input txs (> old 32-hop limit).
+        let (verdict44, _) = verify_brc150_inner_with_cache(
+            &ctx,
+            &format!("{batch_txid}.44"),
+            None,
+            None,
+            false,
+            Some(&mut shared),
+        )
+        .await;
+        assert!(
+            matches!(&verdict44, Brc150Verdict::Proven { origin_outpoint, .. } if origin_outpoint == &format!("{}.0", origin_ids[44])),
+            "expected vout 44 Proven, got {verdict44:?}"
+        );
+        // Subsequent item #10 reuses the shared pass cache immediately.
+        let (verdict10, _) = verify_brc150_inner_with_cache(
+            &ctx,
+            &format!("{batch_txid}.10"),
+            None,
+            None,
+            false,
+            Some(&mut shared),
+        )
+        .await;
+        assert!(
+            matches!(&verdict10, Brc150Verdict::Proven { origin_outpoint, .. } if origin_outpoint == &format!("{}.0", origin_ids[10])),
+            "expected vout 10 Proven, got {verdict10:?}"
+        );
     }
 
     #[tokio::test]

@@ -2701,6 +2701,26 @@ fn is_missing_or_spent_broadcast_error(err: &str) -> bool {
         || low.contains("already spent")
         || low.contains("already-spent")
         || low.contains("inputs spent")
+        || low.contains("has no output")
+        || low.contains("parent rejected")
+}
+
+fn is_script_or_signature_broadcast_error(err: &str) -> bool {
+    let low = err.trim().to_ascii_lowercase();
+    [
+        "signature must be zero",
+        "check(multi)sig",
+        "checksig",
+        "op_equalverify",
+        "script failed",
+        "mandatory-script-verify",
+        "non-mandatory-script-verify",
+        "invalid_script",
+        "invalid_signature",
+        "sig_verify_failed",
+    ]
+    .iter()
+    .any(|m| low.contains(m))
 }
 
 fn normalize_outpoints(set: &BTreeSet<String>) -> BTreeSet<String> {
@@ -2762,16 +2782,76 @@ fn verify_p2pkh_key_matches_address(dk: &DerivedLegacyKey, address: &str) -> Res
     Ok(locking_script)
 }
 
-/// Fetch the actual prevout locking script hex for an unspent output when `locking_script_hex`
-/// was not saved during scanning (e.g. `split_unspent_rows` or an older stored source).
-/// Tries Bitails first, then rate-limited WhatsOnChain.
-fn fetch_prevout_locking_script_hex(
+/// Fetch and parse a raw on-chain transaction (Bitails `/download/tx/{txid}/hex`, then
+/// rate-limited WhatsOnChain `/tx/{txid}/hex`), caching parsed transactions by `txid`
+/// so multi-output origin txs are fetched once and large ordinal scripts are never truncated.
+fn fetch_raw_tx_parsed_cached(
+    client: &reqwest::blocking::Client,
+    net: &str,
+    txid: &str,
+    woc_gate: &Mutex<Option<Instant>>,
+    tx_cache: &mut std::collections::HashMap<String, handcash_bitcoin::tx::Transaction>,
+) -> Option<handcash_bitcoin::tx::Transaction> {
+    let key = txid.trim().to_ascii_lowercase();
+    if key.len() != 64 || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    if let Some(cached) = tx_cache.get(&key) {
+        return Some(cached.clone());
+    }
+    let bitails_raw_url = if net == "main" {
+        format!("https://api.bitails.io/download/tx/{key}/hex")
+    } else {
+        format!("https://test-api.bitails.io/download/tx/{key}/hex")
+    };
+    if let Ok(resp) = client.get(&bitails_raw_url).send() {
+        if resp.status().is_success() {
+            if let Ok(raw_hex) = resp.text() {
+                if let Ok(raw_bytes) = decode_hex(raw_hex.trim()) {
+                    if let Ok(tx) = handcash_bitcoin::tx::Transaction::from_bytes(&raw_bytes) {
+                        tx_cache.insert(key, tx.clone());
+                        return Some(tx);
+                    }
+                }
+            }
+        }
+    }
+    pace_woc_request(woc_gate, Duration::from_millis(350));
+    let woc_raw_url = format!("https://api.whatsonchain.com/v1/bsv/{net}/tx/{key}/hex");
+    if let Ok(resp) = client.get(&woc_raw_url).send() {
+        if resp.status().is_success() {
+            if let Ok(raw_hex) = resp.text() {
+                if let Ok(raw_bytes) = decode_hex(raw_hex.trim()) {
+                    if let Ok(tx) = handcash_bitcoin::tx::Transaction::from_bytes(&raw_bytes) {
+                        tx_cache.insert(key, tx.clone());
+                        return Some(tx);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Fetch the exact, untruncated prevout locking script hex for an unspent output.
+/// Prefers parsing raw on-chain transaction bytes (cached by `txid`) so large 1-sat
+/// inscription envelopes are never truncated; falls back to JSON endpoints only when
+/// raw download fails and refuses truncated WoC JSON scripts.
+fn fetch_prevout_locking_script_hex_cached(
     client: &reqwest::blocking::Client,
     net: &str,
     txid: &str,
     vout: u32,
     woc_gate: &Mutex<Option<Instant>>,
+    tx_cache: &mut std::collections::HashMap<String, handcash_bitcoin::tx::Transaction>,
 ) -> Option<String> {
+    if let Some(tx) = fetch_raw_tx_parsed_cached(client, net, txid, woc_gate, tx_cache) {
+        if let Some(out) = tx.outputs.get(vout as usize) {
+            if !out.locking_script.is_empty() {
+                return Some(encode_hex(&out.locking_script));
+            }
+        }
+    }
     let bitails_url = if net == "main" {
         format!("https://api.bitails.io/tx/{txid}")
     } else {
@@ -2797,14 +2877,21 @@ fn fetch_prevout_locking_script_hex(
             if let Ok(val) = resp.json::<serde_json::Value>() {
                 if let Some(vouts) = val.get("vout").and_then(|v| v.as_array()) {
                     if let Some(out) = vouts.iter().find(|o| o.get("n").and_then(|v| v.as_u64()) == Some(vout as u64)) {
-                        if let Some(hex) = out
+                        let truncated = out
                             .get("scriptPubKey")
-                            .and_then(|s| s.get("hex"))
-                            .and_then(|v| v.as_str())
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                        {
-                            return Some(hex.to_ascii_lowercase());
+                            .and_then(|s| s.get("isTruncated"))
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+                        if !truncated {
+                            if let Some(hex) = out
+                                .get("scriptPubKey")
+                                .and_then(|s| s.get("hex"))
+                                .and_then(|v| v.as_str())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                return Some(hex.to_ascii_lowercase());
+                            }
                         }
                     }
                 }
@@ -3551,13 +3638,87 @@ fn broadcast_raw_tx_with_endpoints(
     )
 }
 
-/// Broadcast a sweep transaction: Arcade V2 (Extended Format) primary, then Bitails, then WoC.
+fn classify_arcade_rejection_error(status: u16, reason: &str) -> SweepBroadcastError {
+    let msg = format!("Arcade V2 rejected (HTTP {status}): {reason}");
+    if is_missing_or_spent_broadcast_error(reason) {
+        SweepBroadcastError::MissingOrSpent(msg)
+    } else if is_too_long_mempool_chain_error(reason) {
+        SweepBroadcastError::ChainLimit(msg)
+    } else if is_permanent_invalid_broadcast_error(reason) {
+        SweepBroadcastError::PermanentInvalid(msg)
+    } else {
+        SweepBroadcastError::Retryable(msg)
+    }
+}
+
+/// Poll Arcade V2 `GET /tx/{txid}` after an async `202 RECEIVED` POST so we never mark
+/// a sweep batch `broadcast_confirmed` or chain the next batch onto a rejected change output.
+fn confirm_arcade_v2_broadcast(
+    client: &reqwest::blocking::Client,
+    arcade_url: &str,
+    txid: &str,
+    post_status: u16,
+    post_body: &str,
+    stop_flag: Option<&AtomicBool>,
+) -> Result<(), SweepBroadcastError> {
+    if matches!(
+        handcash_net::broadcast::classify_arcade_tx_query(post_body),
+        handcash_net::ArcadeTxQueryStatus::SeenOnNetwork { .. }
+    ) {
+        return Ok(());
+    }
+    let query_url = format!("{}/{}", arcade_url.trim_end_matches('/'), txid.trim());
+    let delays_ms = [150u64, 300, 600, 1_000];
+    let mut last_status = String::from("RECEIVED");
+    for delay in delays_ms {
+        if sleep_with_stop(Duration::from_millis(delay), stop_flag) {
+            return Err(SweepBroadcastError::Retryable(
+                "Arcade V2 confirmation paused".into(),
+            ));
+        }
+        let Ok(resp) = client.get(&query_url).send() else {
+            continue;
+        };
+        if !resp.status().is_success() {
+            continue;
+        }
+        let body = resp.text().unwrap_or_default();
+        match handcash_net::broadcast::classify_arcade_tx_query(&body) {
+            handcash_net::ArcadeTxQueryStatus::SeenOnNetwork { .. } => return Ok(()),
+            handcash_net::ArcadeTxQueryStatus::Rejected { reason, .. } => {
+                return Err(classify_arcade_rejection_error(post_status, &reason));
+            }
+            handcash_net::ArcadeTxQueryStatus::PendingRetry { status, reason } => {
+                if is_missing_or_spent_broadcast_error(&reason) {
+                    return Err(SweepBroadcastError::MissingOrSpent(format!(
+                        "Arcade V2 rejected ({status}): {reason}"
+                    )));
+                }
+                return Err(SweepBroadcastError::Retryable(format!(
+                    "Arcade V2 pending retry ({status}): {reason}"
+                )));
+            }
+            handcash_net::ArcadeTxQueryStatus::Sent { status } => {
+                last_status = status;
+            }
+            handcash_net::ArcadeTxQueryStatus::Unknown => {}
+        }
+    }
+    Err(SweepBroadcastError::Retryable(format!(
+        "Arcade V2 did not confirm validation within 2s (last status: {last_status})"
+    )))
+}
+
+/// Broadcast a sweep transaction: Arcade V2 (Extended Format) primary with async validation
+/// confirmation, then Bitails, then WoC.
 fn broadcast_sweep_tx_with_client(
     client: &reqwest::blocking::Client,
     net: &str,
+    txid: &str,
     raw_hex: &str,
     ef_hex: Option<&str>,
     woc_gate: &Mutex<Option<Instant>>,
+    stop_flag: Option<&AtomicBool>,
 ) -> Result<&'static str, SweepBroadcastError> {
     let mut arcade_err: Option<SweepBroadcastError> = None;
     if let Some(ef) = ef_hex.filter(|s| !s.is_empty()) {
@@ -3575,23 +3736,25 @@ fn broadcast_sweep_tx_with_client(
             let status = resp.status().as_u16();
             let body = resp.text().unwrap_or_default();
             match handcash_net::broadcast::classify_arcade_post(status, &body) {
-                handcash_net::BroadcastVerdict::Accepted { .. } => return Ok("arcade-v2"),
+                handcash_net::BroadcastVerdict::Accepted { .. } => {
+                    match confirm_arcade_v2_broadcast(client, arcade_url, txid, status, &body, stop_flag) {
+                        Ok(()) => return Ok("arcade-v2"),
+                        Err(err) => arcade_err = Some(err),
+                    }
+                }
                 handcash_net::BroadcastVerdict::ProvenRejected { reason, .. } => {
-                    let msg = format!("Arcade V2 rejected (HTTP {status}): {reason}");
-                    arcade_err = Some(if is_missing_or_spent_broadcast_error(&reason) {
-                        SweepBroadcastError::MissingOrSpent(msg)
-                    } else if is_too_long_mempool_chain_error(&reason) {
-                        SweepBroadcastError::ChainLimit(msg)
-                    } else if is_permanent_invalid_broadcast_error(&reason) {
-                        SweepBroadcastError::PermanentInvalid(msg)
-                    } else {
-                        SweepBroadcastError::Retryable(msg)
-                    });
+                    arcade_err = Some(classify_arcade_rejection_error(status, &reason));
                 }
                 handcash_net::BroadcastVerdict::Retryable { reason } => {
-                    arcade_err = Some(SweepBroadcastError::Retryable(format!(
-                        "Arcade V2 retryable (HTTP {status}): {reason}"
-                    )));
+                    arcade_err = Some(if is_missing_or_spent_broadcast_error(&reason) {
+                        SweepBroadcastError::MissingOrSpent(format!(
+                            "Arcade V2 rejected (HTTP {status}): {reason}"
+                        ))
+                    } else {
+                        SweepBroadcastError::Retryable(format!(
+                            "Arcade V2 retryable (HTTP {status}): {reason}"
+                        ))
+                    });
                 }
             }
         }
@@ -4725,6 +4888,9 @@ where
     let mut paused = false;
     let mut pause_note: Option<String> = None;
     let mut batch_num = 0usize;
+    let mut raw_tx_cache: std::collections::HashMap<String, handcash_bitcoin::tx::Transaction> =
+        std::collections::HashMap::new();
+    let mut refreshed_scripts: HashSet<String> = HashSet::new();
 
     while let Some(mut batch) = queue.pop_front() {
         if batch.len() > adaptive_batch_cap {
@@ -4822,12 +4988,13 @@ where
                     .map(str::trim)
                     .is_none_or(str::is_empty)
                 {
-                    if let Some(fetched_hex) = fetch_prevout_locking_script_hex(
+                    if let Some(fetched_hex) = fetch_prevout_locking_script_hex_cached(
                         &client,
                         net,
                         &item.txid,
                         item.vout,
                         &woc_gate,
+                        &mut raw_tx_cache,
                     ) {
                         item_for_sign.locking_script_hex = Some(fetched_hex.clone());
                         if let Some(stored) = src
@@ -5113,7 +5280,7 @@ where
 
             let mut retryable_retries = 0u8;
             let broadcast_res = loop {
-                match broadcast_sweep_tx_with_client(&client, net, &raw_hex, ef_hex.as_deref(), &woc_gate) {
+                match broadcast_sweep_tx_with_client(&client, net, &txid, &raw_hex, ef_hex.as_deref(), &woc_gate, stop_flag) {
                     Err(SweepBroadcastError::Retryable(reason))
                         if retryable_retries < 2
                             && !stop_flag.is_some_and(|f| f.load(Ordering::Relaxed)) =>
@@ -5161,6 +5328,26 @@ where
                         &format!("batch {batch_num} ({} items) MissingOrSpent: {reason}", items.len()),
                     );
                     rollback_rejected_sweep(&mut src, &txid, &input_outpoints);
+                    // If a chained unconfirmed change UTXO's parent was rejected, drop that dead
+                    // unconfirmed change UTXO immediately so we switch to a confirmed fee UTXO.
+                    if reason.to_ascii_lowercase().contains("parent rejected") {
+                        let used_set: HashSet<String> = input_outpoints.iter().cloned().collect();
+                        let dead_fresh: HashSet<String> = used_set
+                            .iter()
+                            .filter(|k| fresh_funding_outpoints.contains(*k))
+                            .cloned()
+                            .collect();
+                        if !dead_fresh.is_empty() {
+                            src.cash_utxos.retain(|u| !dead_fresh.contains(&outpoint_key(u)));
+                            for k in &dead_fresh {
+                                fresh_funding_outpoints.remove(k);
+                                probed_fresh_cash.remove(k);
+                            }
+                            src.checkpoint.updated_at_ms = now_ms();
+                            let _ = save_source_for_account_mode(services, scope, src.clone(), false);
+                            continue;
+                        }
+                    }
                     // Re-probe every input in this rejected batch against BOTH Teranode and WoC
                     // (including unconfirmed spends) so we can drop the bad input(s) and retry.
                     if missing_retries < 2 {
@@ -5290,6 +5477,60 @@ where
                         &format!("batch {batch_num} ({} items) PermanentInvalid: {reason}", items.len()),
                     );
                     rollback_rejected_sweep(&mut src, &txid, &input_outpoints);
+                    // Legacy UTXO APIs often return a bare 25-byte P2PKH stub even for origin
+                    // 1-sat inscription UTXOs whose real on-chain script includes the full `ord`
+                    // envelope (causing BIP-143 CHECKSIG failure). Refresh real untruncated scripts
+                    // from raw on-chain txs and retry the batch before splitting.
+                    if is_script_or_signature_broadcast_error(&reason) {
+                        let mut refreshed_count = 0usize;
+                        for item in &mut items {
+                            let op = outpoint_key(item);
+                            let cur_hex = item.locking_script_hex.as_deref().map(str::trim).unwrap_or("");
+                            if (cur_hex.is_empty() || cur_hex.len() == 50) && refreshed_scripts.insert(op.clone()) {
+                                if let Some(real_hex) = fetch_prevout_locking_script_hex_cached(
+                                    &client,
+                                    net,
+                                    &item.txid,
+                                    item.vout,
+                                    &woc_gate,
+                                    &mut raw_tx_cache,
+                                ) {
+                                    if !real_hex.eq_ignore_ascii_case(cur_hex) {
+                                        item.locking_script_hex = Some(real_hex.clone());
+                                        if let Some(stored) = src
+                                            .item_utxos
+                                            .iter_mut()
+                                            .find(|u| u.txid == item.txid && u.vout == item.vout)
+                                        {
+                                            stored.locking_script_hex = Some(real_hex);
+                                        }
+                                        refreshed_count = refreshed_count.saturating_add(1);
+                                    }
+                                }
+                            }
+                        }
+                        if refreshed_count > 0 {
+                            services.host_log.append(
+                                "info",
+                                "legacy-import",
+                                &format!("refreshed {refreshed_count} full on-chain locking script(s) for batch {batch_num}; re-signing"),
+                            );
+                            src.checkpoint.updated_at_ms = now_ms();
+                            let _ = save_source_for_account_mode(services, scope, src.clone(), false);
+                            on_progress(SweepProgress {
+                                message: format!(
+                                    "Batch {batch_num}/{total_batches} · refreshed {refreshed_count} full inscription script(s), re-signing…"
+                                ),
+                                percent: Some(pct),
+                                swept_items: total_swept,
+                                total_items,
+                                txs_sent,
+                                batch: batch_num,
+                                total_batches,
+                            });
+                            continue;
+                        }
+                    }
                     if let Some(bad_idx) = parse_rejected_input_index(&reason) {
                         if bad_idx < items.len() && items.len() > 1 {
                             let bad = items.remove(bad_idx);
@@ -7353,5 +7594,32 @@ mod tests {
             total_swept += batch.len();
         }
         assert_eq!(total_swept, total_items);
+    }
+
+    #[test]
+    fn sweep_error_classifiers_catch_teranode_spent_and_checksig_rejections() {
+        assert!(is_missing_or_spent_broadcast_error(
+            "TX_INVALID (31): [Validate][5dc1] parent transaction 823ffa4c has no output 0"
+        ));
+        assert!(is_missing_or_spent_broadcast_error(
+            "parent rejected (ancestor b89af387): retryable"
+        ));
+        assert!(is_script_or_signature_broadcast_error(
+            "TX_INVALID (31): [ProcessTransaction][b89a] Signature must be zero for failed CHECK(MULTI)SIG operation"
+        ));
+        assert!(matches!(
+            classify_arcade_rejection_error(
+                467,
+                "TX_INVALID (31): [ProcessTransaction][b89a] Signature must be zero for failed CHECK(MULTI)SIG operation"
+            ),
+            SweepBroadcastError::PermanentInvalid(_)
+        ));
+        assert!(matches!(
+            classify_arcade_rejection_error(
+                467,
+                "TX_INVALID (31): [Validate][5dc1] parent transaction 823ffa4c has no output 0"
+            ),
+            SweepBroadcastError::MissingOrSpent(_)
+        ));
     }
 }
