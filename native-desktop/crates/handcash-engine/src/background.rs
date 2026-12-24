@@ -1795,7 +1795,10 @@ async fn run_brc150_pass_detailed(ctx: &BackgroundContext, max_items: usize) -> 
     let mut overlay_seeds: std::collections::HashMap<String, Vec<u8>> =
         std::collections::HashMap::new();
     if !items.is_empty() && !ctx.scheduler.is_spend_active() {
-        let outpoints: Vec<String> = items.iter().map(|it| it.outpoint.clone()).collect();
+        let outpoints: Vec<String> = items
+            .iter()
+            .map(|it| it.outpoint.replace('.', "_"))
+            .collect();
         if let Ok(batch) = ctx.fetcher.fetch_provenance_beef_batch(&outpoints).await {
             use base64::engine::general_purpose::STANDARD as BASE64;
             use base64::Engine;
@@ -1842,7 +1845,7 @@ async fn run_brc150_pass_detailed(ctx: &BackgroundContext, max_items: usize) -> 
                         }
                     }
                 }
-                overlay_seeds.insert(row.outpoint, seed_bytes);
+                overlay_seeds.insert(row.outpoint.replace('_', "."), seed_bytes);
             }
         }
     }
