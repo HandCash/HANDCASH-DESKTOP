@@ -3535,18 +3535,30 @@ textarea,
   background: color-mix(in srgb, var(--hc-accent) 12%, var(--hc-surface-2, var(--hc-surface)));
   box-shadow: 0 0 0 1px color-mix(in srgb, var(--hc-accent) 45%, transparent);
 }}
-.collect-pending-scan-pill {{
-  display: inline-flex;
+.collect-pending-scan-bar {{
+  display: flex;
   align-items: center;
-  gap: 6px;
-  padding: 3px 9px;
-  border-radius: 999px;
+  gap: 8px;
+  flex-shrink: 0;
+  padding: 8px 12px;
+  margin-bottom: 10px;
+  border-radius: var(--hc-radius);
   border: var(--hc-border-w) solid color-mix(in srgb, var(--hc-accent) 40%, var(--hc-border));
   background: color-mix(in srgb, var(--hc-accent) 10%, var(--hc-surface-2, var(--hc-surface)));
   color: var(--hc-fg);
   font-size: 12px;
-  font-weight: 500;
+}}
+.collect-pending-scan-text {{
+  font-weight: 600;
   white-space: nowrap;
+}}
+.collect-pending-scan-sub {{
+  opacity: 0.72;
+  margin-left: auto;
+  font-size: 11px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }}
 .collect-pending-scan-dot {{
   width: 6px;

@@ -22,7 +22,10 @@ use handcash_bitcoin::header::{
     checkpoints_for_network, current_unix_secs, verify_checkpoint_consistency, BlockHeader,
     HeaderChain, Network, BSV_MAX_REORG, BSV_POW_LIMIT_BE,
 };
-use handcash_net::{ArcadeTxQueryStatus, BroadcastVerdict, Broadcaster, ChainFetcher, HeaderFetcher, TxSourceKind};
+use handcash_net::{
+    ArcadeTxQueryStatus, BroadcastVerdict, Broadcaster, ChainFetcher, HeaderFetcher,
+    ProvenanceBatchStatus, TxSourceKind,
+};
 use handcash_primitives::keys::{KeyDeriver, UnexposedBillRoot};
 use handcash_storage::{AccountStore, BlockHeaderRow};
 use serde::{Deserialize, Serialize};
@@ -35,7 +38,7 @@ use tokio::sync::watch;
 const PROOF_POLL_SECS: u64 = 20;
 const BRC150_IDLE_SECS: u64 = 30;
 const BRC150_BACKLOG_SECS: u64 = 4;
-const BRC150_BATCH_SIZE: usize = 8;
+const BRC150_BATCH_SIZE: usize = 32;
 const INBOX_SWEEP_IDLE_SECS: u64 = 25;
 const DELTA_SEAL_SECS: u64 = 45;
 const MAX_BRC150_FETCH_HOPS_PER_ITEM: usize = 32;
@@ -1786,15 +1789,74 @@ async fn run_brc150_pass_detailed(ctx: &BackgroundContext, max_items: usize) -> 
     let mut proven_count = 0u64;
     let mut unproven_count = 0u64;
 
+    // Pre-fetch deduplicated provenance BEEF bundles in one batch from the BRC-CLOUD
+    // 1Sat provenance overlay. Local cryptographic verification in `verify_brc150_with_hydration`
+    // still decides `proven_brc150`; on miss/unavailable we fall back seamlessly to local/WoC.
+    let mut overlay_seeds: std::collections::HashMap<String, Vec<u8>> =
+        std::collections::HashMap::new();
+    if !items.is_empty() && !ctx.scheduler.is_spend_active() {
+        let outpoints: Vec<String> = items.iter().map(|it| it.outpoint.clone()).collect();
+        if let Ok(batch) = ctx.fetcher.fetch_provenance_beef_batch(&outpoints).await {
+            use base64::engine::general_purpose::STANDARD as BASE64;
+            use base64::Engine;
+            let mut shared_origin_bytes: std::collections::HashMap<String, Vec<u8>> =
+                std::collections::HashMap::new();
+            for (txid, b64) in batch.shared_origins {
+                if let Ok(bytes) = BASE64.decode(b64.trim()) {
+                    if !bytes.is_empty() {
+                        shared_origin_bytes.insert(txid.to_ascii_lowercase(), bytes);
+                    }
+                }
+            }
+            for row in batch.items {
+                if row.status != ProvenanceBatchStatus::Ready {
+                    continue;
+                }
+                let Some(b64) = row.atomic_beef_b64.as_deref() else {
+                    continue;
+                };
+                let Ok(mut seed_bytes) = BASE64.decode(b64.trim()) else {
+                    continue;
+                };
+                if seed_bytes.is_empty() {
+                    continue;
+                }
+                if let Some(origin_txid) = row.origin_txid.as_deref() {
+                    if let Some(origin_bytes) =
+                        shared_origin_bytes.get(&origin_txid.to_ascii_lowercase())
+                    {
+                        if let Ok(mut beef) = Beef::from_bytes(&seed_bytes) {
+                            let merged = if let Ok(origin_beef) = Beef::from_bytes(origin_bytes) {
+                                beef.merge_beef(origin_beef);
+                                true
+                            } else {
+                                beef.merge_raw_tx(origin_bytes).is_ok()
+                            };
+                            if merged {
+                                if let Ok(combined) = beef.to_bytes() {
+                                    if !combined.is_empty() {
+                                        seed_bytes = combined;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                overlay_seeds.insert(row.outpoint, seed_bytes);
+            }
+        }
+    }
+
     for item in items {
         if ctx.scheduler.is_spend_active() {
             break;
         }
+        let seed_beef = overlay_seeds.get(&item.outpoint).map(|b| b.as_slice());
         let verdict = verify_brc150_with_hydration(
             ctx,
             &item.outpoint,
             (item.origin_outpoint != item.outpoint).then_some(item.origin_outpoint.as_str()),
-            None,
+            seed_beef,
         )
         .await;
         match verdict {

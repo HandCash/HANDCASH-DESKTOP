@@ -39,6 +39,40 @@ pub struct AddressUnspentRow {
     pub height: Option<u64>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProvenanceBatchStatus {
+    Ready,
+    Hydrating,
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProvenanceBatchItem {
+    pub outpoint: String,
+    pub status: ProvenanceBatchStatus,
+    #[serde(default)]
+    pub atomic_beef_b64: Option<String>,
+    #[serde(default)]
+    pub origin_outpoint: Option<String>,
+    #[serde(default)]
+    pub origin_txid: Option<String>,
+    #[serde(default)]
+    pub hop_count: Option<u32>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProvenanceBatchResponse {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub items: Vec<ProvenanceBatchItem>,
+    #[serde(default)]
+    pub shared_origins: HashMap<String, String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FetchError {
     InvalidTxid(String),
@@ -407,6 +441,83 @@ impl ChainFetcher {
             }
         }
         (found, missing)
+    }
+
+    /// Batch-fetch BRC-150 provenance BEEF bundles from the BRC-CLOUD provenance overlay.
+    /// Returns an empty response on testnet or when `outpoints` is empty.
+    pub async fn fetch_provenance_beef_batch(
+        &self,
+        outpoints: &[String],
+    ) -> Result<ProvenanceBatchResponse, FetchError> {
+        if outpoints.is_empty() || self.is_testnet() {
+            return Ok(ProvenanceBatchResponse::default());
+        }
+        self.fetch_brc_cloud_provenance_beef_batch(
+            handcash_primitives::PUBLIC_BRC_CLOUD_ORIGIN,
+            outpoints,
+        )
+        .await
+    }
+
+    pub async fn fetch_brc_cloud_provenance_beef_batch(
+        &self,
+        base_url: &str,
+        outpoints: &[String],
+    ) -> Result<ProvenanceBatchResponse, FetchError> {
+        if outpoints.is_empty() {
+            return Ok(ProvenanceBatchResponse::default());
+        }
+        let capped: Vec<&str> = outpoints.iter().take(50).map(|s| s.as_str()).collect();
+        let base = base_url.trim_end_matches('/');
+        let host = base
+            .split("://")
+            .nth(1)
+            .unwrap_or(base)
+            .split('/')
+            .next()
+            .unwrap_or(base);
+        let _permit = self
+            .limiter
+            .acquire(host, Duration::from_secs(6))
+            .await
+            .map_err(|_| FetchError::Transport("brc-cloud rate-limited".into()))?;
+        let url = format!("{base}/v1/provenance/beef-batch");
+        let body = serde_json::json!({
+            "outpoints": capped,
+            "dedupeOrigins": true,
+        });
+        let resp = self
+            .client
+            .post(&url)
+            .timeout(Duration::from_secs(15))
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| FetchError::Transport(e.to_string()))?;
+        if resp.status().as_u16() == 429 || resp.status().is_server_error() {
+            let retry_after = parse_retry_after_header(&resp);
+            self.limiter.note_rate_limited(host, retry_after).await;
+            return Err(FetchError::Transport(format!(
+                "brc-cloud provenance batch {}",
+                resp.status()
+            )));
+        }
+        if !resp.status().is_success() {
+            return Err(FetchError::Transport(format!(
+                "brc-cloud provenance batch {}",
+                resp.status()
+            )));
+        }
+        let parsed: ProvenanceBatchResponse = resp
+            .json()
+            .await
+            .map_err(|e| FetchError::Transport(format!("brc-cloud provenance batch json: {e}")))?;
+        if !parsed.ok {
+            return Err(FetchError::Transport(
+                "brc-cloud provenance batch returned ok=false".into(),
+            ));
+        }
+        Ok(parsed)
     }
 
     /// Fetch unspent UTXOs for a P2PKH `address` (BRC-CLOUD worker primary, Bitails secondary, rate-limited WhatsOnChain fallback).

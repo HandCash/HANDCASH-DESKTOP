@@ -15,7 +15,10 @@ pub use broadcast::{
     is_transient_arcade_reason, unproven_ancestor_txids, ArcadeTxQueryStatus, BroadcastVerdict,
     Broadcaster,
 };
-pub use fetcher::{AddressUnspentRow, ChainFetcher, FetchError, FetchedTxSource, OutpointSpentInfo, TxSourceKind};
+pub use fetcher::{
+    AddressUnspentRow, ChainFetcher, FetchError, FetchedTxSource, OutpointSpentInfo,
+    ProvenanceBatchItem, ProvenanceBatchResponse, ProvenanceBatchStatus, TxSourceKind,
+};
 pub use headers::{
     parse_and_verify_header, parse_and_verify_header_for_network, select_agreed_header,
     select_agreed_tip, HeaderFetcher, HeaderQuorumError, DEFAULT_HEADER_QUORUM,

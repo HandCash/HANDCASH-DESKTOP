@@ -1880,19 +1880,7 @@ pub fn InventoryPanel(
             "data-view": cur_view.as_str(),
 
             div { class: "connected-panel-head",
-                div {
-                    style: "display:flex;align-items:center;gap:8px;min-width:0;",
-                    h2 { "Collect" }
-                    if pending_scan_count > 0 {
-                        span {
-                            class: "collect-pending-scan-pill",
-                            "data-aeon-part": "collect-pending-scan-pill",
-                            "data-active": "true",
-                            span { class: "collect-pending-scan-dot", "aria-hidden": "true" }
-                            "{group_thousands(pending_scan_count)} pending scan"
-                        }
-                    }
-                }
+                h2 { "Collect" }
                 crate::ui::primitives::TitlebarActions {
                     section: crate::machines::NavSection::Collectables,
                     class: "connected-panel-head-actions",
@@ -1921,6 +1909,20 @@ pub fn InventoryPanel(
                 }
             } else {
                 div { class: "nav-section-scroll-body",
+                    if pending_scan_count > 0 {
+                        div {
+                            class: "collect-pending-scan-bar",
+                            "data-aeon-part": "collect-pending-scan-bar",
+                            "data-active": "true",
+                            span { class: "collect-pending-scan-dot", "aria-hidden": "true" }
+                            span { class: "collect-pending-scan-text",
+                                "{group_thousands(pending_scan_count)} pending scan"
+                            }
+                            span { class: "collect-pending-scan-sub",
+                                "Scanning proofs & artwork in background…"
+                            }
+                        }
+                    }
                     if let Some(ref grouped) = active_grouped {
                         if grouped.filtered_empty {
                             if !searching && grouped.pending_scan_count > 0 {
