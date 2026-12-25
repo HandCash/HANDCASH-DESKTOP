@@ -640,19 +640,42 @@ fn expected_binary_names(os: &str) -> Option<(&'static str, &'static str)> {
     }
 }
 
-fn is_safe_zip_entry_name(name: &str) -> bool {
+/// Validates and normalizes a ZIP central-directory entry path to POSIX `'/'`
+/// separators so legacy Windows archives using relative `'\'` separators can
+/// still update safely, while strictly rejecting NUL bytes, leading `'/'` or
+/// `'\'`, Windows drive prefixes (such as `C:`), and `'..'` traversal segments.
+fn normalize_safe_zip_entry_name(name: &str) -> Option<std::borrow::Cow<'_, str>> {
     if name.is_empty()
         || name.starts_with('/')
-        || name.bytes().any(|b| b == 0 || b == 0x5c)
+        || name.starts_with('\\')
+        || name.bytes().any(|b| b == 0)
     {
-        return false;
+        return None;
     }
-    for part in name.split('/') {
+    let bytes = name.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return None;
+    }
+    let normalized = if name.contains('\\') {
+        std::borrow::Cow::Owned(name.replace('\\', "/"))
+    } else {
+        std::borrow::Cow::Borrowed(name)
+    };
+    for part in normalized.split('/') {
         if part == ".." {
-            return false;
+            return None;
+        }
+        let pb = part.as_bytes();
+        if pb.len() >= 2 && pb[0].is_ascii_alphabetic() && pb[1] == b':' {
+            return None;
         }
     }
-    true
+    Some(normalized)
+}
+
+#[cfg(test)]
+fn is_safe_zip_entry_name(name: &str) -> bool {
+    normalize_safe_zip_entry_name(name).is_some()
 }
 
 fn read_u16_le(buf: &[u8], off: usize) -> Option<u16> {
@@ -735,14 +758,15 @@ fn extract_verified_release_binaries(
             .ok_or("Malformed zip filename bounds")?;
         let entry_name = std::str::from_utf8(&zip_bytes[name_start..name_end])
             .map_err(|_| "Non-UTF-8 release zip entry".to_string())?;
-        if !is_safe_zip_entry_name(entry_name) {
+        let Some(normalized_name) = normalize_safe_zip_entry_name(entry_name) else {
             return Err("Refusing unsafe path in release zip".into());
-        }
+        };
         let unix_mode = (ext_attrs >> 16) & 0o170000;
         let is_symlink = unix_mode == 0o120000;
 
-        let is_primary = entry_name == primary_nested || entry_name == primary_name;
-        let is_webview = entry_name == webview_nested || entry_name == webview_name;
+        let norm = normalized_name.as_ref();
+        let is_primary = norm == primary_nested.as_str() || norm == primary_name;
+        let is_webview = norm == webview_nested.as_str() || norm == webview_name;
         if is_primary || is_webview {
             if is_symlink {
                 return Err("Refusing symlinked executable in release zip".into());
@@ -2930,6 +2954,100 @@ mod tests {
             ("HandCash/handcash-aeon", b"/etc/passwd", false, 0o120777 << 16),
         ]);
         assert!(extract_verified_release_binaries(&symlink_zip, "linux").is_err());
+    }
+
+    #[test]
+    fn zip_entry_name_normalizes_relative_backslashes_and_rejects_unsafe_paths() {
+        assert_eq!(
+            normalize_safe_zip_entry_name("HandCash/handcash-aeon.exe").as_deref(),
+            Some("HandCash/handcash-aeon.exe")
+        );
+        assert_eq!(
+            normalize_safe_zip_entry_name("HandCash\\handcash-aeon.exe").as_deref(),
+            Some("HandCash/handcash-aeon.exe")
+        );
+        assert_eq!(
+            normalize_safe_zip_entry_name("HandCash\\").as_deref(),
+            Some("HandCash/")
+        );
+        assert_eq!(
+            normalize_safe_zip_entry_name("HandCash\\LICENSES\\Apache-2.0.txt").as_deref(),
+            Some("HandCash/LICENSES/Apache-2.0.txt")
+        );
+        assert_eq!(
+            normalize_safe_zip_entry_name("HandCash/sub\\mixed.txt").as_deref(),
+            Some("HandCash/sub/mixed.txt")
+        );
+        assert!(is_safe_zip_entry_name("HandCash\\handcash-aeon.exe"));
+        assert!(is_safe_zip_entry_name("HandCash/handcash..aeon.exe"));
+
+        for bad in [
+            "",
+            "/",
+            "\\",
+            "/HandCash/handcash-aeon.exe",
+            "\\HandCash\\handcash-aeon.exe",
+            "\\\\server\\share\\handcash-aeon.exe",
+            "//server/share/handcash-aeon.exe",
+            "C:",
+            "C:\\HandCash\\handcash-aeon.exe",
+            "C:/HandCash/handcash-aeon.exe",
+            "c:handcash-aeon.exe",
+            "./C:/evil.exe",
+            "..",
+            "../evil.exe",
+            "..\\evil.exe",
+            "HandCash/../evil.exe",
+            "HandCash\\..\\evil.exe",
+            "HandCash/..\\evil.exe",
+            "HandCash\\..",
+            "HandCash/handcash-aeon.exe\0",
+            "HandCash\\handcash-aeon.exe\0",
+        ] {
+            assert!(!is_safe_zip_entry_name(bad), "expected unsafe zip path to be rejected: {bad:?}");
+            assert!(normalize_safe_zip_entry_name(bad).is_none(), "expected None for {bad:?}");
+        }
+    }
+
+    #[test]
+    fn windows_release_zip_with_backslash_entries_extracts_and_rejects_unsafe_paths() {
+        let aeon_bytes = b"MZ-handcash-aeon-win-v2.2.4";
+        let webview_bytes = b"MZ-handcash-webview-win-v2.2.4";
+        let win_zip = make_test_zip(&[
+            ("HandCash\\", b"", false, 0x10),
+            ("HandCash\\handcash-aeon.exe", aeon_bytes, true, 0x20),
+            ("HandCash\\handcash-webview.exe", webview_bytes, false, 0x20),
+            ("HandCash\\HandCash.cmd", b"@echo off\r\n", false, 0x20),
+            ("HandCash\\LICENSES\\Apache-2.0.txt", b"Apache", true, 0x20),
+        ]);
+        let extracted = extract_verified_release_binaries(&win_zip, "win")
+            .expect("safe relative backslash entries should extract")
+            .expect("should locate Windows binaries");
+        assert_eq!(extracted.primary_name, "handcash-aeon.exe");
+        assert_eq!(extracted.primary_bytes, aeon_bytes);
+        assert_eq!(
+            extracted.webview,
+            Some(("handcash-webview.exe".to_string(), webview_bytes.to_vec()))
+        );
+
+        for unsafe_entry in [
+            "..\\evil.exe",
+            "HandCash\\..\\evil.exe",
+            "\\HandCash\\handcash-aeon.exe",
+            "/HandCash/handcash-aeon.exe",
+            "C:\\HandCash\\handcash-aeon.exe",
+            "c:handcash-aeon.exe",
+            "HandCash\\handcash-aeon.exe\0",
+        ] {
+            let bad_zip = make_test_zip(&[
+                (unsafe_entry, b"bad", false, 0x20),
+                ("HandCash\\handcash-aeon.exe", aeon_bytes, false, 0x20),
+            ]);
+            let err = extract_verified_release_binaries(&bad_zip, "win")
+                .err()
+                .expect("unsafe zip entry must fail");
+            assert!(err.contains("Refusing unsafe path in release zip"), "{unsafe_entry:?} -> {err}");
+        }
     }
 
     #[test]

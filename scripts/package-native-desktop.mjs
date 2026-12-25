@@ -10,6 +10,7 @@ import { spawnSync } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { assertPosixZipSafe, createPosixZip } from './posix-zip.mjs'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const version = fs.readFileSync(path.join(root, 'VERSION'), 'utf8').trim()
@@ -228,16 +229,19 @@ const zipPath = path.join(releaseRoot, zipName)
 rimraf(zipPath)
 
 if (process.platform === 'win32') {
-  run('powershell', [
-    '-NoProfile',
-    '-Command',
-    `Compress-Archive -Path '${outDir.replace(/'/g, "''")}' -DestinationPath '${zipPath.replace(/'/g, "''")}' -Force`,
-  ])
+  // Emit standard POSIX forward-slash ('/') ZIP entry names instead of PowerShell
+  // Compress-Archive's Windows '\' paths so existing HandCash Desktop clients
+  // auto-update cleanly.
+  createPosixZip(outDir, zipPath)
 } else {
   run('zip', ['-r', zipPath, path.basename(outDir)], {
     cwd: path.dirname(outDir),
   })
 }
+
+assertPosixZipSafe(zipPath, {
+  requiredEntries: [`${path.basename(outDir)}/${binName}`],
+})
 
 console.log(`==> packaged ${zipPath} (pure Rust, zero Node runtime)`)
 

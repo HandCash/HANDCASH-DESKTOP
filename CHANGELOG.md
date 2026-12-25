@@ -1,5 +1,11 @@
 # Changelog
 
+## [2.2.5] - 2026-12-25
+
+### Fixed
+
+- **Windows in-app updater zip path compatibility:** Replaced PowerShell `Compress-Archive` with a pure-Node PKZIP 2.0 writer (`scripts/posix-zip.mjs`) in `scripts/package-native-desktop.mjs` and added central-directory POSIX-path verification in packaging and `.github/workflows/release-windows.yml`, while hardening `native-desktop/src/release_update.rs` to normalize relative `\` separators to `/` and still reject unsafe paths (absolute, drive-letter, NUL, or `..` traversal).
+
 ## [2.2.4] - 2026-12-25
 
 ### Changed
