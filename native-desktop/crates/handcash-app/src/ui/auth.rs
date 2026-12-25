@@ -531,6 +531,7 @@ pub fn AuthFlow(
     mut fiat_code: Signal<FiatCode>,
     mut fresh_mnemonic: Signal<Option<String>>,
     mut toast: Signal<Option<ToastNotice>>,
+    #[props(default)] auth_keys_backup: Option<Signal<bool>>,
 ) -> Element {
     let services = use_context::<Arc<AppServices>>();
 
@@ -563,6 +564,18 @@ pub fn AuthFlow(
     let mut protect_pw = use_signal(String::new);
     let mut protect_confirm = use_signal(String::new);
     let mut protect_error = use_signal(|| Option::<String>::None);
+
+    use_effect(move || {
+        let is_keys_backup = matches!(
+            pending_onboard.read().as_ref().map(|p| p.step),
+            Some(OnboardStep::KeysBackup)
+        );
+        if let Some(mut sig) = auth_keys_backup {
+            if *sig.peek() != is_keys_backup {
+                sig.set(is_keys_backup);
+            }
+        }
+    });
 
     // ── Post-create / post-restore onboarding steps (`src/components/AuthScreen.tsx` lines 817-895) ──
     if let Some(pending) = pending_onboard.read().clone() {

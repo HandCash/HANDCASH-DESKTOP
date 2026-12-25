@@ -154,6 +154,7 @@ pub fn HandCashApp() -> Element {
         AuthFormMode::Entry
     };
     let mut auth_mode = use_signal(move || initial_auth_mode);
+    let auth_keys_backup = use_signal(|| false);
 
     // Keep WalletStatusMachine synchronized with AppMachine session transitions
     // and reload persisted accepted_coins when entering Ready (e.g. after onboarding).
@@ -551,7 +552,9 @@ pub fn HandCashApp() -> Element {
                             }
                         },
                         AppState::Onboarding | AppState::Locked => {
-                            let auth_state: &'static str = if app_state == AppState::Locked {
+                            let auth_state: &'static str = if *auth_keys_backup.read() {
+                                "keys-backup"
+                            } else if app_state == AppState::Locked {
                                 "locked"
                             } else {
                                 "onboarding"
@@ -568,6 +571,7 @@ pub fn HandCashApp() -> Element {
                                         fiat_code,
                                         fresh_mnemonic,
                                         toast,
+                                        auth_keys_backup: Some(auth_keys_backup),
                                     }
                                 }
                             }

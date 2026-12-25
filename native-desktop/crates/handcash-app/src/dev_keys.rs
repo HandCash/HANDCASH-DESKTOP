@@ -3391,7 +3391,7 @@ mod tests {
             "WALLET_STORAGE_IDENTITY_KEY={}",
             crate::service_directory::HANDCASH_WALLET_STORAGE_IDENTITY_KEY_MAIN
         )));
-        assert!(env.contains("WALLET_STORAGE_URL=https://handcash-wallet-storage.bcryderman.workers.dev"));
+        assert!(env.contains("WALLET_STORAGE_URL=https://handcash.io/services/v1/wallet-storage"));
         assert!(env.contains("BSV_NETWORK=main"));
         assert!(env.contains("SERVER_CERTIFICATE="));
 
@@ -3470,7 +3470,7 @@ mod tests {
         );
         assert_eq!(
             default_dev_wallet_storage_url("main"),
-            "https://handcash-wallet-storage.bcryderman.workers.dev"
+            "https://handcash.io/services/v1/wallet-storage"
         );
         assert_eq!(
             default_dev_wallet_storage_url("test"),
@@ -4324,8 +4324,10 @@ mod tests {
         assert!(split_url_parts("ftp://storage.example.com/").is_err());
         assert!(split_url_parts("https://storage.example.com\nX=1").is_err());
         assert!(split_url_parts("https:///missing-host").is_err());
-        let (origin, path, _) = split_url_parts("https://handcash.io/services/wallet-storage/").unwrap();
-        assert_eq!(auth_url_for_endpoint(&origin, &path), "https://handcash.io/services/wallet-storage/.well-known/auth");
+        let (origin, path, _) = split_url_parts("https://handcash.io/services/v1/wallet-storage").unwrap();
+        assert_eq!(auth_url_for_endpoint(&origin, &path), "https://handcash.io/services/v1/wallet-storage/.well-known/auth");
+        let (origin_slash, path_slash, _) = split_url_parts("https://handcash.io/services/wallet-storage/").unwrap();
+        assert_eq!(auth_url_for_endpoint(&origin_slash, &path_slash), "https://handcash.io/services/wallet-storage/.well-known/auth");
         let (root_origin, root_path, _) = split_url_parts("https://handcash-wallet-storage.bcryderman.workers.dev").unwrap();
         assert_eq!(auth_url_for_endpoint(&root_origin, &root_path), "https://handcash-wallet-storage.bcryderman.workers.dev/.well-known/auth");
     }

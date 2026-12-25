@@ -157,6 +157,7 @@ pub const RUST_STORAGE_REGISTRY: &[RustStorageEntry] = &[
     entry("handcash.brc100.vault.backup.v1", Device, Custody, DeviceOnly("Device-local shadow backup of encrypted vault keystore for atomic recovery")),
     entry("handcash.brc100.vault.history.", Device, Custody, DeviceOnly("Device-local rolling shadow history of encrypted vault files")),
     entry("handcash.brc100.vault.openSecret.v1", Device, Custody, DeviceOnly("OS-sealed open-unlock secret bound to this device keychain")),
+    entry("handcash.brc100.vault.onboardPending.v1", Device, Custody, DeviceOnly("Ephemeral onboarding marker cleared once Protect step persists a real unlock factor")),
     entry("handcash.brc100.vaultSealStatus", Device, Custody, DeviceOnly("Device-local OS safeStorage/keychain seal status marker")),
     entry("handcash.brc100.deviceLock.mode", Device, Custody, DeviceOnly("Device-local unlock mode preference")),
     entry("handcash.brc100.deviceId.v1", Device, Custody, DeviceOnly("Unique physical install identifier used for BRC-249 holding and vault links")),

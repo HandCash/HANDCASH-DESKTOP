@@ -1,5 +1,16 @@
 # Changelog
 
+## [2.2.3] - 2026-12-25
+
+### Changed
+
+- **Default mainnet Wallet Storage URL:** Point `BOOTSTRAP_WALLET_STORAGE_URL_MAIN` to `https://handcash.io/services/v1/wallet-storage` while continuing to heal legacy `workers.dev` and `wallet-storage.handcash.io` records automatically.
+
+### Fixed
+
+- **Incomplete onboarding recovery:** Track `handcash.brc100.vault.onboardPending.v1` and clear abandoned onboarding vaults on startup if the app exited before the Protect step persisted an unlock factor.
+- **Keys backup layout:** Fix overflow, width constraints, and `keys-backup` auth state styling for key-slice rows, split-backup shares, and the recovery phrase grid.
+
 ## [2.2.2] - 2026-12-24
 
 ### Fixed

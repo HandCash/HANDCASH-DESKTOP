@@ -52,6 +52,7 @@ pub const NETWORK_DISABLED_STORAGE_KEY: &str = "handcash.network.disabled";
 pub const CLOUD_MIGRATION_INTENT_KEY: &str = "handcash.cloud.migrationIntent.v1";
 pub const DEVICE_LOCK_MODE_KEY: &str = "handcash.brc100.deviceLock.mode";
 pub const OPEN_UNLOCK_SECRET_KEY: &str = "handcash.brc100.vault.openSecret.v1";
+pub const VAULT_ONBOARD_PENDING_KEY: &str = "handcash.brc100.vault.onboardPending.v1";
 /// `storageRegistry.backupConfirmed` / `backupDeferred` / `backupFormatsSaved`.
 pub const BACKUP_CONFIRMED_KEY: &str = "handcash.brc100.backupConfirmed";
 pub const HISTORY_BACKUP_CONFIRMED_KEY: &str = "handcash.brc100.historyBackupConfirmed";
@@ -2365,6 +2366,16 @@ impl AppServices {
         on_phase: &mut impl FnMut(&'static str, u8, u8),
     ) -> Result<Arc<Self>, String> {
         let host_log = HostLog::open(user_data_dir.join("logs"));
+        if durable.get(VAULT_ONBOARD_PENDING_KEY).as_deref() == Some("1")
+            && durable.get(DEVICE_LOCK_MODE_KEY).is_none()
+            && durable.get(OPEN_UNLOCK_SECRET_KEY).is_none()
+        {
+            // Previous onboarding session exited before Protect persisted a real unlock factor;
+            // the ephemeral in-memory wrap secret is gone, so clear the un-unlockable vault.
+            eprintln!("[startup] clearing abandoned incomplete onboarding vault");
+            let _ = durable.remove(VAULT_STORAGE_KEY);
+            let _ = durable.remove(VAULT_ONBOARD_PENDING_KEY);
+        }
         on_phase("Starting wallet engine…", 2, 3);
         let engine = WalletEngine::open(&user_data_dir, testnet).map_err(|e| e.to_string())?;
         let toolbox = ToolboxDbManager::new(&user_data_dir);
@@ -4455,6 +4466,7 @@ impl AppServices {
                     return Err("Failed to save the device unlock secret.".into());
                 }
                 self.set_device_lock_mode("none");
+                self.durable.remove(VAULT_ONBOARD_PENDING_KEY);
                 Ok(())
             }
             "password" => {
@@ -4468,6 +4480,7 @@ impl AppServices {
                 }
                 self.clear_open_unlock_secret();
                 self.set_device_lock_mode("password");
+                self.durable.remove(VAULT_ONBOARD_PENDING_KEY);
                 Ok(())
             }
             _ => Err("Device unlock is not available on this device".into()),
@@ -4850,6 +4863,7 @@ impl AppServices {
         let wrap = generate_wrap_secret();
         let wrap_str = wrap.as_str().to_string();
         let (sum, phrase) = self.create_vault(handle, &wrap_str, chain)?;
+        self.durable.set(VAULT_ONBOARD_PENDING_KEY, "1", false);
         Ok((sum, phrase, wrap_str))
     }
 
@@ -4865,6 +4879,7 @@ impl AppServices {
         let wrap = generate_wrap_secret();
         let wrap_str = wrap.as_str().to_string();
         let sum = self.restore_vault(handle, mnemonic, passphrase, &wrap_str, chain, scheme)?;
+        self.durable.set(VAULT_ONBOARD_PENDING_KEY, "1", false);
         let _ = self.mark_keys_backup_confirmed("phrase");
         Ok((sum, wrap_str))
     }
@@ -4890,6 +4905,7 @@ impl AppServices {
         self.durable
             .try_set(VAULT_STORAGE_KEY, &json, false)
             .map_err(|e| format!("Failed to save restored vault to durable store: {e}"))?;
+        self.durable.set(VAULT_ONBOARD_PENDING_KEY, "1", false);
         let sum = self.activate_unlocked(unlocked)?;
         let _ = self.mark_keys_backup_confirmed("key");
         Ok((sum, wrap_str))
@@ -4924,6 +4940,7 @@ impl AppServices {
         self.durable
             .try_set(VAULT_STORAGE_KEY, &record_json, false)
             .map_err(|e| format!("Failed to save approved vault to durable store: {e}"))?;
+        self.durable.set(VAULT_ONBOARD_PENDING_KEY, "1", false);
 
         let mut reserved_index: u32 = 0;
         if let Some(sent) = transfer.accounts.as_ref() {

@@ -4322,12 +4322,17 @@ html[data-aeon-mode='light'] .history-host-card {
 
 .split-backup-share {
   display: block;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
   padding: 8px;
   border-radius: var(--hc-radius);
   background: var(--hc-sunken-strong);
   font-size: var(--hc-text-2xs);
   line-height: 1.35;
   word-break: break-all;
+  overflow-wrap: anywhere;
   white-space: pre-wrap;
 }
 
@@ -4346,7 +4351,10 @@ html[data-aeon-mode='light'] .history-host-card {
 .key-slice-list {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
+  width: 100%;
+  max-width: 100%;
   min-width: 0;
+  box-sizing: border-box;
   gap: 14px;
 }
 
@@ -4547,18 +4555,24 @@ li[data-aeon-state='failed'] .history-progress-range {
 .key-slice-accordion {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
+  width: 100%;
+  max-width: 100%;
   min-width: 0;
+  box-sizing: border-box;
   gap: 8px;
 }
 
 .key-slice-item {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
+  width: 100%;
+  max-width: 100%;
   min-width: 0;
+  box-sizing: border-box;
   border: var(--hc-border-w) solid hsl(var(--border));
   border-radius: var(--hc-radius);
   background: var(--hc-sunken-soft);
-  overflow: visible;
+  overflow: hidden;
 }
 
 .key-slice-item[data-aeon-state='saved'] {
@@ -4567,10 +4581,14 @@ li[data-aeon-state='failed'] .history-progress-range {
 
 .key-slice-trigger {
   appearance: none;
+  display: block;
   border: 0;
   margin: 0;
   padding: 0;
   width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
   background: transparent;
   color: inherit;
   font: inherit;
@@ -4582,19 +4600,24 @@ li[data-aeon-state='failed'] .history-progress-range {
   background: color-mix(in srgb, var(--hc-accent) 5%, transparent);
 }
 
+[data-aeon-scope='listRow'][data-aeon-part='root'].key-slice-row,
 .key-slice-row {
-  display: grid;
-  grid-template-columns: auto 1fr auto auto;
+  display: flex;
+  flex-direction: row;
   align-items: center;
   gap: 10px;
   padding: 10px 12px;
   width: 100%;
+  max-width: 100%;
+  min-width: 0;
   min-height: 52px;
+  box-sizing: border-box;
 }
 
 .key-slice-leading {
   display: grid;
   place-items: center;
+  flex: 0 0 28px;
   width: 28px;
   height: 28px;
   border-radius: var(--hc-radius);
@@ -4605,9 +4628,12 @@ li[data-aeon-state='failed'] .history-progress-range {
 }
 
 .key-slice-row-text {
+  flex: 1 1 0;
   min-width: 0;
-  display: grid;
+  display: flex;
+  flex-direction: column;
   gap: 2px;
+  text-align: left;
 }
 
 .key-slice-label {
@@ -4622,7 +4648,11 @@ li[data-aeon-state='failed'] .history-progress-range {
 }
 
 .key-slice-trailing {
-  flex-shrink: 0;
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
 }
 
 .key-slice-status {
@@ -4671,7 +4701,10 @@ li[data-aeon-state='failed'] .history-progress-range {
   padding: 0 12px 12px;
   display: grid;
   grid-template-columns: minmax(0, 1fr);
+  width: 100%;
+  max-width: 100%;
   min-width: 0;
+  box-sizing: border-box;
   gap: 10px;
   border-top: 1px solid color-mix(in srgb, hsl(var(--border)) 70%, transparent);
 }
@@ -4724,7 +4757,10 @@ li[data-aeon-state='failed'] .history-progress-range {
 .split-backup-shares {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
+  width: 100%;
+  max-width: 100%;
   min-width: 0;
+  box-sizing: border-box;
   gap: 12px;
   margin-top: 4px;
 }
@@ -10117,6 +10153,9 @@ html:is(.platform-mobile, .layout-compact)
 }
 
 .recovery-phrase-grid {
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
   list-style: none;
   margin: 0;
   padding: 0;
@@ -10137,6 +10176,8 @@ html:is(.platform-mobile, .layout-compact)
 }
 
 .recovery-phrase-grid li {
+  width: 100%;
+  box-sizing: border-box;
   margin: 0;
   padding: 6px 8px;
   border-radius: var(--hc-radius);
@@ -10149,6 +10190,7 @@ html:is(.platform-mobile, .layout-compact)
   align-items: baseline;
   gap: 6px;
   min-width: 0;
+  overflow: hidden;
 }
 
 .recovery-phrase-index {
@@ -10163,6 +10205,7 @@ html:is(.platform-mobile, .layout-compact)
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 /* Compact backup sheet: head + scroll body + sticky foot. */
@@ -10170,7 +10213,10 @@ html:is(.platform-mobile, .layout-compact)
   display: flex;
   flex-direction: column;
   gap: 0.75rem;
+  width: 100%;
+  min-width: 0;
   min-height: 0;
+  box-sizing: border-box;
   flex: 1 1 auto;
   max-height: 100%;
 }
@@ -10202,7 +10248,10 @@ html:is(.platform-mobile, .layout-compact)
 
 .keys-backup-body {
   flex: 1 1 auto;
+  width: 100%;
+  min-width: 0;
   min-height: 0;
+  box-sizing: border-box;
   overflow: auto;
   overscroll-behavior: contain;
   -webkit-overflow-scrolling: touch;

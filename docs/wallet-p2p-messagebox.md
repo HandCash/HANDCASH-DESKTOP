@@ -58,7 +58,7 @@ a **Wallet** key in one press.
 ```
 SERVER_PRIVATE_KEY=<hex>
 WALLET_STORAGE_IDENTITY_KEY=0219f4d6dd298ff417997787de5ab7704630c4f6c3d4421d77647f8b2e3b7086bf   # Identity-routed Wallet
-WALLET_STORAGE_URL=https://handcash-wallet-storage.bcryderman.workers.dev                            # Resolved endpoint
+WALLET_STORAGE_URL=https://handcash.io/services/v1/wallet-storage                                    # Resolved endpoint
 BSV_NETWORK=main
 BAP_ID=<bapId>                                                                                       # older Sign keys only
 ```

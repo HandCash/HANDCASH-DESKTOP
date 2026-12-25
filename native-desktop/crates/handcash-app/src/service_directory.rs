@@ -58,7 +58,7 @@ pub const HANDCASH_WALLET_STORAGE_IDENTITY_KEY_TEST: &str =
 /// and `makeAvailable().storageIdentityKey`, and signed BRC-211 manifests or
 /// pluggable providers take precedence.
 pub const BOOTSTRAP_WALLET_STORAGE_URL_MAIN: &str =
-    "https://handcash-wallet-storage.bcryderman.workers.dev";
+    "https://handcash.io/services/v1/wallet-storage";
 pub const BOOTSTRAP_WALLET_STORAGE_URL_TEST: &str =
     "https://handcash-wallet-storage-test.bcryderman.workers.dev";
 
@@ -96,6 +96,7 @@ pub fn known_wallet_storage_identity_key_for_url(url: &str) -> Option<&'static s
     let norm = normalize_https_service_base_url(url)?;
     match norm.to_ascii_lowercase().as_str() {
         BOOTSTRAP_WALLET_STORAGE_URL_MAIN
+        | "https://handcash-wallet-storage.bcryderman.workers.dev"
         | "https://wallet-storage.handcash.io" => Some(HANDCASH_WALLET_STORAGE_IDENTITY_KEY_MAIN),
         BOOTSTRAP_WALLET_STORAGE_URL_TEST
         | "https://wallet-storage-test.handcash.io" => Some(HANDCASH_WALLET_STORAGE_IDENTITY_KEY_TEST),
@@ -1595,6 +1596,20 @@ mod tests {
         );
         assert_eq!(healed.url, BOOTSTRAP_WALLET_STORAGE_URL_MAIN);
         assert_eq!(healed.source, ServiceEndpointSource::Bootstrap);
+
+        // Legacy workers.dev URL also heals to live mainnet identity key and handcash.io proxy bootstrap
+        let healed_workers = resolve_wallet_storage_endpoint(
+            &svc,
+            None,
+            Some("https://handcash-wallet-storage.bcryderman.workers.dev"),
+            "main",
+        );
+        assert_eq!(
+            healed_workers.identity_key.as_deref(),
+            Some(HANDCASH_WALLET_STORAGE_IDENTITY_KEY_MAIN)
+        );
+        assert_eq!(healed_workers.url, "https://handcash.io/services/v1/wallet-storage");
+        assert_eq!(healed_workers.source, ServiceEndpointSource::Bootstrap);
 
         // Legacy Babbage stays legacy-url with no HandCash identity key
         let babbage = resolve_wallet_storage_endpoint(
