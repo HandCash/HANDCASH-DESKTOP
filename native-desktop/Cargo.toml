@@ -37,7 +37,7 @@ handcash-shell = { path = "." }
 # Aeon UI & Dioxus
 aeon-core = "0.5.0"
 aeon-dioxus = "0.6.0"
-aeon-native = { version = "0.3.11", features = ["dioxus"] }
+aeon-native = { version = "0.3.12", features = ["dioxus"] }
 aeon-primitives = "0.5.0"
 aeon-servo = "0.2.0"
 aeon-ui = { version = "0.6.1", features = ["dioxus"] }
