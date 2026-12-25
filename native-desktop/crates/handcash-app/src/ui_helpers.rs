@@ -232,6 +232,17 @@ pub(crate) fn send_friend_subtitle(friend: &crate::state::FriendRecord) -> Strin
         .unwrap_or_else(|| crate::state::truncate_mid(&friend.identity_key, 12))
 }
 
+pub(crate) fn normalize_bnt_handle_needle(raw: &str) -> String {
+    let low = raw.trim().to_ascii_lowercase();
+    let stripped = low.trim_start_matches(|c| c == '@' || c == '$').trim();
+    let home_suffix = format!("@{}", handcash_primitives::HOME_HANDLE_DOMAIN);
+    stripped
+        .strip_suffix(&home_suffix)
+        .unwrap_or(stripped)
+        .trim()
+        .to_string()
+}
+
 pub(crate) fn resolve_bnt_recipient_key(
     services: &crate::state::AppServices,
     summary: &crate::state::SessionSummary,
@@ -245,18 +256,16 @@ pub(crate) fn resolve_bnt_recipient_key(
     if is_compressed_pubkey_hex_str(&low) {
         return Ok(low);
     }
-    let is_explicit_handle = low.starts_with('$') || low.starts_with('@');
-    let needle = low
-        .trim_start_matches("@$")
-        .trim_start_matches('$')
-        .trim_start_matches('@');
-    let own_handle = summary
-        .handle
-        .trim()
-        .trim_start_matches("@$")
-        .trim_start_matches('$')
-        .trim_start_matches('@')
-        .to_ascii_lowercase();
+    let home_suffix = format!("@{}", handcash_primitives::HOME_HANDLE_DOMAIN);
+    let is_explicit_handle =
+        low.starts_with('$') || low.starts_with('@') || low.ends_with(&home_suffix);
+    let needle = normalize_bnt_handle_needle(trimmed);
+    if needle.is_empty() {
+        return Err(format!(
+            "Could not resolve recipient '{trimmed}'. Use a verified contact's $handle or a 66-hex identity key."
+        ));
+    }
+    let own_handle = normalize_bnt_handle_needle(&summary.handle);
     if !own_handle.is_empty()
         && needle == own_handle
         && is_compressed_pubkey_hex_str(&summary.identity_key)
@@ -270,14 +279,15 @@ pub(crate) fn resolve_bnt_recipient_key(
             is_compressed_pubkey_hex_str(&f.identity_key)
                 && f.handle
                     .as_deref()
-                    .map(|h| h.trim().trim_start_matches('$').to_ascii_lowercase())
+                    .map(normalize_bnt_handle_needle)
+                    .filter(|h| !h.is_empty())
                     .is_some_and(|h| h == needle)
         }) {
             return Ok(friend.identity_key.trim().to_ascii_lowercase());
         }
         if !services.is_network_disabled() {
             if let Ok(verified) =
-                crate::brc100_native::resolve_and_verify_cloud_handle(services, trimmed)
+                crate::brc100_native::resolve_and_verify_cloud_handle(services, &needle)
             {
                 return Ok(verified.identity_key);
             }
@@ -290,7 +300,8 @@ pub(crate) fn resolve_bnt_recipient_key(
         is_compressed_pubkey_hex_str(&f.identity_key)
             && (f.handle
                 .as_deref()
-                .map(|h| h.trim().trim_start_matches('$').to_ascii_lowercase())
+                .map(normalize_bnt_handle_needle)
+                .filter(|h| !h.is_empty())
                 .is_some_and(|h| h == needle)
                 || f.label.trim().to_ascii_lowercase() == needle)
     }) {
@@ -701,5 +712,93 @@ mod tests {
         assert_eq!(send_friend_target(&friends[0]), "$alice");
         assert_eq!(send_friend_subtitle(&friends[0]), "$alice");
         assert_eq!(send_friend_target(&friends[1]), bob_ik);
+    }
+
+    #[test]
+    fn normalize_bnt_handle_needle_strips_prefixes_and_home_domain() {
+        assert_eq!(normalize_bnt_handle_needle("@brandonc@handcash.io"), "brandonc");
+        assert_eq!(normalize_bnt_handle_needle("brandonc@handcash.io"), "brandonc");
+        assert_eq!(normalize_bnt_handle_needle("$brandonc@handcash.io"), "brandonc");
+        assert_eq!(normalize_bnt_handle_needle("@$brandonc@handcash.io"), "brandonc");
+        assert_eq!(normalize_bnt_handle_needle("  @BrandonC@HandCash.IO  "), "brandonc");
+        assert_eq!(normalize_bnt_handle_needle("$brandonc"), "brandonc");
+        assert_eq!(normalize_bnt_handle_needle("@brandonc"), "brandonc");
+        assert_eq!(normalize_bnt_handle_needle("brandonc"), "brandonc");
+        assert_eq!(normalize_bnt_handle_needle("@alice@example.com"), "alice@example.com");
+        assert_eq!(normalize_bnt_handle_needle("@handcash.io"), "");
+    }
+
+    #[test]
+    fn resolve_bnt_recipient_normalizes_paymail_and_handles() {
+        let dir = std::env::temp_dir().join(format!(
+            "hc-bnt-paymail-{}-{}",
+            std::process::id(),
+            crate::state::now_ms()
+        ));
+        let svc = crate::state::AppServices::open_in(dir.clone(), true).unwrap();
+        let (mut summary, _) = svc.create_vault("brandonc", "Pass1234!", "test").unwrap();
+        let self_ik = summary.identity_key.to_ascii_lowercase();
+
+        // Self-handle matching across handle and paymail formats.
+        for input in [
+            "@brandonc@handcash.io",
+            "brandonc@handcash.io",
+            "$brandonc@handcash.io",
+            "@$brandonc@handcash.io",
+            "  @BrandonC@HandCash.IO  ",
+            "$brandonc",
+            "@brandonc",
+        ] {
+            assert_eq!(
+                resolve_bnt_recipient_key(&svc, &summary, input).unwrap(),
+                self_ik,
+                "self-handle failed for {input}"
+            );
+        }
+
+        // Self-handle also matches when summary.handle itself is stored as paymail/BRC-169.
+        summary.handle = "@brandonc@handcash.io".to_string();
+        assert_eq!(
+            resolve_bnt_recipient_key(&svc, &summary, "brandonc@handcash.io").unwrap(),
+            self_ik
+        );
+        assert_eq!(
+            resolve_bnt_recipient_key(&svc, &summary, "$brandonc").unwrap(),
+            self_ik
+        );
+
+        // Friend handle matching across handle and paymail formats.
+        let friend_ik = handcash_primitives::keys::SecretKeyBytes::random()
+            .public_key_hex()
+            .unwrap()
+            .to_ascii_lowercase();
+        let _ = svc
+            .add_verified_handle_friend(&friend_ik, "alice", "$alice", None)
+            .unwrap();
+        for input in [
+            "@alice@handcash.io",
+            "alice@handcash.io",
+            "$alice@handcash.io",
+            "$alice",
+            "@alice",
+        ] {
+            assert_eq!(
+                resolve_bnt_recipient_key(&svc, &summary, input).unwrap(),
+                friend_ik,
+                "friend-handle failed for {input}"
+            );
+        }
+
+        // Mutable label spoofing via paymail format must still be rejected.
+        let spoof_ik = handcash_primitives::keys::SecretKeyBytes::random()
+            .public_key_hex()
+            .unwrap()
+            .to_ascii_lowercase();
+        let _ = svc.add_friend(&spoof_ik, Some("charlie")).unwrap();
+        assert!(resolve_bnt_recipient_key(&svc, &summary, "charlie@handcash.io").is_err());
+        assert!(resolve_bnt_recipient_key(&svc, &summary, "@charlie@handcash.io").is_err());
+        assert!(resolve_bnt_recipient_key(&svc, &summary, "@handcash.io").is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.2.2] - 2026-12-24
+
+### Fixed
+
+- **BNT recipient paymail & handle normalization:** Normalize `@handle@handcash.io`, `handle@handcash.io`, `$handle@handcash.io`, and `@handle` / `$handle` inputs cleanly to the bare handle in `resolve_bnt_recipient_key` for self-handle matching, friend matching, and cloud handle verification, with unit tests covering all formats.
+- **BNT transfer sender resolution:** Extract sender identity key cleanly in `bnt_native.rs` (`extract_row_sender_identity_key`).
+
 ## [2.2.1] - 2026-12-24
 
 ### Fixed

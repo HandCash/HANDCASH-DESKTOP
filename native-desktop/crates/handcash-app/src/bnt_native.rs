@@ -329,6 +329,12 @@ pub fn list_bnt_outputs_for_basket(
             continue;
         };
         let tags = bnt_row_tags(&row.asset_id, &deploy.fields, &row.form, row.amount);
+        let row_sender = ledger
+            .row_senders
+            .get(&normalize_outpoint_key(&row.outpoint))
+            .or_else(|| ledger.row_senders.get(&row.outpoint))
+            .map(String::as_str)
+            .unwrap_or(summary.identity_key.as_str());
         let ci = bnt_row_custom_instructions(
             Some(&row.asset_id),
             &deploy.fields,
@@ -336,7 +342,7 @@ pub fn list_bnt_outputs_for_basket(
             row.amount,
             &row.derivation_prefix,
             &row.derivation_suffix,
-            &summary.identity_key,
+            row_sender,
         );
         let desc = format!(
             "{} {} {}",
@@ -2866,6 +2872,39 @@ fn upsert_deploy_and_mark_spent(
     }
 }
 
+fn extract_row_sender_identity_key(
+    derivation_json: Option<&str>,
+    custom_instructions_direct: Option<&str>,
+    own_ik: &str,
+) -> Option<String> {
+    let deriv_val: Option<Value> = derivation_json
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| serde_json::from_str::<Value>(s).ok());
+    let ci_val: Option<Value> = custom_instructions_direct
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+        .or_else(|| {
+            deriv_val
+                .as_ref()?
+                .get("customInstructions")
+                .and_then(Value::as_str)
+                .and_then(|s| serde_json::from_str::<Value>(s).ok())
+        });
+    for src in [ci_val.as_ref(), deriv_val.as_ref()].into_iter().flatten() {
+        if let Some(s) = src
+            .get("senderIdentityKey")
+            .and_then(Value::as_str)
+            .map(|v| v.trim().to_ascii_lowercase())
+            .filter(|v| is_compressed_pubkey_hex(v) && !v.eq_ignore_ascii_case(own_ik))
+        {
+            return Some(s);
+        }
+    }
+    None
+}
+
 #[allow(clippy::too_many_arguments)]
 fn hydrate_discovered_row_into_ledger(
     ledger: &mut BntLedger,
@@ -3299,8 +3338,20 @@ pub(crate) fn load_effective_ledger(
     }
 
     // Pass 2: hydrate active UTXOs from AccountStore SQLite and legacy ToolboxDb.
+    // Also backfill `row_senders` for rows already stored in durable `ledger.rows`
+    // (e.g. internalized BNT outputs saved before `senderIdentityKey` was persisted)
+    // so holder key derivation uses the sender counterparty rather than SelfParty.
     for (utxo, script_bytes) in &engine_bnt_rows {
         let norm = normalize_outpoint_key(&utxo.outpoint);
+        if !ledger.row_senders.contains_key(&norm) {
+            if let Some(sender) = extract_row_sender_identity_key(
+                utxo.derivation_json.as_deref(),
+                None,
+                &summary.identity_key,
+            ) {
+                ledger.row_senders.insert(norm.clone(), sender);
+            }
+        }
         if !seen_outpoints.insert(norm) {
             continue;
         }
@@ -3328,6 +3379,15 @@ pub(crate) fn load_effective_ledger(
     }
     for row in &toolbox_bnt_rows {
         let norm = normalize_outpoint_key(&row.outpoint);
+        if !ledger.row_senders.contains_key(&norm) {
+            if let Some(sender) = extract_row_sender_identity_key(
+                None,
+                Some(row.custom_instructions.as_str()),
+                &summary.identity_key,
+            ) {
+                ledger.row_senders.insert(norm.clone(), sender);
+            }
+        }
         if !seen_outpoints.insert(norm) {
             continue;
         }
@@ -4189,6 +4249,12 @@ pub(crate) fn persist_internalized_bnt_output(
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
+    let sender_ik = ci_json
+        .as_ref()
+        .and_then(|v| v.get("senderIdentityKey"))
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| is_compressed_pubkey_hex(s) && !s.eq_ignore_ascii_case(&summary.identity_key));
     let outpoint = format!("{txid}.{vout}");
     let row_basket = bnt_basket(deploy_fields.kind, deploy_fields.mode).to_string();
     let verified_delegations: Vec<(String, String)> = ci_json
@@ -4284,6 +4350,11 @@ pub(crate) fn persist_internalized_bnt_output(
                 derivation_suffix: deriv_suffix.clone(),
                 spent: false,
             });
+        }
+        if let Some(ref sender) = sender_ik {
+            ledger
+                .row_senders
+                .insert(normalize_outpoint_key(&outpoint), sender.clone());
         }
         Ok(())
     })
@@ -14942,6 +15013,192 @@ pub(crate) mod tests {
         let snap_assets = read_bnt_assets_for_snapshot(&services, &summary);
         assert_eq!(snap_assets.len(), 1);
         assert_eq!(snap_assets[0].name.as_deref(), Some("Golden Ladybug #1"));
+
+        services.lock();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn internalize_bntnft_from_third_party_sender_preserves_sender_and_derives_holder_key() {
+        let (dir, services, summary, deriver) = seed_test_funding_wallet("internalize-bntnft-3p-sender");
+        let issuer_sk = handcash_primitives::keys::SecretKeyBytes::random();
+        let issuer_deriver = KeyDeriver::new(issuer_sk);
+        let issuer_ik = issuer_deriver.identity_key_hex().unwrap();
+
+        let deploy_fields = BntDeployFields {
+            mode: BntMode::Open,
+            kind: BntKind::Item,
+            iss: vec![issuer_ik.clone()],
+            m: 1,
+            bcn: None,
+            rel: None,
+            relk: None,
+            k: None,
+            sil: None,
+            auth: false,
+            max: None,
+            size: None,
+            sym: None,
+            name: Some("Candy Cane".to_string()),
+            dec: None,
+            icon: None,
+            ctype: None,
+            c: None,
+            col: None,
+            hdl: None,
+        };
+        let (dep_prefix, dep_suffix) = fresh_derivation("candy-deploy");
+        let deploy_holder_pub =
+            derive_holder_pub(&issuer_deriver, BntMode::Open, &dep_prefix, &dep_suffix, None).unwrap();
+        let deploy_payload = encode_bnt_payload(&deploy_fields).unwrap();
+        let deploy_script = bnt_deploy_lock(1, &deploy_payload, &deploy_fields, &deploy_holder_pub).unwrap();
+        let deploy_tx = handcash_bitcoin::tx::Transaction {
+            version: 1,
+            inputs: vec![handcash_bitcoin::tx::TxInput {
+                prev_txid: "aa".repeat(32),
+                prev_vout: 0,
+                unlocking_script: vec![],
+                sequence: 0xffffffff,
+            }],
+            outputs: vec![handcash_bitcoin::tx::TxOutput {
+                satoshis: 1,
+                locking_script: deploy_script,
+            }],
+            lock_time: 0,
+        };
+        let deploy_txid = deploy_tx.txid_hex().unwrap();
+        let asset_id = bnt_asset_id(&deploy_txid, 0).unwrap();
+
+        let (prefix, suffix) = fresh_derivation("candy-holder");
+        let holder_pub = derive_holder_pub(
+            &issuer_deriver,
+            BntMode::Open,
+            &prefix,
+            &suffix,
+            Some(&summary.identity_key),
+        )
+        .unwrap();
+        let held_script = bnt_held_lock(&asset_id, 1, &deploy_fields, &holder_pub).unwrap();
+        let subject_tx = handcash_bitcoin::tx::Transaction {
+            version: 1,
+            inputs: vec![handcash_bitcoin::tx::TxInput {
+                prev_txid: deploy_txid.clone(),
+                prev_vout: 0,
+                unlocking_script: vec![],
+                sequence: 0xffffffff,
+            }],
+            outputs: vec![handcash_bitcoin::tx::TxOutput {
+                satoshis: 1,
+                locking_script: held_script.clone(),
+            }],
+            lock_time: 0,
+        };
+        let subject_txid = subject_tx.txid_hex().unwrap();
+        let outpoint = format!("{subject_txid}.0");
+
+        let mut beef = handcash_bitcoin::beef::Beef {
+            atomic_txid: Some(subject_txid.clone()),
+            bumps: vec![],
+            txs: std::collections::HashMap::new(),
+        };
+        beef.txs.insert(
+            deploy_txid.clone(),
+            handcash_bitcoin::beef::BeefTx {
+                txid: deploy_txid.clone(),
+                tx: Some(deploy_tx),
+                bump_index: None,
+                is_txid_only: false,
+            },
+        );
+        beef.txs.insert(
+            subject_txid.clone(),
+            handcash_bitcoin::beef::BeefTx {
+                txid: subject_txid.clone(),
+                tx: Some(subject_tx.clone()),
+                bump_index: None,
+                is_txid_only: false,
+            },
+        );
+
+        let ci = json!({
+            "deploy": format!("{deploy_txid}_0"),
+            "iss": [issuer_ik],
+            "derivationPrefix": prefix,
+            "derivationSuffix": suffix,
+            "senderIdentityKey": issuer_ik,
+        })
+        .to_string();
+        let tags = vec!["bnt".to_string(), format!("bntnft:{asset_id}")];
+        assert!(persist_internalized_bnt_output(
+            &services,
+            &summary,
+            &beef,
+            &subject_txid,
+            0,
+            &subject_tx.outputs[0],
+            "bntnft",
+            Some(&ci),
+            &tags,
+            "Candy Cane BNT collectible",
+            Some("https://market.handcash.io"),
+        ));
+
+        // 1. Direct durable persistence preserves senderIdentityKey in row_senders.
+        let ledger = load_ledger(&services, &summary);
+        assert_eq!(ledger.row_senders.get(&outpoint).map(String::as_str), Some(issuer_ik.as_str()));
+        let row = ledger.rows.iter().find(|r| r.outpoint == outpoint).expect("held row");
+        let derived = derive_holder_privkey_for_row(
+            &deriver,
+            BntMode::Open,
+            row,
+            &ledger.row_senders,
+            &summary.identity_key,
+        )
+        .expect("holder privkey should match third-party-derived script");
+        assert_eq!(derived.public_key_compressed().unwrap(), holder_pub);
+
+        // 2. Backfill path: if an existing durable ledger row lacked row_senders, load_effective_ledger
+        // recovers senderIdentityKey from the SQLite UTXO's derivation_json so burn/transfer works.
+        services
+            .engine
+            .block_on(services.engine.upsert_utxo_with_script(
+                &summary.account_id,
+                summary.generation,
+                handcash_storage::UtxoRecord {
+                    outpoint: outpoint.clone(),
+                    txid: subject_txid.clone(),
+                    vout: 0,
+                    satoshis: 1,
+                    basket: "bntnft".into(),
+                    state: handcash_storage::UtxoState::Spendable,
+                    is_change: false,
+                    derivation_json: Some(json!({
+                        "customInstructions": ci,
+                        "senderIdentityKey": issuer_ik,
+                    }).to_string()),
+                    script_blob_hash: None,
+                    spent_by_txid: None,
+                },
+                Some(held_script),
+            ))
+            .unwrap();
+        update_ledger(&services, &summary, |led| {
+            led.row_senders.clear();
+            Ok(())
+        })
+        .unwrap();
+        let effective = load_effective_ledger(&services, &summary);
+        assert_eq!(effective.row_senders.get(&outpoint).map(String::as_str), Some(issuer_ik.as_str()));
+        let eff_row = effective.rows.iter().find(|r| r.outpoint == outpoint).expect("effective row");
+        let backfilled = derive_holder_privkey_for_row(
+            &deriver,
+            BntMode::Open,
+            eff_row,
+            &effective.row_senders,
+            &summary.identity_key,
+        )
+        .expect("backfilled holder privkey should match locking script");
+        assert_eq!(backfilled.public_key_compressed().unwrap(), holder_pub);
 
         services.lock();
         let _ = std::fs::remove_dir_all(&dir);
