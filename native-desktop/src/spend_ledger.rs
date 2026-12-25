@@ -298,9 +298,11 @@ mod tests {
     fn scopes_keys_by_account_and_clears_runs_and_waiters_on_switch() {
         let k_none = spend_request_key(None, Some("https://app.test"), "/createAction", "{}");
         let k_empty = spend_request_key(Some(""), Some("https://app.test"), "/createAction", "{}");
-        let k1 = spend_request_key(Some("acct-1"), Some("https://app.test"), "/createAction", "{}");
-        let k2 = spend_request_key(Some("acct-2"), Some("https://app.test"), "/createAction", "{}");
+        let k1 = spend_request_key(Some("ik1:acct-0:0:1"), Some("https://app.test"), "/createAction", "{}");
+        let k1_gen2 = spend_request_key(Some("ik1:acct-0:0:2"), Some("https://app.test"), "/createAction", "{}");
+        let k2 = spend_request_key(Some("ik2:acct-0:0:1"), Some("https://app.test"), "/createAction", "{}");
         assert_ne!(k_none, k_empty);
+        assert_ne!(k1, k1_gen2);
         assert_ne!(k1, k2);
 
         let ledger = SpendLedger::default();

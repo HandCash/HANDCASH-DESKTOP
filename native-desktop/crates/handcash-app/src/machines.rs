@@ -9,7 +9,7 @@ use handcash_machines::wallet_status::{WalletSession, WalletStatusState};
 /// Project a runtime [`SessionSummary`] into `handcash_machines::app::WalletProfile`.
 pub fn session_to_wallet_profile(s: &SessionSummary) -> WalletProfile {
     WalletProfile {
-        handle: s.handle.clone(),
+        handle: handcash_primitives::vault::sanitize_vault_handle(&s.handle),
         identity_key: s.identity_key.clone(),
         address: s.address.clone(),
         chain: if s.chain.eq_ignore_ascii_case("test") {

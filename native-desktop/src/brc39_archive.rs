@@ -4,7 +4,9 @@
 //! - Snapshots live at `<userData>/brc39-archive/{identity}/{exportedAt}-{sha256[..12]}.brc39`.
 //! - Existing snapshots are write-once (never overwritten in place).
 //! - Identical content is deduplicated by SHA-256 (`created: false`).
-//! - Oldest snapshots beyond `MAX_SNAPSHOTS_PER_IDENTITY` (40) are pruned.
+//! - Oldest snapshots beyond `MAX_SNAPSHOTS_PER_IDENTITY` (40) or
+//!   `MAX_ARCHIVE_BYTES_PER_IDENTITY` (256 MiB, always keeping at least the newest)
+//!   are pruned.
 //! - Never wiped by `wipeWalletStorage`.
 
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
@@ -18,6 +20,8 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_SNAPSHOTS_PER_IDENTITY: usize = 40;
+/// Maximum total archive size retained per identity (always keeping at least the newest snapshot).
+const MAX_ARCHIVE_BYTES_PER_IDENTITY: u64 = 256 * 1024 * 1024;
 const MIN_SNAPSHOT_BYTES: usize = 64;
 
 #[derive(Clone, Debug)]
@@ -73,17 +77,29 @@ impl Brc39Archive {
         Ok(self.root.join(safe))
     }
 
-    /// Write a write-once snapshot if identical bytes are not already archived.
+    /// Write a write-once snapshot from a base64 payload if identical bytes are not already archived.
     pub fn write_snapshot(
         &self,
         identity_key: &str,
         bytes_base64: &str,
         exported_at: Option<u64>,
     ) -> Result<Value, String> {
-        let identity_key = identity_key.trim();
         let bytes = B64
             .decode(bytes_base64.as_bytes())
             .map_err(|_| "Invalid base64 in UTXO archive payload".to_string())?;
+        self.write_snapshot_bytes(identity_key, &bytes, exported_at)
+    }
+
+    /// Write a write-once snapshot directly from raw bytes if identical bytes are not already
+    /// archived. Avoids base64 round-trips and filters dedup candidates by file size and the
+    /// 12-hex SHA-256 prefix in the filename so unrelated archive files are never read.
+    pub fn write_snapshot_bytes(
+        &self,
+        identity_key: &str,
+        bytes: &[u8],
+        exported_at: Option<u64>,
+    ) -> Result<Value, String> {
+        let identity_key = identity_key.trim();
         if bytes.len() < MIN_SNAPSHOT_BYTES {
             return Err("BRC-39 snapshot too small to archive".into());
         }
@@ -92,14 +108,19 @@ impl Brc39Archive {
             Some(ts) if ts > 0 => ts,
             _ => now_ms(),
         };
-        let digest = sha256_hex(&bytes);
+        let digest = sha256_hex(bytes);
+        let digest_prefix = &digest[..12];
+        let target_len = bytes.len() as u64;
         let dir = self.safe_identity_dir(identity_key)?;
         fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         #[cfg(unix)]
         let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
 
-        // Idempotent: identical content already on disk.
+        // Idempotent: only read & verify files whose size and filename hash prefix match.
         for entry in self.list_identity(identity_key) {
+            if entry.bytes != target_len || entry.sha256 != digest_prefix {
+                continue;
+            }
             if let Ok(on_disk) = fs::read(&entry.path) {
                 if sha256_hex(&on_disk) == digest {
                     let mut meta = entry;
@@ -115,7 +136,7 @@ impl Brc39Archive {
         let name = snapshot_filename(exported_at, &digest);
         let file_path = dir.join(&name);
 
-        match write_file_exclusive(&file_path, &bytes) {
+        match write_file_exclusive(&file_path, bytes) {
             Ok(()) => {
                 self.prune_oldest(identity_key);
                 let mut meta = parse_snapshot_name(identity_key, &dir, &name)
@@ -141,7 +162,7 @@ impl Brc39Archive {
                 // Same timestamp collision with different content — write under a unique name.
                 let alt = snapshot_filename(exported_at.saturating_add(1), &digest);
                 let alt_path = dir.join(&alt);
-                write_file_exclusive(&alt_path, &bytes).map_err(|err| err.to_string())?;
+                write_file_exclusive(&alt_path, bytes).map_err(|err| err.to_string())?;
                 self.prune_oldest(identity_key);
                 let mut meta = parse_snapshot_name(identity_key, &dir, &alt)
                     .ok_or_else(|| "Failed to record UTXO archive metadata".to_string())?;
@@ -250,11 +271,27 @@ impl Brc39Archive {
     }
 
     fn prune_oldest(&self, identity_key: &str) {
+        self.prune_oldest_with_limits(
+            identity_key,
+            MAX_SNAPSHOTS_PER_IDENTITY,
+            MAX_ARCHIVE_BYTES_PER_IDENTITY,
+        );
+    }
+
+    fn prune_oldest_with_limits(&self, identity_key: &str, max_count: usize, max_bytes: u64) {
         let entries = self.list_identity(identity_key);
-        if entries.len() <= MAX_SNAPSHOTS_PER_IDENTITY {
-            return;
-        }
-        for entry in entries.into_iter().skip(MAX_SNAPSHOTS_PER_IDENTITY) {
+        let mut kept_bytes: u64 = 0;
+        let mut pruning = false;
+        for (idx, entry) in entries.into_iter().enumerate() {
+            if !pruning {
+                let within_limits = idx == 0
+                    || (idx < max_count && kept_bytes.saturating_add(entry.bytes) <= max_bytes);
+                if within_limits {
+                    kept_bytes = kept_bytes.saturating_add(entry.bytes);
+                    continue;
+                }
+                pruning = true;
+            }
             let _ = fs::remove_file(&entry.path);
         }
     }
@@ -462,6 +499,41 @@ mod tests {
         assert_eq!(removed, 2);
         assert_eq!(archive.list_identity(id_key).len(), 1);
         assert_eq!(archive.list_identity(id_key)[0].id, good_name);
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn write_snapshot_bytes_dedups_and_prunes_by_total_byte_cap() {
+        let (dir, archive) = temp_archive("bytes-cap");
+        let id_key = "02bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+        let p1 = vec![0x11u8; 1024];
+        let r1 = archive.write_snapshot_bytes(id_key, &p1, Some(30_001)).unwrap();
+        assert_eq!(r1["created"], Value::Bool(true));
+        let dup = archive.write_snapshot_bytes(id_key, &p1, Some(30_002)).unwrap();
+        assert_eq!(dup["created"], Value::Bool(false));
+
+        let p2 = vec![0x22u8; 1024];
+        let p3 = vec![0x33u8; 1024];
+        let p4 = vec![0x44u8; 1024];
+        archive.write_snapshot_bytes(id_key, &p2, Some(30_003)).unwrap();
+        archive.write_snapshot_bytes(id_key, &p3, Some(30_004)).unwrap();
+        archive.write_snapshot_bytes(id_key, &p4, Some(30_005)).unwrap();
+        assert_eq!(archive.list_identity(id_key).len(), 4);
+
+        // Byte cap of 2048 retains only the 2 newest 1024-byte snapshots.
+        archive.prune_oldest_with_limits(id_key, 40, 2048);
+        let kept = archive.list_identity(id_key);
+        assert_eq!(kept.len(), 2);
+        assert_eq!(kept[0].exported_at, 30_005);
+        assert_eq!(kept[1].exported_at, 30_004);
+
+        // Even if the newest snapshot alone exceeds the byte cap, always keep at least 1.
+        archive.prune_oldest_with_limits(id_key, 40, 512);
+        let kept_one = archive.list_identity(id_key);
+        assert_eq!(kept_one.len(), 1);
+        assert_eq!(kept_one[0].exported_at, 30_005);
 
         let _ = fs::remove_dir_all(dir);
     }

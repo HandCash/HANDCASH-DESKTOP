@@ -301,7 +301,7 @@ mod tests {
         let id_key = call_with_approvals(
             "/getPublicKey",
             json!({ "identityKey": true }).to_string(),
-            &[false, true],
+            &[false],
         );
         assert_eq!(id_key.status, 200);
         assert_eq!(

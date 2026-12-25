@@ -613,7 +613,7 @@ fn project_create(
             .attr("id", "auth-create-handle")
             .inline_style("width:100%;min-width:0;max-width:100%;box-sizing:border-box;")
             .attr("type", "text")
-            .attr("placeholder", "e.g. alice (defaults to wallet)")
+            .attr("placeholder", "e.g. alice")
             .attr("aria-label", "Wallet name")
             .input_value(form.handle.clone())
             .listener("input")

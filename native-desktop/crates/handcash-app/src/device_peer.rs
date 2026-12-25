@@ -24,6 +24,16 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 pub const DEVICE_PEER_PROTOCOL: (u8, &str) = (2, "handcash device peer");
 pub const DEVICE_PEER_AUTH_HEADER: &str = "x-handcash-device-auth";
 pub const DEVICE_PEER_AUTH_WINDOW_MS: i64 = 60_000;
+/// BRC-249 overall direct-dial bound before falling back to the `account-holding` box.
+pub const DIRECT_HOLDING_FALLBACK_TIMEOUT: Duration = Duration::from_secs(8);
+/// Per-request timeout cap for a single direct holding dial attempt.
+pub const DIRECT_HOLDING_PER_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
+/// Overall bound for LAN peer identity sync before falling through to BRC-33 messagebox sync.
+pub const PEER_IDENTITY_SYNC_TIMEOUT: Duration = Duration::from_secs(8);
+/// Per-request timeout cap for a single LAN identity sync attempt.
+pub const PEER_IDENTITY_SYNC_PER_REQUEST_TIMEOUT: Duration = Duration::from_secs(6);
+/// Maximum concurrent peer probes in flight during direct peer dials.
+const MAX_CONCURRENT_PEER_PROBES: usize = 4;
 const AUTH_KEY_ID: &str = "request v1";
 const MAX_LAN_BUNDLE_BYTES: usize = 1_200_000;
 
@@ -1347,14 +1357,173 @@ pub fn handle_direct_holding_request(
     }
 }
 
+fn remaining_attempt_timeout(
+    deadline: tokio::time::Instant,
+    per_request_timeout: Duration,
+) -> Option<Duration> {
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if remaining.is_zero() {
+        return None;
+    }
+    let capped = per_request_timeout.min(remaining);
+    if capped.is_zero() {
+        None
+    } else {
+        Some(capped)
+    }
+}
+
+struct HoldingProbeContext {
+    client: reqwest::Client,
+    auth_roots: Vec<SecretKeyBytes>,
+    req_val: Value,
+    identity_key: String,
+    req_nonce: String,
+    req_device_id: String,
+    deadline: tokio::time::Instant,
+    per_request_timeout: Duration,
+}
+
+async fn probe_single_holding_peer(
+    ctx: Arc<HoldingProbeContext>,
+    base_url: String,
+) -> Option<crate::native_services::ReleaseAcceptEnvelope> {
+    let route = "/handcash-device/v1/holding";
+    let url = format!("{base_url}{route}");
+    for auth_root in &ctx.auth_roots {
+        let attempt_timeout =
+            remaining_attempt_timeout(ctx.deadline, ctx.per_request_timeout)?;
+        let Ok((auth_hdr, nonce)) = create_device_auth(auth_root, "POST", route, now_ms()) else {
+            continue;
+        };
+        let Ok(sealed_req) = seal_for_peer(auth_root, &nonce, &ctx.req_val) else {
+            continue;
+        };
+        let Ok(resp) = ctx
+            .client
+            .post(&url)
+            .timeout(attempt_timeout)
+            .header(DEVICE_PEER_AUTH_HEADER, auth_hdr)
+            .header("content-type", "application/json")
+            .header("accept", "application/json")
+            .body(json!({ "sealed": sealed_req }).to_string())
+            .send()
+            .await
+        else {
+            break;
+        };
+        if resp.status().as_u16() == 401 {
+            continue;
+        }
+        if !resp.status().is_success() {
+            break;
+        }
+        let Ok(Ok(body_val)) = tokio::time::timeout_at(ctx.deadline, resp.json::<Value>()).await
+        else {
+            break;
+        };
+        let Some(sealed_resp) = body_val.get("sealed").and_then(Value::as_str) else {
+            break;
+        };
+        let Ok(reply) = open_from_peer(auth_root, &nonce, sealed_resp) else {
+            break;
+        };
+        if reply.get("accepted").and_then(Value::as_bool) != Some(true) {
+            break;
+        }
+        let Some(accept_val) = reply.get("accept") else {
+            break;
+        };
+        let accept_str = accept_val.to_string();
+        if let Some(crate::native_services::HoldingMessage::ReleaseAccept(acc)) =
+            crate::native_services::parse_holding_message(&accept_str, &ctx.identity_key)
+        {
+            if acc.nonce == ctx.req_nonce && acc.device_id != ctx.req_device_id {
+                return Some(acc);
+            }
+        }
+    }
+    None
+}
+
+async fn send_direct_release_request_to_peers(
+    peers: Vec<String>,
+    auth_roots: Vec<SecretKeyBytes>,
+    identity_key: &str,
+    req_env: &crate::native_services::ReleaseRequestEnvelope,
+    overall_timeout: Duration,
+    per_request_timeout: Duration,
+) -> Option<crate::native_services::ReleaseAcceptEnvelope> {
+    if peers.is_empty()
+        || auth_roots.is_empty()
+        || overall_timeout.is_zero()
+        || per_request_timeout.is_zero()
+    {
+        return None;
+    }
+    let deadline = tokio::time::Instant::now() + overall_timeout;
+    let client = reqwest::Client::builder()
+        .timeout(per_request_timeout.min(overall_timeout))
+        .build()
+        .ok()?;
+    let req_val = serde_json::to_value(req_env).ok()?;
+    let ctx = Arc::new(HoldingProbeContext {
+        client,
+        auth_roots,
+        req_val,
+        identity_key: identity_key.to_string(),
+        req_nonce: req_env.nonce.clone(),
+        req_device_id: req_env.device_id.clone(),
+        deadline,
+        per_request_timeout,
+    });
+
+    let mut peers_iter = peers.into_iter();
+    let mut in_flight = tokio::task::JoinSet::new();
+    let max_in_flight = MAX_CONCURRENT_PEER_PROBES.max(1);
+
+    for base_url in peers_iter.by_ref().take(max_in_flight) {
+        if remaining_attempt_timeout(deadline, per_request_timeout).is_none() {
+            break;
+        }
+        in_flight.spawn(probe_single_holding_peer(Arc::clone(&ctx), base_url));
+    }
+
+    let result = tokio::time::timeout_at(deadline, async {
+        while let Some(joined) = in_flight.join_next().await {
+            if let Ok(Some(acc)) = joined {
+                return Some(acc);
+            }
+            if remaining_attempt_timeout(deadline, per_request_timeout).is_none() {
+                break;
+            }
+            if let Some(base_url) = peers_iter.next() {
+                in_flight.spawn(probe_single_holding_peer(Arc::clone(&ctx), base_url));
+            }
+        }
+        None
+    })
+    .await
+    .ok()
+    .flatten();
+
+    in_flight.abort_all();
+    result
+}
+
 /// Try sending a signed BRC-249 `release-request` directly to connected peer devices over
 /// `/handcash-device/v1/holding` before falling back to the BRC-33 `account-holding` box.
+/// Strictly bounded by `DIRECT_HOLDING_FALLBACK_TIMEOUT` (8 seconds overall) across all
+/// peer and auth-key attempts.
 pub async fn send_direct_release_request(
     services: &AppServices,
     account_root: &SecretKeyBytes,
     identity_key: &str,
     req_env: &crate::native_services::ReleaseRequestEnvelope,
 ) -> Option<crate::native_services::ReleaseAcceptEnvelope> {
+    if services.is_network_disabled() {
+        return None;
+    }
     let vault_accounts = services.list_vault_accounts();
     let (vault_account_keys, vault_root) = {
         let guard = services.session.lock().ok()?;
@@ -1408,70 +1577,21 @@ pub async fn send_direct_release_request(
         return None;
     }
 
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(2))
-        .build()
-        .ok()?;
-    let route = "/handcash-device/v1/holding";
-    let req_val = serde_json::to_value(req_env).ok()?;
-    let mut auth_roots: Vec<&SecretKeyBytes> = vec![account_root];
-    if let Some(ref vr) = vault_root {
+    let mut auth_roots: Vec<SecretKeyBytes> = vec![account_root.clone()];
+    if let Some(vr) = vault_root {
         if vr.as_bytes() != account_root.as_bytes() {
             auth_roots.push(vr);
         }
     }
-    for base_url in peers {
-        let url = format!("{base_url}{route}");
-        for auth_root in &auth_roots {
-            let Ok((auth_hdr, nonce)) = create_device_auth(auth_root, "POST", route, now_ms()) else {
-                continue;
-            };
-            let Ok(sealed_req) = seal_for_peer(auth_root, &nonce, &req_val) else {
-                continue;
-            };
-            let Ok(resp) = client
-                .post(&url)
-                .header(DEVICE_PEER_AUTH_HEADER, auth_hdr)
-                .header("content-type", "application/json")
-                .header("accept", "application/json")
-                .body(json!({ "sealed": sealed_req }).to_string())
-                .send()
-                .await
-            else {
-                break;
-            };
-            if resp.status().as_u16() == 401 {
-                continue;
-            }
-            if !resp.status().is_success() {
-                break;
-            }
-            let Ok(body_val) = resp.json::<Value>().await else {
-                break;
-            };
-            let Some(sealed_resp) = body_val.get("sealed").and_then(Value::as_str) else {
-                break;
-            };
-            let Ok(reply) = open_from_peer(auth_root, &nonce, sealed_resp) else {
-                break;
-            };
-            if reply.get("accepted").and_then(Value::as_bool) != Some(true) {
-                break;
-            }
-            let Some(accept_val) = reply.get("accept") else {
-                break;
-            };
-            let accept_str = accept_val.to_string();
-            if let Some(crate::native_services::HoldingMessage::ReleaseAccept(acc)) =
-                crate::native_services::parse_holding_message(&accept_str, identity_key)
-            {
-                if acc.nonce == req_env.nonce && acc.device_id != req_env.device_id {
-                    return Some(acc);
-                }
-            }
-        }
-    }
-    None
+    send_direct_release_request_to_peers(
+        peers,
+        auth_roots,
+        identity_key,
+        req_env,
+        DIRECT_HOLDING_FALLBACK_TIMEOUT,
+        DIRECT_HOLDING_PER_REQUEST_TIMEOUT,
+    )
+    .await
 }
 
 /// Fetch missing identity profiles, BAP packages, and card links from all connected
@@ -1591,68 +1711,19 @@ async fn sync_identities_inner(
     let mut totals = IdentityMergeStats::default();
 
     if !peers.is_empty() && !auth_candidates.is_empty() {
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(6))
-            .build()
-            .map_err(|e| e.to_string())?;
-        let route = "/handcash-device/v1/identities";
-
-        for (base_url, peer_expected_ik) in peers {
-            // Try the candidate matching the peer's recorded identityKey first, then other vault keys.
-            let mut ordered: Vec<&SecretKeyBytes> = Vec::with_capacity(auth_candidates.len());
-            for (ik, k) in &auth_candidates {
-                if *ik == peer_expected_ik {
-                    ordered.push(k);
-                }
-            }
-            for (ik, k) in &auth_candidates {
-                if *ik != peer_expected_ik {
-                    ordered.push(k);
-                }
-            }
-            let url = format!("{base_url}{route}");
-            for root_key in ordered {
-                let Ok((auth_hdr, nonce)) = create_device_auth(root_key, "GET", route, now_ms())
-                else {
-                    continue;
-                };
-                let Ok(resp) = client
-                    .get(&url)
-                    .header(DEVICE_PEER_AUTH_HEADER, auth_hdr)
-                    .header("accept", "application/json")
-                    .send()
-                    .await
-                else {
-                    break;
-                };
-                if resp.status().as_u16() == 401 {
-                    continue;
-                }
-                if !resp.status().is_success() {
-                    break;
-                }
-                let Ok(body_val) = resp.json::<Value>().await else {
-                    break;
-                };
-                let Some(sealed) = body_val.get("sealed").and_then(Value::as_str) else {
-                    break;
-                };
-                let Ok(bundle) = open_from_peer(root_key, &nonce, sealed) else {
-                    break;
-                };
-                let peer_ik = bundle
-                    .get("identityKey")
-                    .and_then(Value::as_str)
-                    .and_then(normalize_issuer_identity_key);
-                if !peer_ik.is_some_and(|ik| vault_account_keys.contains(&ik)) {
-                    break;
-                }
-                let merged = merge_remote_identity_bundle(services, &summary.chain, &bundle);
-                totals.profiles_added += merged.profiles_added;
-                totals.bap_packages_added += merged.bap_packages_added;
-                totals.cards_added += merged.cards_added;
-                break;
-            }
+        let bundles = fetch_peer_identity_bundles(
+            peers,
+            auth_candidates,
+            vault_account_keys,
+            PEER_IDENTITY_SYNC_TIMEOUT,
+            PEER_IDENTITY_SYNC_PER_REQUEST_TIMEOUT,
+        )
+        .await?;
+        for bundle in bundles {
+            let merged = merge_remote_identity_bundle(services, &summary.chain, &bundle);
+            totals.profiles_added += merged.profiles_added;
+            totals.bap_packages_added += merged.bap_packages_added;
+            totals.cards_added += merged.cards_added;
         }
     }
 
@@ -1668,6 +1739,143 @@ async fn sync_identities_inner(
         crate::ui::friends::notify_friends_changed(services);
     }
     Ok(totals)
+}
+
+struct IdentityProbeContext {
+    client: reqwest::Client,
+    auth_candidates: Vec<(String, SecretKeyBytes)>,
+    vault_account_keys: std::collections::HashSet<String>,
+    deadline: tokio::time::Instant,
+    per_request_timeout: Duration,
+}
+
+async fn probe_single_identity_peer(
+    ctx: Arc<IdentityProbeContext>,
+    base_url: String,
+    peer_expected_ik: String,
+) -> Option<Value> {
+    let route = "/handcash-device/v1/identities";
+    // Try the candidate matching the peer's recorded identityKey first, then other vault keys.
+    let mut ordered: Vec<&SecretKeyBytes> = Vec::with_capacity(ctx.auth_candidates.len());
+    for (ik, k) in &ctx.auth_candidates {
+        if *ik == peer_expected_ik {
+            ordered.push(k);
+        }
+    }
+    for (ik, k) in &ctx.auth_candidates {
+        if *ik != peer_expected_ik {
+            ordered.push(k);
+        }
+    }
+    let url = format!("{base_url}{route}");
+    for root_key in ordered {
+        let attempt_timeout =
+            remaining_attempt_timeout(ctx.deadline, ctx.per_request_timeout)?;
+        let Ok((auth_hdr, nonce)) = create_device_auth(root_key, "GET", route, now_ms()) else {
+            continue;
+        };
+        let Ok(resp) = ctx
+            .client
+            .get(&url)
+            .timeout(attempt_timeout)
+            .header(DEVICE_PEER_AUTH_HEADER, auth_hdr)
+            .header("accept", "application/json")
+            .send()
+            .await
+        else {
+            break;
+        };
+        if resp.status().as_u16() == 401 {
+            continue;
+        }
+        if !resp.status().is_success() {
+            break;
+        }
+        let Ok(Ok(body_val)) = tokio::time::timeout_at(ctx.deadline, resp.json::<Value>()).await
+        else {
+            break;
+        };
+        let Some(sealed) = body_val.get("sealed").and_then(Value::as_str) else {
+            break;
+        };
+        let Ok(bundle) = open_from_peer(root_key, &nonce, sealed) else {
+            break;
+        };
+        let peer_ik = bundle
+            .get("identityKey")
+            .and_then(Value::as_str)
+            .and_then(normalize_issuer_identity_key);
+        if !peer_ik.is_some_and(|ik| ctx.vault_account_keys.contains(&ik)) {
+            break;
+        }
+        return Some(bundle);
+    }
+    None
+}
+
+async fn fetch_peer_identity_bundles(
+    peers: Vec<(String, String)>,
+    auth_candidates: Vec<(String, SecretKeyBytes)>,
+    vault_account_keys: std::collections::HashSet<String>,
+    overall_timeout: Duration,
+    per_request_timeout: Duration,
+) -> Result<Vec<Value>, String> {
+    if peers.is_empty()
+        || auth_candidates.is_empty()
+        || overall_timeout.is_zero()
+        || per_request_timeout.is_zero()
+    {
+        return Ok(Vec::new());
+    }
+    let deadline = tokio::time::Instant::now() + overall_timeout;
+    let client = reqwest::Client::builder()
+        .timeout(per_request_timeout.min(overall_timeout))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let ctx = Arc::new(IdentityProbeContext {
+        client,
+        auth_candidates,
+        vault_account_keys,
+        deadline,
+        per_request_timeout,
+    });
+
+    let mut peers_iter = peers.into_iter();
+    let mut in_flight = tokio::task::JoinSet::new();
+    let max_in_flight = MAX_CONCURRENT_PEER_PROBES.max(1);
+
+    for (base_url, peer_expected_ik) in peers_iter.by_ref().take(max_in_flight) {
+        if remaining_attempt_timeout(deadline, per_request_timeout).is_none() {
+            break;
+        }
+        in_flight.spawn(probe_single_identity_peer(
+            Arc::clone(&ctx),
+            base_url,
+            peer_expected_ik,
+        ));
+    }
+
+    let mut bundles = Vec::new();
+    let _ = tokio::time::timeout_at(deadline, async {
+        while let Some(joined) = in_flight.join_next().await {
+            if let Ok(Some(bundle)) = joined {
+                bundles.push(bundle);
+            }
+            if remaining_attempt_timeout(deadline, per_request_timeout).is_none() {
+                break;
+            }
+            if let Some((base_url, peer_expected_ik)) = peers_iter.next() {
+                in_flight.spawn(probe_single_identity_peer(
+                    Arc::clone(&ctx),
+                    base_url,
+                    peer_expected_ik,
+                ));
+            }
+        }
+    })
+    .await;
+    in_flight.abort_all();
+    Ok(bundles)
 }
 
 #[cfg(test)]
@@ -1984,5 +2192,325 @@ mod tests {
         let stats = merge_remote_identity_bundle(&svc, &sum.chain, &forged_bundle);
         assert_eq!(stats.profiles_added, 0, "forged unsigned profile must not be merged");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    async fn read_mock_http_request(
+        stream: &mut tokio::net::TcpStream,
+    ) -> Option<(HashMap<String, String>, String)> {
+        use tokio::io::AsyncReadExt;
+        let mut buf = Vec::with_capacity(4096);
+        let mut chunk = [0u8; 2048];
+        let header_end = loop {
+            let n = stream.read(&mut chunk).await.ok()?;
+            if n == 0 {
+                return None;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+            if buf.len() > 65_536 {
+                return None;
+            }
+        };
+        let header_str = std::str::from_utf8(&buf[..header_end]).ok()?;
+        let mut headers = HashMap::new();
+        let mut content_len = 0usize;
+        for line in header_str.lines().skip(1) {
+            if let Some((k, v)) = line.split_once(':') {
+                let k_low = k.trim().to_ascii_lowercase();
+                let v_trim = v.trim().to_string();
+                if k_low == "content-length" {
+                    content_len = v_trim.parse().unwrap_or(0);
+                }
+                headers.insert(k_low, v_trim);
+            }
+        }
+        while buf.len() < header_end + content_len {
+            let n = stream.read(&mut chunk).await.ok()?;
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+        }
+        let end = buf.len().min(header_end + content_len);
+        let body = String::from_utf8_lossy(&buf[header_end..end]).to_string();
+        Some((headers, body))
+    }
+
+    async fn write_mock_http_json(stream: &mut tokio::net::TcpStream, body: &str) {
+        use tokio::io::AsyncWriteExt;
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let _ = stream.write_all(resp.as_bytes()).await;
+        let _ = stream.flush().await;
+        let _ = stream.shutdown().await;
+    }
+
+    async fn spawn_blackhole_peer(
+        accepted: Arc<std::sync::atomic::AtomicUsize>,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                accepted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                held.push(stream);
+            }
+        });
+        (format!("http://127.0.0.1:{}", addr.port()), handle)
+    }
+
+    #[test]
+    fn direct_holding_fallback_enforces_overall_deadline_across_hanging_peers() {
+        // Verify BRC-249 8s overall direct-dial fallback bound constants.
+        assert_eq!(DIRECT_HOLDING_FALLBACK_TIMEOUT, Duration::from_secs(8));
+        assert_eq!(DIRECT_HOLDING_PER_REQUEST_TIMEOUT, Duration::from_secs(2));
+        assert_eq!(PEER_IDENTITY_SYNC_TIMEOUT, Duration::from_secs(8));
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            // Verify per-attempt timeout capping against remaining deadline budget.
+            let now = tokio::time::Instant::now();
+            assert_eq!(
+                remaining_attempt_timeout(now + Duration::from_secs(5), Duration::from_secs(2)),
+                Some(Duration::from_secs(2))
+            );
+            let capped = remaining_attempt_timeout(
+                now + Duration::from_millis(400),
+                Duration::from_secs(2),
+            )
+            .expect("remaining budget under cap");
+            assert!(capped <= Duration::from_millis(400) && !capped.is_zero());
+            assert_eq!(remaining_attempt_timeout(now, Duration::from_secs(2)), None);
+            assert_eq!(
+                remaining_attempt_timeout(now + Duration::from_secs(5), Duration::ZERO),
+                None
+            );
+
+            // 10 hanging peers × 200ms per-request would take >= 2000ms serially;
+            // overall 350ms deadline must terminate probing well before serial sum.
+            let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let mut peers = Vec::new();
+            let mut handles = Vec::new();
+            for _ in 0..10 {
+                let (url, h) = spawn_blackhole_peer(Arc::clone(&accepted)).await;
+                peers.push(url);
+                handles.push(h);
+            }
+
+            let root = SecretKeyBytes::from_hex(&"44".repeat(32)).unwrap();
+            let vault_root = SecretKeyBytes::from_hex(&"55".repeat(32)).unwrap();
+            let ik = root.public_key_hex().unwrap().to_ascii_lowercase();
+            let req_env = crate::native_services::build_signed_release_request(
+                &root,
+                1,
+                "dev-requester",
+                now_ms(),
+            )
+            .unwrap();
+
+            let started = std::time::Instant::now();
+            let res = send_direct_release_request_to_peers(
+                peers,
+                vec![root, vault_root],
+                &ik,
+                &req_env,
+                Duration::from_millis(350),
+                Duration::from_millis(200),
+            )
+            .await;
+            let elapsed = started.elapsed();
+
+            for h in handles {
+                h.abort();
+            }
+
+            assert!(res.is_none(), "all hanging peers must fall back to None");
+            assert!(
+                accepted.load(std::sync::atomic::Ordering::SeqCst) >= MAX_CONCURRENT_PEER_PROBES,
+                "expected peers to actually receive dial attempts"
+            );
+            assert!(
+                elapsed >= Duration::from_millis(300),
+                "expected dial to wait on hanging peers until deadline, got {elapsed:?}"
+            );
+            assert!(
+                elapsed < Duration::from_millis(900),
+                "overall fallback deadline exceeded: {elapsed:?} (unbounded serial would be >= 2s)"
+            );
+        });
+    }
+
+    #[test]
+    fn direct_holding_succeeds_from_live_peer_behind_hanging_peers_within_deadline() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let root = SecretKeyBytes::from_hex(&"66".repeat(32)).unwrap();
+            let ik = root.public_key_hex().unwrap().to_ascii_lowercase();
+            let req_env = crate::native_services::build_signed_release_request(
+                &root,
+                3,
+                "dev-requester",
+                now_ms(),
+            )
+            .unwrap();
+
+            let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let mut peers = Vec::new();
+            let mut handles = Vec::new();
+            for _ in 0..5 {
+                let (url, h) = spawn_blackhole_peer(Arc::clone(&accepted)).await;
+                peers.push(url);
+                handles.push(h);
+            }
+
+            // Put a live responding peer at the tail behind 5 hanging peers.
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let live_addr = listener.local_addr().unwrap();
+            let root_srv = root.clone();
+            let expected_nonce = req_env.nonce.clone();
+            let live_handle = tokio::spawn(async move {
+                let replay = Mutex::new(DeviceAuthReplayCache::default());
+                if let Ok((mut stream, _)) = listener.accept().await {
+                    if let Some((headers, _body)) = read_mock_http_request(&mut stream).await {
+                        let auth_hdr = headers.get(DEVICE_PEER_AUTH_HEADER).map(String::as_str);
+                        if let Some(nonce) = verify_device_auth(
+                            &root_srv,
+                            auth_hdr,
+                            "POST",
+                            "/handcash-device/v1/holding",
+                            &replay,
+                            now_ms(),
+                        ) {
+                            let accept_env = crate::native_services::build_signed_release_accept(
+                                &root_srv,
+                                "dev-holder",
+                                &expected_nonce,
+                                now_ms(),
+                            )
+                            .unwrap();
+                            let payload = json!({
+                                "ok": true,
+                                "accepted": true,
+                                "accept": accept_env
+                            });
+                            let sealed = seal_for_peer(&root_srv, &nonce, &payload).unwrap();
+                            let resp_body = json!({ "sealed": sealed }).to_string();
+                            write_mock_http_json(&mut stream, &resp_body).await;
+                        }
+                    }
+                }
+            });
+            peers.push(format!("http://127.0.0.1:{}", live_addr.port()));
+            handles.push(live_handle);
+
+            let started = std::time::Instant::now();
+            let got = send_direct_release_request_to_peers(
+                peers,
+                vec![root],
+                &ik,
+                &req_env,
+                Duration::from_secs(2),
+                Duration::from_millis(150),
+            )
+            .await;
+            let elapsed = started.elapsed();
+
+            for h in handles {
+                h.abort();
+            }
+
+            let acc = got.expect("live peer behind hanging peers should accept within deadline");
+            assert_eq!(acc.nonce, req_env.nonce);
+            assert_eq!(acc.device_id, "dev-holder");
+            assert!(
+                elapsed < Duration::from_secs(1),
+                "expected bounded concurrent probing to reach live peer quickly, got {elapsed:?}"
+            );
+        });
+    }
+
+    #[test]
+    fn peer_identity_sync_enforces_overall_deadline_and_keeps_fast_peer_bundles() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let root = SecretKeyBytes::from_hex(&"77".repeat(32)).unwrap();
+            let ik = root.public_key_hex().unwrap().to_ascii_lowercase();
+
+            // Fast live peer first, followed by 6 hanging peers.
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let live_addr = listener.local_addr().unwrap();
+            let root_srv = root.clone();
+            let ik_srv = ik.clone();
+            let live_handle = tokio::spawn(async move {
+                let replay = Mutex::new(DeviceAuthReplayCache::default());
+                if let Ok((mut stream, _)) = listener.accept().await {
+                    if let Some((headers, _body)) = read_mock_http_request(&mut stream).await {
+                        let auth_hdr = headers.get(DEVICE_PEER_AUTH_HEADER).map(String::as_str);
+                        if let Some(nonce) = verify_device_auth(
+                            &root_srv,
+                            auth_hdr,
+                            "GET",
+                            "/handcash-device/v1/identities",
+                            &replay,
+                            now_ms(),
+                        ) {
+                            let bundle = json!({
+                                "v": 1,
+                                "chain": "main",
+                                "identityKey": ik_srv,
+                                "profiles": []
+                            });
+                            let sealed = seal_for_peer(&root_srv, &nonce, &bundle).unwrap();
+                            let resp_body = json!({ "sealed": sealed }).to_string();
+                            write_mock_http_json(&mut stream, &resp_body).await;
+                        }
+                    }
+                }
+            });
+
+            let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let mut peers = vec![(format!("http://127.0.0.1:{}", live_addr.port()), ik.clone())];
+            let mut handles = vec![live_handle];
+            for _ in 0..6 {
+                let (url, h) = spawn_blackhole_peer(Arc::clone(&accepted)).await;
+                peers.push((url, ik.clone()));
+                handles.push(h);
+            }
+
+            let mut vault_keys = std::collections::HashSet::new();
+            vault_keys.insert(ik.clone());
+
+            let started = std::time::Instant::now();
+            let bundles = fetch_peer_identity_bundles(
+                peers,
+                vec![(ik.clone(), root)],
+                vault_keys,
+                Duration::from_millis(350),
+                Duration::from_millis(250),
+            )
+            .await
+            .unwrap();
+            let elapsed = started.elapsed();
+
+            for h in handles {
+                h.abort();
+            }
+
+            assert_eq!(
+                bundles.len(),
+                1,
+                "fast peer bundle must be preserved when slower peers hit overall deadline"
+            );
+            assert!(
+                elapsed >= Duration::from_millis(300) && elapsed < Duration::from_millis(900),
+                "identity sync probing must honor overall deadline, got {elapsed:?}"
+            );
+        });
     }
 }

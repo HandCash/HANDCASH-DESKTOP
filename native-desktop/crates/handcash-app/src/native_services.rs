@@ -633,12 +633,57 @@ pub async fn upload_brc39_cloud(
 
 const HISTORY_BACKUP_META_PREFIX: &str = "handcash.history-backup.meta.v1.";
 
+/// Maximum payload size safely sent through the `https://handcash.io/services` proxy.
+/// Vercel Serverless Functions enforce a hard 4.5 MB request/response ceiling (HTTP 413),
+/// whereas the direct Cloudflare Worker (`PUBLIC_BRC_CLOUD_ORIGIN`) accepts up to 96 MB
+/// against the exact same R2 bucket and `HandCash-request-v1` auth.
+const VERCEL_PROXY_SAFE_UPLOAD_BYTES: usize = 3_500_000;
+
+/// Return the direct Cloudflare `brc-cloud` origin when `validated_base` is the canonical
+/// `https://handcash.io/services` proxy. Custom user backup hosts always return `None`.
+fn direct_brc_cloud_fallback_base(validated_base: &str) -> Option<&'static str> {
+    if validated_base
+        .trim()
+        .trim_end_matches('/')
+        .eq_ignore_ascii_case(handcash_primitives::HANDCASH_SERVICES_PROXY_URL)
+    {
+        Some(crate::health::PUBLIC_BRC_CLOUD_ORIGIN)
+    } else {
+        None
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct HistoryBackupMeta {
     pub(crate) last_uploaded_at: i64,
     pub(crate) high_water_spendable_sats: Option<u64>,
     pub(crate) high_water_action_count: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) last_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) retry_after_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) consecutive_413_count: Option<u32>,
+}
+
+const HISTORY_BACKUP_413_BASE_BACKOFF_MS: i64 = 15 * 60 * 1000;
+const HISTORY_BACKUP_413_MAX_BACKOFF_MS: i64 = 6 * 3600 * 1000;
+
+pub(crate) fn is_http_413_error(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    lower.contains("http 413") || lower.contains("payload too large")
+}
+
+pub(crate) fn compute_http_413_backoff_ms(consecutive_413_count: u32) -> i64 {
+    let shift = consecutive_413_count.saturating_sub(1).min(5);
+    HISTORY_BACKUP_413_BASE_BACKOFF_MS
+        .saturating_mul(1i64 << shift)
+        .min(HISTORY_BACKUP_413_MAX_BACKOFF_MS)
+}
+
+pub(crate) fn history_backup_413_backoff_active(meta: &HistoryBackupMeta, now_ms: i64) -> bool {
+    meta.retry_after_ms.is_some_and(|until| now_ms < until)
 }
 
 fn history_backup_meta_key(chain: &str, identity_key: &str) -> String {
@@ -675,6 +720,9 @@ fn record_history_backup_upload(
         .durable
         .update_json::<HistoryBackupMeta, _, _>(&key, HistoryBackupMeta::default, |meta| {
             meta.last_uploaded_at = exported_at.max(meta.last_uploaded_at);
+            meta.last_error = None;
+            meta.retry_after_ms = None;
+            meta.consecutive_413_count = None;
             let raise_hw = match (meta.high_water_spendable_sats, meta.high_water_action_count) {
                 (None, _) => true,
                 (Some(prev_sats), Some(prev_act)) => {
@@ -688,6 +736,48 @@ fn record_history_backup_upload(
             }
             Ok(())
         })
+}
+
+pub(crate) fn record_history_backup_error(
+    services: &AppServices,
+    chain: &str,
+    identity_key: &str,
+    error: &str,
+) {
+    let trimmed = error.trim();
+    let msg = if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.chars().take(240).collect::<String>())
+    };
+    let key = history_backup_meta_key(chain, identity_key);
+    let _ = services
+        .durable
+        .update_json::<HistoryBackupMeta, _, _>(&key, HistoryBackupMeta::default, |meta| {
+            meta.last_error = msg.clone();
+            Ok(())
+        });
+}
+
+pub(crate) fn record_history_backup_413_backoff(
+    services: &AppServices,
+    chain: &str,
+    identity_key: &str,
+    now_ms: i64,
+) -> (u32, i64) {
+    let key = history_backup_meta_key(chain, identity_key);
+    let mut out = (1u32, HISTORY_BACKUP_413_BASE_BACKOFF_MS);
+    let _ = services
+        .durable
+        .update_json::<HistoryBackupMeta, _, _>(&key, HistoryBackupMeta::default, |meta| {
+            let next_count = meta.consecutive_413_count.unwrap_or(0).saturating_add(1);
+            let backoff_ms = compute_http_413_backoff_ms(next_count);
+            meta.consecutive_413_count = Some(next_count);
+            meta.retry_after_ms = Some(now_ms.saturating_add(backoff_ms));
+            out = (next_count, backoff_ms);
+            Ok(())
+        });
+    out
 }
 
 pub async fn upload_brc39_cloud_with_base(
@@ -781,18 +871,41 @@ async fn upload_brc39_cloud_for_account_with_base(
             .unwrap_or(false);
     let local_outputs = if has_any_outputs { 1 } else { 0 };
     let meta = read_history_backup_meta(services, chain, identity_key);
-    let url = history_backup_object_url(&validated_base, identity_key);
-    let client = reqwest::Client::builder()
+    let direct_fallback = direct_brc_cloud_fallback_base(&validated_base);
+    let head_client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(20))
         .build()
         .map_err(|e| e.to_string())?;
     // Signed HEAD probe for empty-local, thin-overwrite, and conditional If-Match ETag guard.
-    let head_headers = signed_identity_request_headers(root, "history", "HEAD", &url, "", &[], now_ms(), "", "", "")?;
-    let mut head_req = client.head(&url);
-    for (k, v) in head_headers {
-        head_req = head_req.header(k, v);
+    let mut head_url = history_backup_object_url(&validated_base, identity_key);
+    let mut head_res = {
+        let head_headers = signed_identity_request_headers(root, "history", "HEAD", &head_url, "", &[], now_ms(), "", "", "")?;
+        let mut head_req = head_client.head(&head_url);
+        for (k, v) in head_headers {
+            head_req = head_req.header(k, v);
+        }
+        head_req.send().await
+    };
+    if let Some(direct_base) = direct_fallback {
+        let should_retry_head = match &head_res {
+            Err(_) => true,
+            Ok(r) => r.status().as_u16() >= 500,
+        };
+        if should_retry_head {
+            head_url = history_backup_object_url(direct_base, identity_key);
+            let head_headers = signed_identity_request_headers(root, "history", "HEAD", &head_url, "", &[], now_ms(), "", "", "")?;
+            let mut head_req = head_client.head(&head_url);
+            for (k, v) in head_headers {
+                head_req = head_req.header(k, v);
+            }
+            if let Ok(r) = head_req.send().await {
+                head_res = Ok(r);
+            }
+        }
     }
-    let (remote_non_empty, remote_etag, remote_bytes, remote_sats, remote_actions) = match head_req.send().await {
+    let _ = head_url;
+    let (remote_non_empty, remote_etag, remote_bytes, remote_sats, remote_actions) = match head_res {
         Ok(r) if r.status().as_u16() == 404 => (false, None, None, None, None),
         Ok(r) if r.status().is_success() => {
             let etag = r
@@ -868,38 +981,81 @@ async fn upload_brc39_cloud_for_account_with_base(
             .reason
             .unwrap_or_else(|| "Refused thin BRC-39 overwrite.".into()));
     }
-    let ts = now_ms();
-    let exported_at = ts.to_string();
+    let put_client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(120))
+        .build()
+        .map_err(|e| e.to_string())?;
     let sats_str = bal.spendable_sats.to_string();
     let act_str = act.total.to_string();
     let if_match_val = remote_etag.as_deref().unwrap_or("");
-    let headers = signed_identity_request_headers_with_if_match(
-        root,
-        "history",
-        "PUT",
-        &url,
-        BRC39_MEDIA,
-        ciphertext_bytes,
-        ts,
-        &exported_at,
-        &sats_str,
-        &act_str,
-        if_match_val,
-    )?;
-    let mut req = client
-        .put(&url)
-        .header("Content-Type", BRC39_MEDIA)
-        .header("X-HandCash-Exported-At", &exported_at)
-        .header("X-HandCash-Spendable-Sats", &sats_str)
-        .header("X-HandCash-Action-Count", &act_str)
-        .body(ciphertext_bytes.to_vec());
-    if !if_match_val.is_empty() {
-        req = req.header("If-Match", if_match_val);
+    // Bypass Vercel's 4.5 MB proxy payload limit directly to Cloudflare `brc-cloud` when
+    // uploading large HandCash-hosted backups (> 3.5 MB).
+    let primary_put_base = match direct_fallback {
+        Some(direct_base) if ciphertext_bytes.len() > VERCEL_PROXY_SAFE_UPLOAD_BYTES => direct_base,
+        _ => validated_base.as_str(),
+    };
+    let mut put_bases: Vec<&str> = vec![primary_put_base];
+    if let Some(direct_base) = direct_fallback {
+        if primary_put_base != direct_base {
+            put_bases.push(direct_base);
+        }
     }
-    for (k, v) in headers {
-        req = req.header(k, v);
+    let mut ts = now_ms();
+    let mut resp_opt: Option<reqwest::Response> = None;
+    let mut last_send_err: Option<String> = None;
+    for (attempt_idx, put_base) in put_bases.iter().enumerate() {
+        ts = now_ms();
+        let exported_at = ts.to_string();
+        let put_url = history_backup_object_url(put_base, identity_key);
+        let headers = signed_identity_request_headers_with_if_match(
+            root,
+            "history",
+            "PUT",
+            &put_url,
+            BRC39_MEDIA,
+            ciphertext_bytes,
+            ts,
+            &exported_at,
+            &sats_str,
+            &act_str,
+            if_match_val,
+        )?;
+        let mut req = put_client
+            .put(&put_url)
+            .header("Content-Type", BRC39_MEDIA)
+            .header("X-HandCash-Exported-At", &exported_at)
+            .header("X-HandCash-Spendable-Sats", &sats_str)
+            .header("X-HandCash-Action-Count", &act_str)
+            .body(ciphertext_bytes.to_vec());
+        if !if_match_val.is_empty() {
+            req = req.header("If-Match", if_match_val);
+        }
+        for (k, v) in headers {
+            req = req.header(k, v);
+        }
+        let has_fallback = attempt_idx + 1 < put_bases.len();
+        match req.send().await {
+            Ok(r) => {
+                let st = r.status().as_u16();
+                if has_fallback && (st == 413 || st >= 500) {
+                    continue;
+                }
+                resp_opt = Some(r);
+                break;
+            }
+            Err(e) => {
+                last_send_err = Some(format!("Cloud backup upload failed: {e}"));
+                if has_fallback {
+                    continue;
+                }
+            }
+        }
     }
-    let resp = req.send().await.map_err(|e| format!("Cloud backup upload failed: {e}"))?;
+    let resp = match resp_opt {
+        Some(r) => r,
+        None => return Err(last_send_err.unwrap_or_else(|| "Cloud backup upload failed.".into())),
+    };
     if let Some(dir_hdr) = resp
         .headers()
         .get("x-handcash-service-directory")
@@ -963,20 +1119,48 @@ pub async fn download_brc39_cloud_for_key(
     let Some(base) = resolved_history_base_url(services) else {
         return Err("Cloud history backup is disabled (file-only mode).".into());
     };
-    let url = history_backup_object_url(&base, &identity_key);
+    let mut get_bases: Vec<&str> = vec![base.as_str()];
+    if let Some(direct_base) = direct_brc_cloud_fallback_base(&base) {
+        get_bases.push(direct_base);
+    }
     let client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(180))
         .build()
         .map_err(|e| e.to_string())?;
-    let headers = signed_identity_request_headers(&root, "history", "GET", &url, "", &[], now_ms(), "", "", "")?;
-    let mut req = client
-        .get(&url)
-        .header("Accept", format!("{BRC39_MEDIA}, application/octet-stream, */*"));
-    for (k, v) in headers {
-        req = req.header(k, v);
+    let mut resp_opt: Option<reqwest::Response> = None;
+    let mut last_err: Option<String> = None;
+    for (idx, get_base) in get_bases.iter().enumerate() {
+        let url = history_backup_object_url(get_base, &identity_key);
+        let headers = signed_identity_request_headers(root, "history", "GET", &url, "", &[], now_ms(), "", "", "")?;
+        let mut req = client
+            .get(&url)
+            .header("Accept", format!("{BRC39_MEDIA}, application/octet-stream, */*"));
+        for (k, v) in headers {
+            req = req.header(k, v);
+        }
+        let has_fallback = idx + 1 < get_bases.len();
+        match req.send().await {
+            Ok(r) => {
+                let st = r.status().as_u16();
+                if has_fallback && (st == 413 || st >= 500) {
+                    continue;
+                }
+                resp_opt = Some(r);
+                break;
+            }
+            Err(e) => {
+                last_err = Some(format!("Cloud backup download failed: {e}"));
+                if has_fallback {
+                    continue;
+                }
+            }
+        }
     }
-    let resp = req.send().await.map_err(|e| format!("Cloud backup download failed: {e}"))?;
+    let resp = match resp_opt {
+        Some(r) => r,
+        None => return Err(last_err.unwrap_or_else(|| "Cloud backup download failed.".into())),
+    };
     if let Some(dir_hdr) = resp
         .headers()
         .get("x-handcash-service-directory")
@@ -1039,22 +1223,48 @@ pub async fn merge_arrived_for_spend_with_base(
         )
     };
     let validated_base = validate_history_backup_url(base)?;
-    let url = history_backup_object_url(&validated_base, &identity_key);
+    let mut get_bases: Vec<&str> = vec![validated_base.as_str()];
+    if let Some(direct_base) = direct_brc_cloud_fallback_base(&validated_base) {
+        get_bases.push(direct_base);
+    }
     let client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(180))
         .build()
         .map_err(|e| e.to_string())?;
-    let headers = signed_identity_request_headers(&root, "history", "GET", &url, "", &[], now_ms(), "", "", "")?;
-    let mut req = client
-        .get(&url)
-        .header("Accept", format!("{BRC39_MEDIA}, application/octet-stream, */*"));
-    for (k, v) in headers {
-        req = req.header(k, v);
+    let mut resp_opt: Option<reqwest::Response> = None;
+    let mut last_err: Option<String> = None;
+    for (idx, get_base) in get_bases.iter().enumerate() {
+        let url = history_backup_object_url(get_base, &identity_key);
+        let headers = signed_identity_request_headers(&root, "history", "GET", &url, "", &[], now_ms(), "", "", "")?;
+        let mut req = client
+            .get(&url)
+            .header("Accept", format!("{BRC39_MEDIA}, application/octet-stream, */*"));
+        for (k, v) in headers {
+            req = req.header(k, v);
+        }
+        let has_fallback = idx + 1 < get_bases.len();
+        match req.send().await {
+            Ok(r) => {
+                let st = r.status().as_u16();
+                if has_fallback && (st == 413 || st >= 500) {
+                    continue;
+                }
+                resp_opt = Some(r);
+                break;
+            }
+            Err(e) => {
+                last_err = Some(format!("This wallet moved here but its history could not be loaded ({e}), so it was not spent. Check the connection and try again."));
+                if has_fallback {
+                    continue;
+                }
+            }
+        }
     }
-    let resp = req.send().await.map_err(|e| {
-        format!("This wallet moved here but its history could not be loaded ({e}), so it was not spent. Check the connection and try again.")
-    })?;
+    let resp = match resp_opt {
+        Some(r) => r,
+        None => return Err(last_err.unwrap_or_else(|| "This wallet moved here but its history could not be loaded, so it was not spent. Check the connection and try again.".into())),
+    };
     let status = resp.status().as_u16();
     if status == 404 {
         let _ = crate::account_metadata::sync_account_metadata_with_base(
@@ -6544,5 +6754,47 @@ mod tests {
             let _ = std::fs::remove_dir_all(&dir_a);
             let _ = std::fs::remove_dir_all(&dir_b);
         });
+    }
+
+    #[test]
+    fn http_413_backoff_scales_exponentially_and_clears_on_upload() {
+        assert!(is_http_413_error(
+            "Cloud backup upload rejected (HTTP 413 Payload Too Large: 267.6 MB)."
+        ));
+        assert!(is_http_413_error("payload too large"));
+        assert!(!is_http_413_error("Cloud backup server returned HTTP 500"));
+
+        assert_eq!(compute_http_413_backoff_ms(1), 15 * 60 * 1000);
+        assert_eq!(compute_http_413_backoff_ms(2), 30 * 60 * 1000);
+        assert_eq!(compute_http_413_backoff_ms(3), 60 * 60 * 1000);
+        assert_eq!(compute_http_413_backoff_ms(6), 6 * 3600 * 1000);
+        assert_eq!(compute_http_413_backoff_ms(99), 6 * 3600 * 1000);
+
+        let dir = std::env::temp_dir().join(format!(
+            "hc-413-backoff-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let svc = AppServices::open_in(dir.clone(), false).unwrap();
+        let ik = "02cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+
+        let (c1, d1) = record_history_backup_413_backoff(&svc, "main", ik, 1_000_000);
+        assert_eq!((c1, d1), (1, 15 * 60 * 1000));
+        let m1 = read_history_backup_meta(&svc, "main", ik);
+        assert!(history_backup_413_backoff_active(&m1, 1_000_000 + d1 - 1));
+        assert!(!history_backup_413_backoff_active(&m1, 1_000_000 + d1));
+
+        let (c2, d2) = record_history_backup_413_backoff(&svc, "main", ik, 2_000_000);
+        assert_eq!((c2, d2), (2, 30 * 60 * 1000));
+
+        record_history_backup_upload(&svc, "main", ik, 2_500_000, 1000, 1).unwrap();
+        let cleared = read_history_backup_meta(&svc, "main", ik);
+        assert!(!history_backup_413_backoff_active(&cleared, 2_500_000));
+        assert_eq!(cleared.consecutive_413_count, None);
+        assert_eq!(cleared.retry_after_ms, None);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

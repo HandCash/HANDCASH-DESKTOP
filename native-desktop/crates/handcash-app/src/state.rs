@@ -61,6 +61,8 @@ pub const BACKUP_DEFERRED_KEY: &str = "handcash.brc100.backupDeferred";
 pub const BACKUP_FORMATS_SAVED_KEY: &str = "handcash.backup.formatsSaved.v1";
 pub const DEVICE_ID_STORAGE_KEY: &str = "handcash.brc100.deviceId.v1";
 pub const DEVICE_WALLETS_STORAGE_KEY: &str = "handcash.brc100.deviceWallets.v1";
+/// Canonical HandCash services proxy origin (`https://handcash.io/services`,
+/// Cloudflare Worker `handcash-services-proxy`) for BRC-39 backups & identity metadata.
 pub const SUGGESTED_HISTORY_BACKUP_BASE_URL: &str =
     handcash_primitives::HANDCASH_SERVICES_PROXY_URL;
 pub const APPEARANCE_STORAGE_KEY: &str = "handcash.appearance";
@@ -2271,6 +2273,9 @@ pub struct AppServices {
     toolbox_item_cache: Mutex<HashMap<(String, Option<String>), CachedToolboxItem>>,
     /// In-memory session cache of engine-store art blobs (`art_blob_hash -> Option<data_uri>`).
     engine_blob_art_cache: Mutex<HashMap<String, Option<String>>>,
+    /// Per-account in-memory snapshot cache (`account_id -> WalletSnapshot`, O(1) Arc clones)
+    /// so switching accounts is instant without blocking the UI thread on SQLite scans.
+    snapshot_cache: Mutex<HashMap<String, WalletSnapshot>>,
     /// In-memory cache of parsed connected BRC-100 apps `(scoped_key, [(normalized_host, record)])`.
     connected_apps_cache: Mutex<Option<(String, Arc<Vec<(String, ConnectedAppRecord)>>)>>,
     /// Number of 100-row activity pages loaded per account (incremented by `load_more_activity`).
@@ -2433,6 +2438,7 @@ impl AppServices {
             item_art_mem: Mutex::new(HashMap::new()),
             toolbox_item_cache: Mutex::new(HashMap::new()),
             engine_blob_art_cache: Mutex::new(HashMap::new()),
+            snapshot_cache: Mutex::new(HashMap::new()),
             connected_apps_cache: Mutex::new(None),
             activity_pages_loaded: Mutex::new(HashMap::new()),
             item_art_inflight: Mutex::new(HashSet::new()),
@@ -3068,31 +3074,12 @@ impl AppServices {
             }
         }
 
-        // 3. Check claimed cloud handle if present.
-        for key in [
-            format!("handcash.cloudHandle.v1:{}", profile.identity_key),
-            format!("handcash.brc100.claimedHandle:{}", profile.identity_key),
-            "handcash.cloudHandle.v1".to_string(),
-        ] {
-            if let Some(raw) = self.durable.get(&key) {
-                if let Ok(v) = serde_json::from_str::<Value>(&raw) {
-                    if let Some(h) = v
-                        .get("handle")
-                        .or_else(|| v.get("display"))
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    {
-                        details.claimed_handle = Some(if h.starts_with('$') {
-                            h.to_string()
-                        } else {
-                            format!("${h}")
-                        });
-                        break;
-                    }
-                }
-            }
-        }
+        // 3. Check claimed cloud handle if present (scoped to this account).
+        details.claimed_handle = self.claimed_handle_for(
+            &profile.chain,
+            profile.account_index,
+            &profile.identity_key,
+        );
 
         details
     }
@@ -3864,7 +3851,7 @@ impl AppServices {
         })?;
 
         let summary = SessionSummary {
-            handle,
+            handle: handcash_primitives::vault::sanitize_vault_handle(&handle),
             chain,
             address,
             identity_key: active_ik,
@@ -3881,19 +3868,24 @@ impl AppServices {
         drop(guard);
         let _ = self.migrate_legacy_plaintext_issuer_keys(&summary, &migrated_root);
         self.brc100.set_account_context(Some(format!(
-            "{}:{}:{}",
-            summary.account_id, summary.account_index, summary.generation
+            "{}:{}:{}:{}",
+            summary.identity_key, summary.account_id, summary.account_index, summary.generation
         )));
         if let Ok(mut asked) = self.meta_backfill_asked.lock() {
             asked.clear();
         }
         self.notify_snapshot_changed();
+        let log_label = if summary.handle.is_empty() {
+            summary.identity_key.chars().take(12).collect::<String>()
+        } else {
+            format!("${}", summary.handle)
+        };
         self.host_log.append(
             "info",
             "native-app",
             &format!(
-                "switched to sub-account #{} (${}, gen={})",
-                summary.account_index, summary.handle, summary.generation
+                "switched to sub-account #{} ({}, gen={})",
+                summary.account_index, log_label, summary.generation
             ),
         );
         Ok(summary)
@@ -4678,10 +4670,15 @@ impl AppServices {
     }
 
     fn resolve_toolbox_db_name(&self, chain: &str, handle: &str, account_index: u32) -> String {
-        let base = if account_index == 0 {
-            format!("handcash-brc100-{chain}-{handle}")
+        let db_slug = if handle.trim().is_empty() {
+            handcash_primitives::vault::LEGACY_PLACEHOLDER_HANDLE
         } else {
-            format!("handcash-brc100-{chain}-{handle}-a{account_index}")
+            handle.trim()
+        };
+        let base = if account_index == 0 {
+            format!("handcash-brc100-{chain}-{db_slug}")
+        } else {
+            format!("handcash-brc100-{chain}-{db_slug}-a{account_index}")
         };
         for prefix in [
             TOOLBOX_DB_POINTER_V1_PREFIX,
@@ -4752,7 +4749,7 @@ impl AppServices {
         }
         .to_string();
         let summary = SessionSummary {
-            handle: unlocked.record.handle.clone(),
+            handle: handcash_primitives::vault::sanitize_vault_handle(&unlocked.record.handle),
             chain: unlocked.record.chain.clone(),
             address,
             identity_key: active_identity_key,
@@ -4773,15 +4770,20 @@ impl AppServices {
         drop(guard);
         let _ = self.migrate_legacy_plaintext_issuer_keys(&summary, &migrated_root);
         self.brc100.set_account_context(Some(format!(
-            "{}:{}:{}",
-            summary.account_id, summary.account_index, summary.generation
+            "{}:{}:{}:{}",
+            summary.identity_key, summary.account_id, summary.account_index, summary.generation
         )));
+        let log_label = if summary.handle.is_empty() {
+            summary.identity_key.chars().take(12).collect::<String>()
+        } else {
+            format!("${}", summary.handle)
+        };
         self.host_log.append(
             "info",
             "native-app",
             &format!(
-                "unlocked ${} ({}) gen={}",
-                summary.handle, summary.chain, summary.generation
+                "unlocked {} ({}) gen={}",
+                log_label, summary.chain, summary.generation
             ),
         );
         Ok(summary)
@@ -4930,7 +4932,7 @@ impl AppServices {
         let record = handcash_primitives::vault::encrypt_vault_v3(
             &master,
             None,
-            "wallet",
+            "",
             "main",
             &wrap_str,
         )
@@ -5132,6 +5134,9 @@ impl AppServices {
         }
         if let Ok(mut cache) = self.toolbox_item_cache.lock() {
             cache.clear();
+        }
+        if let Ok(mut snaps) = self.snapshot_cache.lock() {
+            snaps.clear();
         }
         if let Ok(mut art_in) = self.item_art_inflight.lock() {
             art_in.clear();
@@ -5410,10 +5415,80 @@ impl AppServices {
                 }
             }
         }
+        if let Ok(mut cache) = self.snapshot_cache.lock() {
+            cache.insert(summary.account_id.clone(), snap.clone());
+        }
         snap
     }
 
-    /// Read-only projection of held non-BSV coin balances (LTC with `wltc` fallback,
+    /// Instant (<1 ms) snapshot for account switching without blocking the UI thread on
+    /// item/blob/activity scans. Reuses the cached per-account snapshot when available,
+    /// or builds a lightweight balance + profile + held-coins snapshot while the full
+    /// `read_snapshot()` hydrates asynchronously on the blocking pool.
+    pub fn fast_switch_snapshot(&self, summary: &SessionSummary) -> WalletSnapshot {
+        let bridge = self.brc100.status_snapshot();
+        let engine_status = self.engine.status();
+        let vault_accounts = Arc::new(self.list_vault_accounts());
+        let engine_phase = engine_status.get("phase").and_then(Value::as_u64).unwrap_or(2);
+        let engine_generation = engine_status
+            .get("generation")
+            .and_then(Value::as_u64)
+            .unwrap_or(summary.generation);
+        if let Ok(cache) = self.snapshot_cache.lock() {
+            if let Some(cached) = cache.get(&summary.account_id) {
+                let mut snap = cached.clone();
+                snap.bridge_online = bridge
+                    .get("online")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(snap.bridge_online);
+                snap.engine_phase = engine_phase;
+                snap.engine_generation = engine_generation;
+                snap.vault_accounts = vault_accounts;
+                if let Ok(bal) = self
+                    .engine
+                    .read_balance_sync(&summary.account_id, summary.generation)
+                {
+                    if bal.displayed_sats > 0 || bal.spendable_utxo_count > 0 || bal.item_count > 0 {
+                        snap.balance = bal.into();
+                    }
+                }
+                return snap;
+            }
+        }
+        let mut snap = WalletSnapshot {
+            bridge_online: bridge
+                .get("online")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            bridge_http_url: bridge
+                .get("httpUrl")
+                .and_then(Value::as_str)
+                .unwrap_or("http://127.0.0.1:3321")
+                .to_string(),
+            bridge_https_url: bridge
+                .get("httpsUrl")
+                .and_then(Value::as_str)
+                .unwrap_or("https://127.0.0.1:2121")
+                .to_string(),
+            engine_phase,
+            engine_generation,
+            vault_accounts,
+            own_profile: self.account_profile_for(
+                &summary.chain,
+                summary.account_index,
+                &summary.identity_key,
+            ),
+            held_coins: self.read_held_coins(summary),
+            ..Default::default()
+        };
+        if let Ok(bal) = self
+            .engine
+            .read_balance_sync(&summary.account_id, summary.generation)
+        {
+            snap.balance = bal.into();
+        }
+        snap
+    }
     /// BCH, BTC, DOGE, and 6-decimal Arc USDC) from shared TS durable records.
     pub fn read_held_coins(&self, summary: &SessionSummary) -> HeldCoins {
         let ik_exact = summary.identity_key.trim();
@@ -5691,7 +5766,7 @@ impl AppServices {
         let account_id = format!("{chain}:{active_ik}");
         let toolbox_db_name = self.resolve_toolbox_db_name(&chain, &handle, target_index);
         Some(SessionSummary {
-            handle,
+            handle: handcash_primitives::vault::sanitize_vault_handle(&handle),
             chain,
             address,
             identity_key: active_ik,
@@ -8646,7 +8721,9 @@ impl AppServices {
                         "Could not verify handle @{needle} via BRC-169."
                     ));
                 }
-                let own_handle = summary.handle.trim().trim_start_matches(['$', '@']).to_ascii_lowercase();
+                let own_handle = handcash_primitives::vault::sanitize_vault_handle(&summary.handle)
+                    .trim_start_matches(['$', '@'])
+                    .to_ascii_lowercase();
                 if !own_handle.is_empty() && needle == own_handle {
                     let (script, spec) = derive_self_brc29()?;
                     return Ok((script, Some(format!("${needle}")), Some(spec), None));
@@ -10085,6 +10162,14 @@ impl AppServices {
         let Some(target) = self.current_session_summary() else {
             return;
         };
+        let pre_meta = crate::native_services::read_history_backup_meta(
+            self,
+            &target.chain,
+            &target.identity_key,
+        );
+        if crate::native_services::history_backup_413_backoff_active(&pre_meta, now_ms()) {
+            return;
+        }
         let seq = self
             .history_upload_seq
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
@@ -10113,12 +10198,15 @@ impl AppServices {
             if !still_same {
                 return;
             }
+            let meta = crate::native_services::read_history_backup_meta(
+                &svc,
+                &target.chain,
+                &target.identity_key,
+            );
+            if crate::native_services::history_backup_413_backoff_active(&meta, now_ms()) {
+                return;
+            }
             if !force_even_if_unchanged {
-                let meta = crate::native_services::read_history_backup_meta(
-                    &svc,
-                    &target.chain,
-                    &target.identity_key,
-                );
                 if meta.last_uploaded_at > 0
                     && now_ms().saturating_sub(meta.last_uploaded_at) < 6 * 3600 * 1000
                 {
@@ -10144,11 +10232,18 @@ impl AppServices {
             let bytes = match svc.create_brc39_backup_bytes_async().await {
                 Ok(b) => b,
                 Err(err) => {
+                    crate::native_services::record_history_backup_error(
+                        &svc,
+                        &target.chain,
+                        &target.identity_key,
+                        &err,
+                    );
                     svc.host_log.append(
                         "warn",
                         "history-backup",
                         &format!("auto-backup export failed: {err}"),
                     );
+                    svc.notify_snapshot_changed();
                     return;
                 }
             };
@@ -10163,11 +10258,34 @@ impl AppServices {
                     svc.notify_snapshot_changed();
                 }
                 Err(err) => {
-                    svc.host_log.append(
-                        "warn",
-                        "history-backup",
-                        &format!("auto-upload failed: {err}"),
+                    crate::native_services::record_history_backup_error(
+                        &svc,
+                        &target.chain,
+                        &target.identity_key,
+                        &err,
                     );
+                    if crate::native_services::is_http_413_error(&err) {
+                        let (streak, backoff_ms) =
+                            crate::native_services::record_history_backup_413_backoff(
+                                &svc,
+                                &target.chain,
+                                &target.identity_key,
+                                now_ms(),
+                            );
+                        let mins = backoff_ms / 60_000;
+                        svc.host_log.append(
+                            "warn",
+                            "history-backup",
+                            &format!("auto-upload failed (HTTP 413 backoff #{streak}, next auto-retry in {mins}m): {err}"),
+                        );
+                    } else {
+                        svc.host_log.append(
+                            "warn",
+                            "history-backup",
+                            &format!("auto-upload failed: {err}"),
+                        );
+                    }
+                    svc.notify_snapshot_changed();
                 }
             }
         });
@@ -10279,6 +10397,11 @@ impl AppServices {
                         .map_or(meta.last_uploaded_at, |prev| prev.max(meta.last_uploaded_at)),
                 );
             }
+            if let Some(err) = meta.last_error.filter(|e| !e.trim().is_empty()) {
+                prefs.last_error = Some(err);
+            } else if meta.last_uploaded_at > 0 {
+                prefs.last_error = None;
+            }
             if let Some(hw) = meta.high_water_spendable_sats {
                 prefs.high_water_spendable_sats = Some(
                     prefs
@@ -10316,22 +10439,9 @@ impl AppServices {
         let summary = self
             .current_session_summary()
             .ok_or_else(|| "Unlock the wallet first.".to_string())?;
-        let engine_json = self
+        let engine_has_outputs = self
             .engine
-            .block_on(
-                self.engine
-                    .export_brc38(&summary.account_id, summary.generation),
-            )
-            .map_err(|e| e.to_string())?;
-
-        let engine_has_outputs = serde_json::from_str::<Value>(&engine_json)
-            .ok()
-            .and_then(|v| {
-                v.get("tables")
-                    .and_then(|t| t.get("outputs"))
-                    .and_then(Value::as_array)
-                    .map(|a| !a.is_empty())
-            })
+            .has_any_outputs(&summary.account_id, summary.generation)
             .unwrap_or(false);
 
         if !engine_has_outputs {
@@ -10347,7 +10457,12 @@ impl AppServices {
                 }
             }
         }
-        Ok(engine_json)
+        self.engine
+            .block_on(
+                self.engine
+                    .export_brc38(&summary.account_id, summary.generation),
+            )
+            .map_err(|e| e.to_string())
     }
 
     /// Create an encrypted `.brc39` backup sealed to `history_crypto_secret(rootKeyHex)` and archive
@@ -10374,9 +10489,8 @@ impl AppServices {
             .engine
             .block_on(self.engine.encrypt_brc39_async(json, secret))
             .map_err(|e| e.to_string())?;
-        let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
         self.brc39_archive
-            .write_snapshot(&summary.identity_key, &b64, Some(now_ms() as u64))
+            .write_snapshot_bytes(&summary.identity_key, &bytes, Some(now_ms() as u64))
             .map_err(|e| format!("Failed to persist local BRC-39 archive snapshot: {e}"))?;
         Ok(bytes)
     }
@@ -10386,19 +10500,9 @@ impl AppServices {
         let summary = self
             .current_session_summary()
             .ok_or_else(|| "Unlock the wallet first.".to_string())?;
-        let engine_json = self
+        let engine_has_outputs = self
             .engine
-            .export_brc38(&summary.account_id, summary.generation)
-            .await
-            .map_err(|e| e.to_string())?;
-        let engine_has_outputs = serde_json::from_str::<Value>(&engine_json)
-            .ok()
-            .and_then(|v| {
-                v.get("tables")
-                    .and_then(|t| t.get("outputs"))
-                    .and_then(Value::as_array)
-                    .map(|a| !a.is_empty())
-            })
+            .has_any_outputs(&summary.account_id, summary.generation)
             .unwrap_or(false);
         if !engine_has_outputs {
             if let Ok(Some(tb)) = self.toolbox.open_if_exists(&summary.toolbox_db_name) {
@@ -10411,7 +10515,10 @@ impl AppServices {
                 }
             }
         }
-        Ok(engine_json)
+        self.engine
+            .export_brc38(&summary.account_id, summary.generation)
+            .await
+            .map_err(|e| e.to_string())
     }
 
     /// Async variant of `create_brc39_backup_bytes` safe to call inside the tokio runtime.
@@ -10438,9 +10545,8 @@ impl AppServices {
             .encrypt_brc39_async(json, secret)
             .await
             .map_err(|e| e.to_string())?;
-        let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
         self.brc39_archive
-            .write_snapshot(&summary.identity_key, &b64, Some(now_ms() as u64))
+            .write_snapshot_bytes(&summary.identity_key, &bytes, Some(now_ms() as u64))
             .map_err(|e| format!("Failed to persist local BRC-39 archive snapshot: {e}"))?;
         Ok(bytes)
     }
@@ -12078,6 +12184,327 @@ impl AppServices {
 
     // ── Identity Cards, Public Identities, Notes, Messages & Developer Keys ──
 
+    /// Return the currently selected wallet summary for UI & BRC-100 routing:
+    /// the viewed account (when viewing a wallet held on another device) if any,
+    /// otherwise the active signing session summary.
+    pub fn active_display_session_summary(&self) -> Option<SessionSummary> {
+        if let Some(viewed_idx) = self.persisted_viewed_account_index() {
+            if let Some(viewed) = self.view_account_summary(viewed_idx) {
+                return Some(viewed);
+            }
+        }
+        self.current_session_summary()
+    }
+
+    /// Extract a normalized handle name from an IPT handle item label such as
+    /// `"$brandonc identity key"`, `"$brandonc 3D Handle IPT"`, or `"$brandonc"`.
+    fn parse_handle_from_ipt_item_name(name: &str) -> Option<String> {
+        let trimmed = name.trim();
+        let rest = trimmed.strip_prefix('$')?;
+        let token = rest.split_whitespace().next()?.trim();
+        let clean = handcash_engine::handle_market::normalize_handle_name(token);
+        if clean.len() >= 2 && handcash_engine::handle_market::is_valid_handle(&clean) {
+            Some(clean)
+        } else {
+            None
+        }
+    }
+
+    /// Return all claimed / owned handles for `(chain, account_index, identity_key)`,
+    /// aggregating the multi-handle store, legacy single-slot records, durable
+    /// `handle-ipt:*` activity rows, held `iptnft` outputs, and held BRC-169
+    /// handle certificates so previously overwritten IPT handles re-surface.
+    pub fn claimed_handles_for(
+        &self,
+        chain: &str,
+        account_index: u32,
+        identity_key: &str,
+    ) -> Vec<crate::brc100_native::ClaimedHandleState> {
+        use crate::brc100_native::{ClaimedHandleIpt, ClaimedHandleState, BRC169_HANDLE_CERT_TYPE, HOME_HANDLE_DOMAIN};
+        let ik_lower = identity_key.trim().to_ascii_lowercase();
+        let mut by_handle: std::collections::BTreeMap<String, ClaimedHandleState> =
+            std::collections::BTreeMap::new();
+
+        let mut merge_state = |incoming: ClaimedHandleState| {
+            let norm = incoming
+                .handle
+                .trim()
+                .trim_start_matches(['$', '@'])
+                .to_ascii_lowercase();
+            if norm.is_empty() {
+                return;
+            }
+            let mut item = incoming;
+            item.handle = norm.clone();
+            if item.display.trim().is_empty() {
+                item.display = format!("@{norm}@{HOME_HANDLE_DOMAIN}");
+            }
+            match by_handle.get_mut(&norm) {
+                None => {
+                    by_handle.insert(norm, item);
+                }
+                Some(existing) => {
+                    if item.claimed_at > existing.claimed_at {
+                        existing.claimed_at = item.claimed_at;
+                        if !item.display.trim().is_empty() {
+                            existing.display = item.display;
+                        }
+                    }
+                    if existing.certificate.is_none() && item.certificate.is_some() {
+                        existing.certificate = item.certificate;
+                    }
+                    if existing.ipt.is_none() && item.ipt.is_some() {
+                        existing.ipt = item.ipt;
+                    }
+                }
+            }
+        };
+
+        let parse_record = |v: &Value, allow_missing_ik: bool| -> Option<ClaimedHandleState> {
+            let obj = v.as_object()?;
+            let matches_ik = match obj.get("identityKey").and_then(Value::as_str) {
+                Some(s) if !s.trim().is_empty() => s.trim().eq_ignore_ascii_case(&ik_lower),
+                _ => allow_missing_ik,
+            };
+            if !matches_ik {
+                return None;
+            }
+            let raw_h = obj
+                .get("handle")
+                .or_else(|| obj.get("display"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())?;
+            let handle = if let Some(rest) = raw_h.strip_prefix('@') {
+                rest.split('@').next().unwrap_or(rest)
+            } else {
+                raw_h.trim_start_matches('$')
+            }
+            .trim()
+            .to_ascii_lowercase();
+            if handle.is_empty() {
+                return None;
+            }
+            let display = obj
+                .get("display")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .unwrap_or_else(|| format!("@{handle}@{HOME_HANDLE_DOMAIN}"));
+            let claimed_at = obj.get("claimedAt").and_then(Value::as_i64).unwrap_or(0);
+            let certificate = obj.get("certificate").filter(|c| c.is_object()).cloned();
+            let ipt = crate::brc100_native::parse_claimed_handle_ipt(v, &handle, &ik_lower);
+            Some(ClaimedHandleState {
+                handle,
+                display,
+                identity_key: ik_lower.clone(),
+                claimed_at,
+                certificate,
+                ipt,
+            })
+        };
+
+        // 1. Multi-handle durable store (`handcash.brc169.claimedHandles.v1`).
+        let mut explicit_handles: HashSet<String> = HashSet::new();
+        let multi_key = format!(
+            "handcash.brc169.claimedHandles.v1:wallet:{chain}:{account_index}:{ik_lower}"
+        );
+        if let Some(raw) = self.durable.get(&multi_key) {
+            if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(&raw) {
+                for entry in &arr {
+                    if let Some(st) = parse_record(entry, true) {
+                        explicit_handles.insert(st.handle.clone());
+                        merge_state(st);
+                    }
+                }
+            }
+        }
+
+        // 2. Legacy single-slot keys (backwards compatibility).
+        let legacy_keys = [
+            (format!("handcash.brc169.claimedHandle.v1:wallet:{chain}:{account_index}:{ik_lower}"), true),
+            (format!("handcash.brc100.claimedHandle:wallet:{chain}:{account_index}:{ik_lower}"), true),
+            (format!("handcash.brc100.claimedHandle:wallet:{chain}:{account_index}:{identity_key}"), true),
+            (format!("handcash.cloudHandle.v1:{ik_lower}"), true),
+            (format!("handcash.cloudHandle.v1:{identity_key}"), true),
+            (format!("handcash.brc100.claimedHandle:{identity_key}"), true),
+            ("handcash.cloudHandle.v1".to_string(), account_index == 0),
+        ];
+        for (key, allow_missing_ik) in legacy_keys {
+            if let Some(raw) = self.durable.get(&key) {
+                if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                    if let Some(st) = parse_record(&v, allow_missing_ik) {
+                        explicit_handles.insert(st.handle.clone());
+                        merge_state(st);
+                    }
+                }
+            }
+        }
+
+        // 3. Re-surface previously owned/overwritten IPT handles from durable `handle-ipt:*` activity rows.
+        let mut act_keys = vec![format!("{APP_ACTIVITY_STORAGE_KEY}:{chain}:{identity_key}")];
+        let lower_act_key = format!("{APP_ACTIVITY_STORAGE_KEY}:{chain}:{ik_lower}");
+        if lower_act_key != act_keys[0] {
+            act_keys.push(lower_act_key);
+        }
+        for act_key in act_keys {
+            if let Some(raw) = self.durable.get(&act_key) {
+                if let Ok(rows) = serde_json::from_str::<Vec<Value>>(&raw) {
+                    for row in rows {
+                        let is_handle_ipt = row
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .is_some_and(|id| id.starts_with("handle-ipt:"));
+                        if !is_handle_ipt {
+                            continue;
+                        }
+                        let Some(item_obj) = row.get("item").and_then(Value::as_object) else {
+                            continue;
+                        };
+                        let Some(name) = item_obj.get("name").and_then(Value::as_str) else {
+                            continue;
+                        };
+                        let Some(handle) = Self::parse_handle_from_ipt_item_name(name) else {
+                            continue;
+                        };
+                        if explicit_handles.contains(&handle) {
+                            continue;
+                        }
+                        let asset_id = item_obj
+                            .get("origin")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string);
+                        let outpoint = item_obj
+                            .get("outpoint")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string);
+                        let ipt = match (asset_id, outpoint) {
+                            (Some(asset_id), Some(outpoint)) => Some(ClaimedHandleIpt {
+                                asset_id,
+                                outpoint,
+                                txid: row
+                                    .get("txid")
+                                    .and_then(Value::as_str)
+                                    .map(|s| s.trim().to_ascii_lowercase())
+                                    .filter(|s| !s.is_empty()),
+                                deploy_outpoint: None,
+                                beacon_outpoint: None,
+                                issuer_identity_key: row
+                                    .get("from")
+                                    .and_then(Value::as_str)
+                                    .map(|s| s.trim().to_ascii_lowercase())
+                                    .filter(|s| !s.is_empty()),
+                                fee_mode: None,
+                            }),
+                            _ => None,
+                        };
+                        let claimed_at = row.get("at").and_then(Value::as_i64).unwrap_or(0);
+                        merge_state(ClaimedHandleState {
+                            display: format!("@{handle}@{HOME_HANDLE_DOMAIN}"),
+                            handle,
+                            identity_key: ik_lower.clone(),
+                            claimed_at,
+                            certificate: None,
+                            ipt,
+                        });
+                    }
+                }
+            }
+        }
+
+        // 4. Re-surface live held `iptnft` handle outputs directly from the active account's
+        //    indexed `iptnft` basket (fast read-only WAL query; never call `read_snapshot()`
+        //    or Tokio `block_on` here so UI renders stay instant and async handlers never panic).
+        if let Some(active) = self
+            .current_session_summary()
+            .filter(|s| s.chain == chain && s.identity_key.eq_ignore_ascii_case(&ik_lower))
+        {
+            if let Ok(page) = self.engine.read_items_page_sync(
+                &active.account_id,
+                active.generation,
+                "iptnft",
+                50,
+            ) {
+                for item in &page.items {
+                    let Some(handle) = Self::parse_handle_from_ipt_item_name(&item.name) else {
+                        continue;
+                    };
+                    let txid = item
+                        .outpoint
+                        .split('_')
+                        .next()
+                        .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+                        .map(|s| s.to_ascii_lowercase());
+                    merge_state(ClaimedHandleState {
+                        display: format!("@{handle}@{HOME_HANDLE_DOMAIN}"),
+                        handle,
+                        identity_key: ik_lower.clone(),
+                        claimed_at: item.sort_key,
+                        certificate: None,
+                        ipt: Some(ClaimedHandleIpt {
+                            asset_id: item.origin_outpoint.clone(),
+                            outpoint: item.outpoint.clone(),
+                            txid,
+                            deploy_outpoint: None,
+                            beacon_outpoint: None,
+                            issuer_identity_key: item
+                                .issuer_key
+                                .as_deref()
+                                .map(|s| s.trim().to_ascii_lowercase())
+                                .filter(|s| !s.is_empty()),
+                            fee_mode: None,
+                        }),
+                    });
+                }
+            }
+        }
+
+        // 5. Re-surface any held BRC-169 handle certificates with readable handle fields.
+        let cert_key = format!("handcash.brc100.certificates.v1.{ik_lower}");
+        if let Some(raw) = self.durable.get(&cert_key) {
+            if let Ok(certs) = serde_json::from_str::<Vec<Value>>(&raw) {
+                for cert in certs {
+                    if cert.get("type").and_then(Value::as_str) != Some(BRC169_HANDLE_CERT_TYPE) {
+                        continue;
+                    }
+                    let subj_ok = cert
+                        .get("subject")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| s.eq_ignore_ascii_case(&ik_lower));
+                    if !subj_ok {
+                        continue;
+                    }
+                    if let Some(raw_h) = cert
+                        .get("fields")
+                        .and_then(|f| f.get("handle"))
+                        .and_then(Value::as_str)
+                    {
+                        let clean = handcash_engine::handle_market::normalize_handle_name(raw_h);
+                        if clean.len() >= 2 && handcash_engine::handle_market::is_valid_handle(&clean) {
+                            merge_state(ClaimedHandleState {
+                                display: format!("@{clean}@{HOME_HANDLE_DOMAIN}"),
+                                handle: clean,
+                                identity_key: ik_lower.clone(),
+                                claimed_at: 0,
+                                certificate: Some(cert),
+                                ipt: None,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut out: Vec<ClaimedHandleState> = by_handle.into_values().collect();
+        out.sort_by(|a, b| b.claimed_at.cmp(&a.claimed_at).then_with(|| a.handle.cmp(&b.handle)));
+        out
+    }
+
     /// Fully qualified claimed handle (`claimed.display`, e.g. `@h@domain`) — the pay
     /// address `WalletAccountMenu` copies. `None` when no handle is claimed.
     pub fn claimed_handle_display_for(
@@ -12086,28 +12513,10 @@ impl AppServices {
         account_index: u32,
         identity_key: &str,
     ) -> Option<String> {
-        let ik_lower = identity_key.trim().to_ascii_lowercase();
-        for key in [
-            format!("handcash.brc100.claimedHandle:wallet:{chain}:{account_index}:{ik_lower}"),
-            format!("handcash.brc100.claimedHandle:wallet:{chain}:{account_index}:{identity_key}"),
-        ] {
-            let Some(v) = self
-                .durable
-                .get(&key)
-                .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-            else {
-                continue;
-            };
-            if let Some(d) = v
-                .get("display")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                return Some(d.to_string());
-            }
-        }
-        None
+        self.claimed_handles_for(chain, account_index, identity_key)
+            .into_iter()
+            .next()
+            .map(|h| h.display)
     }
 
     pub fn claimed_handle_for(
@@ -12116,40 +12525,10 @@ impl AppServices {
         account_index: u32,
         identity_key: &str,
     ) -> Option<String> {
-        let ik_lower = identity_key.trim().to_ascii_lowercase();
-        for key in [
-            format!(
-                "handcash.brc100.claimedHandle:wallet:{chain}:{account_index}:{ik_lower}"
-            ),
-            format!("handcash.brc100.claimedHandle:wallet:{chain}:{account_index}:{identity_key}"),
-            format!("handcash.cloudHandle.v1:{identity_key}"),
-            format!("handcash.brc100.claimedHandle:{identity_key}"),
-            "handcash.cloudHandle.v1".to_string(),
-        ] {
-            if let Some(raw) = self.durable.get(&key) {
-                if let Ok(v) = serde_json::from_str::<Value>(&raw) {
-                    let matches_ik = v
-                        .get("identityKey")
-                        .and_then(Value::as_str)
-                        .map(|s| s.trim().eq_ignore_ascii_case(&ik_lower))
-                        .unwrap_or(true);
-                    if !matches_ik {
-                        continue;
-                    }
-                    if let Some(h) = v
-                        .get("handle")
-                        .or_else(|| v.get("display"))
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    {
-                        let clean = h.trim_start_matches(['$', '@']);
-                        return Some(format!("${clean}"));
-                    }
-                }
-            }
-        }
-        None
+        self.claimed_handles_for(chain, account_index, identity_key)
+            .into_iter()
+            .next()
+            .map(|h| format!("${}", h.handle))
     }
 
     pub fn claimed_handle_ipt_for(
@@ -12158,40 +12537,9 @@ impl AppServices {
         account_index: u32,
         identity_key: &str,
     ) -> Option<crate::brc100_native::ClaimedHandleIpt> {
-        let ik_lower = identity_key.trim().to_ascii_lowercase();
-        for key in [
-            format!(
-                "handcash.brc100.claimedHandle:wallet:{chain}:{account_index}:{ik_lower}"
-            ),
-            format!("handcash.brc100.claimedHandle:wallet:{chain}:{account_index}:{identity_key}"),
-            format!("handcash.cloudHandle.v1:{identity_key}"),
-            format!("handcash.brc100.claimedHandle:{identity_key}"),
-            "handcash.cloudHandle.v1".to_string(),
-        ] {
-            if let Some(raw) = self.durable.get(&key) {
-                if let Ok(v) = serde_json::from_str::<Value>(&raw) {
-                    let matches_ik = v
-                        .get("identityKey")
-                        .and_then(Value::as_str)
-                        .map(|s| s.trim().eq_ignore_ascii_case(&ik_lower))
-                        .unwrap_or(true);
-                    if !matches_ik {
-                        continue;
-                    }
-                    let handle = v
-                        .get("handle")
-                        .or_else(|| v.get("display"))
-                        .and_then(Value::as_str)
-                        .unwrap_or("");
-                    if let Some(ipt) =
-                        crate::brc100_native::parse_claimed_handle_ipt(&v, handle, &ik_lower)
-                    {
-                        return Some(ipt);
-                    }
-                }
-            }
-        }
-        None
+        self.claimed_handles_for(chain, account_index, identity_key)
+            .into_iter()
+            .find_map(|h| h.ipt)
     }
 
     pub fn build_identity_cards(&self, profile: &SessionSummary) -> Vec<IdentityCardItem> {
@@ -12206,24 +12554,24 @@ impl AppServices {
             ipt_asset_id: None,
             ipt_outpoint: None,
         }];
-        if let Some(claimed) =
-            self.claimed_handle_for(&profile.chain, profile.account_index, &profile.identity_key)
-        {
-            let ipt = self.claimed_handle_ipt_for(
-                &profile.chain,
-                profile.account_index,
-                &profile.identity_key,
-            );
+        let handles =
+            self.claimed_handles_for(&profile.chain, profile.account_index, &profile.identity_key);
+        for (idx, h) in handles.into_iter().enumerate() {
+            let id = if idx == 0 {
+                "own-handle".to_string()
+            } else {
+                format!("own-handle-{idx}")
+            };
             cards.push(IdentityCardItem {
-                id: "own-handle".into(),
+                id,
                 kind: "handle",
-                title: claimed,
+                title: format!("${}", h.handle),
                 groups: key_groups(&profile.identity_key),
                 holder: "YOU".into(),
                 identity_key: profile.identity_key.clone(),
                 own: true,
-                ipt_asset_id: ipt.as_ref().map(|i| i.asset_id.clone()),
-                ipt_outpoint: ipt.map(|i| i.outpoint),
+                ipt_asset_id: h.ipt.as_ref().map(|i| i.asset_id.clone()),
+                ipt_outpoint: h.ipt.map(|i| i.outpoint),
             });
         }
         cards

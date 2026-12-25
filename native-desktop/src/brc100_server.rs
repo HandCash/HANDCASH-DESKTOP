@@ -364,6 +364,10 @@ impl Brc100Bridge {
     /// Rotate persisted BRC-185 continuity keys (e.g. on wallet reset) and retire active bindings.
     pub fn reset_brc185_continuity(&self) {
         self.brc185.reset_continuity();
+        self.spend_ledger.clear(bridge_error_reply(
+            "WALLET_BRIDGE_PENDING: wallet continuity was reset while a spend was in progress — reconcile before retrying",
+            "",
+        ));
     }
 
     fn emit(&self, channel: &str, payload: Value) {

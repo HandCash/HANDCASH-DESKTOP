@@ -14891,18 +14891,18 @@ pub(crate) mod tests {
             k: None,
             sil: None,
             auth: false,
-            max: Some(1),
+            max: None,
             size: None,
             sym: None,
             name: Some("Golden Ladybug #1".to_string()),
-            dec: Some(0),
+            dec: None,
             icon: Some(BntMedia {
                 media_type: "image/webp".to_string(),
                 bytes: icon_bytes.clone(),
             }),
             ctype: Some("model/gltf-binary".to_string()),
             c: Some(glb_bytes.clone()),
-            col: Some("bb".repeat(32)),
+            col: Some("bb".repeat(20)),
             hdl: None,
         };
         let (prefix, suffix) = fresh_derivation("ladybug-holder");
@@ -14998,7 +14998,8 @@ pub(crate) mod tests {
             .find(|d| d.asset_id.eq_ignore_ascii_case(&asset_id))
             .expect("deploy record should be persisted");
         assert_eq!(stored_deploy.fields.name.as_deref(), Some("Golden Ladybug #1"));
-        assert_eq!(stored_deploy.fields.col.as_deref(), Some("golden-ladybug"));
+        let expected_col = "bb".repeat(20);
+        assert_eq!(stored_deploy.fields.col.as_deref(), Some(expected_col.as_str()));
         assert_eq!(stored_deploy.fields.iss, vec![summary.identity_key.clone()]);
         assert_eq!(stored_deploy.fields.icon.as_ref().map(|i| i.media_type.as_str()), Some("image/webp"));
         assert_eq!(stored_deploy.fields.icon.as_ref().map(|i| i.bytes.as_slice()), Some(icon_bytes.as_slice()));

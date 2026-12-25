@@ -837,9 +837,8 @@ pub fn ImportSourceView(
 #[component]
 pub fn ImportPanel() -> Element {
     let import_chart = use_aeon_machine::<LegacyImportMachine>();
-    let mut sources_rev = use_signal(|| 0u64);
-    let mut pending_fee_confirm = use_signal(|| None::<(String, Option<Vec<String>>, usize, u64)>);
-    let _ = *sources_rev.read();
+    let mut panel_state = use_signal(|| (0u64, None::<(String, Option<Vec<String>>, usize, u64)>));
+    let _ = panel_state.read().0;
     use_hook(move || {
         import_chart.send(LegacyImportEvent::Loaded);
     });
@@ -996,7 +995,7 @@ pub fn ImportPanel() -> Element {
             let svc_items = services.clone();
             let stored_for_fee = stored.clone();
             let src_item_count = src.item_count;
-            let fee_confirm_now = pending_fee_confirm.read().clone().filter(|(sid, _, _, _)| sid == &source_id);
+            let fee_confirm_now = panel_state.read().1.clone().filter(|(sid, _, _, _)| sid == &source_id);
             return rsx! {
                 if let Some((confirm_sid, confirm_sel, confirm_count, confirm_sats)) = fee_confirm_now {
                     div { class: "status-banner", "data-tone": "warn", "data-aeon-part": "fee-confirm",
@@ -1012,12 +1011,11 @@ pub fn ImportPanel() -> Element {
                                     let svc_confirm = services.clone();
                                     move |_| {
                                         crate::sound::click();
-                                        pending_fee_confirm.set(None);
+                                        panel_state.write().1 = None;
                                         let Some(svc) = svc_confirm.clone() else { return; };
                                         match svc.start_legacy_item_import(confirm_sid.clone(), confirm_sel.clone(), true) {
                                             Ok(()) => {
-                                                let next = *sources_rev.read() + 1;
-                                                sources_rev.set(next);
+                                                panel_state.write().0 += 1;
                                                 import_chart.send(LegacyImportEvent::Back);
                                             }
                                             Err(error) => {
@@ -1036,7 +1034,7 @@ pub fn ImportPanel() -> Element {
                                 class: "btn btn-ghost",
                                 onclick: move |_| {
                                     crate::sound::click();
-                                    pending_fee_confirm.set(None);
+                                    panel_state.write().1 = None;
                                 },
                                 button::Label { "Cancel" }
                             }
@@ -1068,13 +1066,12 @@ pub fn ImportPanel() -> Element {
                             .unwrap_or(0);
                         if fee_needed > 0 {
                             let count = sel.as_ref().map(|v| v.len()).unwrap_or(src_item_count);
-                            pending_fee_confirm.set(Some((sid_items.clone(), sel, count, fee_needed)));
+                            panel_state.write().1 = Some((sid_items.clone(), sel, count, fee_needed));
                             return;
                         }
                         match svc.start_legacy_item_import(sid_items.clone(), sel, false) {
                             Ok(()) => {
-                                let next = *sources_rev.read() + 1;
-                                sources_rev.set(next);
+                                panel_state.write().0 += 1;
                                 import_chart.send(LegacyImportEvent::Back);
                             }
                             Err(error) => {
@@ -1086,7 +1083,7 @@ pub fn ImportPanel() -> Element {
                         }
                     })),
                     on_back: move |_| {
-                        pending_fee_confirm.set(None);
+                        panel_state.write().1 = None;
                         import_chart.send(LegacyImportEvent::Back);
                     },
                 }
@@ -1156,8 +1153,7 @@ pub fn ImportPanel() -> Element {
                         .await;
                         match res {
                             Ok(Ok(_)) => {
-                                let next = *sources_rev.read() + 1;
-                                sources_rev.set(next);
+                                panel_state.write().0 += 1;
                                 import_chart.send(LegacyImportEvent::Scanned);
                             }
                             Ok(Err(error)) => import_chart.send(LegacyImportEvent::Fail {
@@ -1213,13 +1209,11 @@ pub fn ImportPanel() -> Element {
                         .await;
                         match res {
                             Ok(Ok(_)) => {
-                                let next = *sources_rev.read() + 1;
-                                sources_rev.set(next);
+                                panel_state.write().0 += 1;
                                 import_chart.send(LegacyImportEvent::Swept);
                             }
                             Ok(Err(error)) => {
-                                let next = *sources_rev.read() + 1;
-                                sources_rev.set(next);
+                                panel_state.write().0 += 1;
                                 import_chart.send(LegacyImportEvent::Fail {
                                     error,
                                     address_walk_available: false,
@@ -1254,8 +1248,7 @@ pub fn ImportPanel() -> Element {
                         }
                         match crate::legacy_import::remove_source_for_account(&svc, &scope, &sid) {
                             Ok(_) => {
-                                let next = *sources_rev.read() + 1;
-                                sources_rev.set(next);
+                                panel_state.write().0 += 1;
                                 import_chart.send(LegacyImportEvent::Removed);
                             }
                             Err(error) => import_chart.send(LegacyImportEvent::Fail {

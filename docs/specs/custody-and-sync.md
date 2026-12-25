@@ -59,3 +59,4 @@ Recipes the seed cannot regenerate are stored outside `localState` in durable st
 
 - Rust layer crates: `native-desktop/crates/{handcash-primitives,handcash-storage,handcash-engine,handcash-app}`
 - Specs: [`docs/specs/brc100-and-identity.md`](./brc100-and-identity.md), [`docs/specs/security-and-licensing.md`](./security-and-licensing.md)
+- Hosted backup pruning, allowances & prepaid credits plan: [`docs/brc39-backup-pruning-and-credits.md`](../brc39-backup-pruning-and-credits.md)

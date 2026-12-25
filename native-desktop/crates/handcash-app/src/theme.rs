@@ -1394,6 +1394,17 @@ textarea,
   justify-content: start;
   gap: 10px;
 }}
+[data-aeon-scope="app-launcher"] [data-aeon-part="cell"] {{
+  height: 72px;
+  max-height: 72px;
+  overflow: hidden;
+}}
+[data-aeon-scope="app-launcher"] [data-aeon-part="panel"] {{
+  height: 72px;
+  max-height: 72px;
+  min-height: 0;
+  padding: 6px 10px;
+}}
 [data-aeon-scope="app-launcher"] [data-aeon-part="label"] {{
   display: flex;
   align-items: center;

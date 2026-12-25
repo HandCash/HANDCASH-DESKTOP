@@ -97,10 +97,11 @@ pub struct DashboardViewModel<'a> {
 
 fn short_identity(profile: &SessionSummary) -> String {
     let ik = profile.identity_key.trim();
+    let clean_handle = handcash_primitives::vault::sanitize_vault_handle(&profile.handle);
     if ik.len() > 16 {
         format!("{}…{}", &ik[..8], &ik[ik.len() - 6..])
-    } else if !profile.handle.is_empty() {
-        format!("${}", profile.handle)
+    } else if !clean_handle.is_empty() {
+        format!("${clean_handle}")
     } else {
         "Wallet".to_string()
     }
@@ -1379,7 +1380,7 @@ fn project_section(
             }
         }
         NavSection::Identity => {
-            let claimed_handle = vm.services.claimed_handle_for(
+            let claimed_handles = vm.services.claimed_handles_for(
                 &vm.profile.chain,
                 vm.profile.account_index,
                 &vm.profile.identity_key,
@@ -1389,9 +1390,15 @@ fn project_section(
                 vm.services,
                 vm.profile,
             );
-            let handle_display = claimed_handle
-                .clone()
-                .unwrap_or_else(|| "No handle claimed yet".to_string());
+            let handle_display = if claimed_handles.is_empty() {
+                "No handle claimed yet".to_string()
+            } else {
+                claimed_handles
+                    .iter()
+                    .map(|h| format!("${}", h.handle))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
             let network_label = if vm.profile.chain == "main" {
                 "Bitcoin SV Mainnet"
             } else {
@@ -1490,11 +1497,20 @@ fn project_section(
                         );
                     }
                 });
-            b.p(panel).text(format!("Handle: {handle_display}"));
+            b.p(panel).text(if claimed_handles.len() > 1 {
+                format!("Handles: {handle_display}")
+            } else {
+                format!("Handle: {handle_display}")
+            });
             b.p(panel).text(format!("Network: {network_label}"));
             b.p(panel).text(format!("Identity key: {}", vm.profile.identity_key));
             b.p(panel).text(format!("Pay address: {}", vm.profile.address));
-            if claimed_handle.is_none() {
+            {
+                let claim_label = if claimed_handles.is_empty() {
+                    "Claim existing handle"
+                } else {
+                    "Claim another handle"
+                };
                 b.div(panel)
                     .inline_style("display:flex;gap:8px;flex-wrap:wrap;margin-top:8px;")
                     .children(|b, row| {
@@ -1502,7 +1518,7 @@ fn project_section(
                             .button(row)
                             .class("btn btn-ghost")
                             .clickable()
-                            .text("Claim existing handle")
+                            .text(claim_label)
                             .finish();
                         actions.on_click(claim_btn, TreeAction::ClaimExistingHandle);
                         let market_btn = b

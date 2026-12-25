@@ -48,6 +48,7 @@ pub const KEY_AUTO_PAY: &str = "handcash.brc100.autoPay";
 pub const KEY_SPENDING_AUTH_PREFIX: &str = "handcash.spendingAuthorization.v1:wallet:";
 pub const KEY_PUBLIC_IDENTITIES: &str = "handcash.publicIdentities.v1";
 pub const KEY_PUBLIC_IDENTITIES_PREFIX: &str = "handcash.publicIdentities.v1:wallet:";
+pub const KEY_CLAIMED_HANDLES: &str = "handcash.brc169.claimedHandles.v1";
 pub const KEY_CLAIMED_HANDLE: &str = "handcash.brc169.claimedHandle.v1";
 pub const KEY_LEGACY_CLAIMED_HANDLE: &str = "handcash.brc100.claimedHandle";
 pub const KEY_HANDLE_PURCHASES: &str = "handcash.handleMarket.purchases.v1";
@@ -95,6 +96,7 @@ pub const RUST_ACCOUNT_META_KEYS: &[&str] = &[
     KEY_AUTO_PAY,
     KEY_SPENDING_AUTH_PREFIX,
     KEY_PUBLIC_IDENTITIES,
+    KEY_CLAIMED_HANDLES,
     KEY_CLAIMED_HANDLE,
     KEY_LEGACY_CLAIMED_HANDLE,
     KEY_HANDLE_PURCHASES,
@@ -209,6 +211,8 @@ pub struct AccountMetadataDocument {
     pub spending_authorization: Option<Map<String, Value>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub public_identities: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claimed_handles: Option<Vec<Value>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claimed_handle: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1259,6 +1263,13 @@ pub fn merge_account_metadata_documents(
                 Some(v)
             }
         });
+    let claimed_handles = merge_claimed_handles_lists(
+        local.claimed_handles.as_deref(),
+        remote.claimed_handles.as_deref(),
+        local.claimed_handle.as_ref(),
+        remote.claimed_handle.as_ref(),
+        tombstones.claimed_handle_cleared_at,
+    );
     let mut call_history = merge_records_by_id(local.call_history.as_deref(), remote.call_history.as_deref(), &["id"], None);
     if let Some(ref mut calls) = call_history {
         calls.sort_by(|x, y| {
@@ -1283,6 +1294,7 @@ pub fn merge_account_metadata_documents(
         auto_pay: merge_auto_pay(local.auto_pay.as_ref(), remote.auto_pay.as_ref()),
         spending_authorization: merge_spending_auth(local.spending_authorization.as_ref(), remote.spending_authorization.as_ref(), &tombstones.spending_authorization),
         public_identities: merge_public_identities(local.public_identities.as_ref(), remote.public_identities.as_ref()),
+        claimed_handles,
         claimed_handle,
         cloud_handle: merge_lww_value(local.cloud_handle.as_ref(), remote.cloud_handle.as_ref(), "claimedAt"),
         handle_purchases: merge_records_by_id(local.handle_purchases.as_deref(), remote.handle_purchases.as_deref(), &["orderId", "id"], Some(&tombstones.handle_purchases)),
@@ -1303,6 +1315,65 @@ pub fn merge_account_metadata_documents(
         certificates: merge_records_by_id(local.certificates.as_deref(), remote.certificates.as_deref(), &["serialNumber", "id"], None),
         relinquished: merge_string_vecs(local.relinquished.as_deref(), remote.relinquished.as_deref()),
         tombstones,
+    }
+}
+
+fn merge_claimed_handles_lists(
+    local_list: Option<&[Value]>,
+    remote_list: Option<&[Value]>,
+    local_single: Option<&Value>,
+    remote_single: Option<&Value>,
+    cleared_at: Option<i64>,
+) -> Option<Vec<Value>> {
+    let mut by_handle: BTreeMap<String, Value> = BTreeMap::new();
+    let mut consider = |v: &Value| {
+        let Some(obj) = v.as_object() else { return; };
+        let Some(raw_h) = obj.get("handle").and_then(Value::as_str) else { return; };
+        let norm = raw_h.trim().trim_start_matches(['$', '@']).to_ascii_lowercase();
+        if norm.is_empty() { return; }
+        let ts = obj.get("claimedAt").and_then(Value::as_i64).unwrap_or(0);
+        if cleared_at.is_some_and(|c| c >= ts) { return; }
+        match by_handle.get(&norm) {
+            None => {
+                by_handle.insert(norm, v.clone());
+            }
+            Some(prev) => {
+                let prev_ts = prev.get("claimedAt").and_then(Value::as_i64).unwrap_or(0);
+                let (mut winner, loser) = if ts > prev_ts || (ts == prev_ts && canonical_json(v) > canonical_json(prev)) {
+                    (v.clone(), prev)
+                } else {
+                    (prev.clone(), v)
+                };
+                if let Some(w_obj) = winner.as_object_mut() {
+                    if w_obj.get("ipt").is_none_or(Value::is_null) {
+                        if let Some(ipt) = loser.get("ipt").filter(|x| x.is_object()) {
+                            w_obj.insert("ipt".into(), ipt.clone());
+                        }
+                    }
+                    if w_obj.get("certificate").is_none_or(Value::is_null) {
+                        if let Some(cert) = loser.get("certificate").filter(|x| x.is_object()) {
+                            w_obj.insert("certificate".into(), cert.clone());
+                        }
+                    }
+                }
+                by_handle.insert(norm, winner);
+            }
+        }
+    };
+    if let Some(list) = local_list { for item in list { consider(item); } }
+    if let Some(list) = remote_list { for item in list { consider(item); } }
+    if let Some(single) = local_single { consider(single); }
+    if let Some(single) = remote_single { consider(single); }
+    if by_handle.is_empty() {
+        if local_list.is_some() || remote_list.is_some() { Some(Vec::new()) } else { None }
+    } else {
+        let mut out: Vec<Value> = by_handle.into_values().collect();
+        out.sort_by(|a, b| {
+            let ha = a.get("handle").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
+            let hb = b.get("handle").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
+            ha.cmp(&hb)
+        });
+        Some(out)
     }
 }
 
@@ -1454,6 +1525,7 @@ pub fn export_account_metadata(
     let relinq_key = format!("{KEY_RELINQUISHED_PREFIX}{ik}");
     let relinquished = read_json_value(durable, &relinq_key)
         .and_then(|v| v.as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(ToString::to_string)).collect()));
+    let claimed_handles = read_json_vec(durable, &k(KEY_CLAIMED_HANDLES));
     let claimed = read_json_value(durable, &k(KEY_CLAIMED_HANDLE))
         .or_else(|| read_json_value(durable, &k(KEY_LEGACY_CLAIMED_HANDLE)));
     let wallet_config = read_json_value(durable, &k(KEY_WALLET_CONFIG))
@@ -1503,6 +1575,7 @@ pub fn export_account_metadata(
         auto_pay: read_json_map(durable, &k(KEY_AUTO_PAY)),
         spending_authorization: read_json_map(durable, &spending_key),
         public_identities: read_json_value(durable, &pub_id_key),
+        claimed_handles,
         claimed_handle: claimed,
         cloud_handle: read_json_value(durable, &k(KEY_CLOUD_HANDLE)),
         handle_purchases: read_json_vec(durable, &k(KEY_HANDLE_PURCHASES)),
@@ -1574,6 +1647,7 @@ pub fn import_account_metadata(
     if let Some(ref v) = merged.public_identities {
         write_val(&format!("{KEY_PUBLIC_IDENTITIES_PREFIX}{ch}:{account_index}:{ik}"), v);
     }
+    if let Some(ref v) = merged.claimed_handles { write_val(&k(KEY_CLAIMED_HANDLES), &Value::Array(v.clone())); }
     if let Some(ref v) = merged.claimed_handle { write_val(&k(KEY_CLAIMED_HANDLE), v); }
     if let Some(ref v) = merged.cloud_handle { write_val(&k(KEY_CLOUD_HANDLE), v); }
     if let Some(ref v) = merged.handle_purchases { write_val(&k(KEY_HANDLE_PURCHASES), &Value::Array(v.clone())); }
@@ -1929,6 +2003,7 @@ impl AccountMetadataDocument {
             && self.auto_pay.is_none()
             && self.spending_authorization.is_none()
             && self.public_identities.is_none()
+            && self.claimed_handles.is_none()
             && self.claimed_handle.is_none()
             && self.cloud_handle.is_none()
             && self.handle_purchases.is_none()
@@ -2041,19 +2116,17 @@ fn strip_json_nulls(val: &mut Value) {
 /// All secrets inside `accountMetadata` (`sealedImportedSources`, `privateNotes`) remain
 /// AES-GCM ciphertext sealed to the account root key.
 pub fn attach_brc38_handcash_metadata(
-    brc38_json: String,
+    mut brc38_json: String,
     durable: &DurableStore,
     chain: &str,
     account_index: u32,
     identity_key: &str,
     master_identity_key: Option<&str>,
 ) -> String {
-    let Ok(mut root) = serde_json::from_str::<Value>(&brc38_json) else {
+    let trimmed = brc38_json.trim();
+    if !(trimmed.starts_with('{') && trimmed.ends_with('}')) {
         return brc38_json;
-    };
-    let Some(obj) = root.as_object_mut() else {
-        return brc38_json;
-    };
+    }
     let mut acct_doc = export_account_metadata(durable, chain, account_index, identity_key);
     if acct_doc.wallet_config.is_none() {
         if let Some(m) = master_identity_key.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()) {
@@ -2081,8 +2154,42 @@ pub fn attach_brc38_handcash_metadata(
     if meta_obj.len() <= 1 {
         return brc38_json;
     }
-    obj.insert("handcashMetadata".into(), Value::Object(meta_obj));
-    serde_json::to_string(&root).unwrap_or(brc38_json)
+    let Ok(meta_json) = serde_json::to_string(&Value::Object(meta_obj)) else {
+        return brc38_json;
+    };
+    // Only fall back to DOM replacement if a small pre-tagged document already carries the key.
+    // Normal BRC-38 exports never include `handcashMetadata` and use O(1)-extra-memory splicing.
+    if brc38_json.len() <= 8 * 1024 * 1024 && brc38_json.contains("\"handcashMetadata\"") {
+        if let Ok(mut root) = serde_json::from_str::<Value>(&brc38_json) {
+            if let Some(obj) = root.as_object_mut() {
+                if let Ok(meta_val) = serde_json::from_str::<Value>(&meta_json) {
+                    obj.insert("handcashMetadata".into(), meta_val);
+                    return serde_json::to_string(&root).unwrap_or(brc38_json);
+                }
+            }
+        }
+        return brc38_json;
+    }
+    let Some(close_idx) = brc38_json.rfind('}') else {
+        return brc38_json;
+    };
+    let is_empty_obj = brc38_json[..close_idx]
+        .trim_end()
+        .as_bytes()
+        .last()
+        .copied()
+        == Some(b'{');
+    let extra_len =
+        (if is_empty_obj { 0 } else { 1 }) + "\"handcashMetadata\":".len() + meta_json.len() + 1;
+    brc38_json.truncate(close_idx);
+    brc38_json.reserve(extra_len);
+    if !is_empty_obj {
+        brc38_json.push(',');
+    }
+    brc38_json.push_str("\"handcashMetadata\":");
+    brc38_json.push_str(&meta_json);
+    brc38_json.push('}');
+    brc38_json
 }
 
 /// Extract and CRDT-merge an optional `handcashMetadata` section from a decrypted BRC-38 JSON
@@ -2387,7 +2494,7 @@ mod tests {
             private_notes: Some(json!({ "v": 1, "notes": [{ "id": "n1", "savedAt": 3000, "sealed": "bmV3" }, { "id": "n2", "savedAt": 1500, "sealed": "ZGVs" }] })),
             friends: None, blocked_senders: None, activity: None,
             connected_apps: Some(vec![json!({ "origin": "revoked.app", "connectedAt": 1000 }), json!({ "origin": "kept.app", "connectedAt": 1000 })]),
-            auto_pay: None, spending_authorization: None, public_identities: None, claimed_handle: None,
+            auto_pay: None, spending_authorization: None, public_identities: None, claimed_handles: None, claimed_handle: None,
             cloud_handle: None, handle_purchases: None, messages: None, call_history: None,
             bsv_receive_addresses: Some(json!({ "nextIndex": 4, "issuedCount": 5 })),
             imported_sources: None, sealed_imported_sources: None, legacy_imports: None, market_listing_auths: None, market_receipts: None,
@@ -2416,7 +2523,7 @@ mod tests {
             private_notes: Some(json!({ "v": 1, "notes": [{ "id": "n1", "savedAt": 2000, "sealed": "b2xk" }] })),
             friends: None, blocked_senders: None, activity: None,
             connected_apps: Some(vec![json!({ "origin": "revoked.app", "connectedAt": 1000 })]),
-            auto_pay: None, spending_authorization: None, public_identities: None, claimed_handle: None,
+            auto_pay: None, spending_authorization: None, public_identities: None, claimed_handles: None, claimed_handle: None,
             cloud_handle: None, handle_purchases: None, messages: None, call_history: None,
             bsv_receive_addresses: Some(json!({ "nextIndex": 9, "issuedCount": 10 })),
             imported_sources: None, sealed_imported_sources: None, legacy_imports: None, market_listing_auths: None, market_receipts: None,
@@ -2578,6 +2685,49 @@ mod tests {
         assert_eq!(
             ab["keys"][0]["wallet"]["storageIdentityKey"].as_str(),
             Some(format!("02{}", "11".repeat(32)).as_str())
+        );
+    }
+
+    #[test]
+    fn attach_brc38_handcash_metadata_splices_valid_json_without_dom_parse() {
+        let key = SecretKeyBytes::from_bytes([0x44; 32]).unwrap();
+        let ik = key.public_key_hex().unwrap().to_ascii_lowercase();
+        let durable = temp_durable("splice");
+        durable
+            .try_set(&vault_scoped_key(KEY_BACKUP_CONFIRMED, "main", &ik), "1", false)
+            .unwrap();
+
+        // Non-empty object with trailing whitespace
+        let out = attach_brc38_handcash_metadata(
+            "{\"brc\":38,\"tables\":{\"outputs\":[]}}  \n".to_string(),
+            &durable,
+            "main",
+            0,
+            &ik,
+            Some(&ik),
+        );
+        let parsed: Value = serde_json::from_str(&out).expect("valid spliced JSON");
+        assert_eq!(parsed["brc"].as_i64(), Some(38));
+        assert_eq!(parsed["handcashMetadata"]["v"].as_u64(), Some(1));
+        assert!(parsed["handcashMetadata"]["vaultMetadata"].is_object());
+
+        // Empty object
+        let empty_out = attach_brc38_handcash_metadata(
+            "{ }".to_string(),
+            &durable,
+            "main",
+            0,
+            &ik,
+            Some(&ik),
+        );
+        let parsed_empty: Value = serde_json::from_str(&empty_out).expect("valid empty spliced JSON");
+        assert_eq!(parsed_empty["handcashMetadata"]["v"].as_u64(), Some(1));
+
+        // Non-object passthrough
+        let arr = "[1,2,3]".to_string();
+        assert_eq!(
+            attach_brc38_handcash_metadata(arr.clone(), &durable, "main", 0, &ik, Some(&ik)),
+            arr
         );
     }
 }

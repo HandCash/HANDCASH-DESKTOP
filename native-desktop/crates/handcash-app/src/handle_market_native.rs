@@ -71,37 +71,46 @@ pub fn list_pending_handle_purchases(
     parse_purchases_json(services.durable.get(&key).as_deref())
 }
 
-/// Persist a newly issued/claimed handle into durable storage so `IdentityPanel`
-/// and `WalletAccountMenu` immediately display `$handle`.
+/// Persist a newly issued/claimed handle into durable storage (appending/upserting
+/// into the multi-handle store without overwriting previously owned handles) so
+/// `IdentityPanel` and `WalletAccountMenu` immediately display all owned handles.
 pub fn save_claimed_handle_record(
     services: &AppServices,
     profile: &SessionSummary,
     issued: &HandleIssueResult,
 ) {
-    let ik_lower = profile.identity_key.trim().to_ascii_lowercase();
-    let mut payload = json!({
-        "handle": issued.handle,
-        "display": issued.display,
-        "identityKey": issued.identity_key,
-        "claimedAt": now_ms(),
-        "certificate": issued.certificate,
-    });
-    if let (Some(asset_id), Some(outpoint)) = (issued.ipt_asset_id.as_deref(), issued.ipt_outpoint.as_deref()) {
-        payload["ipt"] = json!({
-            "assetId": asset_id,
-            "outpoint": outpoint,
-            "txid": issued.ipt_txid.as_deref().unwrap_or_default(),
-        });
-    }
-    if let Ok(raw) = serde_json::to_string(&payload) {
-        for base in ["handcash.brc169.claimedHandle.v1", "handcash.brc100.claimedHandle"] {
-            let key = format!(
-                "{base}:wallet:{}:{}:{}",
-                profile.chain, profile.account_index, ik_lower
-            );
-            let _ = services.durable.set(&key, &raw, false);
+    save_claimed_handle_record_with_ipt(services, profile, issued, None);
+}
+
+fn save_claimed_handle_record_with_ipt(
+    services: &AppServices,
+    profile: &SessionSummary,
+    issued: &HandleIssueResult,
+    server_ipt: Option<&brc100_native::ClaimedHandleIpt>,
+) {
+    let ipt = server_ipt.cloned().or_else(|| {
+        match (issued.ipt_asset_id.as_deref(), issued.ipt_outpoint.as_deref()) {
+            (Some(asset_id), Some(outpoint)) => Some(brc100_native::ClaimedHandleIpt {
+                asset_id: asset_id.to_string(),
+                outpoint: outpoint.to_string(),
+                txid: issued.ipt_txid.clone(),
+                deploy_outpoint: None,
+                beacon_outpoint: None,
+                issuer_identity_key: None,
+                fee_mode: None,
+            }),
+            _ => None,
         }
-    }
+    });
+    let state = brc100_native::ClaimedHandleState {
+        handle: issued.handle.trim().trim_start_matches(['$', '@']).to_ascii_lowercase(),
+        display: issued.display.clone(),
+        identity_key: issued.identity_key.trim().to_ascii_lowercase(),
+        claimed_at: now_ms(),
+        certificate: Some(issued.certificate.clone()),
+        ipt,
+    };
+    brc100_native::upsert_claimed_cloud_handle(services, profile, &state);
 }
 
 /// Account-scoped durable `HandlePurchaseStore` backed by `services.durable`.
@@ -852,26 +861,8 @@ impl HandleMarketProvider for WalletHandleMarketProvider {
                 ipt_txid,
                 ipt_outpoint,
             };
-            save_claimed_handle_record(&self.services, &summary, &issued);
+            save_claimed_handle_record_with_ipt(&self.services, &summary, &issued, server_ipt.as_ref());
             if let Some(ref ipt_info) = server_ipt {
-                let ik_lower = summary.identity_key.trim().to_ascii_lowercase();
-                for base in ["handcash.brc169.claimedHandle.v1", "handcash.brc100.claimedHandle"] {
-                    let key = format!(
-                        "{base}:wallet:{}:{}:{}",
-                        summary.chain, summary.account_index, ik_lower
-                    );
-                    if let Some(mut existing) = self
-                        .services
-                        .durable
-                        .get(&key)
-                        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-                    {
-                        existing["ipt"] = json!(ipt_info);
-                        if let Ok(raw) = serde_json::to_string(&existing) {
-                            let _ = self.services.durable.set(&key, &raw, false);
-                        }
-                    }
-                }
                 brc100_native::record_claimed_handle_ipt_activity(
                     &self.services,
                     &summary,
@@ -933,7 +924,13 @@ pub async fn reconcile_paying_handle_purchases(
 ) -> Vec<HandlePurchase> {
     let purchases = provider.store().load();
     let mut unresolved_paying = Vec::new();
-    let snap = services.read_snapshot();
+    let svc_snap = Arc::clone(services);
+    let snap = services
+        .engine
+        .runtime_handle()
+        .spawn_blocking(move || svc_snap.read_snapshot())
+        .await
+        .unwrap_or_default();
     for purchase in purchases {
         if purchase.state != handcash_engine::handle_market::HandlePurchaseState::Paying {
             continue;
@@ -1018,11 +1015,17 @@ pub async fn buy_handle_checked(
     buy_handle(origin, raw_handle, raw_identity_key, provider).await
 }
 
-/// Buy a handle for the currently unlocked active account.
+/// Buy a handle for the currently selected active account (taking a viewed account first if needed).
 pub async fn buy_handle_for_active_account(
     services: Arc<AppServices>,
     raw_handle: &str,
 ) -> Result<HandlePurchaseResult, HandleMarketError> {
+    if let Some(viewed_idx) = services.persisted_viewed_account_index() {
+        services
+            .take_viewed_account_for_spend(viewed_idx)
+            .await
+            .map_err(|e| HandleMarketError::new(HandleMarketErrorCode::WrongKey, e))?;
+    }
     let profile = {
         let guard = services
             .session
@@ -1042,10 +1045,15 @@ pub async fn buy_handle_for_active_account(
     buy_handle_checked(WALLET_ORIGIN, raw_handle, &profile.identity_key, &services, &provider).await
 }
 
-/// Resume any paid, unissued handle purchases stored for the currently active account.
+/// Resume any paid, unissued handle purchases stored for the currently selected active account.
 pub async fn resume_handle_purchases_for_active_account(
     services: Arc<AppServices>,
 ) -> Vec<HandlePurchaseOutcome> {
+    if let Some(viewed_idx) = services.persisted_viewed_account_index() {
+        if services.take_viewed_account_for_spend(viewed_idx).await.is_err() {
+            return Vec::new();
+        }
+    }
     let profile = {
         let guard = services
             .session

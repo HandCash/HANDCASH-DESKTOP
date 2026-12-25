@@ -1111,35 +1111,38 @@ pub fn IdentityPanel(profile: SessionSummary, mut toast: Signal<Option<ToastNoti
                                     }
                                 }
                             }
-                            if !has_claimed_handle {
-                                {
-                                    let svc_claim = try_use_context::<Arc<AppServices>>();
-                                    rsx! {
-                                        button::Root {
-                                            variant: button::ButtonVariant::Ghost,
-                                            class: "btn btn-ghost identity-claim-btn",
-                                            onclick: move |_| { crate::sound::click();
-                                                let claim_url = crate::handle_market_native::claim_handle_url();
-                                                let res = if let Some(ref svc) = svc_claim {
-                                                    crate::ui::app_browser::open_url_with_preference(
-                                                        svc,
-                                                        &claim_url,
-                                                        Some("Claim handle"),
-                                                        None,
-                                                    )
-                                                } else {
-                                                    open_external_url(&claim_url)
-                                                };
-                                                if let Err(e) = res {
-                                                    toast.set(Some(ToastNotice {
-                                                        title: "Claim handle".into(),
-                                                        body: Some(e),
-                                                        tone: "error",
-                                                    }));
-                                                }
-                                            },
-                                            button::Label { "Claim handle" }
-                                        }
+                            {
+                                let svc_claim = try_use_context::<Arc<AppServices>>();
+                                let claim_btn_label = if has_claimed_handle {
+                                    "Claim another handle"
+                                } else {
+                                    "Claim handle"
+                                };
+                                rsx! {
+                                    button::Root {
+                                        variant: button::ButtonVariant::Ghost,
+                                        class: "btn btn-ghost identity-claim-btn",
+                                        onclick: move |_| { crate::sound::click();
+                                            let claim_url = crate::handle_market_native::claim_handle_url();
+                                            let res = if let Some(ref svc) = svc_claim {
+                                                crate::ui::app_browser::open_url_with_preference(
+                                                    svc,
+                                                    &claim_url,
+                                                    Some("Claim handle"),
+                                                    None,
+                                                )
+                                            } else {
+                                                open_external_url(&claim_url)
+                                            };
+                                            if let Err(e) = res {
+                                                toast.set(Some(ToastNotice {
+                                                    title: "Claim handle".into(),
+                                                    body: Some(e),
+                                                    tone: "error",
+                                                }));
+                                            }
+                                        },
+                                        button::Label { "{claim_btn_label}" }
                                     }
                                 }
                             }
@@ -2361,7 +2364,7 @@ pub fn SettingsPanel(
                         + usize::from(mb_custom)
                         + usize::from(ov_custom);
                     let svc_desc = if custom_count == 0 {
-                        "HandCash official IDs & endpoints".to_string()
+                        "Verified HandCash IDs & endpoints".to_string()
                     } else {
                         format!("{custom_count} custom provider{} configured", if custom_count == 1 { "" } else { "s" })
                     };
@@ -4345,16 +4348,94 @@ fn apply_vault_rotation_event(
     }
 }
 
-/// Connected wallet services — HandCash official IDs & URLs by default, with per-service provider overrides.
+/// Full profile bubble (avatar/logo, name, verified badge, short ID) for a service provider identity key.
+#[component]
+fn ServiceProviderBubble(
+    chain: String,
+    identity_key: String,
+) -> Element {
+    let services = use_context::<Arc<AppServices>>();
+    let is_handcash = crate::service_directory::HANDCASH_PINNED_ROOT_KEYS
+        .iter()
+        .any(|r| r.eq_ignore_ascii_case(&identity_key))
+        || crate::service_directory::is_handcash_wallet_storage_identity_key(&identity_key);
+    let resolved = services.resolve_issuer_display(&chain, &identity_key, None, true);
+    let state: &'static str = if is_handcash { "listed" } else { resolved.state };
+    let label = if is_handcash {
+        if resolved.state == "listed" && !resolved.label.trim().is_empty() {
+            resolved.label.clone()
+        } else {
+            "HandCash".to_string()
+        }
+    } else if matches!(resolved.state, "listed" | "verified" | "imitation" | "shared-name")
+        && !resolved.label.trim().is_empty()
+    {
+        resolved.label.clone()
+    } else {
+        String::new()
+    };
+    let fp = crate::ui::primitives::profile_fingerprint(&identity_key);
+    let title = if label.is_empty() {
+        format!("Profile ID {identity_key}")
+    } else if state == "listed" {
+        format!("{label} · Profile ID {identity_key} · Verified by HandCash.")
+    } else {
+        format!("{label} · Profile ID {identity_key}")
+    };
+    rsx! {
+        span {
+            class: "identity-pill",
+            "data-aeon-part": "issuer",
+            "data-aeon-state": state,
+            "data-has-lead": "",
+            title: "{title}",
+            span { class: "identity-pill-lead",
+                if let Some(ref src) = resolved.image_url {
+                    crate::ui::artwork::ArtworkImage {
+                        class: "identity-pill-image",
+                        src: src.clone(),
+                        width: 16,
+                        height: 16,
+                    }
+                } else if is_handcash {
+                    img {
+                        class: "identity-pill-image",
+                        src: "{crate::icons::handcash_mark_png_data_uri()}",
+                        "aeon-image": crate::icons::handcash_mark_image_attr(),
+                        width: "16",
+                        height: "16",
+                        alt: "HandCash",
+                        draggable: "false",
+                    }
+                } else {
+                    crate::ui::primitives::ProfileIdenticon { id: identity_key.clone(), size: 10 }
+                }
+            }
+            if !label.is_empty() {
+                span { class: "identity-pill-label", "{label}" }
+            }
+            crate::ui::collectables::IssuerTrustBadge { state }
+            span { class: "identity-pill-id mono", "{fp.short}" }
+        }
+    }
+}
+
+/// Connected wallet services — verified HandCash IDs & URLs by default, with per-service provider overrides.
 #[component]
 fn ServicesSettingsPanel(
     profile: SessionSummary,
     mut nav_child: Signal<Option<NavChild>>,
     mut toast: Signal<Option<ToastNotice>>,
 ) -> Element {
+    #[derive(Clone)]
+    struct ServicesDraft {
+        rev: u64,
+        hist: String,
+        ws: String,
+        mb: String,
+        ov: String,
+    }
     let services = use_context::<Arc<AppServices>>();
-    let mut rev = use_signal(|| 0u64);
-    let _ = *rev.read();
 
     let chain = if profile.chain.eq_ignore_ascii_case("test") { "test" } else { "main" };
     let root_id = crate::service_directory::HANDCASH_SERVICE_ROOT_KEY;
@@ -4367,33 +4448,110 @@ fn ServicesSettingsPanel(
 
     let hist_prefs = services.load_history_backup_prefs();
     let hist_cur = hist_prefs.effective_base_url().to_string();
-    let hist_is_default = hist_cur.is_empty()
-        || crate::service_directory::KNOWN_HANDCASH_BACKUP_ORIGINS
+    let hist_service_key = hist_prefs
+        .service_identity_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|k| crate::service_directory::is_compressed_pubkey_hex(k))
+        .map(str::to_ascii_lowercase);
+    let hist_is_file_only = hist_cur.is_empty();
+    let hist_is_default = !hist_is_file_only
+        && (crate::service_directory::KNOWN_HANDCASH_BACKUP_ORIGINS
             .iter()
-            .any(|o| hist_cur.eq_ignore_ascii_case(o));
+            .any(|o| hist_cur.eq_ignore_ascii_case(o))
+            || hist_service_key.as_deref().is_some_and(|k| {
+                crate::service_directory::HANDCASH_PINNED_ROOT_KEYS
+                    .iter()
+                    .any(|r| r.eq_ignore_ascii_case(k))
+            }));
+    let hist_resolved_url = if hist_is_file_only {
+        "File-only (no cloud URL)".to_string()
+    } else {
+        crate::service_directory::resolve_history_backup_url(&services, &hist_cur)
+    };
+    let hist_active_id: Option<String> = if hist_is_default {
+        Some(root_id.to_string())
+    } else {
+        hist_service_key.clone()
+    };
+
     let ws_override = crate::service_directory::configured_wallet_storage_override(&services);
     let ws_is_default = ws_override.is_none();
+    let ws_active_id: Option<String> = if ws_is_default {
+        Some(default_storage_id.to_string())
+    } else {
+        ws_override
+            .as_deref()
+            .filter(|v| crate::service_directory::is_compressed_pubkey_hex(v))
+            .map(str::to_ascii_lowercase)
+    };
+    let ws_resolved_url = if ws_is_default {
+        let res = crate::service_directory::resolve_wallet_storage_endpoint(
+            &services,
+            Some(default_storage_id),
+            Some(default_storage_url),
+            chain,
+        );
+        if res.url.is_empty() { default_storage_url.to_string() } else { res.url }
+    } else if let Some(ref custom) = ws_override {
+        if crate::service_directory::is_compressed_pubkey_hex(custom) {
+            let res = crate::service_directory::resolve_wallet_storage_endpoint(
+                &services,
+                Some(custom),
+                None,
+                chain,
+            );
+            if res.url.is_empty() {
+                "Resolves via services directory".to_string()
+            } else {
+                res.url
+            }
+        } else {
+            custom.clone()
+        }
+    } else {
+        default_storage_url.to_string()
+    };
+
     let mb_override = crate::service_directory::configured_messagebox_provider(&services);
     let mb_cur = crate::messagebox::default_messagebox_base(&services);
     let mb_is_default = mb_override.is_none();
+    let mb_active_id: Option<String> = if mb_is_default {
+        Some(root_id.to_string())
+    } else {
+        mb_override
+            .as_deref()
+            .filter(|v| crate::service_directory::is_compressed_pubkey_hex(v))
+            .map(str::to_ascii_lowercase)
+    };
+
     let ov_cur = crate::service_directory::configured_services_overlay_url(&services);
     let ov_is_default = ov_cur == crate::service_directory::DEFAULT_SERVICES_OVERLAY_URL;
 
-    let mut hist_draft = use_signal(move || {
-        if hist_cur.is_empty() {
-            crate::state::SUGGESTED_HISTORY_BACKUP_BASE_URL.to_string()
+    let ov_cur_init = ov_cur.clone();
+    let mut drafts = use_signal(move || ServicesDraft {
+        rev: 0,
+        hist: if hist_is_default || hist_is_file_only {
+            root_id.to_string()
+        } else if let Some(k) = hist_service_key {
+            k
         } else {
             hist_cur.clone()
-        }
+        },
+        ws: ws_override.unwrap_or_else(|| default_storage_id.to_string()),
+        mb: mb_override.unwrap_or_else(|| root_id.to_string()),
+        ov: if ov_is_default {
+            root_id.to_string()
+        } else {
+            ov_cur_init
+        },
     });
-    let mut ws_draft = use_signal(move || ws_override.unwrap_or_else(|| default_storage_id.to_string()));
-    let mut mb_draft = use_signal(move || mb_override.unwrap_or_else(|| root_id.to_string()));
-    let mut ov_draft = use_signal(move || ov_cur.clone());
+    let _ = drafts.read().rev;
 
     rsx! {
         div { class: "nav-section-body settings-detail settings-scroll", "data-aeon-scope": "services",
             p { class: "settings-hint",
-                "Connected wallet services use HandCash's verified official identity keys and handcash.io/services endpoints by default."
+                "Connected wallet services use verified HandCash identity keys and handcash.io/services endpoints by default."
             }
             div {
                 "data-aeon-part": "services-change-warning",
@@ -4408,19 +4566,22 @@ fn ServicesSettingsPanel(
             crate::ui::primitives::SettingsSection { title: "History backup".to_string(), part: "service-history",
                 div { class: "settings-form settings-form-compact",
                     div { style: "display:flex;align-items:center;gap:8px;flex-wrap:wrap;",
-                        if hist_is_default {
-                            crate::ui::primitives::ProfileFingerprint { id: root_id.to_string() }
-                            span { class: "field-hint", "✓ HandCash official" }
-                        } else {
-                            span { class: "field-hint", "Provider: Custom endpoint" }
+                        if let Some(ref active_id) = hist_active_id {
+                            ServiceProviderBubble {
+                                chain: chain.to_string(),
+                                identity_key: active_id.clone(),
+                            }
+                        } else if !hist_is_file_only {
+                            span { class: "field-hint", style: "margin:0;", "Custom" }
                         }
+                        span { class: "field-hint mono", style: "margin:0;word-break:break-all;", "{hist_resolved_url}" }
                     }
                     input {
                         class: "settings-control-input settings-control-input-block",
-                        r#type: "url",
-                        placeholder: crate::state::SUGGESTED_HISTORY_BACKUP_BASE_URL,
-                        value: "{hist_draft.read()}",
-                        oninput: move |e| hist_draft.set(e.value()),
+                        r#type: "text",
+                        placeholder: "Identity pubkey (02/03…) or https://handcash.io/services",
+                        value: "{drafts.read().hist}",
+                        oninput: move |e| drafts.write().hist = e.value(),
                     }
                     div { class: "actions",
                         button::Root {
@@ -4429,18 +4590,75 @@ fn ServicesSettingsPanel(
                             onclick: {
                                 let svc = Arc::clone(&services);
                                 move |_| {
-                                    let val = hist_draft.read().trim().to_string();
-                                    match crate::native_services::validate_history_backup_url(&val) {
-                                        Ok(norm) => {
-                                            let mut p = svc.load_history_backup_prefs();
-                                            p.base_url = norm.clone();
-                                            svc.save_history_backup_prefs(&p);
-                                            hist_draft.set(norm);
-                                            let next = *rev.read() + 1;
-                                            rev.set(next);
-                                            toast.set(Some(ToastNotice { title: "History backup updated".into(), body: None, tone: "success" }));
+                                    let val = drafts.read().hist.trim().to_string();
+                                    if val.is_empty()
+                                        || crate::service_directory::HANDCASH_PINNED_ROOT_KEYS
+                                            .iter()
+                                            .any(|r| r.eq_ignore_ascii_case(&val))
+                                    {
+                                        let mut p = svc.load_history_backup_prefs();
+                                        p.base_url = crate::state::SUGGESTED_HISTORY_BACKUP_BASE_URL.to_string();
+                                        p.service_identity_key = Some(root_id.to_string());
+                                        svc.save_history_backup_prefs(&p);
+                                        {
+                                            let mut d = drafts.write();
+                                            d.hist = root_id.to_string();
+                                            d.rev += 1;
                                         }
-                                        Err(e) => toast.set(Some(ToastNotice { title: "Invalid URL".into(), body: Some(e), tone: "error" })),
+                                        toast.set(Some(ToastNotice { title: "History backup updated".into(), body: None, tone: "success" }));
+                                    } else if crate::service_directory::is_compressed_pubkey_hex(&val) {
+                                        let lower = val.to_ascii_lowercase();
+                                        let resolved = crate::service_directory::resolve_service_endpoint(
+                                            &svc,
+                                            &crate::service_directory::ServiceEndpointQuery {
+                                                identity_key: lower.clone(),
+                                                service_type: crate::service_directory::HANDCASH_BACKUP_SERVICE_ID.to_string(),
+                                                chain: None,
+                                                fallback_url: None,
+                                            },
+                                        );
+                                        match crate::native_services::validate_history_backup_url(&resolved.url) {
+                                            Ok(norm) => {
+                                                let mut p = svc.load_history_backup_prefs();
+                                                p.base_url = norm;
+                                                p.service_identity_key = Some(lower.clone());
+                                                svc.save_history_backup_prefs(&p);
+                                                {
+                                                    let mut d = drafts.write();
+                                                    d.hist = lower;
+                                                    d.rev += 1;
+                                                }
+                                                toast.set(Some(ToastNotice { title: "History backup updated".into(), body: None, tone: "success" }));
+                                            }
+                                            Err(_) => toast.set(Some(ToastNotice {
+                                                title: "Unknown service ID".into(),
+                                                body: Some("No history backup URL resolved for that identity key. Enter an https:// URL or configure a services directory.".into()),
+                                                tone: "error",
+                                            })),
+                                        }
+                                    } else {
+                                        match crate::native_services::validate_history_backup_url(&val) {
+                                            Ok(norm) => {
+                                                let mut p = svc.load_history_backup_prefs();
+                                                let is_hc = crate::service_directory::KNOWN_HANDCASH_BACKUP_ORIGINS
+                                                    .iter()
+                                                    .any(|o| norm.eq_ignore_ascii_case(o));
+                                                if is_hc {
+                                                    p.base_url = crate::state::SUGGESTED_HISTORY_BACKUP_BASE_URL.to_string();
+                                                    p.service_identity_key = Some(root_id.to_string());
+                                                    svc.save_history_backup_prefs(&p);
+                                                    drafts.write().hist = root_id.to_string();
+                                                } else {
+                                                    p.base_url = norm.clone();
+                                                    p.service_identity_key = None;
+                                                    svc.save_history_backup_prefs(&p);
+                                                    drafts.write().hist = norm;
+                                                }
+                                                drafts.write().rev += 1;
+                                                toast.set(Some(ToastNotice { title: "History backup updated".into(), body: None, tone: "success" }));
+                                            }
+                                            Err(e) => toast.set(Some(ToastNotice { title: "Invalid provider".into(), body: Some(e), tone: "error" })),
+                                        }
                                     }
                                 }
                             },
@@ -4455,10 +4673,13 @@ fn ServicesSettingsPanel(
                                     move |_| {
                                         let mut p = svc.load_history_backup_prefs();
                                         p.base_url = crate::state::SUGGESTED_HISTORY_BACKUP_BASE_URL.to_string();
+                                        p.service_identity_key = Some(root_id.to_string());
                                         svc.save_history_backup_prefs(&p);
-                                        hist_draft.set(crate::state::SUGGESTED_HISTORY_BACKUP_BASE_URL.to_string());
-                                        let next = *rev.read() + 1;
-                                        rev.set(next);
+                                        {
+                                            let mut d = drafts.write();
+                                            d.hist = root_id.to_string();
+                                            d.rev += 1;
+                                        }
                                         toast.set(Some(ToastNotice { title: "Reset to HandCash".into(), body: None, tone: "info" }));
                                     }
                                 },
@@ -4479,19 +4700,22 @@ fn ServicesSettingsPanel(
             crate::ui::primitives::SettingsSection { title: "Wallet storage".to_string(), part: "service-wallet-storage",
                 div { class: "settings-form settings-form-compact",
                     div { style: "display:flex;align-items:center;gap:8px;flex-wrap:wrap;",
-                        if ws_is_default {
-                            crate::ui::primitives::ProfileFingerprint { id: default_storage_id.to_string() }
-                            span { class: "field-hint", "✓ HandCash · {default_storage_url}" }
+                        if let Some(ref active_id) = ws_active_id {
+                            ServiceProviderBubble {
+                                chain: chain.to_string(),
+                                identity_key: active_id.clone(),
+                            }
                         } else {
-                            span { class: "field-hint", "Provider: Custom identity key or URL" }
+                            span { class: "field-hint", style: "margin:0;", "Custom" }
                         }
+                        span { class: "field-hint mono", style: "margin:0;word-break:break-all;", "{ws_resolved_url}" }
                     }
                     input {
                         class: "settings-control-input settings-control-input-block",
                         r#type: "text",
-                        placeholder: "Identity pubkey (02/03…) or https://…",
-                        value: "{ws_draft.read()}",
-                        oninput: move |e| ws_draft.set(e.value()),
+                        placeholder: "Identity pubkey (02/03…) or https://handcash.io/services/v1/wallet-storage",
+                        value: "{drafts.read().ws}",
+                        oninput: move |e| drafts.write().ws = e.value(),
                     }
                     div { class: "actions",
                         button::Root {
@@ -4500,12 +4724,14 @@ fn ServicesSettingsPanel(
                             onclick: {
                                 let svc = Arc::clone(&services);
                                 move |_| {
-                                    let val = ws_draft.read().trim().to_string();
+                                    let val = drafts.read().ws.trim().to_string();
                                     match crate::service_directory::set_wallet_storage_provider(&svc, Some(&val)) {
                                         Ok(saved) => {
-                                            ws_draft.set(saved.unwrap_or_else(|| default_storage_id.to_string()));
-                                            let next = *rev.read() + 1;
-                                            rev.set(next);
+                                            {
+                                                let mut d = drafts.write();
+                                                d.ws = saved.unwrap_or_else(|| default_storage_id.to_string());
+                                                d.rev += 1;
+                                            }
                                             toast.set(Some(ToastNotice { title: "Wallet storage updated".into(), body: None, tone: "success" }));
                                         }
                                         Err(e) => toast.set(Some(ToastNotice { title: "Invalid provider".into(), body: Some(e.into()), tone: "error" })),
@@ -4522,9 +4748,11 @@ fn ServicesSettingsPanel(
                                     let svc = Arc::clone(&services);
                                     move |_| {
                                         let _ = crate::service_directory::set_wallet_storage_provider(&svc, None);
-                                        ws_draft.set(default_storage_id.to_string());
-                                        let next = *rev.read() + 1;
-                                        rev.set(next);
+                                        {
+                                            let mut d = drafts.write();
+                                            d.ws = default_storage_id.to_string();
+                                            d.rev += 1;
+                                        }
                                         toast.set(Some(ToastNotice { title: "Reset to HandCash".into(), body: None, tone: "info" }));
                                     }
                                 },
@@ -4539,19 +4767,22 @@ fn ServicesSettingsPanel(
             crate::ui::primitives::SettingsSection { title: "Messagebox".to_string(), part: "service-messagebox",
                 div { class: "settings-form settings-form-compact",
                     div { style: "display:flex;align-items:center;gap:8px;flex-wrap:wrap;",
-                        if mb_is_default {
-                            crate::ui::primitives::ProfileFingerprint { id: root_id.to_string() }
-                            span { class: "field-hint", "✓ HandCash · {mb_cur}" }
+                        if let Some(ref active_id) = mb_active_id {
+                            ServiceProviderBubble {
+                                chain: chain.to_string(),
+                                identity_key: active_id.clone(),
+                            }
                         } else {
-                            span { class: "field-hint", "Provider: Custom · {mb_cur}" }
+                            span { class: "field-hint", style: "margin:0;", "Custom" }
                         }
+                        span { class: "field-hint mono", style: "margin:0;word-break:break-all;", "{mb_cur}" }
                     }
                     input {
                         class: "settings-control-input settings-control-input-block",
                         r#type: "text",
                         placeholder: "Identity pubkey (02/03…) or https://handcash.io/services/v1/messagebox",
-                        value: "{mb_draft.read()}",
-                        oninput: move |e| mb_draft.set(e.value()),
+                        value: "{drafts.read().mb}",
+                        oninput: move |e| drafts.write().mb = e.value(),
                     }
                     div { class: "actions",
                         button::Root {
@@ -4560,12 +4791,14 @@ fn ServicesSettingsPanel(
                             onclick: {
                                 let svc = Arc::clone(&services);
                                 move |_| {
-                                    let val = mb_draft.read().trim().to_string();
+                                    let val = drafts.read().mb.trim().to_string();
                                     match crate::service_directory::set_messagebox_provider(&svc, Some(&val)) {
                                         Ok(saved) => {
-                                            mb_draft.set(saved.unwrap_or_else(|| root_id.to_string()));
-                                            let next = *rev.read() + 1;
-                                            rev.set(next);
+                                            {
+                                                let mut d = drafts.write();
+                                                d.mb = saved.unwrap_or_else(|| root_id.to_string());
+                                                d.rev += 1;
+                                            }
                                             toast.set(Some(ToastNotice { title: "Messagebox updated".into(), body: None, tone: "success" }));
                                         }
                                         Err(e) => toast.set(Some(ToastNotice { title: "Invalid provider".into(), body: Some(e.into()), tone: "error" })),
@@ -4582,9 +4815,11 @@ fn ServicesSettingsPanel(
                                     let svc = Arc::clone(&services);
                                     move |_| {
                                         let _ = crate::service_directory::set_messagebox_provider(&svc, None);
-                                        mb_draft.set(root_id.to_string());
-                                        let next = *rev.read() + 1;
-                                        rev.set(next);
+                                        {
+                                            let mut d = drafts.write();
+                                            d.mb = root_id.to_string();
+                                            d.rev += 1;
+                                        }
                                         toast.set(Some(ToastNotice { title: "Reset to HandCash".into(), body: None, tone: "info" }));
                                     }
                                 },
@@ -4600,18 +4835,21 @@ fn ServicesSettingsPanel(
                 div { class: "settings-form settings-form-compact",
                     div { style: "display:flex;align-items:center;gap:8px;flex-wrap:wrap;",
                         if ov_is_default {
-                            crate::ui::primitives::ProfileFingerprint { id: root_id.to_string() }
-                            span { class: "field-hint", "✓ HandCash official (maps service IDs to URLs)" }
+                            ServiceProviderBubble {
+                                chain: chain.to_string(),
+                                identity_key: root_id.to_string(),
+                            }
                         } else {
-                            span { class: "field-hint", "Provider: Custom directory URL" }
+                            span { class: "field-hint", style: "margin:0;", "Custom" }
                         }
+                        span { class: "field-hint mono", style: "margin:0;word-break:break-all;", "{ov_cur}" }
                     }
                     input {
                         class: "settings-control-input settings-control-input-block",
-                        r#type: "url",
-                        placeholder: crate::service_directory::DEFAULT_SERVICES_OVERLAY_URL,
-                        value: "{ov_draft.read()}",
-                        oninput: move |e| ov_draft.set(e.value()),
+                        r#type: "text",
+                        placeholder: "Identity pubkey (02/03…) or https://handcash.io/services",
+                        value: "{drafts.read().ov}",
+                        oninput: move |e| drafts.write().ov = e.value(),
                     }
                     div { class: "actions",
                         button::Root {
@@ -4620,15 +4858,21 @@ fn ServicesSettingsPanel(
                             onclick: {
                                 let svc = Arc::clone(&services);
                                 move |_| {
-                                    let val = ov_draft.read().trim().to_string();
+                                    let val = drafts.read().ov.trim().to_string();
                                     match crate::service_directory::set_services_overlay_url(&svc, Some(&val)) {
                                         Ok(norm) => {
-                                            ov_draft.set(norm);
-                                            let next = *rev.read() + 1;
-                                            rev.set(next);
+                                            {
+                                                let mut d = drafts.write();
+                                                d.ov = if norm == crate::service_directory::DEFAULT_SERVICES_OVERLAY_URL {
+                                                    root_id.to_string()
+                                                } else {
+                                                    norm
+                                                };
+                                                d.rev += 1;
+                                            }
                                             toast.set(Some(ToastNotice { title: "Services directory updated".into(), body: None, tone: "success" }));
                                         }
-                                        Err(_) => toast.set(Some(ToastNotice { title: "Invalid URL".into(), body: Some("Enter a valid https:// URL.".into()), tone: "error" })),
+                                        Err(_) => toast.set(Some(ToastNotice { title: "Invalid provider".into(), body: Some("Enter a valid https:// URL or HandCash identity key.".into()), tone: "error" })),
                                     }
                                 }
                             },
@@ -4642,9 +4886,11 @@ fn ServicesSettingsPanel(
                                     let svc = Arc::clone(&services);
                                     move |_| {
                                         let _ = crate::service_directory::set_services_overlay_url(&svc, None);
-                                        ov_draft.set(crate::service_directory::DEFAULT_SERVICES_OVERLAY_URL.to_string());
-                                        let next = *rev.read() + 1;
-                                        rev.set(next);
+                                        {
+                                            let mut d = drafts.write();
+                                            d.ov = root_id.to_string();
+                                            d.rev += 1;
+                                        }
                                         toast.set(Some(ToastNotice { title: "Reset to HandCash".into(), body: None, tone: "info" }));
                                     }
                                 },
@@ -5201,20 +5447,27 @@ fn RecoverTxPanel(
     mut snapshot: Signal<WalletSnapshot>,
     mut toast: Signal<Option<ToastNotice>>,
 ) -> Element {
+    #[derive(Clone, Default)]
+    struct RecoverTxUi {
+        txid: String,
+        busy: bool,
+        claiming: bool,
+        result: Option<Result<RecoverScan, String>>,
+    }
     let services = use_context::<Arc<AppServices>>();
     let svc_scan = Arc::clone(&services);
-    let mut txid = use_signal(String::new);
-    let mut busy = use_signal(|| false);
-    let mut claiming = use_signal(|| false);
-    let mut result = use_signal(|| None::<Result<RecoverScan, String>>);
-    let state = if *claiming.read() {
+    let mut ui = use_signal(RecoverTxUi::default);
+    let is_busy = ui.read().busy;
+    let is_claiming = ui.read().claiming;
+    let txid_val = ui.read().txid.clone();
+    let state = if is_claiming {
         "claiming"
-    } else if *busy.read() {
+    } else if is_busy {
         "scanning"
     } else {
         "idle"
     };
-    let current = result.read().clone();
+    let current = ui.read().result.clone();
     rsx! {
         div {
             class: "nav-child-panel",
@@ -5228,22 +5481,26 @@ fn RecoverTxPanel(
             input {
                 class: "mono",
                 placeholder: "64-character transaction id",
-                value: "{txid}",
+                value: "{txid_val}",
                 oninput: move |e| {
-                    result.set(None);
-                    txid.set(e.value());
+                    let mut st = ui.write();
+                    st.result = None;
+                    st.txid = e.value();
                 },
             }
             div { class: "actions", style: "display: flex; gap: 8px;",
                 button::Root {
                     variant: button::ButtonVariant::Solid,
                     class: "btn btn-primary",
-                    disabled: *busy.read() || *claiming.read() || txid.read().trim().is_empty(),
+                    disabled: is_busy || is_claiming || txid_val.trim().is_empty(),
                     onclick: move |_| { crate::sound::click();
                         let svc = Arc::clone(&svc_scan);
-                        let raw = txid.read().clone();
-                        busy.set(true);
-                        result.set(None);
+                        let raw = ui.read().txid.clone();
+                        {
+                            let mut st = ui.write();
+                            st.busy = true;
+                            st.result = None;
+                        }
                         spawn(async move {
                             let handle = svc.engine.runtime_handle().clone();
                             let svc_bg = Arc::clone(&svc);
@@ -5251,11 +5508,12 @@ fn RecoverTxPanel(
                                 .spawn(async move { svc_bg.scan_recover_tx(&raw).await })
                                 .await
                                 .unwrap_or_else(|e| Err(e.to_string()));
-                            result.set(Some(out));
-                            busy.set(false);
+                            let mut st = ui.write();
+                            st.result = Some(out);
+                            st.busy = false;
                         });
                     },
-                    button::Label { if *busy.read() { "Scanning…" } else { "Scan transaction" } }
+                    button::Label { if is_busy { "Scanning…" } else { "Scan transaction" } }
                 }
             }
             match current {
@@ -5290,11 +5548,11 @@ fn RecoverTxPanel(
                             button::Root {
                                 variant: button::ButtonVariant::Solid,
                                 class: "btn btn-primary",
-                                disabled: *claiming.read(),
+                                disabled: is_claiming,
                                 onclick: move |_| { crate::sound::click();
                                     let svc = Arc::clone(&svc_claim);
                                     let raw_tx = scan_txid.clone();
-                                    claiming.set(true);
+                                    ui.write().claiming = true;
                                     spawn(async move {
                                         let handle = svc.engine.runtime_handle().clone();
                                         let svc_bg = Arc::clone(&svc);
@@ -5302,7 +5560,7 @@ fn RecoverTxPanel(
                                             .spawn(async move { svc_bg.claim_recover_tx(&raw_tx).await })
                                             .await
                                             .unwrap_or_else(|e| Err(e.to_string()));
-                                        claiming.set(false);
+                                        ui.write().claiming = false;
                                         match out {
                                             Ok(msg) => {
                                                 snapshot.set(svc.read_snapshot());
@@ -5321,7 +5579,7 @@ fn RecoverTxPanel(
                                     });
                                 },
                                 button::Label {
-                                    if *claiming.read() { "Claiming…" } else { "Claim into wallet" }
+                                    if is_claiming { "Claiming…" } else { "Claim into wallet" }
                                 }
                             }
                         }
@@ -5541,7 +5799,16 @@ fn HistoryBackupPanel(
                                                     }));
                                                 }
                                                 Err(e) => {
+                                                    if let Some(s) = svc.current_session_summary() {
+                                                        crate::native_services::record_history_backup_error(
+                                                            &svc,
+                                                            &s.chain,
+                                                            &s.identity_key,
+                                                            &e,
+                                                        );
+                                                    }
                                                     svc.host_log.append("warn", "history-backup", &format!("Cloud upload failed: {e}"));
+                                                    prefs.set(svc.load_history_backup_prefs());
                                                     toast.set(Some(ToastNotice {
                                                         title: "Cloud upload failed".into(),
                                                         body: Some(e),

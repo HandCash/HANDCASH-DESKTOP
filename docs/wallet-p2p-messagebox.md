@@ -57,22 +57,28 @@ a **Wallet** key in one press.
 
 ```
 SERVER_PRIVATE_KEY=<hex>
-WALLET_STORAGE_IDENTITY_KEY=0219f4d6dd298ff417997787de5ab7704630c4f6c3d4421d77647f8b2e3b7086bf   # Identity-routed Wallet
+WALLET_STORAGE_IDENTITY_KEY=03e89e3d48736fb60577fb7f19f5d7e78317cb5dad64ba5148bf4bff9938b409e1   # HandCash service root (BRC-52 delegated)
 WALLET_STORAGE_URL=https://handcash.io/services/v1/wallet-storage                                    # Resolved endpoint
 BSV_NETWORK=main
 BAP_ID=<bapId>                                                                                       # older Sign keys only
 ```
 
-A new key persists the HandCash Toolbox storage service's **identity public key**
-(`0219f4d6dd298ff417997787de5ab7704630c4f6c3d4421d77647f8b2e3b7086bf` on `main`,
-`0268c52d48e5ba57fa21b2369d79cda201646e4a8ea01d64bfa9821f61fff7f9dc` on `test`)
-rather than a hardcoded hostname. At runtime, HandCash resolves the HTTPS
-endpoint through the modular `ServiceEndpointResolver` (signed **BRC-211**
-reachability manifests first, then pluggable overlay/directory providers such as
-BRC-88/SLAP, falling back to bootstrap transport hints) and pins both the
-BRC-103/104 handshake `identityKey` and Toolbox `makeAvailable().storageIdentityKey`
-against that key (failing closed on mismatch). Legacy `wallet-storage.handcash.io`
-rows heal automatically to the pinned identity; keys made earlier on Babbage
+A new key persists HandCash's pinned **service root authority key**
+(`03e89e3d48736fb60577fb7f19f5d7e78317cb5dad64ba5148bf4bff9938b409e1`) rather than
+a hardcoded hostname or standalone worker key. At runtime, HandCash resolves the
+HTTPS endpoint (`https://handcash.io/services/v1/wallet-storage` on `main`)
+through the modular `ServiceEndpointResolver` (signed **BRC-211** reachability
+manifests first, then pluggable overlay/directory providers such as BRC-88/SLAP,
+falling back to bootstrap transport hints). During the BRC-103/104 handshake,
+HandCash verifies either a direct key match or a **BRC-52 `serverCertificate`**
+delegating the worker's dev key from `03e89e3d...`, and pins Toolbox
+`makeAvailable().storageIdentityKey` to that authenticated peer key (failing
+closed on mismatch). Existing wallets that pinned the legacy standalone worker
+keys (`0219f4d6dd298ff417997787de5ab7704630c4f6c3d4421d77647f8b2e3b7086bf` on
+`main`, `0268c52d48e5ba57fa21b2369d79cda201646e4a8ea01d64bfa9821f61fff7f9dc` on
+`test`) migrate seamlessly to a `03e89e3d...`-certified dev key without manual
+reconfiguration, and legacy `wallet-storage.handcash.io` / `workers.dev` rows
+heal automatically to the HandCash root identity; keys made earlier on Babbage
 (`storage.babbage.systems`, `staging-storage` for testnet) keep their saved URL.
 
 HandCash opens the same key against the same storage, on this session's

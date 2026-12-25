@@ -46,28 +46,46 @@ pub const DEFAULT_HANDCASH_MESSAGEBOX_URL: &str = "https://handcash.io/services/
 pub const HANDCASH_WALLET_STORAGE_SERVICE_ID_MAIN: &str = "handcash-wallet-storage";
 pub const HANDCASH_WALLET_STORAGE_SERVICE_ID_TEST: &str = "handcash-wallet-storage-test";
 
-/// Verified live Cloudflare HandCash wallet-storage identity public keys
-/// (returned in BRC-103/104 `initialResponse.identityKey` and Toolbox `makeAvailable().storageIdentityKey`).
+/// Legacy standalone Cloudflare HandCash wallet-storage identity public keys
+/// (retained as transition/migration fallbacks for pre-rotation workers and
+/// existing dev-key wallets that pinned these keys before BRC-52 delegation
+/// under [`HANDCASH_SERVICE_ROOT_KEY`]).
 pub const HANDCASH_WALLET_STORAGE_IDENTITY_KEY_MAIN: &str =
     "0219f4d6dd298ff417997787de5ab7704630c4f6c3d4421d77647f8b2e3b7086bf";
 pub const HANDCASH_WALLET_STORAGE_IDENTITY_KEY_TEST: &str =
     "0268c52d48e5ba57fa21b2369d79cda201646e4a8ea01d64bfa9821f61fff7f9dc";
 
 /// Bootstrap transport hints for first-party HandCash wallet-storage identities.
-/// Never a trust anchor: connections pin the target identity key on BRC-103/104
-/// and `makeAvailable().storageIdentityKey`, and signed BRC-211 manifests or
-/// pluggable providers take precedence.
+/// Never a trust anchor: connections pin the target identity key (or verify a
+/// BRC-52 `serverCertificate` signed by [`HANDCASH_SERVICE_ROOT_KEY`]) on
+/// BRC-103/104 and `makeAvailable().storageIdentityKey`, and signed BRC-211
+/// manifests or pluggable providers take precedence.
 pub const BOOTSTRAP_WALLET_STORAGE_URL_MAIN: &str =
     "https://handcash.io/services/v1/wallet-storage";
 pub const BOOTSTRAP_WALLET_STORAGE_URL_TEST: &str =
     "https://handcash-wallet-storage-test.bcryderman.workers.dev";
 
-pub fn default_handcash_wallet_storage_identity_key(chain: &str) -> &'static str {
-    if chain == "main" {
-        HANDCASH_WALLET_STORAGE_IDENTITY_KEY_MAIN
-    } else {
-        HANDCASH_WALLET_STORAGE_IDENTITY_KEY_TEST
-    }
+/// True when `identity_key` is one of HandCash's legacy standalone
+/// wallet-storage worker keys (pre-BRC-52 delegation).
+pub fn is_legacy_handcash_wallet_storage_identity_key(identity_key: &str) -> bool {
+    let trimmed = identity_key.trim();
+    trimmed.eq_ignore_ascii_case(HANDCASH_WALLET_STORAGE_IDENTITY_KEY_MAIN)
+        || trimmed.eq_ignore_ascii_case(HANDCASH_WALLET_STORAGE_IDENTITY_KEY_TEST)
+}
+
+/// True when `identity_key` is HandCash's root authority or a legacy
+/// standalone HandCash wallet-storage worker identity key.
+pub fn is_handcash_wallet_storage_identity_key(identity_key: &str) -> bool {
+    identity_key.trim().eq_ignore_ascii_case(HANDCASH_SERVICE_ROOT_KEY)
+        || is_legacy_handcash_wallet_storage_identity_key(identity_key)
+}
+
+/// Default HandCash wallet-storage trust anchor: the pinned HandCash root
+/// authority (`HANDCASH_SERVICE_ROOT_KEY`), which delegates to the active
+/// worker dev key via a BRC-52 `serverCertificate` (with safe transition
+/// fallback to the legacy standalone worker key).
+pub fn default_handcash_wallet_storage_identity_key(_chain: &str) -> &'static str {
+    HANDCASH_SERVICE_ROOT_KEY
 }
 
 pub fn wallet_storage_service_id_for_chain(chain: &str) -> &'static str {
@@ -78,15 +96,28 @@ pub fn wallet_storage_service_id_for_chain(chain: &str) -> &'static str {
     }
 }
 
-pub fn bootstrap_wallet_storage_endpoints_by_identity(identity_key: &str) -> &'static [&'static str] {
+pub fn bootstrap_wallet_storage_endpoints_by_identity_for_chain(
+    identity_key: &str,
+    chain: Option<&str>,
+) -> &'static [&'static str] {
     let lower = identity_key.trim();
-    if lower.eq_ignore_ascii_case(HANDCASH_WALLET_STORAGE_IDENTITY_KEY_MAIN) {
+    if lower.eq_ignore_ascii_case(HANDCASH_SERVICE_ROOT_KEY) {
+        if matches!(chain, Some(c) if c.eq_ignore_ascii_case("test")) {
+            &[BOOTSTRAP_WALLET_STORAGE_URL_TEST]
+        } else {
+            &[BOOTSTRAP_WALLET_STORAGE_URL_MAIN]
+        }
+    } else if lower.eq_ignore_ascii_case(HANDCASH_WALLET_STORAGE_IDENTITY_KEY_MAIN) {
         &[BOOTSTRAP_WALLET_STORAGE_URL_MAIN]
     } else if lower.eq_ignore_ascii_case(HANDCASH_WALLET_STORAGE_IDENTITY_KEY_TEST) {
         &[BOOTSTRAP_WALLET_STORAGE_URL_TEST]
     } else {
         &[]
     }
+}
+
+pub fn bootstrap_wallet_storage_endpoints_by_identity(identity_key: &str) -> &'static [&'static str] {
+    bootstrap_wallet_storage_endpoints_by_identity_for_chain(identity_key, None)
 }
 
 /// Map a previously persisted HandCash wallet-storage URL (including legacy
@@ -97,14 +128,14 @@ pub fn known_wallet_storage_identity_key_for_url(url: &str) -> Option<&'static s
     match norm.to_ascii_lowercase().as_str() {
         BOOTSTRAP_WALLET_STORAGE_URL_MAIN
         | "https://handcash-wallet-storage.bcryderman.workers.dev"
-        | "https://wallet-storage.handcash.io" => Some(HANDCASH_WALLET_STORAGE_IDENTITY_KEY_MAIN),
+        | "https://wallet-storage.handcash.io" => Some(HANDCASH_SERVICE_ROOT_KEY),
         BOOTSTRAP_WALLET_STORAGE_URL_TEST
         | "https://wallet-storage-test.handcash.io" => Some(HANDCASH_WALLET_STORAGE_IDENTITY_KEY_TEST),
         _ => None,
     }
 }
 
-/// Known HandCash backup origins (proxy, canonical workers.dev, and staged production domain).
+/// Known HandCash backup origins (canonical `handcash.io/services` proxy, legacy workers.dev, and staged domain).
 pub const KNOWN_HANDCASH_BACKUP_ORIGINS: &[&str] = &[
     handcash_primitives::HANDCASH_SERVICES_PROXY_URL,
     crate::health::PUBLIC_BRC_CLOUD_ORIGIN,
@@ -585,8 +616,9 @@ pub fn is_handcash_backup_service_url(services: &AppServices, url: &str) -> bool
 }
 
 /// Resolve the effective backup base URL: if `configured` belongs to the HandCash
-/// backup service (workers.dev or canonical), redirect to the latest root-signed
-/// service directory endpoint; custom user hosts are returned verbatim.
+/// backup service (proxy, legacy workers.dev, or canonical), redirect to the latest
+/// root-signed service directory endpoint and normalize legacy `brc-cloud.*.workers.dev`
+/// URLs to `https://handcash.io/services`. Custom user hosts are returned verbatim.
 pub fn resolve_history_backup_url(services: &AppServices, configured: &str) -> String {
     let trimmed = configured.trim().trim_end_matches('/');
     if trimmed.is_empty() {
@@ -594,7 +626,14 @@ pub fn resolve_history_backup_url(services: &AppServices, configured: &str) -> S
     }
     if is_handcash_backup_service_url(services, trimmed) {
         if let Some(dir) = load_cached_service_directory(services) {
-            return dir.services.history_backup.base_url;
+            let dir_url = dir.services.history_backup.base_url.trim().trim_end_matches('/');
+            if dir_url.eq_ignore_ascii_case(crate::health::PUBLIC_BRC_CLOUD_ORIGIN) {
+                return handcash_primitives::HANDCASH_SERVICES_PROXY_URL.to_string();
+            }
+            return dir_url.to_string();
+        }
+        if trimmed.eq_ignore_ascii_case(crate::health::PUBLIC_BRC_CLOUD_ORIGIN) {
+            return handcash_primitives::HANDCASH_SERVICES_PROXY_URL.to_string();
         }
     }
     trimmed.to_string()
@@ -1146,17 +1185,26 @@ pub fn resolve_service_endpoint_with_providers(
         }
     }
 
-    let bootstrap = dedupe_https(
-        bootstrap_wallet_storage_endpoints_by_identity(&identity_key).iter().copied(),
-        false,
-    );
-    if !bootstrap.is_empty() {
-        return ResolvedServiceEndpoint {
-            identity_key: Some(identity_key),
-            url: bootstrap[0].clone(),
-            candidates: bootstrap,
-            source: ServiceEndpointSource::Bootstrap,
-        };
+    if query.service_type == HANDCASH_WALLET_STORAGE_SERVICE_ID_MAIN
+        || query.service_type == HANDCASH_WALLET_STORAGE_SERVICE_ID_TEST
+    {
+        let bootstrap = dedupe_https(
+            bootstrap_wallet_storage_endpoints_by_identity_for_chain(
+                &identity_key,
+                query.chain.as_deref(),
+            )
+            .iter()
+            .copied(),
+            false,
+        );
+        if !bootstrap.is_empty() {
+            return ResolvedServiceEndpoint {
+                identity_key: Some(identity_key),
+                url: bootstrap[0].clone(),
+                candidates: bootstrap,
+                source: ServiceEndpointSource::Bootstrap,
+            };
+        }
     }
 
     let fallback = dedupe_https(query.fallback_url.as_deref(), false);
@@ -1196,18 +1244,22 @@ pub fn configured_services_overlay_url(services: &AppServices) -> String {
         .unwrap_or_else(|| DEFAULT_SERVICES_OVERLAY_URL.to_string())
 }
 
-/// Persist a custom HTTPS services overlay URL, or clear it (`None` / empty)
+/// Persist a custom HTTPS services overlay URL, or clear it (`None` / empty / HandCash root ID)
 /// to revert to [`DEFAULT_SERVICES_OVERLAY_URL`].
 pub fn set_services_overlay_url(
     services: &AppServices,
     raw_url: Option<&str>,
 ) -> Result<String, &'static str> {
     let trimmed = raw_url.map(str::trim).unwrap_or("");
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case(HANDCASH_SERVICE_ROOT_KEY) {
         let _ = services.durable.remove(SERVICES_OVERLAY_URL_STORAGE_KEY);
         return Ok(DEFAULT_SERVICES_OVERLAY_URL.to_string());
     }
     let norm = normalize_https_service_base_url(trimmed).ok_or("invalid-url")?;
+    if norm.eq_ignore_ascii_case(DEFAULT_SERVICES_OVERLAY_URL) {
+        let _ = services.durable.remove(SERVICES_OVERLAY_URL_STORAGE_KEY);
+        return Ok(DEFAULT_SERVICES_OVERLAY_URL.to_string());
+    }
     let _ = services.durable.set(SERVICES_OVERLAY_URL_STORAGE_KEY, &norm, false);
     Ok(norm)
 }
@@ -1237,11 +1289,23 @@ pub fn is_known_handcash_messagebox_url(url: &str) -> bool {
 /// Return the configured wallet-storage provider override (custom identity key or HTTPS URL),
 /// or `None` when using the default HandCash official wallet storage identity & endpoint.
 pub fn configured_wallet_storage_override(services: &AppServices) -> Option<String> {
-    services
-        .durable
-        .get(WALLET_STORAGE_PROVIDER_OVERRIDE_KEY)
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+    let raw = services.durable.get(WALLET_STORAGE_PROVIDER_OVERRIDE_KEY)?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if is_compressed_pubkey_hex(trimmed) {
+        let lower = trimmed.to_ascii_lowercase();
+        if is_handcash_wallet_storage_identity_key(&lower) {
+            return None;
+        }
+        return Some(lower);
+    }
+    let norm = normalize_https_service_base_url(trimmed)?;
+    if known_wallet_storage_identity_key_for_url(&norm).is_some() {
+        return None;
+    }
+    Some(norm)
 }
 
 /// Persist a custom wallet-storage provider (compressed 66-hex identity public key or HTTPS URL),
@@ -1257,9 +1321,7 @@ pub fn set_wallet_storage_provider(
     }
     if is_compressed_pubkey_hex(trimmed) {
         let lower = trimmed.to_ascii_lowercase();
-        if lower == HANDCASH_WALLET_STORAGE_IDENTITY_KEY_MAIN
-            || lower == HANDCASH_WALLET_STORAGE_IDENTITY_KEY_TEST
-        {
+        if is_handcash_wallet_storage_identity_key(&lower) {
             let _ = services.durable.remove(WALLET_STORAGE_PROVIDER_OVERRIDE_KEY);
             return Ok(None);
         }
@@ -1550,7 +1612,7 @@ mod tests {
         );
         assert_eq!(
             resolve_history_backup_url(&svc, "https://brc-cloud.bcryderman.workers.dev"),
-            "https://brc-cloud.bcryderman.workers.dev"
+            handcash_primitives::HANDCASH_SERVICES_PROXY_URL
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1583,7 +1645,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("hc-brc211-{nanos}"));
         let svc = AppServices::open_in(dir.clone(), false).unwrap();
 
-        // Legacy wallet-storage.handcash.io heals to live Cloudflare mainnet identity key
+        // Legacy wallet-storage.handcash.io heals to HandCash root authority + handcash.io proxy bootstrap
         let healed = resolve_wallet_storage_endpoint(
             &svc,
             None,
@@ -1592,12 +1654,12 @@ mod tests {
         );
         assert_eq!(
             healed.identity_key.as_deref(),
-            Some(HANDCASH_WALLET_STORAGE_IDENTITY_KEY_MAIN)
+            Some(HANDCASH_SERVICE_ROOT_KEY)
         );
         assert_eq!(healed.url, BOOTSTRAP_WALLET_STORAGE_URL_MAIN);
         assert_eq!(healed.source, ServiceEndpointSource::Bootstrap);
 
-        // Legacy workers.dev URL also heals to live mainnet identity key and handcash.io proxy bootstrap
+        // Legacy workers.dev URL also heals to HandCash root authority and handcash.io proxy bootstrap
         let healed_workers = resolve_wallet_storage_endpoint(
             &svc,
             None,
@@ -1606,10 +1668,28 @@ mod tests {
         );
         assert_eq!(
             healed_workers.identity_key.as_deref(),
-            Some(HANDCASH_WALLET_STORAGE_IDENTITY_KEY_MAIN)
+            Some(HANDCASH_SERVICE_ROOT_KEY)
         );
         assert_eq!(healed_workers.url, "https://handcash.io/services/v1/wallet-storage");
         assert_eq!(healed_workers.source, ServiceEndpointSource::Bootstrap);
+
+        // Existing pinned legacy standalone worker key (0219f4d6...) still resolves cleanly to handcash.io proxy
+        let legacy_pinned = resolve_wallet_storage_endpoint(
+            &svc,
+            Some(HANDCASH_WALLET_STORAGE_IDENTITY_KEY_MAIN),
+            None,
+            "main",
+        );
+        assert_eq!(
+            legacy_pinned.identity_key.as_deref(),
+            Some(HANDCASH_WALLET_STORAGE_IDENTITY_KEY_MAIN)
+        );
+        assert_eq!(legacy_pinned.url, BOOTSTRAP_WALLET_STORAGE_URL_MAIN);
+        assert_eq!(legacy_pinned.source, ServiceEndpointSource::Bootstrap);
+
+        // Messagebox on HANDCASH_SERVICE_ROOT_KEY still resolves to messagebox, not wallet storage
+        let mb = resolve_messagebox_endpoint(&svc, HANDCASH_SERVICE_ROOT_KEY);
+        assert_eq!(mb.url, DEFAULT_HANDCASH_MESSAGEBOX_URL);
 
         // Legacy Babbage stays legacy-url with no HandCash identity key
         let babbage = resolve_wallet_storage_endpoint(

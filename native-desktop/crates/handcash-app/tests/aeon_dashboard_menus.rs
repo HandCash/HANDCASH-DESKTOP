@@ -449,9 +449,13 @@ fn apps_focused_tile_panel_and_app_details_are_visible_across_viewports() {
             .iter()
             .flatten()
             .find(|n| {
-                n.attr("data-aeon-part") == Some("actions")
+                (n.attr("data-aeon-part") == Some("actions")
                     || (n.attr("role") == Some("group")
-                        && n.attr("aria-label") == Some("App actions"))
+                        && n.attr("aria-label") == Some("App actions")))
+                    && session
+                        .layout
+                        .get(n.id)
+                        .is_some_and(|l| l.abs_rect.width > 0.0 && l.abs_rect.height > 0.0)
             })
             .expect("expanded app panel or docked App actions")
             .id;

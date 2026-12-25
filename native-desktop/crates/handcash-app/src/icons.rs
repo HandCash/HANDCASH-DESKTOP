@@ -136,7 +136,7 @@ fn bundled_image_attr(
 }
 
 /// `aeon-image` attribute for the HandCash mark (`aeon` feature only; `None` on mobile/SSR builds).
-fn handcash_mark_image_attr() -> Option<dioxus::dioxus_core::AttributeValue> {
+pub(crate) fn handcash_mark_image_attr() -> Option<dioxus::dioxus_core::AttributeValue> {
     #[cfg(feature = "aeon")]
     {
         static PIXELS: OnceLock<Option<aeon_native::ImagePixels>> = OnceLock::new();
@@ -157,7 +157,7 @@ pub fn bsv_logo_image_attr() -> Option<dioxus::dioxus_core::AttributeValue> {
     None
 }
 
-fn handcash_mark_png_data_uri() -> &'static str {
+pub(crate) fn handcash_mark_png_data_uri() -> &'static str {
     static URI: OnceLock<String> = OnceLock::new();
     URI.get_or_init(|| {
         let b64 = base64::engine::general_purpose::STANDARD.encode(HANDCASH_LOGO_BLACK_GREEN_PNG);

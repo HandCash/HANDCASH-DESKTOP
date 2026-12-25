@@ -105,6 +105,9 @@ pub fn handle_brc100_request(
     if let Some(solana_action) = endpoint.strip_prefix("solana-wallet-standard/") {
         return crate::solana_bridge::handle_request(services, solana_action, headers, body_str);
     }
+    if let Err(reply) = validated_browser_origin(headers) {
+        return reply;
+    }
     if matches!(endpoint, "getVersion" | "getNetwork" | "getHeight" | "getHeaderForHeight" | "health") {
         return dispatch_brc100_request(services, http_method, path, headers, body_str);
     }
@@ -118,7 +121,7 @@ pub fn handle_brc100_request(
     let origin = resolved.principal_key.clone();
     let caller_host = resolved.caller_host.clone();
     let caller_identity = resolved.identity.clone();
-    let Some(owner) = services.current_session_summary() else {
+    let Some(owner) = services.active_display_session_summary() else {
         if endpoint == "isAuthenticated" {
             return json_reply(200, json!({ "authenticated": false }));
         }
@@ -171,7 +174,7 @@ pub fn handle_brc100_request(
             return err_reply(403, "PERMISSION_DENIED", "Connection was not approved.");
         }
         // Never persist or grant a late approval onto a different account/session.
-        if !services.current_session_summary().is_some_and(|now| {
+        if !services.active_display_session_summary().is_some_and(|now| {
             now.identity_key == owner.identity_key
                 && now.account_id == owner.account_id
                 && now.generation == owner.generation
@@ -195,6 +198,24 @@ pub fn handle_brc100_request(
             };
             let _ = services.save_connected_app(record.clone());
             persisted_app = Some(record);
+        }
+        // Connect explicitly grants CONNECT_GRANTED_SCOPES (including public identity key),
+        // so avoid double-prompting on getPublicKey(identityKey: true) right after connect
+        // unless the caller specifically requested pairwise scope or Solana connect.
+        let requested_pairwise_identity = endpoint == "getPublicKey"
+            && body_val
+                .get("identityKey")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            && matches!(
+                resolve_requested_identity_scope(&body_val, headers),
+                Ok(Some("pairwise"))
+            );
+        if endpoint != "solana:connect" && !requested_pairwise_identity {
+            identity_key_grants()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(session_grant_key.clone());
         }
         services.record_wallet_event(
             &owner,
@@ -240,6 +261,18 @@ pub fn handle_brc100_request(
                         403,
                         "IDENTITY_KEY_DENIED",
                         "Account identity key disclosure was not approved. Pass identityScope: 'pairwise' for an unlinkable key.",
+                    );
+                }
+                // Never record an identity-key grant if the active account/session changed during approval.
+                if !services.active_display_session_summary().is_some_and(|now| {
+                    now.identity_key == owner.identity_key
+                        && now.account_id == owner.account_id
+                        && now.generation == owner.generation
+                }) {
+                    return err_reply(
+                        403,
+                        "SESSION_CHANGED",
+                        "Wallet session changed during approval.",
                     );
                 }
                 identity_key_grants()
@@ -317,7 +350,7 @@ pub fn handle_brc100_request(
         }
     }
     // Never apply a late approval to another account or a newly unlocked session.
-    if !services.current_session_summary().is_some_and(|now| {
+    if !services.active_display_session_summary().is_some_and(|now| {
         now.identity_key == owner.identity_key
             && now.account_id == owner.account_id
             && now.generation == owner.generation
@@ -2359,6 +2392,117 @@ fn dispatch_brc100_request_with_caller(
         _ => {}
     }
 
+    // Route BRC-100 calls to the currently selected wallet when viewing an account
+    // held on another device: serve read-only identity/handle/address queries directly
+    // without moving, block non-mutating toolbox queries fast (409 ACCOUNT_READ_ONLY)
+    // so viewing never triggers a slow cross-device move or leaks Wallet 0, and take the
+    // viewed account only before explicit signing/spending/claiming/mutating actions.
+    if let Some(viewed_idx) = services.persisted_viewed_account_index() {
+        if let Some(viewed_summary) = services.view_account_summary(viewed_idx) {
+            if endpoint == "getPublicKey"
+                && body
+                    .get("identityKey")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+            {
+                let scope = match resolve_requested_identity_scope(&body, headers) {
+                    Ok(s) => s,
+                    Err(reply) => return reply,
+                };
+                if scope != Some("pairwise") {
+                    return json_reply(200, json!({ "publicKey": viewed_summary.identity_key }));
+                }
+            } else if endpoint == "getLegacyAddress" {
+                return json_reply(200, json!({ "address": viewed_summary.address }));
+            } else if endpoint == "getClaimedCloudHandle" {
+                return get_claimed_cloud_handle_verified(services, &viewed_summary);
+            } else if endpoint == "listCertificates" {
+                let certs = load_certificates(services, &viewed_summary.identity_key);
+                let certifiers: Vec<String> = body
+                    .get("certifiers")
+                    .and_then(Value::as_array)
+                    .map(|a| a.iter().filter_map(|v| v.as_str().map(ToString::to_string)).collect())
+                    .unwrap_or_default();
+                let types: Vec<String> = body
+                    .get("types")
+                    .and_then(Value::as_array)
+                    .map(|a| a.iter().filter_map(|v| v.as_str().map(ToString::to_string)).collect())
+                    .unwrap_or_default();
+                let filtered: Vec<Value> = certs
+                    .into_iter()
+                    .filter(|c| {
+                        let cert_ok = certifiers.is_empty()
+                            || c.get("certifier").and_then(Value::as_str).is_some_and(|x| certifiers.iter().any(|q| q.eq_ignore_ascii_case(x)));
+                        let type_ok = types.is_empty()
+                            || c.get("type").and_then(Value::as_str).is_some_and(|x| types.iter().any(|q| q == x));
+                        cert_ok && type_ok
+                    })
+                    .map(strip_internal_certificate_meta)
+                    .collect();
+                return json_reply(200, json!({ "totalCertificates": filtered.len(), "certificates": filtered }));
+            }
+        }
+        let requires_account_move = matches!(
+            endpoint.as_str(),
+            "createAction"
+                | "signAction"
+                | "abortAction"
+                | "internalizeAction"
+                | "relinquishOutput"
+                | "createSignature"
+                | "createHmac"
+                | "encrypt"
+                | "decrypt"
+                | "acquireCertificate"
+                | "proveCertificate"
+                | "relinquishCertificate"
+                | "revealCounterpartyKeyLinkage"
+                | "revealSpecificKeyLinkage"
+                | "claimCloudHandle"
+                | "upgradeClaimedHandleIptnft"
+                | "issueHandle"
+                | "createAdminIdentityProof"
+                | "issueBntAsset"
+                | "issueCountersignedAsset"
+                | "mintBntAsset"
+                | "transferBntAsset"
+                | "transferCountersignedAsset"
+                | "retireCountersignedAsset"
+                | "renewCountersignedBeacon"
+                | "releaseCountersignedBeacon"
+                | "claimReleasedIptAsset"
+                | "createDirectOffer"
+                | "buyDirectOffer"
+                | "cancelDirectOffer"
+                | "collectDirectOfferProceeds"
+                | "beginHandCashImport"
+                | "completeHandCashImport"
+                | "sendCoins"
+                | "withdrawLtc"
+                | "sendArcUsd"
+                | "executeArcUsdcFractionalize"
+                | "executeArcUsdcRedeem"
+        );
+        if !requires_account_move {
+            return err_reply(
+                409,
+                "ACCOUNT_READ_ONLY",
+                "This wallet is held on another device (view-only). Only signing or spending actions move it to this device.",
+            );
+        }
+        if let Err(err) = services
+            .engine
+            .runtime_handle()
+            .block_on(services.take_viewed_account_for_spend(viewed_idx))
+        {
+            return err_reply(
+                409,
+                "ACCOUNT_MOVE_FAILED",
+                &format!("Could not activate selected wallet: {err}"),
+            );
+        }
+    }
+
     let guard = services.session.lock().unwrap_or_else(|e| e.into_inner());
     let Some(active) = guard.as_ref() else {
         return err_reply(
@@ -3936,7 +4080,7 @@ fn dispatch_brc100_request_with_caller(
             json!({
                 "address": summary.address,
                 "identityKey": summary.identity_key,
-                "handle": summary.handle,
+                "handle": handcash_primitives::vault::sanitize_vault_handle(&summary.handle),
                 "chain": summary.chain,
             }),
         ),
@@ -3982,7 +4126,7 @@ fn dispatch_brc100_request_with_caller(
             complete_handcash_import(services, &origin, &summary, &body)
         }
         "claimCloudHandle" => claim_cloud_handle(services, &summary, &deriver, &body),
-        "clearClaimedCloudHandle" => clear_claimed_cloud_handle(services, &summary),
+        "clearClaimedCloudHandle" => clear_claimed_cloud_handle_with_body(services, &summary, &body),
         "getClaimedCloudHandle" => get_claimed_cloud_handle_verified(services, &summary),
         "issueHandle" => {
             let origin = request_origin(headers).unwrap_or_default();
@@ -6577,6 +6721,7 @@ pub const BRC169_HANDLE_CERT_TYPE: &str = "XgCFdUfxEcI+3xtDjsIuSAjMl5EwzCUjsQc45
 /// Pinned certifier public key for `HOME_HANDLE_DOMAIN`.
 pub const HOME_HANDLE_CERTIFIER_PUB: &str =
     "03e89e3d48736fb60577fb7f19f5d7e78317cb5dad64ba5148bf4bff9938b409e1";
+const CLAIMED_HANDLES_STORAGE_KEY: &str = "handcash.brc169.claimedHandles.v1";
 const CLAIMED_HANDLE_STORAGE_KEY: &str = "handcash.brc169.claimedHandle.v1";
 const LEGACY_CLAIMED_HANDLE_KEY_BASE: &str = "handcash.brc100.claimedHandle";
 /// Single-use handle-issuance grant lifetime (`src/wallet/handleIssuance.ts`).
@@ -7099,12 +7244,177 @@ pub struct ClaimedHandleState {
     pub ipt: Option<ClaimedHandleIpt>,
 }
 
+fn claimed_handles_storage_key(summary: &crate::state::SessionSummary) -> String {
+    let ik = summary.identity_key.trim().to_ascii_lowercase();
+    format!("{CLAIMED_HANDLES_STORAGE_KEY}:wallet:{}:{}:{ik}", summary.chain, summary.account_index)
+}
+
 fn claimed_handle_storage_keys(summary: &crate::state::SessionSummary) -> [String; 2] {
     let ik = summary.identity_key.trim().to_ascii_lowercase();
     [
         format!("{CLAIMED_HANDLE_STORAGE_KEY}:wallet:{}:{}:{ik}", summary.chain, summary.account_index),
         format!("{LEGACY_CLAIMED_HANDLE_KEY_BASE}:wallet:{}:{}:{ik}", summary.chain, summary.account_index),
     ]
+}
+
+fn parse_claimed_handle_value(v: &Value, expected_ik: &str) -> Option<ClaimedHandleState> {
+    let handle = v
+        .get("handle")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().trim_start_matches(['$', '@']).to_ascii_lowercase())
+        .filter(|s| !s.is_empty())?;
+    let identity_key = v
+        .get("identityKey")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| expected_ik.to_ascii_lowercase());
+    if !expected_ik.is_empty() && !identity_key.eq_ignore_ascii_case(expected_ik) {
+        return None;
+    }
+    let claimed_at = v.get("claimedAt").and_then(Value::as_i64).unwrap_or(0);
+    let display = v
+        .get("display")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| format_fully_qualified_handle(&handle, HOME_HANDLE_DOMAIN));
+    let certificate = v.get("certificate").filter(|c| c.is_object()).cloned();
+    let ipt = parse_claimed_handle_ipt(v, &handle, &identity_key);
+    Some(ClaimedHandleState {
+        handle,
+        display,
+        identity_key,
+        claimed_at,
+        certificate,
+        ipt,
+    })
+}
+
+/// Read all locally persisted claimed handles for `summary` (multi-handle store + legacy fallback).
+pub fn read_claimed_cloud_handles(
+    services: &AppServices,
+    summary: &crate::state::SessionSummary,
+) -> Vec<ClaimedHandleState> {
+    let ik = summary.identity_key.trim().to_ascii_lowercase();
+    let mut by_handle: std::collections::BTreeMap<String, ClaimedHandleState> =
+        std::collections::BTreeMap::new();
+    let mut merge = |st: ClaimedHandleState| {
+        let norm = st.handle.to_ascii_lowercase();
+        match by_handle.get_mut(&norm) {
+            None => {
+                by_handle.insert(norm, st);
+            }
+            Some(prev) => {
+                if st.claimed_at > prev.claimed_at {
+                    prev.claimed_at = st.claimed_at;
+                    if !st.display.trim().is_empty() {
+                        prev.display = st.display;
+                    }
+                }
+                if prev.certificate.is_none() && st.certificate.is_some() {
+                    prev.certificate = st.certificate;
+                }
+                if prev.ipt.is_none() && st.ipt.is_some() {
+                    prev.ipt = st.ipt;
+                }
+            }
+        }
+    };
+    let multi_key = claimed_handles_storage_key(summary);
+    if let Some(raw) = services.durable.get(&multi_key) {
+        if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(&raw) {
+            for item in &arr {
+                if let Some(st) = parse_claimed_handle_value(item, &ik) {
+                    merge(st);
+                }
+            }
+        }
+    }
+    for key in claimed_handle_storage_keys(summary) {
+        let Some(raw) = services.durable.get(&key) else {
+            continue;
+        };
+        let Ok(v) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        if let Some(st) = parse_claimed_handle_value(&v, &ik) {
+            merge(st);
+        }
+    }
+    let mut out: Vec<ClaimedHandleState> = by_handle.into_values().collect();
+    out.sort_by(|a, b| b.claimed_at.cmp(&a.claimed_at).then_with(|| a.handle.cmp(&b.handle)));
+    out
+}
+
+/// Persist a claimed handle by upserting into the multi-handle store (preserving all
+/// previously owned handles on this account) and updating the legacy single-slot keys
+/// with the primary handle for backwards compatibility.
+pub(crate) fn upsert_claimed_cloud_handle(
+    services: &AppServices,
+    summary: &crate::state::SessionSummary,
+    state: &ClaimedHandleState,
+) {
+    let mut list = read_claimed_cloud_handles(services, summary);
+    let norm = state.handle.trim().trim_start_matches(['$', '@']).to_ascii_lowercase();
+    if norm.is_empty() {
+        return;
+    }
+    let mut next = state.clone();
+    next.handle = norm.clone();
+    next.identity_key = state.identity_key.trim().to_ascii_lowercase();
+    if let Some(existing) = list.iter_mut().find(|h| h.handle.eq_ignore_ascii_case(&norm)) {
+        if next.certificate.is_none() {
+            next.certificate = existing.certificate.clone();
+        }
+        if next.ipt.is_none() {
+            next.ipt = existing.ipt.clone();
+        }
+        *existing = next.clone();
+    } else {
+        list.push(next.clone());
+    }
+    list.sort_by(|a, b| b.claimed_at.cmp(&a.claimed_at).then_with(|| a.handle.cmp(&b.handle)));
+    let multi_key = claimed_handles_storage_key(summary);
+    if let Ok(encoded_list) = serde_json::to_string(&list) {
+        let _ = services.durable.set(&multi_key, &encoded_list, false);
+    }
+    if let Some(primary) = list.first() {
+        if let Ok(encoded) = serde_json::to_string(primary) {
+            for key in claimed_handle_storage_keys(summary) {
+                let _ = services.durable.set(&key, &encoded, false);
+            }
+        }
+    }
+}
+
+fn remove_claimed_cloud_handle(
+    services: &AppServices,
+    summary: &crate::state::SessionSummary,
+    handle: &str,
+) {
+    let norm = handle.trim().trim_start_matches(['$', '@']).to_ascii_lowercase();
+    let mut list = read_claimed_cloud_handles(services, summary);
+    list.retain(|h| !h.handle.eq_ignore_ascii_case(&norm));
+    let multi_key = claimed_handles_storage_key(summary);
+    if list.is_empty() {
+        services.durable.remove(&multi_key);
+        for key in claimed_handle_storage_keys(summary) {
+            services.durable.remove(&key);
+        }
+    } else {
+        if let Ok(encoded_list) = serde_json::to_string(&list) {
+            let _ = services.durable.set(&multi_key, &encoded_list, false);
+        }
+        if let Some(primary) = list.first() {
+            if let Ok(encoded) = serde_json::to_string(primary) {
+                for key in claimed_handle_storage_keys(summary) {
+                    let _ = services.durable.set(&key, &encoded, false);
+                }
+            }
+        }
+    }
 }
 
 pub(crate) fn resolve_handles_base_url(services: &AppServices) -> String {
@@ -7124,39 +7434,12 @@ pub(crate) fn resolve_handles_base_url(services: &AppServices) -> String {
         .to_string()
 }
 
-/// Read the locally persisted claimed handle for the active account.
+/// Read the primary locally persisted claimed handle for the active account.
 pub fn read_claimed_cloud_handle(
     services: &AppServices,
     summary: &crate::state::SessionSummary,
 ) -> Option<ClaimedHandleState> {
-    for key in claimed_handle_storage_keys(summary) {
-        let Some(raw) = services.durable.get(&key) else {
-            continue;
-        };
-        let Ok(v) = serde_json::from_str::<Value>(&raw) else {
-            continue;
-        };
-        let Some(handle) = v.get("handle").and_then(Value::as_str).map(ToString::to_string) else {
-            continue;
-        };
-        let Some(identity_key) = v.get("identityKey").and_then(Value::as_str).map(|s| s.to_ascii_lowercase()) else {
-            continue;
-        };
-        let Some(claimed_at) = v.get("claimedAt").and_then(Value::as_i64) else {
-            continue;
-        };
-        let certificate = v.get("certificate").filter(|c| c.is_object()).cloned();
-        let ipt = parse_claimed_handle_ipt(&v, &handle, &identity_key);
-        return Some(ClaimedHandleState {
-            display: format_fully_qualified_handle(&handle, HOME_HANDLE_DOMAIN),
-            handle,
-            identity_key,
-            claimed_at,
-            certificate,
-            ipt,
-        });
-    }
-    None
+    read_claimed_cloud_handles(services, summary).into_iter().next()
 }
 
 fn persist_claimed_cloud_handle(
@@ -7164,11 +7447,7 @@ fn persist_claimed_cloud_handle(
     summary: &crate::state::SessionSummary,
     state: &ClaimedHandleState,
 ) {
-    if let Ok(encoded) = serde_json::to_string(state) {
-        for key in claimed_handle_storage_keys(summary) {
-            let _ = services.durable.set(&key, &encoded, false);
-        }
-    }
+    upsert_claimed_cloud_handle(services, summary, state);
 }
 
 /// Record a durable `mint-collectable` Activity entry for a server-minted handle IPT
@@ -7408,26 +7687,13 @@ pub(crate) fn sync_held_handle_certificate(
             return false;
         };
         let wanted_serial = cert.get("serialNumber").and_then(Value::as_str);
-        let mut already_held = false;
-        certs.retain(|c| {
-            let is_handle_cert = c.get("type").and_then(Value::as_str) == Some(BRC169_HANDLE_CERT_TYPE)
-                && c.get("certifier")
-                    .and_then(Value::as_str)
-                    .is_some_and(|s| s.eq_ignore_ascii_case(&pinned_lower));
-            if !is_handle_cert {
-                return true;
-            }
-            if let Some(ws) = wanted_serial {
-                if c.get("serialNumber").and_then(Value::as_str) == Some(ws) {
-                    already_held = true;
-                    return true;
-                }
-            }
-            false
-        });
-        if !already_held {
-            certs.push(cert);
+        // Multi-handle support: keep all previously held BRC-169 handle certificates
+        // instead of relinquishing them when acquiring another handle; only deduplicate
+        // by serialNumber.
+        if let Some(ws) = wanted_serial {
+            certs.retain(|c| c.get("serialNumber").and_then(Value::as_str) != Some(ws));
         }
+        certs.push(cert);
         save_certificates(services, identity_key, &certs);
         return true;
     }
@@ -7442,11 +7708,31 @@ pub(crate) fn sync_held_handle_certificate(
     true
 }
 
+/// Clear local claimed handle cache (either a specific handle when `body.handle` is
+/// provided, or all claimed handles and held handle certificates when omitted).
+pub fn clear_claimed_cloud_handle_with_body(
+    services: &AppServices,
+    summary: &crate::state::SessionSummary,
+    body: &Value,
+) -> BridgeReply {
+    if let Some(raw_h) = body
+        .get("handle")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        remove_claimed_cloud_handle(services, summary, raw_h);
+        return json_reply(200, json!({ "cleared": true, "handle": raw_h.trim_start_matches(['$', '@']).to_ascii_lowercase() }));
+    }
+    clear_claimed_cloud_handle(services, summary)
+}
+
 /// Clear local claimed handle cache and relinquish held handle certificates.
 pub fn clear_claimed_cloud_handle(
     services: &AppServices,
     summary: &crate::state::SessionSummary,
 ) -> BridgeReply {
+    services.durable.remove(&claimed_handles_storage_key(summary));
     for key in claimed_handle_storage_keys(summary) {
         services.durable.remove(&key);
     }
@@ -7843,91 +8129,117 @@ pub fn get_claimed_cloud_handle_verified_with_base(
     base_url: &str,
     pinned_certifier: &str,
 ) -> BridgeReply {
-    let Some(local) = read_claimed_cloud_handle(services, summary) else {
+    let locals = read_claimed_cloud_handles(services, summary);
+    if locals.is_empty() {
         return json_reply(200, Value::Null);
-    };
-    let url = format!(
-        "{}/.well-known/metanet-handles/resolve?handle={}",
-        base_url.trim_end_matches('/'),
-        local.handle
-    );
+    }
     let Ok(client) = reqwest::blocking::Client::builder()
         .timeout(std::time::Duration::from_secs(10))
         .build()
     else {
-        return json_reply(200, json!(local));
+        let mut primary = json!(locals[0]);
+        if let Some(obj) = primary.as_object_mut() {
+            obj.insert("handles".into(), json!(locals));
+        }
+        return json_reply(200, primary);
     };
-    let Ok(resp) = client.get(&url).header("Accept", "application/json").send() else {
-        return json_reply(200, json!(local));
-    };
-    let status = resp.status().as_u16();
-    if status == 404 || status == 410 {
-        let _ = clear_claimed_cloud_handle(services, summary);
-        return json_reply(200, Value::Null);
-    }
-    if !resp.status().is_success() {
-        return json_reply(200, json!(local));
-    }
-    let Ok(data) = resp.json::<Value>() else {
-        return json_reply(200, json!(local));
-    };
-    let Some(resp_handle) = data.get("handle").and_then(Value::as_str).map(|s| s.to_ascii_lowercase()) else {
-        return json_reply(200, json!(local));
-    };
-    let Some(resp_domain) = data.get("domain").and_then(Value::as_str).map(|s| s.to_ascii_lowercase()) else {
-        return json_reply(200, json!(local));
-    };
-    let Some(resp_ik) = data.get("identityKey").and_then(Value::as_str).map(|s| s.to_ascii_lowercase()) else {
-        return json_reply(200, json!(local));
-    };
-    if resp_handle != local.handle {
-        return json_reply(200, json!(local));
-    }
-    let cert = match verify_handle_certificate_with_server_cert(
-        data.get("certificate").unwrap_or(&Value::Null),
-        &resp_handle,
-        &resp_domain,
-        &resp_ik,
-        if resp_domain == HOME_HANDLE_DOMAIN { Some(pinned_certifier) } else { None },
-        data.get("serverCertificate"),
-    ) {
-        HandleCertificateVerdict::Verified(c) => c,
-        HandleCertificateVerdict::Refused(_) => return json_reply(200, json!(local)),
-    };
-    if resp_ik != local.identity_key.to_ascii_lowercase() {
-        let _ = clear_claimed_cloud_handle(services, summary);
-        return json_reply(200, Value::Null);
-    }
-    let remote_ipt = parse_claimed_handle_ipt(&data, &resp_handle, &resp_ik);
-    let next = ClaimedHandleState {
-        handle: local.handle.clone(),
-        display: format_fully_qualified_handle(&resp_handle, &resp_domain),
-        identity_key: local.identity_key.clone(),
-        claimed_at: local.claimed_at,
-        certificate: Some(cert),
-        ipt: remote_ipt.or_else(|| local.ipt.clone()),
-    };
-    if next != local {
-        persist_claimed_cloud_handle(services, summary, &next);
-    }
-    if let Some(ref ipt_info) = next.ipt {
-        record_claimed_handle_ipt_activity(services, summary, &next.handle, ipt_info, "handcash");
-    }
-    if let Some(wc) = data.get("walletCertificate").filter(|v| !v.is_null()) {
-        let active_deriver = services
-            .session
-            .lock()
-            .ok()
-            .and_then(|g| g.as_ref().map(|s| s.deriver.clone()));
-        let _ = sync_held_handle_certificate(
-            services,
-            &local.identity_key,
-            Some(wc),
-            pinned_certifier,
-            active_deriver.as_ref(),
+    let mut verified_handles: Vec<ClaimedHandleState> = Vec::with_capacity(locals.len());
+    for local in locals {
+        let url = format!(
+            "{}/.well-known/metanet-handles/resolve?handle={}",
+            base_url.trim_end_matches('/'),
+            local.handle
         );
+        let Ok(resp) = client.get(&url).header("Accept", "application/json").send() else {
+            verified_handles.push(local);
+            continue;
+        };
+        let status = resp.status().as_u16();
+        if status == 404 || status == 410 {
+            remove_claimed_cloud_handle(services, summary, &local.handle);
+            continue;
+        }
+        if !resp.status().is_success() {
+            verified_handles.push(local);
+            continue;
+        }
+        let Ok(data) = resp.json::<Value>() else {
+            verified_handles.push(local);
+            continue;
+        };
+        let Some(resp_handle) = data.get("handle").and_then(Value::as_str).map(|s| s.to_ascii_lowercase()) else {
+            verified_handles.push(local);
+            continue;
+        };
+        let Some(resp_domain) = data.get("domain").and_then(Value::as_str).map(|s| s.to_ascii_lowercase()) else {
+            verified_handles.push(local);
+            continue;
+        };
+        let Some(resp_ik) = data.get("identityKey").and_then(Value::as_str).map(|s| s.to_ascii_lowercase()) else {
+            verified_handles.push(local);
+            continue;
+        };
+        if resp_handle != local.handle {
+            verified_handles.push(local);
+            continue;
+        }
+        let cert = match verify_handle_certificate_with_server_cert(
+            data.get("certificate").unwrap_or(&Value::Null),
+            &resp_handle,
+            &resp_domain,
+            &resp_ik,
+            if resp_domain == HOME_HANDLE_DOMAIN { Some(pinned_certifier) } else { None },
+            data.get("serverCertificate"),
+        ) {
+            HandleCertificateVerdict::Verified(c) => c,
+            HandleCertificateVerdict::Refused(_) => {
+                verified_handles.push(local);
+                continue;
+            }
+        };
+        if resp_ik != local.identity_key.to_ascii_lowercase() {
+            remove_claimed_cloud_handle(services, summary, &local.handle);
+            continue;
+        }
+        let remote_ipt = parse_claimed_handle_ipt(&data, &resp_handle, &resp_ik);
+        let next = ClaimedHandleState {
+            handle: local.handle.clone(),
+            display: format_fully_qualified_handle(&resp_handle, &resp_domain),
+            identity_key: local.identity_key.clone(),
+            claimed_at: local.claimed_at,
+            certificate: Some(cert),
+            ipt: remote_ipt.or_else(|| local.ipt.clone()),
+        };
+        if next != local {
+            persist_claimed_cloud_handle(services, summary, &next);
+        }
+        if let Some(ref ipt_info) = next.ipt {
+            record_claimed_handle_ipt_activity(services, summary, &next.handle, ipt_info, "handcash");
+        }
+        if let Some(wc) = data.get("walletCertificate").filter(|v| !v.is_null()) {
+            let active_deriver = services
+                .session
+                .lock()
+                .ok()
+                .and_then(|g| g.as_ref().map(|s| s.deriver.clone()));
+            let _ = sync_held_handle_certificate(
+                services,
+                &local.identity_key,
+                Some(wc),
+                pinned_certifier,
+                active_deriver.as_ref(),
+            );
+        }
+        verified_handles.push(next);
     }
-    json_reply(200, json!(next))
+    if verified_handles.is_empty() {
+        return json_reply(200, Value::Null);
+    }
+    let mut primary = json!(verified_handles[0]);
+    if let Some(obj) = primary.as_object_mut() {
+        obj.insert("handles".into(), json!(verified_handles));
+    }
+    json_reply(200, primary)
 }
 
 /// Upgrade an existing certificate-only claimed handle to a supply-1 IPT NFT
@@ -8449,6 +8761,9 @@ pub fn issue_handle_certificate_with_base(
                 ipt: ipt.clone(),
             };
             persist_claimed_cloud_handle(services, summary, &state);
+            if let Some(ref ipt_info) = state.ipt {
+                record_claimed_handle_ipt_activity(services, summary, &state.handle, ipt_info, origin);
+            }
             if let Some(wc) = wallet_cert.as_ref() {
                 sync_held_handle_certificate(services, &scope.identity_key, Some(wc), pinned_certifier, Some(deriver));
             }
@@ -13062,6 +13377,286 @@ mod brc100_extended_tests {
         assert_eq!(super::utc_calendar_month_start_ms(1_797_953_400_000), 1_796_083_200_000);
         // 2024-02-29T23:59:59Z (leap year) = 1709251199000 ms -> 2024-02-01T00:00:00Z = 1706745600000 ms
         assert_eq!(super::utc_calendar_month_start_ms(1_709_251_199_000), 1_706_745_600_000);
+
+        svc.lock();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multi_handle_ownership_retains_certs_and_resurfaces_overwritten_ipt() {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("hc-multi-handle-{nanos}"));
+        let svc = AppServices::open_in(dir.clone(), false).unwrap();
+        let (summary, _) = svc.create_vault("multihandle", "password1234", "main").unwrap();
+        let deriver = svc
+            .session
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .deriver
+            .clone();
+
+        // Simulate an earlier $brandonc IPT handle whose single-slot key was overwritten,
+        // leaving only its durable handle-ipt:* activity record.
+        let brandon_ipt = ClaimedHandleIpt {
+            asset_id: format!("{}_0", "aa".repeat(32)),
+            outpoint: format!("{}_0", "bb".repeat(32)),
+            txid: Some("bb".repeat(32)),
+            deploy_outpoint: None,
+            beacon_outpoint: None,
+            issuer_identity_key: Some(HOME_HANDLE_CERTIFIER_PUB.to_string()),
+            fee_mode: None,
+        };
+        record_claimed_handle_ipt_activity(&svc, &summary, "brandonc", &brandon_ipt, "handcash");
+
+        // Claim a second handle via upsert_claimed_cloud_handle.
+        let second = ClaimedHandleState {
+            handle: "second".into(),
+            display: format!("@second@{HOME_HANDLE_DOMAIN}"),
+            identity_key: summary.identity_key.to_ascii_lowercase(),
+            claimed_at: 2_000_000,
+            certificate: None,
+            ipt: None,
+        };
+        upsert_claimed_cloud_handle(&svc, &summary, &second);
+
+        // Both $second and re-surfaced $brandonc must appear in claimed_handles_for & IdentityCards.
+        let handles = svc.claimed_handles_for(&summary.chain, summary.account_index, &summary.identity_key);
+        assert_eq!(handles.len(), 2, "handles={handles:?}");
+        assert!(handles.iter().any(|h| h.handle == "second"));
+        let brandon = handles.iter().find(|h| h.handle == "brandonc").expect("brandonc re-surfaced");
+        assert_eq!(brandon.ipt.as_ref().map(|i| i.asset_id.as_str()), Some(brandon_ipt.asset_id.as_str()));
+
+        let cards = svc.build_identity_cards(&summary);
+        assert_eq!(cards.len(), 3, "expected key + 2 handle cards");
+        assert!(cards.iter().any(|c| c.kind == "handle" && c.title == "$brandonc" && c.ipt_asset_id.is_some()));
+        assert!(cards.iter().any(|c| c.kind == "handle" && c.title == "$second"));
+
+        // Syncing two distinct BRC-169 handle certificates must keep BOTH instead of relinquishing the first.
+        let certifier_sk = SecretKeyBytes::from_hex("0000000000000000000000000000000000000000000000000000000000000017").unwrap();
+        let certifier_pub = certifier_sk.public_key_hex().unwrap().to_ascii_lowercase();
+        let s1 = "11".repeat(32);
+        let s2 = "22".repeat(32);
+        let c1 = make_signed_brc52_wallet_cert(&certifier_sk, &summary.identity_key, BRC169_HANDLE_CERT_TYPE, "brandonc", &s1);
+        let c2 = make_signed_brc52_wallet_cert(&certifier_sk, &summary.identity_key, BRC169_HANDLE_CERT_TYPE, "second", &s2);
+        assert!(sync_held_handle_certificate(&svc, &summary.identity_key, Some(&c1), &certifier_pub, Some(&deriver)));
+        assert!(sync_held_handle_certificate(&svc, &summary.identity_key, Some(&c2), &certifier_pub, Some(&deriver)));
+        let held = load_certificates(&svc, &summary.identity_key);
+        assert_eq!(held.len(), 2, "must retain both handle certificates, got {held:?}");
+
+        svc.lock();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn make_signed_brc52_wallet_cert(
+        certifier_sk: &SecretKeyBytes,
+        subject_ik: &str,
+        cert_type: &str,
+        handle: &str,
+        serial_hex: &str,
+    ) -> Value {
+        let certifier_pub = certifier_sk.public_key_hex().unwrap().to_ascii_lowercase();
+        let subject_lower = subject_ik.to_ascii_lowercase();
+        let serial_b64 = BASE64.encode(decode_hex(serial_hex).unwrap());
+        let certifier_deriver = KeyDeriver::new(certifier_sk.clone());
+        let field_key = sha256(format!("fk:{serial_b64}:handle").as_bytes());
+        let enc_sym = certifier_deriver
+            .encrypt(
+                (2, "certificate field encryption"),
+                &format!("{serial_b64} handle"),
+                Counterparty::PublicKeyHex(subject_lower.clone()),
+                &field_key,
+            )
+            .unwrap();
+        let mut unsigned = json!({
+            "type": cert_type,
+            "serialNumber": serial_b64,
+            "subject": subject_lower,
+            "certifier": certifier_pub,
+            "revocationOutpoint": format!("{}.0", "00".repeat(32)),
+            "fields": { "handle": handle },
+            "keyringRevealer": "certifier",
+            "keyringForSubject": { "handle": BASE64.encode(&enc_sym) },
+        });
+        let preimage = serialize_brc52_certificate_preimage(&unsigned).unwrap();
+        let key_id = format!("{} {}", cert_type, serial_b64);
+        let signing_key = certifier_deriver
+            .derive_private_key((2, "certificate signature"), &key_id, Counterparty::Anyone)
+            .unwrap();
+        let sig = handcash_primitives::keys::sign_ecdsa_der(&signing_key, &sha256(&preimage)).unwrap();
+        unsigned["signature"] = json!(encode_hex(&sig));
+        unsigned
+    }
+
+    #[test]
+    fn viewed_wallet_routes_get_public_key_and_fails_closed_on_claim() {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("hc-viewed-wallet-route-{nanos}"));
+        let svc = AppServices::open_in(dir.clone(), false).unwrap();
+        let (w0, _) = svc.create_vault("viewedroute", "password1234", "main").unwrap();
+        let (_row1, w1) = svc.create_vault_account().expect("create wallet 1");
+        svc.switch_vault_account(0).expect("switch back to wallet 0");
+        assert_ne!(w0.identity_key, w1.identity_key);
+
+        let store_key = format!("handcash.vault-accounts.v1:{}", w0.identity_key);
+        let mut store_val: Value = serde_json::from_str(&svc.durable.get(&store_key).unwrap()).unwrap();
+        if let Some(arr) = store_val.get_mut("accounts").and_then(Value::as_array_mut) {
+            for item in arr.iter_mut() {
+                if item.get("index").and_then(Value::as_u64) == Some(1) {
+                    item.as_object_mut().unwrap().insert(
+                        "holding".into(),
+                        json!({ "kind": "elsewhere", "deviceId": "phone-1" }),
+                    );
+                }
+            }
+        }
+        svc.durable.set(&store_key, &store_val.to_string(), false);
+        svc.set_network_disabled(true);
+
+        // Select Wallet 1 in view-only mode while Wallet 0 remains the signing session.
+        svc.set_persisted_viewed_account_index(Some(1));
+        let displayed = svc.active_display_session_summary().expect("displayed");
+        assert_eq!(displayed.account_index, 1);
+        assert_eq!(displayed.identity_key, w1.identity_key);
+
+        // /getPublicKey (identityKey=true) must return Wallet 1's key, not Wallet 0's.
+        let headers = HashMap::from([("origin".into(), "https://market.handcash.io".into())]);
+        let pk_res = super::dispatch_brc100_request(
+            &svc,
+            "POST",
+            "/getPublicKey",
+            &headers,
+            &json!({ "identityKey": true }).to_string(),
+        );
+        assert_eq!(pk_res.status, 200, "pk_res={}", pk_res.body);
+        let pk_val: Value = serde_json::from_str(&pk_res.body).unwrap();
+        assert_eq!(pk_val["publicKey"], w1.identity_key);
+
+        // /claimCloudHandle while viewing Wallet 1 without remote move must fail closed
+        // (409 ACCOUNT_MOVE_FAILED) and never write a handle onto Wallet 0.
+        let claim_res = super::dispatch_brc100_request(
+            &svc,
+            "POST",
+            "/claimCloudHandle",
+            &headers,
+            &json!({ "handle": "newhandle" }).to_string(),
+        );
+        assert_eq!(claim_res.status, 409, "claim_res={}", claim_res.body);
+        assert!(claim_res.body.contains("ACCOUNT_MOVE_FAILED"), "body={}", claim_res.body);
+        assert!(svc.claimed_handles_for(&w0.chain, w0.account_index, &w0.identity_key).is_empty());
+
+        svc.lock();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn get_public_key_single_connect_prompt_and_session_changed_does_not_grant() {
+        let _perm_lock = lock_pending_permissions_for_test();
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("hc-idkey-consent-{nanos}"));
+        let svc = Arc::new(AppServices::open_in(dir.clone(), false).unwrap());
+        let (w0, _) = svc.create_vault("idkeytest", "password1234", "main").unwrap();
+        let origin = "https://single-prompt.example";
+        let headers = HashMap::from([("origin".into(), origin.into())]);
+
+        // 1. Unapproved origin calling getPublicKey(identityKey: true) prompts once (Connect).
+        let svc_bg = Arc::clone(&svc);
+        let h_bg = headers.clone();
+        let worker = std::thread::spawn(move || {
+            super::handle_brc100_request(
+                &svc_bg,
+                "POST",
+                "/getPublicKey",
+                &h_bg,
+                &json!({ "identityKey": true }).to_string(),
+            )
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            if let Some(modal) = super::current_pending_permission() {
+                match modal {
+                    super::PendingPermissionModal::Connect(v) => {
+                        assert!(super::resolve_pending_permission(v.id, true));
+                        break;
+                    }
+                    super::PendingPermissionModal::Action(v) => {
+                        panic!("unexpected action prompt during initial connect: {}", v.method);
+                    }
+                }
+            }
+            assert!(std::time::Instant::now() < deadline, "connect prompt not published");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let first_reply = worker.join().unwrap();
+        assert_eq!(first_reply.status, 200, "reply={}", first_reply.body);
+        assert_eq!(
+            serde_json::from_str::<Value>(&first_reply.body).unwrap()["publicKey"],
+            w0.identity_key
+        );
+        assert!(super::current_pending_permission().is_none());
+
+        // 2. Pre-connected origin without an in-session identity_key_grants entry prompts once,
+        //    and if the session changes before approval completes, returns 403 SESSION_CHANGED
+        //    without recording the grant.
+        let origin2 = "https://late-switch.example";
+        let headers2 = HashMap::from([("origin".into(), origin2.into())]);
+        svc.save_connected_app(crate::state::ConnectedAppRecord {
+            origin: origin2.into(),
+            name: "late-switch.example".into(),
+            connected_at: crate::state::now_ms(),
+            accept_incoming_funds: Some(true),
+            expires_at: None,
+        })
+        .unwrap();
+        let grant_key2 = format!(
+            "{:p}:{}:{}:{}|{}",
+            &*svc,
+            w0.identity_key,
+            w0.account_id,
+            w0.generation,
+            super::canonical_origin_grant_key(origin2)
+        );
+        let svc_bg2 = Arc::clone(&svc);
+        let h_bg2 = headers2.clone();
+        let worker2 = std::thread::spawn(move || {
+            super::handle_brc100_request(
+                &svc_bg2,
+                "POST",
+                "/getPublicKey",
+                &h_bg2,
+                &json!({ "identityKey": true }).to_string(),
+            )
+        });
+        let deadline2 = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            if let Some(modal) = super::current_pending_permission() {
+                match modal {
+                    super::PendingPermissionModal::Action(v) => {
+                        assert_eq!(v.method, "getPublicKey");
+                        // Switch active account before approving so SESSION_CHANGED triggers.
+                        let _ = svc.create_vault_account().unwrap();
+                        assert!(super::resolve_pending_permission(v.id, true));
+                        break;
+                    }
+                    super::PendingPermissionModal::Connect(v) => {
+                        panic!("unexpected connect prompt for persisted app: {}", v.origin);
+                    }
+                }
+            }
+            assert!(std::time::Instant::now() < deadline2, "action prompt not published");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let late_reply = worker2.join().unwrap();
+        assert_eq!(late_reply.status, 403, "reply={}", late_reply.body);
+        assert!(late_reply.body.contains("SESSION_CHANGED"), "reply={}", late_reply.body);
+        assert!(
+            !super::identity_key_grants()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&grant_key2),
+            "late approval after session change must not insert identity_key_grants"
+        );
 
         svc.lock();
         let _ = std::fs::remove_dir_all(&dir);

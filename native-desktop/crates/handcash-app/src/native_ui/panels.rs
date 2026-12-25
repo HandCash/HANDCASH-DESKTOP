@@ -205,6 +205,7 @@ pub struct SettingsSubState {
     pub backup_status: Option<String>,
     pub history_url_draft: String,
     pub history_status: Option<String>,
+    pub history_upload_busy: bool,
     pub recover_tx_input: String,
     pub recover_busy: bool,
     pub recover_status: Option<String>,
@@ -232,6 +233,7 @@ impl std::fmt::Debug for SettingsSubState {
             .field("reveal_error", &self.reveal_error)
             .field("history_url_draft", &self.history_url_draft)
             .field("history_status", &self.history_status)
+            .field("history_upload_busy", &self.history_upload_busy)
             .field("recover_tx_input", &self.recover_tx_input)
             .field("recover_busy", &self.recover_busy)
             .field("recover_status", &self.recover_status)
@@ -2128,6 +2130,11 @@ pub fn project_settings_section(
     vm: &DashboardViewModel<'_>,
     actions: &mut ActionRegistry,
 ) {
+    let panel = builder
+        .div(panel)
+        .class("nav-child-body")
+        .inline_style("flex:1 1 0;min-height:0;overflow-y:auto;overflow-x:hidden;display:flex;flex-direction:column;gap:8px;")
+        .finish();
     builder
         .h2(panel)
         .inline_style("margin:0;font-size:16px;")
@@ -2831,6 +2838,7 @@ pub fn project_setting_subpage(
         SettingSubpage::HistoryBackup => {
             let prefs = vm.services.load_history_backup_prefs();
             let archives = vm.services.list_local_brc39_archive();
+            let cloud_enabled = prefs.is_cloud_enabled();
             builder
                 .h2(panel)
                 .inline_style("margin:0;font-size:16px;")
@@ -2840,9 +2848,40 @@ pub fn project_setting_subpage(
             } else {
                 format!("Configured URL: {}", prefs.base_url)
             });
+            let cloud_status_line = if !cloud_enabled {
+                "Cloud status: File-only (disabled)".to_string()
+            } else if let Some(err) = prefs.last_error.as_deref().filter(|e| !e.trim().is_empty()) {
+                format!("Cloud status: Upload failing ({err})")
+            } else if let Some(ts) = prefs.last_uploaded_at {
+                let age_ms = crate::state::now_ms().saturating_sub(ts).max(0);
+                let age_mins = age_ms / 60_000;
+                if age_mins < 1 {
+                    "Cloud status: Synced (just now)".to_string()
+                } else if age_mins < 60 {
+                    format!("Cloud status: Synced ({age_mins}m ago)")
+                } else {
+                    format!("Cloud status: Synced ({}h ago)", age_mins / 60)
+                }
+            } else {
+                "Cloud status: Not uploaded".to_string()
+            };
+            builder.p(panel).text(cloud_status_line);
             builder
                 .p(panel)
                 .text(format!("Local BRC-39 snapshots: {}", archives.len()));
+            if cloud_enabled {
+                let upload_btn = builder
+                    .button(panel)
+                    .class("btn btn-primary")
+                    .clickable()
+                    .text(if vm.settings_sub.history_upload_busy {
+                        "Uploading…"
+                    } else {
+                        "Upload to cloud now"
+                    })
+                    .finish();
+                actions.on_click(upload_btn, TreeAction::UploadHistoryBackupNow);
+            }
             let file_only_btn = builder
                 .button(panel)
                 .class(if prefs.base_url.is_empty() {
@@ -3300,14 +3339,26 @@ pub fn project_services_panel(
 
     let history_prefs = vm.services.load_history_backup_prefs();
     let history_url = history_prefs.effective_base_url();
-    let history_is_handcash = history_url.is_empty()
-        || crate::service_directory::KNOWN_HANDCASH_BACKUP_ORIGINS
+    let history_is_file_only = history_url.is_empty();
+    let history_service_key = history_prefs
+        .service_identity_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|k| crate::service_directory::is_compressed_pubkey_hex(k))
+        .map(str::to_ascii_lowercase);
+    let history_is_handcash = !history_is_file_only
+        && (crate::service_directory::KNOWN_HANDCASH_BACKUP_ORIGINS
             .iter()
-            .any(|origin| history_url.eq_ignore_ascii_case(origin));
-    let history_display_url = if history_url.is_empty() {
+            .any(|origin| history_url.eq_ignore_ascii_case(origin))
+            || history_service_key.as_deref().is_some_and(|k| {
+                crate::service_directory::HANDCASH_PINNED_ROOT_KEYS
+                    .iter()
+                    .any(|r| r.eq_ignore_ascii_case(k))
+            }));
+    let history_display_url = if history_is_file_only {
         "File-only (no cloud URL)".to_string()
     } else {
-        history_url.to_string()
+        crate::service_directory::resolve_history_backup_url(vm.services, history_url)
     };
 
     let chain = if vm.profile.chain.eq_ignore_ascii_case("test") { "test" } else { "main" };
@@ -3319,6 +3370,29 @@ pub fn project_services_panel(
     };
     let ws_override = crate::service_directory::configured_wallet_storage_override(vm.services);
     let ws_is_handcash = ws_override.is_none();
+    let ws_display_url = if ws_is_handcash {
+        let res = crate::service_directory::resolve_wallet_storage_endpoint(
+            vm.services,
+            Some(storage_identity),
+            Some(storage_url),
+            chain,
+        );
+        if res.url.is_empty() { storage_url.to_string() } else { res.url }
+    } else if let Some(ref custom) = ws_override {
+        if crate::service_directory::is_compressed_pubkey_hex(custom) {
+            let res = crate::service_directory::resolve_wallet_storage_endpoint(
+                vm.services,
+                Some(custom),
+                None,
+                chain,
+            );
+            if res.url.is_empty() { "Resolves via services directory".to_string() } else { res.url }
+        } else {
+            custom.clone()
+        }
+    } else {
+        storage_url.to_string()
+    };
     let ws_draft = if vm.settings_sub.service_wallet_storage_draft.is_empty() {
         ws_override.clone().unwrap_or_else(|| storage_identity.to_string())
     } else {
@@ -3338,7 +3412,11 @@ pub fn project_services_panel(
     let overlay_url = crate::service_directory::configured_services_overlay_url(vm.services);
     let ov_is_handcash = overlay_url == crate::service_directory::DEFAULT_SERVICES_OVERLAY_URL;
     let ov_draft = if vm.settings_sub.service_overlay_draft.is_empty() {
-        overlay_url.clone()
+        if ov_is_handcash {
+            root_identity.to_string()
+        } else {
+            overlay_url.clone()
+        }
     } else {
         vm.settings_sub.service_overlay_draft.clone()
     };
@@ -3360,7 +3438,7 @@ pub fn project_services_panel(
                     b.p(hdr)
                         .attr("data-aeon-part", "explainer")
                         .inline_style("margin:0;font-size:12px;line-height:1.45;opacity:0.74;white-space:normal;")
-                        .text("Connected wallet services use HandCash's verified official identity keys and handcash.io/services endpoints by default.");
+                        .text("Connected wallet services use verified HandCash identity keys and handcash.io/services endpoints by default.");
                 });
 
             b.div(root)
@@ -3390,15 +3468,24 @@ pub fn project_services_panel(
                         b.div(row).inline_style("display:flex;flex-direction:column;gap:4px;min-width:0;flex:1;").children(|b, copy| {
                             b.div(copy).inline_style("display:flex;align-items:center;gap:6px;flex-wrap:wrap;").children(|b, tr| {
                                 b.span(tr).inline_style("font-size:13px;font-weight:600;color:var(--hc-text,#f5f5f7);").text("History backup");
-                                b.span(tr).inline_style(vault_badge_style(if history_is_handcash { "ok" } else { "warn" })).text(if history_is_handcash { "✓ HandCash" } else { "Custom" });
+                                if !history_is_handcash && !history_is_file_only {
+                                    b.span(tr).inline_style(vault_badge_style("warn")).text("Custom");
+                                }
                             });
                             b.span(copy).inline_style("font-size:11px;line-height:1.35;opacity:0.68;").text("Encrypted wallet history snapshots");
                             b.div(copy).inline_style("display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0;").children(|b, meta| {
                                 if history_is_handcash {
-                                    project_profile_bubble(b, meta, root_identity, Some("HandCash"));
+                                    project_profile_bubble(b, meta, root_identity, Some("HandCash"), true, vm.logo.clone());
+                                } else if let Some(ref custom_id) = history_service_key {
+                                    project_profile_bubble(b, meta, custom_id, None, false, None);
                                 }
                                 b.span(meta).inline_style("font-size:11px;font-family:monospace;opacity:0.78;").text(history_display_url.clone());
                             });
+                            if history_is_handcash {
+                                b.span(copy).inline_style("font-size:11px;font-family:monospace;opacity:0.68;word-break:break-all;").text(root_identity);
+                            } else if let Some(ref custom_id) = history_service_key {
+                                b.span(copy).inline_style("font-size:11px;font-family:monospace;opacity:0.68;word-break:break-all;").text(custom_id.clone());
+                            }
                         });
                         let btn = b.button(row).class("btn btn-ghost").clickable().text("Configure").finish();
                         actions.on_click(btn, TreeAction::OpenChild(NavChild::Setting(SettingSubpage::HistoryBackup)));
@@ -3409,22 +3496,22 @@ pub fn project_services_panel(
                         b.div(row).inline_style("display:flex;flex-direction:column;gap:6px;min-width:0;flex:1;").children(|b, copy| {
                             b.div(copy).inline_style("display:flex;align-items:center;gap:6px;flex-wrap:wrap;").children(|b, tr| {
                                 b.span(tr).inline_style("font-size:13px;font-weight:600;color:var(--hc-text,#f5f5f7);").text("Wallet storage");
-                                b.span(tr).inline_style(vault_badge_style(if ws_is_handcash { "ok" } else { "warn" })).text(if ws_is_handcash { "✓ HandCash" } else { "Custom" });
-                            });
-                            b.span(copy).inline_style("font-size:11px;line-height:1.35;opacity:0.68;").text("Synced transaction and basket storage (identity key or HTTPS URL)");
-                            b.div(copy).inline_style("display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0;").children(|b, meta| {
-                                if ws_is_handcash {
-                                    project_profile_bubble(b, meta, storage_identity, Some("HandCash"));
-                                    b.span(meta).inline_style("font-size:11px;font-family:monospace;opacity:0.78;").text(storage_url);
-                                } else if let Some(ref custom) = ws_override {
-                                    if crate::service_directory::is_compressed_pubkey_hex(custom) {
-                                        project_profile_bubble(b, meta, custom, Some("Custom"));
-                                    } else {
-                                        b.span(meta).inline_style("font-size:11px;font-family:monospace;opacity:0.78;").text(custom.clone());
-                                    }
+                                if !ws_is_handcash {
+                                    b.span(tr).inline_style(vault_badge_style("warn")).text("Custom");
                                 }
                             });
-                            let inp = b.input(copy).class("field-input").inline_style("width:100%;min-width:0;box-sizing:border-box;").attr("type", "text").attr("placeholder", "Identity pubkey (02/03…) or https://…").input_value(ws_draft.clone()).listener("input").finish();
+                            b.span(copy).inline_style("font-size:11px;line-height:1.35;opacity:0.68;").text("Synced transaction and basket storage (BRC-52 verified HandCash root or custom URL)");
+                            b.div(copy).inline_style("display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0;").children(|b, meta| {
+                                if ws_is_handcash {
+                                    project_profile_bubble(b, meta, storage_identity, Some("HandCash"), true, vm.logo.clone());
+                                } else if let Some(ref custom) = ws_override {
+                                    if crate::service_directory::is_compressed_pubkey_hex(custom) {
+                                        project_profile_bubble(b, meta, custom, None, false, None);
+                                    }
+                                }
+                                b.span(meta).inline_style("font-size:11px;font-family:monospace;opacity:0.78;").text(ws_display_url.clone());
+                            });
+                            let inp = b.input(copy).class("field-input").inline_style("width:100%;min-width:0;box-sizing:border-box;").attr("type", "text").attr("placeholder", "Identity pubkey (02/03…) or https://handcash.io/services/v1/wallet-storage").input_value(ws_draft.clone()).listener("input").finish();
                             actions.on_input(inp, InputField::ServiceWalletStorage);
                             b.div(copy).inline_style("display:flex;gap:8px;flex-wrap:wrap;").children(|b, btns| {
                                 let save = b.button(btns).class("btn btn-primary").clickable().text("Save").finish();
@@ -3442,15 +3529,17 @@ pub fn project_services_panel(
                         b.div(row).inline_style("display:flex;flex-direction:column;gap:6px;min-width:0;flex:1;").children(|b, copy| {
                             b.div(copy).inline_style("display:flex;align-items:center;gap:6px;flex-wrap:wrap;").children(|b, tr| {
                                 b.span(tr).inline_style("font-size:13px;font-weight:600;color:var(--hc-text,#f5f5f7);").text("Messagebox");
-                                b.span(tr).inline_style(vault_badge_style(if mb_is_handcash { "ok" } else { "warn" })).text(if mb_is_handcash { "✓ HandCash" } else { "Custom" });
+                                if !mb_is_handcash {
+                                    b.span(tr).inline_style(vault_badge_style("warn")).text("Custom");
+                                }
                             });
                             b.span(copy).inline_style("font-size:11px;line-height:1.35;opacity:0.68;").text("Peer notifications and device-to-device signals (identity key or HTTPS URL)");
                             b.div(copy).inline_style("display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0;").children(|b, meta| {
                                 if mb_is_handcash {
-                                    project_profile_bubble(b, meta, root_identity, Some("HandCash"));
+                                    project_profile_bubble(b, meta, root_identity, Some("HandCash"), true, vm.logo.clone());
                                 } else if let Some(ref custom) = mb_override {
                                     if crate::service_directory::is_compressed_pubkey_hex(custom) {
-                                        project_profile_bubble(b, meta, custom, Some("Custom"));
+                                        project_profile_bubble(b, meta, custom, None, false, None);
                                     }
                                 }
                                 b.span(meta).inline_style("font-size:11px;font-family:monospace;opacity:0.78;").text(messagebox_url.clone());
@@ -3473,16 +3562,18 @@ pub fn project_services_panel(
                         b.div(row).inline_style("display:flex;flex-direction:column;gap:6px;min-width:0;flex:1;").children(|b, copy| {
                             b.div(copy).inline_style("display:flex;align-items:center;gap:6px;flex-wrap:wrap;").children(|b, tr| {
                                 b.span(tr).inline_style("font-size:13px;font-weight:600;color:var(--hc-text,#f5f5f7);").text("Services directory");
-                                b.span(tr).inline_style(vault_badge_style(if ov_is_handcash { "ok" } else { "warn" })).text(if ov_is_handcash { "✓ HandCash" } else { "Custom" });
+                                if !ov_is_handcash {
+                                    b.span(tr).inline_style(vault_badge_style("warn")).text("Custom");
+                                }
                             });
                             b.span(copy).inline_style("font-size:11px;line-height:1.35;opacity:0.68;").text("Maps service identity keys to HTTPS endpoints");
                             b.div(copy).inline_style("display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0;").children(|b, meta| {
                                 if ov_is_handcash {
-                                    project_profile_bubble(b, meta, root_identity, Some("HandCash"));
+                                    project_profile_bubble(b, meta, root_identity, Some("HandCash"), true, vm.logo.clone());
                                 }
                                 b.span(meta).inline_style("font-size:11px;font-family:monospace;opacity:0.78;").text(overlay_url.clone());
                             });
-                            let inp = b.input(copy).class("field-input").inline_style("width:100%;min-width:0;box-sizing:border-box;").attr("type", "url").attr("placeholder", crate::service_directory::DEFAULT_SERVICES_OVERLAY_URL).input_value(ov_draft.clone()).listener("input").finish();
+                            let inp = b.input(copy).class("field-input").inline_style("width:100%;min-width:0;box-sizing:border-box;").attr("type", "text").attr("placeholder", "Identity pubkey (02/03…) or https://handcash.io/services").input_value(ov_draft.clone()).listener("input").finish();
                             actions.on_input(inp, InputField::ServiceOverlay);
                             b.div(copy).inline_style("display:flex;gap:8px;flex-wrap:wrap;").children(|b, btns| {
                                 let save = b.button(btns).class("btn btn-primary").clickable().text("Save").finish();
@@ -3507,50 +3598,91 @@ fn project_profile_bubble(
     parent: NodeId,
     identity_key: &str,
     label: Option<&str>,
+    verified: bool,
+    logo: Option<aeon_native::ImageAttr>,
 ) {
     let fp = crate::ui::primitives::profile_fingerprint(identity_key);
     let (plate, ink) = crate::ui::primitives::identicon_colors(fp.hue);
+    let pill_style = if verified {
+        "display:inline-flex;align-items:center;gap:5px;padding:2px 8px 2px 2px;border-radius:999px;background:rgba(34,197,94,0.10);border:1px solid rgba(34,197,94,0.28);max-width:100%;min-width:0;flex-shrink:0;"
+    } else {
+        "display:inline-flex;align-items:center;gap:5px;padding:2px 8px 2px 2px;border-radius:999px;background:var(--hc-sunken,rgba(148,163,184,0.14));border:1px solid var(--hc-border,rgba(148,163,184,0.24));max-width:100%;min-width:0;flex-shrink:0;"
+    };
+    let title = match (label, verified) {
+        (Some(lbl), true) => format!("{lbl} · Profile ID {identity_key} · Verified by HandCash."),
+        (Some(lbl), false) => format!("{lbl} · Profile ID {identity_key}"),
+        (None, _) => format!("Profile ID {identity_key}"),
+    };
     b.div(parent)
         .class("identity-pill")
-        .attr("data-aeon-part", "profile-fingerprint")
+        .attr("data-aeon-part", "issuer")
+        .attr("data-aeon-state", if verified { "listed" } else { "key" })
         .attr("data-has-lead", "")
-        .attr("title", format!("Profile ID {identity_key}"))
-        .inline_style("display:inline-flex;align-items:center;gap:6px;padding:3px 9px 3px 4px;border-radius:999px;background:var(--hc-sunken,rgba(148,163,184,0.14));border:1px solid var(--hc-border,rgba(148,163,184,0.24));max-width:100%;min-width:0;flex-shrink:0;")
+        .attr("title", title)
+        .inline_style(pill_style)
         .children(|b, pill| {
-            b.div(pill)
-                .class("identity-pill-lead")
-                .attr("data-aeon-part", "profile-identicon")
-                .attr("aria-hidden", "true")
-                .inline_style(format!(
-                    "width:16px;height:16px;border-radius:999px;overflow:hidden;padding:3px;box-sizing:border-box;background:{plate};display:flex;flex-direction:column;flex-shrink:0;"
-                ))
-                .children(|b, grid| {
-                    for row in 0..5 {
-                        b.div(grid)
-                            .inline_style("display:flex;flex-direction:row;width:10px;height:2px;flex-shrink:0;")
-                            .children(|b, r| {
-                                for col in 0..5 {
-                                    let bg = if fp.cells[row * 5 + col] {
-                                        ink.as_str()
-                                    } else {
-                                        "transparent"
-                                    };
-                                    b.div(r).inline_style(format!(
-                                        "width:2px;height:2px;background:{bg};flex-shrink:0;"
-                                    ));
-                                }
-                            });
-                    }
-                });
+            if let Some(img) = logo {
+                b.div(pill)
+                    .class("identity-pill-lead")
+                    .attr("aria-hidden", "true")
+                    .inline_style("width:16px;height:16px;border-radius:999px;overflow:hidden;display:flex;align-items:center;justify-content:center;flex-shrink:0;")
+                    .children(|b, lead| {
+                        b.img(lead)
+                            .class("identity-pill-image")
+                            .attr("alt", label.unwrap_or("HandCash"))
+                            .inline_style("width:16px;height:16px;border-radius:999px;")
+                            .image(img);
+                    });
+            } else {
+                b.div(pill)
+                    .class("identity-pill-lead")
+                    .attr("data-aeon-part", "profile-identicon")
+                    .attr("aria-hidden", "true")
+                    .inline_style(format!(
+                        "width:16px;height:16px;border-radius:999px;overflow:hidden;padding:3px;box-sizing:border-box;background:{plate};display:flex;flex-direction:column;flex-shrink:0;"
+                    ))
+                    .children(|b, grid| {
+                        for row in 0..5 {
+                            b.div(grid)
+                                .inline_style("display:flex;flex-direction:row;width:10px;height:2px;flex-shrink:0;")
+                                .children(|b, r| {
+                                    for col in 0..5 {
+                                        let bg = if fp.cells[row * 5 + col] {
+                                            ink.as_str()
+                                        } else {
+                                            "transparent"
+                                        };
+                                        b.div(r).inline_style(format!(
+                                            "width:2px;height:2px;background:{bg};flex-shrink:0;"
+                                        ));
+                                    }
+                                });
+                        }
+                    });
+            }
             if let Some(lbl) = label {
                 b.span(pill)
                     .class("identity-pill-label")
                     .inline_style("font-size:11px;font-weight:600;color:var(--hc-text,#f5f5f7);line-height:1.2;")
                     .text(lbl);
             }
+            if verified {
+                b.span(pill)
+                    .class("issuer-trust-badge")
+                    .attr("data-aeon-part", "issuer-trust")
+                    .attr("data-aeon-state", "listed")
+                    .attr("aria-label", "Verified by HandCash")
+                    .inline_style("display:inline-flex;align-items:center;justify-content:center;width:13px;height:13px;border-radius:999px;background:var(--hc-accent,#22c55e);color:#06120a;font-size:9px;font-weight:800;line-height:1;flex-shrink:0;")
+                    .text("✓");
+            }
+            let id_style = if label.is_some() || verified {
+                "font-size:11px;font-family:monospace;opacity:0.82;color:var(--hc-text,#f5f5f7);line-height:1.2;padding-left:5px;border-left:1px solid rgba(34,197,94,0.22);"
+            } else {
+                "font-size:11px;font-family:monospace;opacity:0.82;color:var(--hc-text,#f5f5f7);line-height:1.2;"
+            };
             b.span(pill)
                 .class("identity-pill-id mono")
-                .inline_style("font-size:11px;font-family:monospace;opacity:0.82;color:var(--hc-text,#f5f5f7);line-height:1.2;")
+                .inline_style(id_style)
                 .text(fp.short);
         });
 }

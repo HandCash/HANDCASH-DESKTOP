@@ -276,6 +276,7 @@ pub enum TreeAction {
     SaveHistoryBackupUrl,
     SetHistoryBackupFileOnly,
     SetHistoryBackupCloudDefault,
+    UploadHistoryBackupNow,
     CheckRecoverTx,
     ResendBrc29Notice(String),
     RefreshDependencyHealth,
@@ -585,6 +586,8 @@ enum SwapAsyncEvent {
     HealFailed(String),
     RecoverTxDone(String),
     RecoverTxFailed(String),
+    HistoryUploadDone(String),
+    HistoryUploadFailed(String),
     ResendNoticeDone(String),
     ResendNoticeFailed(String),
     CpfpDone(Result<handcash_engine::CpfpResult, String>),
@@ -1405,6 +1408,27 @@ impl HandCashTreeApp {
                         tone: "error",
                     });
                 }
+                SwapAsyncEvent::HistoryUploadDone(msg) => {
+                    self.settings_sub.history_upload_busy = false;
+                    self.settings_sub.history_status = Some(msg.clone());
+                    if let Some(ref svc) = self.services {
+                        self.snap = svc.read_snapshot();
+                    }
+                    self.toast = Some(ToastNotice {
+                        title: "Cloud backup uploaded".into(),
+                        body: Some(msg),
+                        tone: "success",
+                    });
+                }
+                SwapAsyncEvent::HistoryUploadFailed(err) => {
+                    self.settings_sub.history_upload_busy = false;
+                    self.settings_sub.history_status = Some(err.clone());
+                    self.toast = Some(ToastNotice {
+                        title: "Cloud upload failed".into(),
+                        body: Some(err),
+                        tone: "error",
+                    });
+                }
                 SwapAsyncEvent::ResendNoticeDone(summary) => {
                     self.settings_sub.resend_busy = false;
                     self.settings_sub.resend_status = Some(summary.clone());
@@ -2187,11 +2211,7 @@ impl HandCashTreeApp {
                     );
                     return true;
                 }
-                let handle = if self.auth_form.handle.trim().is_empty() {
-                    "wallet".to_string()
-                } else {
-                    self.auth_form.handle.trim().to_string()
-                };
+                let handle = self.auth_form.handle.trim().to_string();
                 match svc.create_vault_onboard(&handle, "main") {
                     Ok((summary, phrase, wrap_pw)) => {
                         self.auth_form.password.clear();
@@ -2507,11 +2527,7 @@ impl HandCashTreeApp {
                     );
                     return true;
                 }
-                let handle = if self.auth_form.handle.trim().is_empty() {
-                    "wallet".to_string()
-                } else {
-                    self.auth_form.handle.trim().to_string()
-                };
+                let handle = self.auth_form.handle.trim().to_string();
                 let restore_res: Result<(SessionSummary, String), String> = match self.auth_form.mode {
                     AuthFormMode::Key => svc.restore_vault_root_key_onboard(
                         &handle,
@@ -3899,6 +3915,56 @@ impl HandCashTreeApp {
                     Some("Configured HandCash cloud history backup.".to_string());
                 true
             }
+            TreeAction::UploadHistoryBackupNow => {
+                if self.settings_sub.history_upload_busy {
+                    return false;
+                }
+                let Some(svc) = self.services.clone() else {
+                    return false;
+                };
+                self.settings_sub.history_upload_busy = true;
+                self.settings_sub.history_status =
+                    Some("Encrypting and uploading history backup…".to_string());
+                let tx = self.swap_async_tx.clone();
+                let wake = self.wake_handle.clone();
+                let svc_run = Arc::clone(&svc);
+                svc.engine.runtime_handle().spawn(async move {
+                    let res: Result<String, String> = async {
+                        let bytes = svc_run.create_brc39_backup_bytes_async().await?;
+                        crate::native_services::upload_brc39_cloud(&svc_run, &bytes, true, false)
+                            .await
+                    }
+                    .await;
+                    let ev = match res {
+                        Ok(msg) => {
+                            svc_run.mark_history_backup_confirmed();
+                            svc_run.host_log.append("info", "history-backup", &msg);
+                            SwapAsyncEvent::HistoryUploadDone(msg)
+                        }
+                        Err(err) => {
+                            if let Some(s) = svc_run.current_session_summary() {
+                                crate::native_services::record_history_backup_error(
+                                    &svc_run,
+                                    &s.chain,
+                                    &s.identity_key,
+                                    &err,
+                                );
+                            }
+                            svc_run.host_log.append(
+                                "warn",
+                                "history-backup",
+                                &format!("Cloud upload failed: {err}"),
+                            );
+                            SwapAsyncEvent::HistoryUploadFailed(err)
+                        }
+                    };
+                    let _ = tx.send(ev);
+                    if let Some(w) = wake {
+                        w.wake();
+                    }
+                });
+                true
+            }
             TreeAction::CheckRecoverTx => {
                 if self.settings_sub.recover_busy {
                     return false;
@@ -4112,7 +4178,7 @@ impl HandCashTreeApp {
                 if let Some(ref svc) = self.services {
                     let _ = crate::service_directory::set_wallet_storage_provider(svc, None);
                     self.settings_sub.service_wallet_storage_draft.clear();
-                    self.settings_sub.service_status = Some("Wallet storage reset to HandCash official.".to_string());
+                    self.settings_sub.service_status = Some("Wallet storage reset to HandCash.".to_string());
                     return true;
                 }
                 false
@@ -4135,7 +4201,7 @@ impl HandCashTreeApp {
                 if let Some(ref svc) = self.services {
                     let _ = crate::service_directory::set_messagebox_provider(svc, None);
                     self.settings_sub.service_messagebox_draft.clear();
-                    self.settings_sub.service_status = Some("Messagebox reset to HandCash official.".to_string());
+                    self.settings_sub.service_status = Some("Messagebox reset to HandCash.".to_string());
                     return true;
                 }
                 false
@@ -4145,10 +4211,14 @@ impl HandCashTreeApp {
                     let val = self.settings_sub.service_overlay_draft.trim().to_string();
                     match crate::service_directory::set_services_overlay_url(svc, Some(&val)) {
                         Ok(norm) => {
-                            self.settings_sub.service_overlay_draft = norm;
+                            self.settings_sub.service_overlay_draft = if norm == crate::service_directory::DEFAULT_SERVICES_OVERLAY_URL {
+                                String::new()
+                            } else {
+                                norm
+                            };
                             self.settings_sub.service_status = Some("Saved services directory URL.".to_string());
                         }
-                        Err(_) => self.settings_sub.service_status = Some("Enter a valid https:// URL.".to_string()),
+                        Err(_) => self.settings_sub.service_status = Some("Enter a valid https:// URL or HandCash identity key.".to_string()),
                     }
                     return true;
                 }
@@ -4158,7 +4228,7 @@ impl HandCashTreeApp {
                 if let Some(ref svc) = self.services {
                     let _ = crate::service_directory::set_services_overlay_url(svc, None);
                     self.settings_sub.service_overlay_draft.clear();
-                    self.settings_sub.service_status = Some("Services directory reset to HandCash official.".to_string());
+                    self.settings_sub.service_status = Some("Services directory reset to HandCash.".to_string());
                     return true;
                 }
                 false
@@ -5427,6 +5497,47 @@ mod tests {
     }
 
     fn click_node(host: &mut AeonTreeHost<HandCashTreeApp>, id: NodeId) {
+        let vh = host.session.viewport_height;
+        for _ in 0..24 {
+            let rect = host
+                .session
+                .layout
+                .nodes
+                .get(&id)
+                .unwrap_or_else(|| panic!("node {id:?} missing from computed layout"))
+                .abs_rect;
+            let cx = rect.x + rect.width * 0.5;
+            let cy = rect.y + rect.height * 0.5;
+            if rect.y >= 0.0
+                && rect.y + rect.height <= vh + 1.0
+                && host
+                    .session
+                    .hit_test(cx, cy)
+                    .is_some_and(|hit| host.session.tree.ancestors(hit).contains(&id))
+            {
+                break;
+            }
+            let Some(scroller) = host
+                .session
+                .tree
+                .ancestors(id)
+                .into_iter()
+                .find(|&anc| {
+                    host.session
+                        .tree
+                        .get(anc)
+                        .is_some_and(|n| n.scroll.max_scroll_y() > 0.0)
+                })
+            else {
+                break;
+            };
+            let bounds = host.session.layout.nodes.get(&scroller).unwrap().abs_rect;
+            let scroll_y = (bounds.y.max(0.0) + (bounds.y + bounds.height).min(vh)) * 0.5;
+            let dy = if cy < scroll_y { 120.0 } else { -120.0 };
+            if !host.session.dispatch_wheel(bounds.x + bounds.width * 0.5, scroll_y, 0.0, dy).0 {
+                break;
+            }
+        }
         let rect = host
             .session
             .layout
@@ -5612,8 +5723,8 @@ mod tests {
         let defer_btn = find_button_by_text(&host, "Set up keys later");
         click_node(&mut host, defer_btn);
 
-        // Step 2: 5 services configured.
-        assert!(tree_contains_text(&host, "5 services configured"));
+        // Step 2: 4 services configured.
+        assert!(tree_contains_text(&host, "4 services configured"));
         let next_services = find_button_by_text(&host, "Continue");
         click_node(&mut host, next_services);
 

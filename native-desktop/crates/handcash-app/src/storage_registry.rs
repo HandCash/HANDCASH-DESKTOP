@@ -81,6 +81,7 @@ pub const RUST_STORAGE_REGISTRY: &[RustStorageEntry] = &[
     entry("handcash.brc100.autoPay", Account, LocalState, Replicated(AccountMeta)),
     entry("handcash.spendingAuthorization.v1:wallet:", Account, LocalState, Replicated(AccountMeta)),
     entry("handcash.publicIdentities.v1", Account, Custody, Replicated(AccountMeta)),
+    entry("handcash.brc169.claimedHandles.v1", Account, LocalState, Replicated(AccountMeta)),
     entry("handcash.brc169.claimedHandle.v1", Account, LocalState, Replicated(AccountMeta)),
     entry("handcash.brc100.claimedHandle", Account, LocalState, Replicated(AccountMeta)),
     entry("handcash.cloudHandle.v1", Account, LocalState, Replicated(AccountMeta)),

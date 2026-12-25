@@ -1,5 +1,20 @@
 # Changelog
 
+## [2.2.4] - 2026-12-25
+
+### Changed
+
+- **Wallet Storage BRC-52 root delegation:** Migrated default HandCash Wallet Storage identity to `HANDCASH_SERVICE_ROOT_KEY` (`03e89e3d…`) with BRC-52 `serverCertificate` verification and automatic transition fallback for legacy pinned `0219f4d6…` / `0268c52d…` keys (`service_directory.rs`, `dev_keys.rs`).
+- **Services settings & canonical `handcash.io/services` defaults:** Replaced plain text labels in Services settings with the verified HandCash profile bubble, surfaced all four service IDs with their `https://handcash.io/services*` URLs, and unified History backup onto `https://handcash.io/services` with legacy `workers.dev` healing.
+- **Mobile Vello fallback:** Bumped `aeon-native` to `0.3.12` for GPU limits and error-scoped Vello fallback.
+
+### Fixed
+
+- **BRC-39 backup memory spike, disk thrash & cloud upload reliability:** Capped `inputBEEF` in `brc38_export.rs` and persisted cloud upload `last_error`; replaced full-JSON `serde_json::Value` re-parses with SQLite `AccountStore::has_any_outputs()` and in-place JSON splicing in `attach_brc38_handcash_metadata`; added raw-bytes `brc39_archive::write_snapshot_bytes`, eliminated the 40-file full-read SHA-256 scan, and added a 256 MiB per-identity archive cap; added exponential HTTP 413 retry backoff (15 min → 6 h) in `schedule_history_backup_upload`.
+- **Account switching lag & BRC-249 view-only safety:** Removed synchronous `read_snapshot()` from `claimed_handles_for()` (direct indexed `iptnft` WAL query), added per-account `snapshot_cache` + off-thread switch hydration, offloaded `AccountStore` drop to avoid WAL checkpoint stalls, fast-pathed `schema::migrate()`, bounded `device_peer` holding fallback to 8 s, and restricted automatic viewed-account moves to mutating/signing BRC-100 endpoints (`409 ACCOUNT_READ_ONLY` on non-mutating toolbox queries).
+- **Handle claiming & multi-IPT-handle ownership:** Routed `/getPublicKey`, `/claimCloudHandle`, and handle market purchases to the active/viewed wallet (failing closed instead of writing to Wallet 0), added multi-handle storage (`handcash.brc169.claimedHandles.v1`) without relinquishing prior handle certificates, re-surfaced overwritten IPT handles, and removed the `$wallet` placeholder fallback across onboarding and display formatters.
+- **Bridge, onboarding & layout polish:** Fixed double `getPublicKey` connect prompts and `SpendLedger` audit findings, fixed `scripts/dev-native-desktop.mjs` without `package.json`, added vertical scrolling to `native_ui` Settings, clamped focused `app-launcher` cells to 72 px row height, restored `.key-slice-item` hit-testing, and eliminated the one-frame `on_keys_backup` layout jump during onboarding.
+
 ## [2.2.3] - 2026-12-25
 
 ### Changed

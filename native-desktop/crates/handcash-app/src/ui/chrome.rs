@@ -668,7 +668,9 @@ pub fn WalletAccountMenu(
         .map(|a| a.identity_key.as_str())
         .unwrap_or(&profile.identity_key);
     let current_prof = services.account_profile_for(&profile.chain, active_index, current_ik);
-    let current_handle = services.claimed_handle_for(&profile.chain, active_index, current_ik);
+    let current_handles = services.claimed_handles_for(&profile.chain, active_index, current_ik);
+    let current_handle = current_handles.first().map(|h| format!("${}", h.handle));
+    let current_handle_display = current_handles.first().map(|h| h.display.clone());
     // TS `walletIdentityChip`: claimed handle, else the short identity key.
     let short_ik = {
         let k = current_ik.trim();
@@ -687,13 +689,10 @@ pub fn WalletAccountMenu(
         .unwrap_or_else(|| short_ik.clone());
     // Copy the pay address: the fully qualified claimed handle, else the identity key.
     let identity_copy = identity_copy
-        .or_else(|| {
-            current_handle.as_ref().and_then(|_| {
-                services.claimed_handle_display_for(&profile.chain, active_index, current_ik)
-            })
-        })
+        .or(current_handle_display)
         .unwrap_or_else(|| current_ik.trim().to_string());
     let copy_title = format!("Copy {identity_copy}");
+    let switch_seq = use_hook(|| std::rc::Rc::new(std::cell::Cell::new(0u64)));
     let svc_open = Arc::clone(&services);
     let svc_create = Arc::clone(&services);
 
@@ -804,7 +803,14 @@ pub fn WalletAccountMenu(
                                     let selected = idx == active_index;
                                     let held_here = acc.held_here;
                                     let acc_prof = services.account_profile_for(&profile.chain, idx, &acc.identity_key);
-                                    let acc_handle = services.claimed_handle_for(&profile.chain, idx, &acc.identity_key);
+                                    let acc_handles = services.claimed_handles_for(&profile.chain, idx, &acc.identity_key);
+                                    let acc_handle = acc_handles.first().map(|h| {
+                                        if acc_handles.len() > 1 {
+                                            format!("${} +{}", h.handle, acc_handles.len() - 1)
+                                        } else {
+                                            format!("${}", h.handle)
+                                        }
+                                    });
                                     // TS label: account name, else Primary / Wallet N (set by list_vault_accounts).
                                     let fallback_label = acc.name.clone();
                                     let display_name = acc_prof
@@ -822,6 +828,8 @@ pub fn WalletAccountMenu(
                                     };
                                     let svc_switch = Arc::clone(&services);
                                     let svc_edit = Arc::clone(&services);
+                                    let switch_seq_row = std::rc::Rc::clone(&switch_seq);
+                                    let switch_seq_edit = std::rc::Rc::clone(&switch_seq);
                                     let edit_label = if acc_prof.is_some() {
                                         format!("Edit {display_name} profile")
                                     } else {
@@ -875,31 +883,69 @@ pub fn WalletAccountMenu(
                                                             return;
                                                         }
                                                         menu_chart.send(WalletAccountMenuEvent::Choose { account_index: idx });
-                                                        match svc_switch.switch_vault_account(idx) {
-                                                            Ok(next_profile) => {
-                                                                let next_snap = svc_switch.read_snapshot();
-                                                                let sats = next_snap.balance.displayed_sats;
-                                                                snapshot.set(next_snap);
-                                                                app_machine.send(AppEvent::AccountSwitched {
-                                                                    profile: session_to_wallet_profile(&next_profile),
-                                                                    balance_sats: sats,
-                                                                });
-                                                                svc_switch.spawn_sync_identities_from_peers();
-                                                                svc_switch.spawn_poll_brc29_inbox();
-                                                                svc_switch.spawn_recompose_if_empty(false);
-                                                                nav_child.set(None);
-                                                                menu_chart.send(WalletAccountMenuEvent::Switched);
-                                                                open_menu.set(None);
+                                                        let my_seq = switch_seq_row.get().wrapping_add(1);
+                                                        switch_seq_row.set(my_seq);
+                                                        let seq_check = std::rc::Rc::clone(&switch_seq_row);
+                                                        let svc_bg = Arc::clone(&svc_switch);
+                                                        open_menu.set(None);
+                                                        nav_child.set(None);
+                                                        spawn(async move {
+                                                            let svc_act = Arc::clone(&svc_bg);
+                                                            let switch_res = svc_bg
+                                                                .engine
+                                                                .runtime_handle()
+                                                                .spawn_blocking(move || svc_act.switch_vault_account(idx))
+                                                                .await
+                                                                .unwrap_or_else(|e| Err(format!("Switch wallet task failed: {e}")));
+                                                            if seq_check.get() != my_seq {
+                                                                return;
                                                             }
-                                                            Err(e) => {
-                                                                menu_chart.send(WalletAccountMenuEvent::Fail { error: e.clone() });
-                                                                toast.set(Some(ToastNotice {
-                                                                    title: "Switch wallet".into(),
-                                                                    body: Some(e),
-                                                                    tone: "error",
-                                                                }));
+                                                            match switch_res {
+                                                                Ok(next_profile) => {
+                                                                    let fast_snap = svc_bg.fast_switch_snapshot(&next_profile);
+                                                                    let sats = fast_snap.balance.displayed_sats;
+                                                                    let expected_id = next_profile.account_id.clone();
+                                                                    snapshot.set(fast_snap);
+                                                                    app_machine.send(AppEvent::AccountSwitched {
+                                                                        profile: session_to_wallet_profile(&next_profile),
+                                                                        balance_sats: sats,
+                                                                    });
+                                                                    menu_chart.send(WalletAccountMenuEvent::Switched);
+                                                                    svc_bg.spawn_sync_identities_from_peers();
+                                                                    svc_bg.spawn_poll_brc29_inbox();
+                                                                    svc_bg.spawn_recompose_if_empty(false);
+                                                                    let svc_snap = Arc::clone(&svc_bg);
+                                                                    if let Ok(full_snap) = svc_bg
+                                                                        .engine
+                                                                        .runtime_handle()
+                                                                        .spawn_blocking(move || svc_snap.read_snapshot())
+                                                                        .await
+                                                                    {
+                                                                        if seq_check.get() == my_seq
+                                                                            && svc_bg
+                                                                                .current_session_summary()
+                                                                                .is_some_and(|s| s.account_id == expected_id)
+                                                                        {
+                                                                            let full_sats = full_snap.balance.displayed_sats;
+                                                                            snapshot.set(full_snap);
+                                                                            if full_sats != sats {
+                                                                                app_machine.send(AppEvent::Refreshed {
+                                                                                    balance_sats: full_sats,
+                                                                                });
+                                                                            }
+                                                                        }
+                                                                    }
+                                                                }
+                                                                Err(e) => {
+                                                                    menu_chart.send(WalletAccountMenuEvent::Fail { error: e.clone() });
+                                                                    toast.set(Some(ToastNotice {
+                                                                        title: "Switch wallet".into(),
+                                                                        body: Some(e),
+                                                                        tone: "error",
+                                                                    }));
+                                                                }
                                                             }
-                                                        }
+                                                        });
                                                     },
                                                     span { class: "wallet-account-option-lead",
                                                         ProfileAvatar {
@@ -924,31 +970,63 @@ pub fn WalletAccountMenu(
                                                         title: "{edit_label}",
                                                         aria_label: "{edit_label}",
                                                         onclick: move |_| { crate::sound::click();
-                                                            if !selected {
-                                                                if let Ok(next_profile) = svc_edit.switch_vault_account(idx) {
-                                                                    let next_snap = svc_edit.read_snapshot();
-                                                                    let sats = next_snap.balance.displayed_sats;
-                                                                    snapshot.set(next_snap);
-                                                                    app_machine.send(AppEvent::AccountSwitched {
-                                                                        profile: session_to_wallet_profile(&next_profile),
-                                                                        balance_sats: sats,
-                                                                    });
-                                                                    if menu_chart.context().viewed_account_index.is_some() {
-                                                                        if matches!(menu_chart.state(), WalletAccountMenuState::Closed) {
-                                                                            menu_chart.send(WalletAccountMenuEvent::Toggle);
-                                                                        }
-                                                                        menu_chart.send(WalletAccountMenuEvent::View { account_index: None });
-                                                                    }
-                                                                    svc_edit.spawn_poll_brc29_inbox();
-                                                                    svc_edit.spawn_recompose_if_empty(false);
-                                                                }
-                                                            }
                                                             nav_section.set(NavSection::Identity);
                                                             nav_child.set(None);
                                                             if matches!(menu_chart.state(), WalletAccountMenuState::Open) {
                                                                 menu_chart.send(WalletAccountMenuEvent::Close);
                                                             }
                                                             open_menu.set(None);
+                                                            if !selected {
+                                                                let my_seq = switch_seq_edit.get().wrapping_add(1);
+                                                                switch_seq_edit.set(my_seq);
+                                                                let seq_check = std::rc::Rc::clone(&switch_seq_edit);
+                                                                let svc_bg = Arc::clone(&svc_edit);
+                                                                spawn(async move {
+                                                                    let svc_act = Arc::clone(&svc_bg);
+                                                                    let switch_res = svc_bg
+                                                                        .engine
+                                                                        .runtime_handle()
+                                                                        .spawn_blocking(move || svc_act.switch_vault_account(idx))
+                                                                        .await
+                                                                        .unwrap_or_else(|e| Err(format!("Switch wallet task failed: {e}")));
+                                                                    if seq_check.get() != my_seq {
+                                                                        return;
+                                                                    }
+                                                                    if let Ok(next_profile) = switch_res {
+                                                                        let fast_snap = svc_bg.fast_switch_snapshot(&next_profile);
+                                                                        let sats = fast_snap.balance.displayed_sats;
+                                                                        let expected_id = next_profile.account_id.clone();
+                                                                        snapshot.set(fast_snap);
+                                                                        app_machine.send(AppEvent::AccountSwitched {
+                                                                            profile: session_to_wallet_profile(&next_profile),
+                                                                            balance_sats: sats,
+                                                                        });
+                                                                        if menu_chart.context().viewed_account_index.is_some() {
+                                                                            if matches!(menu_chart.state(), WalletAccountMenuState::Closed) {
+                                                                                menu_chart.send(WalletAccountMenuEvent::Toggle);
+                                                                            }
+                                                                            menu_chart.send(WalletAccountMenuEvent::View { account_index: None });
+                                                                        }
+                                                                        svc_bg.spawn_poll_brc29_inbox();
+                                                                        svc_bg.spawn_recompose_if_empty(false);
+                                                                        let svc_snap = Arc::clone(&svc_bg);
+                                                                        if let Ok(full_snap) = svc_bg
+                                                                            .engine
+                                                                            .runtime_handle()
+                                                                            .spawn_blocking(move || svc_snap.read_snapshot())
+                                                                            .await
+                                                                        {
+                                                                            if seq_check.get() == my_seq
+                                                                                && svc_bg
+                                                                                    .current_session_summary()
+                                                                                    .is_some_and(|s| s.account_id == expected_id)
+                                                                            {
+                                                                                snapshot.set(full_snap);
+                                                                            }
+                                                                        }
+                                                                    }
+                                                                });
+                                                            }
                                                         },
                                                         EditIcon { size: 16 }
                                                     }
@@ -1014,8 +1092,15 @@ pub fn WalletAccountMenu(
                                                 }));
                                             }
                                             Err(e) => {
-                                                let next_snap = svc_bg.read_snapshot();
-                                                snapshot.set(next_snap);
+                                                let svc_snap = Arc::clone(&svc_bg);
+                                                if let Ok(next_snap) = svc_bg
+                                                    .engine
+                                                    .runtime_handle()
+                                                    .spawn_blocking(move || svc_snap.read_snapshot())
+                                                    .await
+                                                {
+                                                    snapshot.set(next_snap);
+                                                }
                                                 menu_chart.send(WalletAccountMenuEvent::Fail {
                                                     error: e.clone(),
                                                 });
@@ -1039,7 +1124,7 @@ pub fn WalletAccountMenu(
                                     };
                                     match res {
                                         Ok((row, next_profile)) => {
-                                            let next_snap = svc_create.read_snapshot();
+                                            let next_snap = svc_create.fast_switch_snapshot(&next_profile);
                                             let sats = next_snap.balance.displayed_sats;
                                             snapshot.set(next_snap);
                                             app_machine.send(AppEvent::AccountSwitched {

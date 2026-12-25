@@ -402,14 +402,20 @@ impl AccountStore {
         )?;
         schema::configure_writer(&writer)?;
         schema::migrate(&writer)?;
-        let _ = writer.execute(
-            "DELETE FROM proof_requests
-             WHERE lower(txid) IN (
-                 SELECT lower(txid) FROM transactions
-                 WHERE lower(status) IN ('mined', 'invalidated', 'proven_rejected', 'rejected', 'abandoned')
-             )",
-            [],
-        );
+        let has_proof_requests = writer
+            .query_row("SELECT 1 FROM proof_requests LIMIT 1", [], |_| Ok(()))
+            .optional()?
+            .is_some();
+        if has_proof_requests {
+            let _ = writer.execute(
+                "DELETE FROM proof_requests
+                 WHERE lower(txid) IN (
+                     SELECT lower(txid) FROM transactions
+                     WHERE lower(status) IN ('mined', 'invalidated', 'proven_rejected', 'rejected', 'abandoned')
+                 )",
+                [],
+            );
+        }
 
         #[cfg(unix)]
         {
@@ -1293,6 +1299,20 @@ impl AccountStore {
         self.with_reader(|conn| {
             let has: i64 = conn.query_row(
                 "SELECT EXISTS(SELECT 1 FROM utxos WHERE state IN ('spendable', 'reserved', 'unconfirmed_change') LIMIT 1)",
+                [],
+                |r| r.get(0),
+            )?;
+            Ok(has != 0)
+        })
+    }
+
+    /// True when this account store has at least one row in `utxos` (any state).
+    /// Used by BRC-38 export to check whether `tables.outputs` is non-empty without
+    /// parsing the full exported JSON document.
+    pub fn has_any_outputs(&self) -> Result<bool, StorageError> {
+        self.with_reader(|conn| {
+            let has: i64 = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM utxos LIMIT 1)",
                 [],
                 |r| r.get(0),
             )?;
@@ -5291,6 +5311,7 @@ mod tests {
         let path = temp_db("custody-safety");
         let store = AccountStore::open(&path, 2).unwrap();
         assert!(!store.has_active_outputs().unwrap());
+        assert!(!store.has_any_outputs().unwrap());
 
         // 0-sat token output in non-default basket (`bntft`): displayed_sats=0, item_count=0, but active!
         let token_txid = "11".repeat(32);
@@ -5314,6 +5335,7 @@ mod tests {
         let bal = store.balance_summary().unwrap();
         assert_eq!(bal.displayed_sats, 0);
         assert!(store.has_active_outputs().unwrap(), "0-sat token UTXO must count as active output");
+        assert!(store.has_any_outputs().unwrap(), "imported UTXO must count for has_any_outputs");
 
         // Insert an unbroadcast signed transaction + queued outbox entry + proof request.
         let commit = CommitSignedTx {

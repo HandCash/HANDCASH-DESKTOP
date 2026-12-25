@@ -3398,6 +3398,27 @@ pub fn SigninApprovalRows(
     }
 }
 
+struct SigninRowDisclosure;
+impl aeon_primitives::Statechart for SigninRowDisclosure {
+    type State = bool;
+    type Context = ();
+    type Event = ();
+    type Input = bool;
+    const ID: &'static str = "signinRowDisclosure";
+    fn initial(input: Self::Input) -> aeon_primitives::Snapshot<Self::State, Self::Context> {
+        aeon_primitives::Snapshot::new(input, ())
+    }
+    fn transition(
+        snapshot: &aeon_primitives::Snapshot<Self::State, Self::Context>,
+        _event: Self::Event,
+    ) -> aeon_primitives::Snapshot<Self::State, Self::Context> {
+        aeon_primitives::Snapshot::new(!snapshot.value, ())
+    }
+    fn state_value(state: &Self::State) -> aeon_core::StateValue {
+        aeon_core::StateValue::leaf(if *state { "open" } else { "closed" })
+    }
+}
+
 #[component]
 pub fn SigninApprovalRowItem(
     row: SigninApprovalView,
@@ -3405,8 +3426,8 @@ pub fn SigninApprovalRowItem(
     #[props(default)] on_refuse: Option<EventHandler<String>>,
 ) -> Element {
     let default_open = row.face == "claimed" || row.face == "comparing";
-    let mut expanded = use_signal(move || default_open);
-    let is_open = *expanded.read();
+    let expanded = use_aeon_machine_with::<SigninRowDisclosure>(default_open);
+    let is_open = expanded.state();
     let loc_text = if row.via_local {
         "Your local network".to_string()
     } else if !row.location.is_empty() {
@@ -3428,7 +3449,7 @@ pub fn SigninApprovalRowItem(
                 class: "history-row history-row-btn",
                 aria_expanded: is_open,
                 aria_label: "{row.title}, {row.detail}",
-                onclick: move |_| { crate::sound::click(); expanded.set(!is_open) },
+                onclick: move |_| { crate::sound::click(); expanded.send(()) },
                 div { class: "history-icon-wrap",
                     div { class: "history-icon",
                         span { class: "history-item-thumb-icon", aria_hidden: true,

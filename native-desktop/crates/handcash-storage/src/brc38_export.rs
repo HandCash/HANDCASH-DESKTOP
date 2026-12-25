@@ -12,6 +12,12 @@ use base64::Engine;
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 
+/// Maximum raw byte size of a single transaction's `inputBEEF` blob included in BRC-38 exports.
+/// Oversized ancestor bundles (for example multi-hundred-MB inscription chains attached to an
+/// unconfirmed spend) exceed cloud BRC-39 limits and cause huge memory spikes; `rawTx` and all
+/// UTXO/derivation rows are still exported intact.
+const MAX_EXPORT_INPUT_BEEF_BYTES: usize = 4 * 1024 * 1024;
+
 fn iso8601_utc_from_ms(ms: i64) -> String {
     let clamped = ms.max(0) as u64;
     let secs = clamped / 1000;
@@ -77,18 +83,36 @@ fn export_brc38_json_inner(
         ensure_basket("1sat");
 
         let mut blob_cache: HashMap<String, String> = HashMap::new();
-        let mut load_blob_b64 = |hash_opt: Option<String>| -> Option<String> {
-            let h = hash_opt?;
-            if let Some(cached) = blob_cache.get(&h) {
-                return Some(cached.clone());
-            }
-            let bytes: Vec<u8> = conn
-                .query_row("SELECT data FROM blobs WHERE sha256 = ?1", [&h], |r| r.get(0))
-                .ok()?;
-            let b64 = BASE64.encode(&bytes);
-            blob_cache.insert(h, b64.clone());
-            Some(b64)
-        };
+        let mut load_blob_b64_capped =
+            |hash_opt: Option<String>, max_bytes: Option<usize>| -> Option<String> {
+                let h = hash_opt?;
+                if let Some(cached) = blob_cache.get(&h) {
+                    if let Some(cap) = max_bytes {
+                        if cached.len() > cap.saturating_mul(4) / 3 + 4 {
+                            return None;
+                        }
+                    }
+                    return Some(cached.clone());
+                }
+                if let Some(cap) = max_bytes {
+                    let byte_len: i64 = conn
+                        .query_row(
+                            "SELECT length(data) FROM blobs WHERE sha256 = ?1",
+                            [&h],
+                            |r| r.get(0),
+                        )
+                        .ok()?;
+                    if byte_len < 0 || (byte_len as usize) > cap {
+                        return None;
+                    }
+                }
+                let bytes: Vec<u8> = conn
+                    .query_row("SELECT data FROM blobs WHERE sha256 = ?1", [&h], |r| r.get(0))
+                    .ok()?;
+                let b64 = BASE64.encode(&bytes);
+                blob_cache.insert(h, b64.clone());
+                Some(b64)
+            };
 
         let mut tx_stmt = conn.prepare(
             "SELECT txid, status, is_outgoing, satoshis, description,
@@ -164,15 +188,18 @@ fn export_brc38_json_inner(
                 status.as_str(),
                 "abandoned" | "proven_rejected" | "draft" | "cached"
             );
-            let raw_b64 = load_blob_b64(raw_hash);
-            let bump_b64 = load_blob_b64(bump_hash);
+            let raw_b64 = load_blob_b64_capped(raw_hash, None);
+            let bump_b64 = load_blob_b64_capped(bump_hash, None);
             let has_bump = bump_b64.is_some();
             let is_proven = status == "mined"
                 || has_bump
                 || (block_height.is_some() && merkle_root.is_some());
-            let need_input_beef = !is_non_spending && !(is_proven && has_bump);
+            // Confirmed/mined transactions already carry `rawTx` in `provenTxs` and can
+            // fetch missing BUMPs on chain; omit their `inputBEEF` and cap unconfirmed
+            // `inputBEEF` blobs so a single bloated ancestor bundle never breaks BRC-39.
+            let need_input_beef = !is_non_spending && !is_proven;
             let beef_b64 = if need_input_beef {
-                load_blob_b64(beef_hash)
+                load_blob_b64_capped(beef_hash, Some(MAX_EXPORT_INPUT_BEEF_BYTES))
             } else {
                 None
             };
@@ -357,7 +384,7 @@ fn export_brc38_json_inner(
                 }
                 o_obj.insert("customInstructions".into(), Value::from(dj));
             }
-            if let Some(sb) = load_blob_b64(script_hash) {
+            if let Some(sb) = load_blob_b64_capped(script_hash, None) {
                 o_obj.insert("lockingScript".into(), Value::from(sb));
             }
             // Never export sticky spentBy pointing to abandoned/failed/draft txs (`HC-S07-02`).
@@ -443,18 +470,36 @@ pub fn export_brc38_delta_json(
         ensure_basket("1sat");
 
         let mut blob_cache: HashMap<String, String> = HashMap::new();
-        let mut load_blob_b64 = |hash_opt: Option<String>| -> Option<String> {
-            let h = hash_opt?;
-            if let Some(cached) = blob_cache.get(&h) {
-                return Some(cached.clone());
-            }
-            let bytes: Vec<u8> = conn
-                .query_row("SELECT data FROM blobs WHERE sha256 = ?1", [&h], |r| r.get(0))
-                .ok()?;
-            let b64 = BASE64.encode(&bytes);
-            blob_cache.insert(h, b64.clone());
-            Some(b64)
-        };
+        let mut load_blob_b64_capped =
+            |hash_opt: Option<String>, max_bytes: Option<usize>| -> Option<String> {
+                let h = hash_opt?;
+                if let Some(cached) = blob_cache.get(&h) {
+                    if let Some(cap) = max_bytes {
+                        if cached.len() > cap.saturating_mul(4) / 3 + 4 {
+                            return None;
+                        }
+                    }
+                    return Some(cached.clone());
+                }
+                if let Some(cap) = max_bytes {
+                    let byte_len: i64 = conn
+                        .query_row(
+                            "SELECT length(data) FROM blobs WHERE sha256 = ?1",
+                            [&h],
+                            |r| r.get(0),
+                        )
+                        .ok()?;
+                    if byte_len < 0 || (byte_len as usize) > cap {
+                        return None;
+                    }
+                }
+                let bytes: Vec<u8> = conn
+                    .query_row("SELECT data FROM blobs WHERE sha256 = ?1", [&h], |r| r.get(0))
+                    .ok()?;
+                let b64 = BASE64.encode(&bytes);
+                blob_cache.insert(h, b64.clone());
+                Some(b64)
+            };
 
         // Track unbroadcast/failed txids so their outputs are also excluded from the handover delta.
         let mut excluded_txids: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -534,13 +579,13 @@ pub fn export_brc38_delta_json(
             }
             let tx_row_id = (transactions.len() + 1) as i64;
             tx_row_id_by_txid.insert(txid.clone(), tx_row_id);
-            let raw_b64 = load_blob_b64(raw_hash);
-            let bump_b64 = load_blob_b64(bump_hash);
+            let raw_b64 = load_blob_b64_capped(raw_hash, None);
+            let bump_b64 = load_blob_b64_capped(bump_hash, None);
             let has_bump = bump_b64.is_some();
             let is_proven = status == "mined" || block_height.is_some() || has_bump;
-            let need_input_beef = status != "cached" && !(is_proven && has_bump);
+            let need_input_beef = status != "cached" && !is_proven;
             let beef_b64 = if need_input_beef {
-                load_blob_b64(beef_hash)
+                load_blob_b64_capped(beef_hash, Some(MAX_EXPORT_INPUT_BEEF_BYTES))
             } else {
                 None
             };
@@ -721,7 +766,7 @@ pub fn export_brc38_delta_json(
                 }
                 o_obj.insert("customInstructions".into(), Value::from(dj));
             }
-            if let Some(sb) = load_blob_b64(script_hash) {
+            if let Some(sb) = load_blob_b64_capped(script_hash, None) {
                 o_obj.insert("lockingScript".into(), Value::from(sb));
             }
             if let Some(spent_txid) = spent_by_txid {
@@ -1046,6 +1091,72 @@ mod tests {
         assert!(doc["tables"]["transactions"][0]["created_at"].as_str().unwrap().ends_with('Z'));
         assert_eq!(doc["tables"]["outputTags"][0]["tag"].as_str(), Some("bnt"));
         assert_eq!(doc["tables"]["outputTagMap"].as_array().unwrap().len(), 1);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn export_brc38_omits_oversized_and_mined_input_beef_while_preserving_raw_tx() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("hc-brc38-beef-cap-{nanos}.sqlite3"));
+        let store = AccountStore::open(&path, 1).unwrap();
+        let tx_oversized = "aa".repeat(32);
+        let tx_small = "bb".repeat(32);
+        let tx_mined = "cc".repeat(32);
+        let raw_bytes = b"small-raw-tx".to_vec();
+        let small_beef = b"small-beef".to_vec();
+        let huge_beef = vec![0x42u8; MAX_EXPORT_INPUT_BEEF_BYTES + 128];
+
+        store
+            .with_writer(|conn| {
+                conn.execute(
+                    "INSERT INTO blobs (sha256, kind, byte_len, data, created_at_ms) VALUES (?1, 'raw_tx', ?2, ?3, 1)",
+                    rusqlite::params!["raw_h", raw_bytes.len() as i64, raw_bytes],
+                )?;
+                conn.execute(
+                    "INSERT INTO blobs (sha256, kind, byte_len, data, created_at_ms) VALUES (?1, 'beef', ?2, ?3, 1)",
+                    rusqlite::params!["small_bf", small_beef.len() as i64, small_beef],
+                )?;
+                conn.execute(
+                    "INSERT INTO blobs (sha256, kind, byte_len, data, created_at_ms) VALUES (?1, 'beef', ?2, ?3, 1)",
+                    rusqlite::params!["huge_bf", huge_beef.len() as i64, huge_beef],
+                )?;
+                conn.execute(
+                    "INSERT INTO transactions (txid, status, is_outgoing, satoshis, description, raw_blob_hash, beef_blob_hash, created_at_ms, updated_at_ms)
+                     VALUES (?1, 'accepted', 1, -82, 'Burn 2 collectables', 'raw_h', 'huge_bf', 1000, 1000)",
+                    [&tx_oversized],
+                )?;
+                conn.execute(
+                    "INSERT INTO transactions (txid, status, is_outgoing, satoshis, description, raw_blob_hash, beef_blob_hash, created_at_ms, updated_at_ms)
+                     VALUES (?1, 'accepted', 1, -50, 'Small unconfirmed', 'raw_h', 'small_bf', 1001, 1001)",
+                    [&tx_small],
+                )?;
+                conn.execute(
+                    "INSERT INTO transactions (txid, status, is_outgoing, satoshis, description, raw_blob_hash, beef_blob_hash, created_at_ms, updated_at_ms)
+                     VALUES (?1, 'mined', 0, 500, 'Confirmed no bump', 'raw_h', 'small_bf', 1002, 1002)",
+                    [&tx_mined],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        let exported = export_brc38_json(&store, 2_000).unwrap();
+        let doc = validate_brc38_json(&exported).unwrap();
+        let txs = doc["tables"]["transactions"].as_array().unwrap();
+        let find_tx = |id: &str| txs.iter().find(|t| t["txid"].as_str() == Some(id)).unwrap();
+
+        let over = find_tx(&tx_oversized);
+        assert!(over.get("rawTx").is_some(), "rawTx must be preserved");
+        assert!(over.get("inputBEEF").is_none(), "oversized inputBEEF must be omitted");
+
+        let small = find_tx(&tx_small);
+        assert!(small.get("inputBEEF").is_some(), "small unconfirmed inputBEEF must be kept");
+
+        let mined = find_tx(&tx_mined);
+        assert!(mined.get("inputBEEF").is_none(), "mined tx must omit inputBEEF");
 
         let _ = std::fs::remove_file(&path);
     }

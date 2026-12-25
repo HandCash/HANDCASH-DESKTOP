@@ -154,7 +154,29 @@ impl fmt::Debug for UnlockedVault {
     }
 }
 
+/// Legacy placeholder handle written by older onboarding/restore flows when no handle was entered.
+pub const LEGACY_PLACEHOLDER_HANDLE: &str = "wallet";
+
+/// Returns `true` when `raw` is empty or the legacy `"wallet"` / `"$wallet"` placeholder.
+pub fn is_placeholder_handle(raw: &str) -> bool {
+    let trimmed = raw.trim().trim_start_matches(['$', '@']);
+    trimmed.is_empty() || trimmed.eq_ignore_ascii_case(LEGACY_PLACEHOLDER_HANDLE)
+}
+
+/// Sanitize a stored or runtime vault handle for display or session use:
+/// returns `""` for blank or legacy `"wallet"` placeholder handles, otherwise the trimmed handle.
+pub fn sanitize_vault_handle(raw: &str) -> String {
+    if is_placeholder_handle(raw) {
+        String::new()
+    } else {
+        raw.trim().to_string()
+    }
+}
+
 pub fn normalize_handle(input: &str) -> Result<String, VaultError> {
+    if input.trim().is_empty() {
+        return Ok(String::new());
+    }
     let cleaned: String = input
         .trim()
         .trim_start_matches('$')
@@ -619,5 +641,31 @@ mod tests {
         assert!(!dbg.contains("deadbeef"), "root_key_hex leaked in Debug: {dbg}");
         assert!(!dbg.contains("abandon"), "mnemonic leaked in Debug: {dbg}");
         assert!(dbg.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn blank_handle_allowed_and_legacy_wallet_placeholder_sanitized() {
+        assert_eq!(normalize_handle("").unwrap(), "");
+        assert_eq!(normalize_handle("   ").unwrap(), "");
+        assert!(normalize_handle("ab").is_err());
+
+        assert!(is_placeholder_handle(""));
+        assert!(is_placeholder_handle("  "));
+        assert!(is_placeholder_handle("wallet"));
+        assert!(is_placeholder_handle("Wallet"));
+        assert!(is_placeholder_handle("$wallet"));
+        assert!(is_placeholder_handle("@wallet"));
+        assert!(!is_placeholder_handle("alice"));
+
+        assert_eq!(sanitize_vault_handle("wallet"), "");
+        assert_eq!(sanitize_vault_handle("$wallet"), "");
+        assert_eq!(sanitize_vault_handle("  alice  "), "alice");
+
+        let created = create_new_vault("", "super-secret-pass", "main").unwrap();
+        assert_eq!(created.record.handle, "");
+        let rotated =
+            change_vault_password(&created.record, "super-secret-pass", "new-strong-pass")
+                .unwrap();
+        assert_eq!(rotated.handle, "");
     }
 }

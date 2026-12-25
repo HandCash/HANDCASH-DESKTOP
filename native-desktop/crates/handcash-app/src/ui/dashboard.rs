@@ -196,10 +196,19 @@ pub fn Dashboard(
     });
 
     let snap = snapshot.read().clone();
-    let viewed_index = account_chart.context().viewed_account_index;
+    let live_profile = services
+        .current_session_summary()
+        .unwrap_or_else(|| profile.clone());
+    let viewed_index = account_chart
+        .context()
+        .viewed_account_index
+        .filter(|&idx| {
+            services.persisted_viewed_account_index() == Some(idx)
+                && idx != live_profile.account_index
+        });
     let viewed_profile = viewed_index.and_then(|idx| services.view_account_summary(idx));
     let is_viewing = viewed_profile.is_some();
-    let display_profile = viewed_profile.unwrap_or_else(|| profile.clone());
+    let display_profile = viewed_profile.unwrap_or_else(|| live_profile.clone());
 
     // Clear ephemeral per-account UI selections/filters whenever the displayed account changes.
     if *last_display_account.borrow() != display_profile.account_id {
@@ -1846,8 +1855,9 @@ fn start_spend_from_view(
     spawn(async move {
         match services.take_viewed_account_for_spend(idx).await {
             Ok(next_profile) => {
-                let next_snap = services.read_snapshot();
+                let next_snap = services.fast_switch_snapshot(&next_profile);
                 let sats = next_snap.balance.displayed_sats;
+                let expected_id = next_profile.account_id.clone();
                 snapshot.set(next_snap);
                 app_machine.send(AppEvent::AccountSwitched {
                     profile: session_to_wallet_profile(&next_profile),
@@ -1861,6 +1871,20 @@ fn start_spend_from_view(
                 });
                 services.spawn_sync_identities_from_peers();
                 nav_child.set(Some(target));
+                let svc_snap = Arc::clone(&services);
+                if let Ok(full_snap) = services
+                    .engine
+                    .runtime_handle()
+                    .spawn_blocking(move || svc_snap.read_snapshot())
+                    .await
+                {
+                    if services
+                        .current_session_summary()
+                        .is_some_and(|s| s.account_id == expected_id)
+                    {
+                        snapshot.set(full_snap);
+                    }
+                }
             }
             Err(e) => {
                 toast.set(Some(ToastNotice {

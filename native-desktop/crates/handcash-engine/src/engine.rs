@@ -289,17 +289,22 @@ impl WalletEngine {
         };
         let background = spawn_background_runtime(self.rt.handle(), bg_ctx);
 
-        {
+        let old = {
             let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
-            // Replacing the old Option drops its BackgroundHandle, stopping its Tokio tasks immediately.
-            *active = Some(ActiveRuntime {
+            active.replace(ActiveRuntime {
                 account_id: trimmed.to_string(),
                 generation,
                 store,
                 holding,
                 active_keys,
                 background,
-            });
+            })
+        };
+        if let Some(old) = old {
+            // Cancel background tasks immediately, then drop the previous AccountStore
+            // off the calling thread so closing a large SQLite WAL never stalls switching.
+            old.background.stop();
+            self.rt.handle().spawn_blocking(move || drop(old));
         }
 
         self.projector
@@ -539,8 +544,14 @@ impl WalletEngine {
     pub fn lock(&self) {
         let mut gen = self.generation_seq.lock().unwrap_or_else(|e| e.into_inner());
         *gen = gen.saturating_add(1);
-        let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
-        *active = None;
+        let old = {
+            let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+            active.take()
+        };
+        if let Some(old) = old {
+            old.background.stop();
+            self.rt.handle().spawn_blocking(move || drop(old));
+        }
     }
 
     fn fenced_context(&self, account_id: &str, generation: u64) -> Result<BackgroundContext, EngineError> {
@@ -586,6 +597,30 @@ impl WalletEngine {
             .run_read(move || store.balance_summary())
             .await
             .map_err(EngineError::InvalidParam)?
+            .map_err(EngineError::Storage)
+    }
+
+    /// Direct synchronous WAL read for instant balance lookup without Tokio `block_on`.
+    pub fn read_balance_sync(
+        &self,
+        account_id: &str,
+        generation: u64,
+    ) -> Result<BalanceBreakdown, EngineError> {
+        let store = self.fenced_store(account_id, generation)?;
+        store.balance_summary().map_err(EngineError::Storage)
+    }
+
+    /// Direct synchronous WAL read for a small indexed basket page (e.g. `iptnft`) without Tokio `block_on`.
+    pub fn read_items_page_sync(
+        &self,
+        account_id: &str,
+        generation: u64,
+        basket: &str,
+        limit: usize,
+    ) -> Result<ItemCardPage, EngineError> {
+        let store = self.fenced_store(account_id, generation)?;
+        store
+            .read_items_page(basket, None, limit)
             .map_err(EngineError::Storage)
     }
 
@@ -2120,6 +2155,12 @@ impl WalletEngine {
     pub fn has_active_outputs(&self, account_id: &str, generation: u64) -> Result<bool, EngineError> {
         let store = self.fenced_store(account_id, generation)?;
         Ok(store.has_active_outputs()?)
+    }
+
+    /// True when the active account's SQLite WAL store has at least one row in `utxos` (any state).
+    pub fn has_any_outputs(&self, account_id: &str, generation: u64) -> Result<bool, EngineError> {
+        let store = self.fenced_store(account_id, generation)?;
+        Ok(store.has_any_outputs()?)
     }
 
     /// Stop the background runtime (header/outbox broadcast/proof/sweep workers) immediately

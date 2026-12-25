@@ -31,7 +31,7 @@ use crate::machines::{
     app_state_to_wallet_session, resolve_wallet_status, session_to_wallet_profile, AuthFormMode,
     DisplayCurrency, NavChild, NavSection, ToastNotice,
 };
-use crate::state::{AppServices, SessionSummary};
+use crate::state::AppServices;
 use crate::theme::{cached_theme_override_css, read_resolved_theme, HandCashThemeProvider};
 use aeon_dioxus::{use_aeon_machine, use_aeon_machine_with};
 use aeon_ui::aeon_primitives::AsideState;
@@ -49,7 +49,7 @@ pub fn HandCashApp() -> Element {
     use_hook(|| {
         crate::sound::set_sfx_enabled_global(services.sfx_enabled());
     });
-    let mut os_theme = use_signal(read_resolved_theme);
+    let mut shell_ui = use_signal(|| (read_resolved_theme(), false));
     let appearance = use_signal(|| services.load_appearance());
     let existing_vault = use_hook(|| services.load_vault_record());
 
@@ -154,7 +154,6 @@ pub fn HandCashApp() -> Element {
         AuthFormMode::Entry
     };
     let mut auth_mode = use_signal(move || initial_auth_mode);
-    let auth_keys_backup = use_signal(|| false);
 
     // Keep WalletStatusMachine synchronized with AppMachine session transitions
     // and reload persisted accepted_coins when entering Ready (e.g. after onboarding).
@@ -166,6 +165,15 @@ pub fn HandCashApp() -> Element {
                 session: app_state_to_wallet_session(st),
             });
             if st == AppState::Ready {
+                if svc_acc.current_session_summary().is_none() {
+                    auth_mode.set(if svc_acc.load_vault_record().is_some() {
+                        AuthFormMode::Unlock
+                    } else {
+                        AuthFormMode::Entry
+                    });
+                    app_machine.send(AppEvent::Lock);
+                    return;
+                }
                 let loaded = svc_acc.load_accepted_coins();
                 if *accepted_coins.peek() != loaded {
                     accepted_coins.set(loaded);
@@ -243,6 +251,16 @@ pub fn HandCashApp() -> Element {
                     let sats = next.balance.displayed_sats;
                     let online = next.bridge_online;
                     snapshot.set(next);
+                    if app_machine.peek_snapshot().value == AppState::Ready
+                        && svc.current_session_summary().is_none()
+                    {
+                        auth_mode.set(if svc.load_vault_record().is_some() {
+                            AuthFormMode::Unlock
+                        } else {
+                            AuthFormMode::Entry
+                        });
+                        app_machine.send(AppEvent::Lock);
+                    }
                     if online != prev_online {
                         app_machine.send(AppEvent::Bridge { online });
                         wallet_status.send(WalletStatusEvent::Bridge { online });
@@ -263,13 +281,13 @@ pub fn HandCashApp() -> Element {
             async move {
                 let mut rx = svc.subscribe_theme();
                 while rx.changed().await.is_ok() {
-                    os_theme.set(rx.borrow().clone());
+                    shell_ui.write().0 = rx.borrow().clone();
                 }
             }
         });
     }
 
-    let resolved = os_theme.read().with_preference(*appearance.read());
+    let resolved = shell_ui.read().0.with_preference(*appearance.read());
     let theme_override_css = cached_theme_override_css(&resolved);
 
     let app_state = app_machine.state();
@@ -552,7 +570,7 @@ pub fn HandCashApp() -> Element {
                             }
                         },
                         AppState::Onboarding | AppState::Locked => {
-                            let auth_state: &'static str = if *auth_keys_backup.read() {
+                            let auth_state: &'static str = if shell_ui.read().1 {
                                 "keys-backup"
                             } else if app_state == AppState::Locked {
                                 "locked"
@@ -571,27 +589,17 @@ pub fn HandCashApp() -> Element {
                                         fiat_code,
                                         fresh_mnemonic,
                                         toast,
-                                        auth_keys_backup: Some(auth_keys_backup),
+                                        on_keys_backup: Some(EventHandler::new(move |v| {
+                                            if shell_ui.peek().1 != v {
+                                                shell_ui.write().1 = v;
+                                            }
+                                        })),
                                     }
                                 }
                             }
                         }
                         AppState::Ready => {
-                            let active_profile = services.current_session_summary().or_else(|| {
-                                app_ctx.profile.as_ref().map(|wp| SessionSummary {
-                                    handle: wp.handle.clone(),
-                                    identity_key: wp.identity_key.clone(),
-                                    address: wp.address.clone(),
-                                    chain: wp.chain.as_str().to_string(),
-                                    account_id: "acct-0".to_string(),
-                                    account_index: 0,
-                                    toolbox_db_name: "handcash-toolbox-0".to_string(),
-                                    generation: 1,
-                                    has_mnemonic: true,
-                                    derivation: "brc157".to_string(),
-                                })
-                            });
-                            if let Some(profile) = active_profile {
+                            if let Some(profile) = services.current_session_summary() {
                                 rsx! {
                                     dashboard::Dashboard {
                                         profile,
@@ -609,7 +617,16 @@ pub fn HandCashApp() -> Element {
                                     }
                                 }
                             } else {
-                                rsx! {}
+                                rsx! {
+                                    auth::AuthShell { state: "loading",
+                                        section { class: "auth-screen", "data-aeon-state": "loading",
+                                            div { class: "auth-copy",
+                                                h1 { class: "auth-title", "Session locked" }
+                                                p { class: "auth-lede", "Unlock your wallet to continue." }
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }

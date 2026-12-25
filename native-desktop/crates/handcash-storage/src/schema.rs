@@ -36,6 +36,18 @@ pub fn configure_reader(conn: &Connection) -> rusqlite::Result<()> {
 
 /// Create or migrate the per-account hot/cold schema.
 pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
+    let already_current = conn
+        .query_row(
+            "SELECT value FROM meta WHERE key = 'schema_version'",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .ok()
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        == Some(CURRENT_SCHEMA_VERSION);
+    if already_current {
+        return Ok(());
+    }
     conn.execute_batch(
         "
         CREATE TABLE IF NOT EXISTS meta (

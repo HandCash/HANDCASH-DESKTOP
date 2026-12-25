@@ -91,7 +91,7 @@ pub(crate) fn resolve_migration_entry_action(
 /// is rendered outside an unlocked `AppServices` context.
 pub(crate) fn issue_brc140_set_from_mnemonic(mnemonic: &str) -> Result<Brc140IssuedSet, String> {
     let unlocked = handcash_primitives::vault::restore_vault_from_mnemonic(
-        "wallet",
+        "",
         mnemonic,
         "",
         "temp-brc140-preview-wrap",
@@ -531,7 +531,7 @@ pub fn AuthFlow(
     mut fiat_code: Signal<FiatCode>,
     mut fresh_mnemonic: Signal<Option<String>>,
     mut toast: Signal<Option<ToastNotice>>,
-    #[props(default)] auth_keys_backup: Option<Signal<bool>>,
+    #[props(default)] on_keys_backup: Option<EventHandler<bool>>,
 ) -> Element {
     let services = use_context::<Arc<AppServices>>();
 
@@ -570,10 +570,8 @@ pub fn AuthFlow(
             pending_onboard.read().as_ref().map(|p| p.step),
             Some(OnboardStep::KeysBackup)
         );
-        if let Some(mut sig) = auth_keys_backup {
-            if *sig.peek() != is_keys_backup {
-                sig.set(is_keys_backup);
-            }
+        if let Some(cb) = on_keys_backup {
+            cb.call(is_keys_backup);
         }
     });
 
@@ -848,6 +846,9 @@ pub fn AuthFlow(
                                         }));
                                         let mut next = p_confirm.clone();
                                         next.step = OnboardStep::Accept;
+                                        if let Some(cb) = on_keys_backup {
+                                            cb.call(false);
+                                        }
                                         pending_onboard.set(Some(next));
                                     },
                                     button::Label { "I’ve saved it — continue" }
@@ -860,6 +861,9 @@ pub fn AuthFlow(
                                         svc_defer.mark_keys_backup_deferred();
                                         let mut next = p_defer.clone();
                                         next.step = OnboardStep::Accept;
+                                        if let Some(cb) = on_keys_backup {
+                                            cb.call(false);
+                                        }
                                         pending_onboard.set(Some(next));
                                     },
                                     button::Label { "Set up keys later" }
@@ -1441,9 +1445,8 @@ pub fn AuthFlow(
                             }
                         }
                         AuthFormMode::Create => {
-                            let h = handle.read().trim().to_string();
+                            let eff_handle = handle.read().trim().to_string();
                             let c = chain.read().clone();
-                            let eff_handle = if h.is_empty() { "wallet".to_string() } else { h };
                             match svc_submit.create_vault_onboard(&eff_handle, &c) {
                                 Ok((sum, phrase, wrap_pw)) => {
                                     fresh_mnemonic.set(phrase.clone());
@@ -1463,6 +1466,9 @@ pub fn AuthFlow(
                                     let snap = svc_submit.read_snapshot();
                                     let sats = snap.balance.displayed_sats;
                                     snapshot.set(snap);
+                                    if let Some(cb) = on_keys_backup {
+                                        cb.call(true);
+                                    }
                                     pending_onboard.set(Some(PendingOnboard {
                                         profile: sum,
                                         balance_sats: sats,
@@ -1482,8 +1488,7 @@ pub fn AuthFlow(
                             }
                         }
                         AuthFormMode::Phrase => {
-                            let h = handle.read().trim().to_string();
-                            let eff_handle = if h.is_empty() { "wallet".to_string() } else { h };
+                            let eff_handle = handle.read().trim().to_string();
                             let m = mnemonic_input.read().clone();
                             let pass = passphrase_input.read().clone();
                             let c = chain.read().clone();
@@ -1521,8 +1526,7 @@ pub fn AuthFlow(
                             }
                         }
                         AuthFormMode::Key => {
-                            let h = handle.read().trim().to_string();
-                            let eff_handle = if h.is_empty() { "wallet".to_string() } else { h };
+                            let eff_handle = handle.read().trim().to_string();
                             let rk = root_key_input.read().clone();
                             let c = chain.read().clone();
                             match svc_submit.restore_vault_root_key_onboard(&eff_handle, &rk, &c) {
@@ -1554,8 +1558,7 @@ pub fn AuthFlow(
                             }
                         }
                         AuthFormMode::Shares => {
-                            let h = handle.read().trim().to_string();
-                            let eff_handle = if h.is_empty() { "wallet".to_string() } else { h };
+                            let eff_handle = handle.read().trim().to_string();
                             let raw_shares = shares_input.read().clone();
                             let c = chain.read().clone();
                             // Require explicit user confirmation of the recovered wallet identity before restoring (`HC-S02-01`).

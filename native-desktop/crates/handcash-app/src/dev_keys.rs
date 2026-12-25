@@ -60,8 +60,9 @@ pub fn default_dev_wallet_storage_identity_key(chain: &str) -> &'static str {
 
 /// Bootstrap HTTPS endpoint for HandCash's own Toolbox storage identity.
 pub fn default_dev_wallet_storage_url(chain: &str) -> String {
-    crate::service_directory::bootstrap_wallet_storage_endpoints_by_identity(
+    crate::service_directory::bootstrap_wallet_storage_endpoints_by_identity_for_chain(
         default_dev_wallet_storage_identity_key(chain),
+        Some(chain),
     )
     .first()
     .copied()
@@ -1820,9 +1821,74 @@ fn extract_brc103_signature_der(
     }
 }
 
+/// Verify that `peer_identity_key` satisfies `expected_peer_identity_key`:
+/// 1. Direct identity key match.
+/// 2. BRC-52 `serverCertificate` in `init_resp` (top-level `serverCertificate` or
+///    `certificates[]`) signed by `expected` — or by `HANDCASH_SERVICE_ROOT_KEY`
+///    when `expected` is a legacy standalone HandCash wallet-storage key — whose
+///    `subject` matches `peer_identity_key` and passes full BRC-52 signature &
+///    `anyone` keyring verification.
+/// 3. Pre-rotation transition fallback: when `expected` is `HANDCASH_SERVICE_ROOT_KEY`,
+///    accept HandCash's known legacy standalone worker identity keys so new wallets
+///    work seamlessly before the worker rotates to a delegated dev key.
+fn verify_brc103_peer_identity_delegation(
+    peer_identity_key: &str,
+    expected: &str,
+    init_resp: &Value,
+) -> Result<(), String> {
+    if peer_identity_key.eq_ignore_ascii_case(expected) {
+        return Ok(());
+    }
+
+    let mut candidate_certs: Vec<&Value> = Vec::new();
+    if let Some(c) = init_resp.get("serverCertificate") {
+        candidate_certs.push(c);
+    }
+    if let Some(arr) = init_resp.get("certificates").and_then(Value::as_array) {
+        for c in arr {
+            candidate_certs.push(c);
+        }
+    }
+
+    let allow_handcash_root =
+        crate::service_directory::is_legacy_handcash_wallet_storage_identity_key(expected);
+    for raw_cert in candidate_certs {
+        let Ok(cert) = serde_json::from_value::<DevServerCertificate>(raw_cert.clone()) else {
+            continue;
+        };
+        if !cert.subject.eq_ignore_ascii_case(peer_identity_key) {
+            continue;
+        }
+        let certifier_matches = cert.certifier.eq_ignore_ascii_case(expected)
+            || (allow_handcash_root
+                && cert
+                    .certifier
+                    .eq_ignore_ascii_case(crate::service_directory::HANDCASH_SERVICE_ROOT_KEY));
+        if !certifier_matches {
+            continue;
+        }
+        if verify_dev_server_certificate(&cert).is_some() {
+            return Ok(());
+        }
+    }
+
+    if expected.eq_ignore_ascii_case(crate::service_directory::HANDCASH_SERVICE_ROOT_KEY)
+        && crate::service_directory::is_legacy_handcash_wallet_storage_identity_key(peer_identity_key)
+    {
+        return Ok(());
+    }
+
+    Err(format!(
+        "Storage auth server identityKey mismatch: expected {}, got {}",
+        expected.to_ascii_lowercase(),
+        peer_identity_key
+    ))
+}
+
 /// Verify a BRC-103 `initialResponse` server handshake (`HC-S27-01`).
 /// When `expected_peer_identity_key` is provided, fails closed if the server's
-/// `identityKey` does not match before any authenticated RPC data is sent.
+/// `identityKey` does not match (or lack valid BRC-52 delegation) before any
+/// authenticated RPC data is sent.
 pub fn verify_brc103_initial_response(
     deriver: &KeyDeriver,
     client_session_nonce: &str,
@@ -1852,13 +1918,7 @@ pub fn verify_brc103_initial_response(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        if !peer_identity_key.eq_ignore_ascii_case(expected) {
-            return Err(format!(
-                "Storage auth server identityKey mismatch: expected {}, got {}",
-                expected.to_ascii_lowercase(),
-                peer_identity_key
-            ));
-        }
+        verify_brc103_peer_identity_delegation(&peer_identity_key, expected, init_resp)?;
     }
     parse_public_key_hex(&peer_identity_key)
         .map_err(|_| "Storage auth response identityKey is not a valid secp256k1 point".to_string())?;
@@ -2265,9 +2325,10 @@ impl ToolboxStorageClient {
             next_id: 1,
         };
         let avail = client.rpc_call("makeAvailable", json!([])).await?;
-        if let Some(expected) = expected_identity_key
+        if expected_identity_key
             .map(str::trim)
             .filter(|s| !s.is_empty())
+            .is_some()
         {
             let reported = avail
                 .get("storageIdentityKey")
@@ -2277,10 +2338,10 @@ impl ToolboxStorageClient {
                 .ok_or_else(|| {
                     "Storage makeAvailable response missing storageIdentityKey".to_string()
                 })?;
-            if !reported.eq_ignore_ascii_case(expected) {
+            if !reported.eq_ignore_ascii_case(&client.peer_identity_key) {
                 return Err(format!(
                     "Storage makeAvailable storageIdentityKey mismatch: expected {}, got {}",
-                    expected.to_ascii_lowercase(),
+                    client.peer_identity_key,
                     reported.to_ascii_lowercase()
                 ));
             }
@@ -3389,7 +3450,7 @@ mod tests {
         assert!(env.contains(&format!("SERVER_PRIVATE_KEY={raw_sk}")));
         assert!(env.contains(&format!(
             "WALLET_STORAGE_IDENTITY_KEY={}",
-            crate::service_directory::HANDCASH_WALLET_STORAGE_IDENTITY_KEY_MAIN
+            crate::service_directory::HANDCASH_SERVICE_ROOT_KEY
         )));
         assert!(env.contains("WALLET_STORAGE_URL=https://handcash.io/services/v1/wallet-storage"));
         assert!(env.contains("BSV_NETWORK=main"));
@@ -3462,11 +3523,11 @@ mod tests {
     fn default_dev_wallet_storage_uses_identity_keys_and_heals_legacy_handcash_urls() {
         assert_eq!(
             default_dev_wallet_storage_identity_key("main"),
-            "0219f4d6dd298ff417997787de5ab7704630c4f6c3d4421d77647f8b2e3b7086bf"
+            crate::service_directory::HANDCASH_SERVICE_ROOT_KEY
         );
         assert_eq!(
             default_dev_wallet_storage_identity_key("test"),
-            "0268c52d48e5ba57fa21b2369d79cda201646e4a8ea01d64bfa9821f61fff7f9dc"
+            crate::service_directory::HANDCASH_SERVICE_ROOT_KEY
         );
         assert_eq!(
             default_dev_wallet_storage_url("main"),
@@ -3581,6 +3642,95 @@ mod tests {
         // 5. Echoed yourNonce mismatch rejected.
         let wrong_nonce = base64::engine::general_purpose::STANDARD.encode([0x99u8; 32]);
         assert!(verify_brc103_initial_response(&client_deriver, &wrong_nonce, &valid_resp, None, None).is_err());
+
+        // 6. BRC-52 serverCertificate delegation: server_ik delegated by root_sk accepted when pinned to root_ik.
+        let root_sk = SecretKeyBytes::from_hex(&"77".repeat(32)).unwrap();
+        let root_ik = root_sk.public_key_hex().unwrap().to_ascii_lowercase();
+        let valid_cert = issue_dev_server_certificate(&root_sk, &server_ik, 1).unwrap();
+        let delegated_resp = json!({
+            "version": AUTH_VERSION,
+            "messageType": "initialResponse",
+            "identityKey": server_ik,
+            "initialNonce": server_nonce,
+            "yourNonce": client_nonce,
+            "signature": valid_sig.iter().map(|&b| b as u64).collect::<Vec<_>>(),
+            "serverCertificate": valid_cert,
+        });
+        let (del_ik, _) = verify_brc103_initial_response(
+            &client_deriver,
+            &client_nonce,
+            &delegated_resp,
+            None,
+            Some(&root_ik),
+        )
+        .unwrap();
+        assert_eq!(del_ik, server_ik);
+
+        // 6b. Wrong certifier rejected even with valid BRC-52 certificate.
+        assert!(verify_brc103_initial_response(
+            &client_deriver,
+            &client_nonce,
+            &delegated_resp,
+            None,
+            Some(&other_ik),
+        )
+        .is_err());
+
+        // 6c. Subject mismatch (valid cert issued to other_ik replayed by server_ik) rejected.
+        let other_cert = issue_dev_server_certificate(&root_sk, &other_ik, 2).unwrap();
+        let replay_resp = json!({
+            "version": AUTH_VERSION,
+            "messageType": "initialResponse",
+            "identityKey": server_ik,
+            "initialNonce": server_nonce,
+            "yourNonce": client_nonce,
+            "signature": valid_sig.iter().map(|&b| b as u64).collect::<Vec<_>>(),
+            "serverCertificate": other_cert,
+        });
+        assert!(verify_brc103_initial_response(
+            &client_deriver,
+            &client_nonce,
+            &replay_resp,
+            None,
+            Some(&root_ik),
+        )
+        .is_err());
+
+        // 6d. Tampered BRC-52 certificate signature rejected.
+        let mut bad_cert = valid_cert.clone();
+        bad_cert.signature = "00".repeat(64);
+        let bad_cert_resp = json!({
+            "version": AUTH_VERSION,
+            "messageType": "initialResponse",
+            "identityKey": server_ik,
+            "initialNonce": server_nonce,
+            "yourNonce": client_nonce,
+            "signature": valid_sig.iter().map(|&b| b as u64).collect::<Vec<_>>(),
+            "serverCertificate": bad_cert,
+        });
+        assert!(verify_brc103_initial_response(
+            &client_deriver,
+            &client_nonce,
+            &bad_cert_resp,
+            None,
+            Some(&root_ik),
+        )
+        .is_err());
+
+        // 6e. Pre-rotation transition fallback: legacy HandCash standalone key passes when pinned to HANDCASH_SERVICE_ROOT_KEY.
+        assert!(verify_brc103_peer_identity_delegation(
+            crate::service_directory::HANDCASH_WALLET_STORAGE_IDENTITY_KEY_MAIN,
+            crate::service_directory::HANDCASH_SERVICE_ROOT_KEY,
+            &json!({}),
+        )
+        .is_ok());
+        // Arbitrary non-HandCash key without cert still fails closed when pinned to HANDCASH_SERVICE_ROOT_KEY.
+        assert!(verify_brc103_peer_identity_delegation(
+            &other_ik,
+            crate::service_directory::HANDCASH_SERVICE_ROOT_KEY,
+            &json!({}),
+        )
+        .is_err());
     }
 
     #[test]

@@ -1239,8 +1239,17 @@ pub fn BntAssetDetailsPanel(
     use crate::ui::chrome::{
         use_wallet_action_dock, ActionIcon, ActionTone, DockActionSpec, DockSpec, WalletActionDock,
     };
+    use handcash_machines::async_action::{
+        AsyncActionConfirm, AsyncActionEvent, AsyncActionMachine, AsyncActionState,
+    };
     let services = use_context::<Arc<crate::state::AppServices>>();
-    let mut drop_state = use_signal(|| (false, false, None::<String>));
+    let drop_chart = use_aeon_machine::<AsyncActionMachine>();
+    let drop_confirming = matches!(
+        drop_chart.state(),
+        AsyncActionState::Confirming | AsyncActionState::Busy | AsyncActionState::Failure
+    );
+    let drop_busy = matches!(drop_chart.state(), AsyncActionState::Busy);
+    let drop_err = drop_chart.context().error.clone();
 
     let asset_opt = snap
         .bnt_assets
@@ -1264,8 +1273,8 @@ pub fn BntAssetDetailsPanel(
             ActionIcon::Send,
         )
         .short_label("Send");
-        if drop_state.read().0 {
-            let dropping = drop_state.read().1;
+        if drop_confirming {
+            let dropping = drop_busy;
             DockSpec {
                 aria_label: "Confirm local drop",
                 secondary: Some(
@@ -1324,20 +1333,33 @@ pub fn BntAssetDetailsPanel(
         let lbl = bnt_asset_view_from_snapshot(a).display_label();
         match action_id {
             "drop-local" => {
-                drop_state.set((true, false, None));
+                drop_chart.send(AsyncActionEvent::Request {
+                    action: "drop-local".into(),
+                    confirm: AsyncActionConfirm {
+                        title: "Drop locally".into(),
+                        body: String::new(),
+                        confirm_label: "Confirm drop".into(),
+                        cancel_label: Some("Cancel".into()),
+                        danger: true,
+                    },
+                });
             }
             "cancel-drop" => {
-                if drop_state.read().1 {
+                if matches!(drop_chart.peek_snapshot().value, AsyncActionState::Busy) {
                     return;
                 }
-                drop_state.set((false, false, None));
+                drop_chart.send(AsyncActionEvent::Reset);
             }
             "confirm-drop" => {
-                if drop_state.read().1 {
+                let st = drop_chart.peek_snapshot().value;
+                if matches!(st, AsyncActionState::Busy) {
                     return;
                 }
-                drop_state.write().1 = true;
-                drop_state.write().2 = None;
+                if matches!(st, AsyncActionState::Confirming) {
+                    drop_chart.send(AsyncActionEvent::Confirm);
+                } else {
+                    drop_chart.send(AsyncActionEvent::Start { action: "drop-local".into() });
+                }
                 let svc = Arc::clone(&svc_for_drop);
                 let aid = a.asset_id.clone();
                 spawn(async move {
@@ -1357,6 +1379,7 @@ pub fn BntAssetDetailsPanel(
                         .unwrap_or_else(|e| Err(format!("Drop task failed: {e}")));
                     match res {
                         Ok(_) => {
+                            drop_chart.send(AsyncActionEvent::Succeed);
                             toast.set(Some(ToastNotice {
                                 title: format!("Dropped {lbl} locally"),
                                 body: Some("Removed from this wallet only; nothing was sent on chain.".into()),
@@ -1366,8 +1389,7 @@ pub fn BntAssetDetailsPanel(
                             nav_child.set(None);
                         }
                         Err(e) => {
-                            drop_state.write().1 = false;
-                            drop_state.write().2 = Some(e);
+                            drop_chart.send(AsyncActionEvent::Fail { error: e });
                         }
                     }
                 });
@@ -1565,7 +1587,7 @@ pub fn BntAssetDetailsPanel(
                             span { "Copy ID" }
                         }
                     }
-                    if let Some(err) = drop_state.read().2.clone() {
+                    if let Some(err) = drop_err.clone() {
                         p { class: "error", role: "alert", "{err}" }
                     }
                 }
@@ -1745,8 +1767,28 @@ pub fn SendBntPanel(
     let send_chart = use_aeon_machine_with::<AssetSendMachine>(AssetSendInput {
         needs_quantity: !is_item,
     });
+    struct ContactSuggestDisclosure;
+    impl aeon_primitives::Statechart for ContactSuggestDisclosure {
+        type State = bool;
+        type Context = ();
+        type Event = bool;
+        type Input = ();
+        const ID: &'static str = "contactSuggestDisclosure";
+        fn initial(_input: Self::Input) -> aeon_primitives::Snapshot<Self::State, Self::Context> {
+            aeon_primitives::Snapshot::new(false, ())
+        }
+        fn transition(
+            _snapshot: &aeon_primitives::Snapshot<Self::State, Self::Context>,
+            event: Self::Event,
+        ) -> aeon_primitives::Snapshot<Self::State, Self::Context> {
+            aeon_primitives::Snapshot::new(event, ())
+        }
+        fn state_value(state: &Self::State) -> aeon_core::StateValue {
+            aeon_core::StateValue::leaf(if *state { "open" } else { "closed" })
+        }
+    }
     let exec_chart = use_aeon_machine::<AsyncActionMachine>();
-    let mut show_contacts = use_signal(|| false);
+    let show_contacts = use_aeon_machine::<ContactSuggestDisclosure>();
 
     let send_state = send_chart.state();
     let send_ctx = send_chart.context();
@@ -1978,7 +2020,7 @@ pub fn SendBntPanel(
     let _ = chain;
     let friends = services.list_friends();
     let matching_friends = if !is_confirming && !is_failure {
-        crate::ui_helpers::match_send_friends(&friends, &raw_to, *show_contacts.read(), 5)
+        crate::ui_helpers::match_send_friends(&friends, &raw_to, show_contacts.state(), 5)
     } else {
         Vec::new()
     };
@@ -2036,8 +2078,8 @@ pub fn SendBntPanel(
                                         autocomplete: "off",
                                         spellcheck: false,
                                         value: "{raw_to}",
-                                        onfocus: move |_| show_contacts.set(true),
-                                        onclick: move |_| { crate::sound::click(); show_contacts.set(true) },
+                                        onfocus: move |_| show_contacts.send(true),
+                                        onclick: move |_| { crate::sound::click(); show_contacts.send(true) },
                                         oninput: move |e| {
                                             send_chart.send(AssetSendEvent::Edit {
                                                 to: Some(e.value()),
@@ -2062,7 +2104,7 @@ pub fn SendBntPanel(
                                                             r#type: "button",
                                                             class: "friend-suggest-item",
                                                             onclick: move |_| { crate::sound::click();
-                                                                show_contacts.set(false);
+                                                                show_contacts.send(false);
                                                                 send_chart.send(AssetSendEvent::Edit {
                                                                     to: Some(target.clone()),
                                                                     quantity: None,
@@ -2179,8 +2221,17 @@ pub fn BurnBntPanel(
         AssetBurnUiEvent, AssetBurnUiMachine, AssetBurnUiState,
     };
 
+    use handcash_machines::async_action::{
+        AsyncActionConfirm, AsyncActionEvent, AsyncActionMachine, AsyncActionState,
+    };
     let services = use_context::<Arc<crate::state::AppServices>>();
-    let mut drop_state = use_signal(|| (false, false, None::<String>));
+    let drop_chart = use_aeon_machine::<AsyncActionMachine>();
+    let drop_confirming = matches!(
+        drop_chart.state(),
+        AsyncActionState::Confirming | AsyncActionState::Busy | AsyncActionState::Failure
+    );
+    let drop_busy = matches!(drop_chart.state(), AsyncActionState::Busy);
+    let drop_err = drop_chart.context().error.clone();
     let asset_opt = snap
         .bnt_assets
         .iter()
@@ -2224,8 +2275,8 @@ pub fn BurnBntPanel(
     let can_review = asset_opt.is_some() && parsed_units.is_some() && !over_balance;
 
     let desired_dock = asset_opt.as_ref().map(|_| {
-        if drop_state.read().0 {
-            let dropping = drop_state.read().1;
+        if drop_confirming {
+            let dropping = drop_busy;
             DockSpec {
                 aria_label: "Confirm local drop",
                 secondary: Some(
@@ -2308,21 +2359,34 @@ pub fn BurnBntPanel(
     let units_dock = parsed_units.clone();
     use_wallet_action_dock(dock, desired_dock, move |action_id| match action_id {
         "drop-local" => {
-            drop_state.set((true, false, None));
+            drop_chart.send(AsyncActionEvent::Request {
+                action: "drop-local".into(),
+                confirm: AsyncActionConfirm {
+                    title: "Drop locally".into(),
+                    body: String::new(),
+                    confirm_label: "Confirm drop".into(),
+                    cancel_label: Some("Cancel".into()),
+                    danger: true,
+                },
+            });
         }
         "cancel-drop" => {
-            if drop_state.read().1 {
+            if matches!(drop_chart.peek_snapshot().value, AsyncActionState::Busy) {
                 return;
             }
-            drop_state.set((false, false, None));
+            drop_chart.send(AsyncActionEvent::Reset);
         }
         "confirm-drop" => {
-            if drop_state.read().1 {
+            let st = drop_chart.peek_snapshot().value;
+            if matches!(st, AsyncActionState::Busy) {
                 return;
             }
             let Some(ref a) = asset_dock else { return; };
-            drop_state.write().1 = true;
-            drop_state.write().2 = None;
+            if matches!(st, AsyncActionState::Confirming) {
+                drop_chart.send(AsyncActionEvent::Confirm);
+            } else {
+                drop_chart.send(AsyncActionEvent::Start { action: "drop-local".into() });
+            }
             let svc = Arc::clone(&svc_drop_dock);
             let aid = a.asset_id.clone();
             let lbl = bnt_asset_view_from_snapshot(a).display_label();
@@ -2343,6 +2407,7 @@ pub fn BurnBntPanel(
                     .unwrap_or_else(|e| Err(format!("Drop task failed: {e}")));
                 match res {
                     Ok(_) => {
+                        drop_chart.send(AsyncActionEvent::Succeed);
                         toast.set(Some(ToastNotice {
                             title: format!("Dropped {lbl} locally"),
                             body: Some("Removed from this wallet only; nothing was sent on chain.".into()),
@@ -2352,8 +2417,7 @@ pub fn BurnBntPanel(
                         nav_child.set(None);
                     }
                     Err(e) => {
-                        drop_state.write().1 = false;
-                        drop_state.write().2 = Some(e);
+                        drop_chart.send(AsyncActionEvent::Fail { error: e });
                     }
                 }
             });
@@ -2524,7 +2588,7 @@ pub fn BurnBntPanel(
                         p { class: "burn-note",
                             "Old or invalid format? Drop it from this wallet locally — nothing is sent on chain."
                         }
-                        if let Some(err) = drop_state.read().2.clone() {
+                        if let Some(err) = drop_err.clone() {
                             p { class: "error", role: "alert", "{err}" }
                         }
                     }

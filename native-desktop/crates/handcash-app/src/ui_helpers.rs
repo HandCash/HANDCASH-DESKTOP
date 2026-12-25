@@ -234,11 +234,10 @@ pub(crate) fn send_friend_subtitle(friend: &crate::state::FriendRecord) -> Strin
 
 pub(crate) fn normalize_bnt_handle_needle(raw: &str) -> String {
     let low = raw.trim().to_ascii_lowercase();
-    let stripped = low.trim_start_matches(|c| c == '@' || c == '$').trim();
     let home_suffix = format!("@{}", handcash_primitives::HOME_HANDLE_DOMAIN);
-    stripped
-        .strip_suffix(&home_suffix)
-        .unwrap_or(stripped)
+    let without_home = low.strip_suffix(&home_suffix).unwrap_or(&low);
+    without_home
+        .trim_start_matches(|c| c == '@' || c == '$')
         .trim()
         .to_string()
 }
@@ -265,7 +264,11 @@ pub(crate) fn resolve_bnt_recipient_key(
             "Could not resolve recipient '{trimmed}'. Use a verified contact's $handle or a 66-hex identity key."
         ));
     }
-    let own_handle = normalize_bnt_handle_needle(&summary.handle);
+    let own_handle = if handcash_primitives::vault::is_placeholder_handle(&summary.handle) {
+        String::new()
+    } else {
+        normalize_bnt_handle_needle(&summary.handle)
+    };
     if !own_handle.is_empty()
         && needle == own_handle
         && is_compressed_pubkey_hex_str(&summary.identity_key)
@@ -578,11 +581,11 @@ pub fn resolve_connect_identity(
         summary.account_index,
         &summary.identity_key,
     );
-    let raw_handle = summary.handle.trim();
+    let raw_handle = handcash_primitives::vault::sanitize_vault_handle(&summary.handle);
     let formatted_handle = if raw_handle.is_empty() {
         None
     } else if raw_handle.starts_with('$') {
-        Some(raw_handle.to_string())
+        Some(raw_handle)
     } else {
         Some(format!("${raw_handle}"))
     };
@@ -800,5 +803,45 @@ mod tests {
         assert!(resolve_bnt_recipient_key(&svc, &summary, "@handcash.io").is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn blank_and_legacy_wallet_placeholder_handles_never_render_dollar_wallet() {
+        let dir_blank = std::env::temp_dir().join(format!(
+            "hc-placeholder-blank-{}-{}",
+            std::process::id(),
+            crate::state::now_ms()
+        ));
+        let _ = std::fs::create_dir_all(&dir_blank);
+        let svc_blank = crate::state::AppServices::open_in(dir_blank.clone(), false).unwrap();
+        svc_blank.set_network_disabled(true);
+        let (sum_blank, _, _) = svc_blank.create_vault_onboard("", "main").unwrap();
+        assert_eq!(sum_blank.handle, "");
+        assert_eq!(sum_blank.toolbox_db_name, "handcash-brc100-main-wallet");
+        let info_blank = resolve_connect_identity(&svc_blank).unwrap();
+        assert_eq!(info_blank.shared_handle, None);
+        assert!(!info_blank.shared_name.eq_ignore_ascii_case("$wallet"));
+        let _ = std::fs::remove_dir_all(&dir_blank);
+
+        // Existing legacy vault that stored "wallet" as its handle must also be treated as having no handle.
+        let dir_legacy = std::env::temp_dir().join(format!(
+            "hc-placeholder-legacy-{}-{}",
+            std::process::id(),
+            crate::state::now_ms()
+        ));
+        let _ = std::fs::create_dir_all(&dir_legacy);
+        let svc_legacy = crate::state::AppServices::open_in(dir_legacy.clone(), false).unwrap();
+        svc_legacy.set_network_disabled(true);
+        let (sum_legacy, _, _) = svc_legacy.create_vault_onboard("wallet", "main").unwrap();
+        assert_eq!(sum_legacy.handle, "");
+        assert_eq!(sum_legacy.toolbox_db_name, "handcash-brc100-main-wallet");
+        let info_legacy = resolve_connect_identity(&svc_legacy).unwrap();
+        assert_eq!(info_legacy.shared_handle, None);
+        assert!(!info_legacy.shared_name.eq_ignore_ascii_case("$wallet"));
+        let mut synthetic = sum_legacy.clone();
+        synthetic.handle = "wallet".to_string();
+        assert_eq!(crate::machines::session_to_wallet_profile(&synthetic).handle, "");
+        assert!(resolve_bnt_recipient_key(&svc_legacy, &synthetic, "$wallet").is_err());
+        let _ = std::fs::remove_dir_all(&dir_legacy);
     }
 }
