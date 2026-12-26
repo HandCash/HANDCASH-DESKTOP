@@ -67,3 +67,7 @@ echo "==> Updated $PKGBUILD for ${TAG}:"
 echo "  handcash.desktop : $DESKTOP_SHA"
 echo "  x86_64           : $X64_SHA"
 echo "  aarch64          : $ARM64_SHA"
+
+if [[ -f "$DIR/../../scripts/check-omarchy-packaging.sh" ]]; then
+  bash "$DIR/../../scripts/check-omarchy-packaging.sh"
+fi

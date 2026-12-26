@@ -28,6 +28,17 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  omarchy-packaging:
+    name: Omarchy packaging check
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install desktop-file-utils
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends desktop-file-utils
+      - name: Validate packaging/omarchy
+        run: bash scripts/check-omarchy-packaging.sh
+
   rust-desktop:
     name: Rust desktop (${{ matrix.name }})
     strategy:

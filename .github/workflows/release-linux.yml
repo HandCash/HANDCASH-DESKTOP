@@ -13,11 +13,15 @@ on:
         description: 'Git tag to build & upload (e.g. v1.3.729). Leave empty to use VERSION.'
         required: false
         type: string
-      all_arches:
-        description: 'Also build secondary arch (arm64). Tag pushes build x64 only.'
+      arches:
+        description: 'Architectures to build (all, x64, or arm64). Tag pushes always build both x64 and arm64.'
         required: false
-        default: true
-        type: boolean
+        default: all
+        type: choice
+        options:
+          - all
+          - x64
+          - arm64
 
 permissions:
   contents: write
@@ -32,7 +36,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include: ${{ fromJSON((github.event_name == 'workflow_dispatch' && inputs.all_arches) && '[{"arch":"x64","runner":"ubuntu-24.04"},{"arch":"arm64","runner":"ubuntu-24.04-arm"}]' || '[{"arch":"x64","runner":"ubuntu-24.04"}]') }}
+        include: ${{ fromJSON(github.event_name == 'workflow_dispatch' && inputs.arches == 'x64' && '[{"arch":"x64","runner":"ubuntu-24.04"}]' || (github.event_name == 'workflow_dispatch' && inputs.arches == 'arm64' && '[{"arch":"arm64","runner":"ubuntu-24.04-arm"}]' || '[{"arch":"x64","runner":"ubuntu-24.04"},{"arch":"arm64","runner":"ubuntu-24.04-arm"}]')) }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     steps:
@@ -111,3 +115,74 @@ jobs:
         run: |
           TAG="${{ steps.meta.outputs.tag }}"
           gh release upload "$TAG" release/HandCash-*-linux.zip release/HandCash-*-linux.zip.sha256 --repo "${{ github.repository }}" --clobber
+
+  omarchy-pkgbuild:
+    name: Update & verify Omarchy PKGBUILD
+    needs: linux
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Resolve release tag
+        id: meta
+        run: |
+          VERSION="$(tr -d '[:space:]' < VERSION)"
+          TAG="v${VERSION}"
+          if [ -n "${{ inputs.tag }}" ]; then
+            TAG="${{ inputs.tag }}"
+          elif [[ "${{ github.ref }}" == refs/tags/* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Check both Linux archives exist on release
+        id: check
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          VER: ${{ steps.meta.outputs.version }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          ASSETS="$(gh release view "$TAG" --repo "$REPO" --json assets --jq '.assets[].name')"
+          if grep -qx "HandCash-${VER}-x64-linux.zip" <<< "$ASSETS" && grep -qx "HandCash-${VER}-arm64-linux.zip" <<< "$ASSETS"; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Skipping Omarchy PKGBUILD update for ${TAG}: both x64 and arm64 Linux zips must be present."
+          fi
+
+      - name: Install desktop-file-utils
+        if: steps.check.outputs.ready == 'true'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends desktop-file-utils
+
+      - name: Update and validate packaging/omarchy/PKGBUILD
+        if: steps.check.outputs.ready == 'true'
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          ./packaging/omarchy/update-from-release.sh "$TAG"
+          bash scripts/check-omarchy-packaging.sh
+          {
+            echo "### Omarchy PKGBUILD (${TAG})"
+            echo ""
+            echo '```bash'
+            grep -E '^(pkgver|pkgrel|sha256sums|sha256sums_x86_64|sha256sums_aarch64)=' packaging/omarchy/PKGBUILD
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload Omarchy packaging bundle
+        if: steps.check.outputs.ready == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: omarchy-pkgbuild-${{ steps.meta.outputs.tag }}
+          include-hidden-files: true
+          path: |
+            packaging/omarchy/PKGBUILD
+            packaging/omarchy/handcash.desktop
+            packaging/omarchy/.omarchy/package.json
+          if-no-files-found: error

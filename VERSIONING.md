@@ -14,7 +14,7 @@ Pushing a `vX.Y.Z` tag triggers GitHub Actions workflows that build and publish 
 
 | Platform | Workflow | Artifact |
 | --- | --- | --- |
-| Linux (`x64`, `arm64`) | [`.github/workflows/release-linux.yml`](.github/workflows/release-linux.yml) | `HandCash-<version>-<arch>-linux.zip` |
+| Linux (`x64`, `arm64`) | [`.github/workflows/release-linux.yml`](.github/workflows/release-linux.yml) | `HandCash-<version>-<arch>-linux.zip` + `omarchy-pkgbuild-<tag>` artifact |
 | macOS (`arm64`, `x64`) | [`.github/workflows/release-mac.yml`](.github/workflows/release-mac.yml) | `HandCash-<version>-mac.dmg` / `.zip` |
 | Windows (`x64`) | [`.github/workflows/release-windows.yml`](.github/workflows/release-windows.yml) | `HandCash-<version>-x64-win.zip` |
 | Release manifest | [`.github/workflows/release-manifest.yml`](.github/workflows/release-manifest.yml) | Checksums and update manifest |
@@ -42,6 +42,13 @@ When staging changes on `nightly`, promote into `master`, bump `VERSION`, and ta
 ```bash
 ./scripts/promote-nightly.sh patch   # or minor / major (add --push to push master, nightly, and tag)
 ```
+
+## Omarchy (`handcash-bin`)
+
+- Every `v*` tag build in [`.github/workflows/release-linux.yml`](.github/workflows/release-linux.yml) publishes **both** `x64` and `arm64` Linux release zips (required by `omacom/omarchy-pkgs` `handcash-bin`) and emits a validated `omarchy-pkgbuild-<tag>` bundle.
+- Once `handcash-bin` is merged in `omacom/omarchy-pkgs`, its `.omarchy/package.json` upstream watch automatically tracks new `HandCash/HANDCASH-DESKTOP` tags.
+- To sync `packaging/omarchy/PKGBUILD` locally after a release publishes both Linux zips: `./packaging/omarchy/update-from-release.sh vX.Y.Z` (validated by `scripts/check-omarchy-packaging.sh`, which also runs in CI).
+- To backfill a single Linux arch on an existing tag without clobbering a signed archive, run `release-linux.yml` via `workflow_dispatch` with `tag=vX.Y.Z` and `arches=arm64` (or `x64`).
 
 ## Notes
 
