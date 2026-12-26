@@ -2476,6 +2476,11 @@ impl AppServices {
         self.fx_tx.borrow().clone()
     }
 
+    /// Content-addressed local disk cache directory for verified off-chain 3D models.
+    pub fn media_cache_dir(&self) -> PathBuf {
+        crate::media_cache::cache_dir_for_root(&self.user_data_dir)
+    }
+
     pub fn subscribe_fx(&self) -> watch::Receiver<FxRates> {
         self.fx_tx.subscribe()
     }

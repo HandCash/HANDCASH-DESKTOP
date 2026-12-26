@@ -1474,6 +1474,8 @@ pub fn purchase_market_listing(
                 icon: None,
                 ctype: None,
                 c: None,
+                csha: None,
+                clen: None,
                 col: None,
                 hdl: None,
             });
@@ -3542,6 +3544,8 @@ pub fn create_cancel_market_listing_advert(
                 icon: None,
                 ctype: None,
                 c: None,
+                csha: None,
+                clen: None,
                 col: None,
                 hdl: None,
             });
@@ -4505,6 +4509,8 @@ mod tests {
             icon: None,
             ctype: None,
             c: None,
+            csha: None,
+            clen: None,
             col: None,
             hdl: None,
         };

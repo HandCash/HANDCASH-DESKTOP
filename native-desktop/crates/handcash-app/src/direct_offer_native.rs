@@ -1074,6 +1074,8 @@ pub fn create_direct_offer(
                 icon: None,
                 ctype: None,
                 c: None,
+                csha: None,
+                clen: None,
                 col: None,
                 hdl: None,
             });
@@ -1626,6 +1628,8 @@ pub fn buy_direct_offer(
             icon: None,
             ctype: None,
             c: None,
+            csha: None,
+            clen: None,
             col: None,
             hdl: None,
         }
@@ -1764,6 +1768,8 @@ pub fn buy_direct_offer(
                     icon: None,
                     ctype: None,
                     c: None,
+                    csha: None,
+                    clen: None,
                     col: None,
                     hdl: None,
                 });
@@ -1874,6 +1880,8 @@ pub fn buy_direct_offer(
                             icon: None,
                             ctype: None,
                             c: None,
+                            csha: None,
+                            clen: None,
                             col: None,
                             hdl: None,
                         });
@@ -2278,6 +2286,8 @@ pub fn cancel_direct_offer(
         icon: None,
         ctype: None,
         c: None,
+        csha: None,
+        clen: None,
         col: None,
         hdl: None,
     });
@@ -2647,6 +2657,8 @@ pub fn collect_direct_offer_proceeds(
                         icon: None,
                         ctype: None,
                         c: None,
+                        csha: None,
+                        clen: None,
                         col: None,
                         hdl: None,
                     });
@@ -3240,6 +3252,8 @@ mod tests {
             icon: None,
             ctype: None,
             c: None,
+            csha: None,
+            clen: None,
             col: None,
             hdl: None,
         };

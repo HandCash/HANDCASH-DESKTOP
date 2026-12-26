@@ -61,7 +61,7 @@ A capped authority states the units and members issued so far. Every reader chec
 | Concern | Module |
 |---|---|
 | Script encode/parse: deploy, held, authority, both clauses, beacon | `src/wallet/bnt/script.ts` |
-| Deploy payload (DAG-CBOR, `crit`) | `src/wallet/bnt/payload.ts` |
+| Deploy payload (DAG-CBOR, `crit`, hybrid `csha`/`clen` + inline `icon`) | `native-desktop/crates/handcash-app/src/bnt_native.rs` (`encode_bnt_payload` / `decode_bnt_payload`) |
 | Issuer and holder keys (`[2, "bnt issuer"]` counterparty `anyone`; `[2, "bnt holder"]`) | `src/wallet/bnt/keys.ts` |
 | Deploy read, per-transaction conservation check, walk to the deploy | `src/wallet/bnt/validity.ts` |
 | Proof package (§6) and validated-transaction store | `src/wallet/bnt/proof.ts`, `store.ts` |

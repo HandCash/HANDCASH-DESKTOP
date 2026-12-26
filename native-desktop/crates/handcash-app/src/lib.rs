@@ -27,6 +27,7 @@ pub mod icons;
 pub mod legacy_import;
 pub mod machines;
 pub mod market_native;
+pub mod media_cache;
 pub mod messagebox;
 pub mod multicoin;
 pub mod native_media_auth;

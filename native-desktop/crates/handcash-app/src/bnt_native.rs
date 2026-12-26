@@ -434,6 +434,12 @@ pub struct BntDeployFields {
     pub ctype: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub c: Option<Vec<u8>>,
+    /// BRC-255 non-critical 32-byte SHA-256 digest (64 lowercase hex) of off-chain item content.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub csha: Option<String>,
+    /// BRC-255 non-critical exact byte length of off-chain item content.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clen: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub col: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -764,6 +770,87 @@ pub fn validate_issue_bnt_args(
         }
         None
     };
+    let raw_csha = body
+        .get("contentSha256")
+        .or_else(|| body.get("csha"))
+        .filter(|v| !v.is_null());
+    let raw_clen = body
+        .get("contentLength")
+        .or_else(|| body.get("clen"))
+        .filter(|v| !v.is_null());
+    let raw_ctype = body
+        .get("contentType")
+        .or_else(|| body.get("ctype"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if kind != BntKind::Item && (raw_csha.is_some() || raw_clen.is_some() || raw_ctype.is_some()) {
+        return Err(BntRefusal::new(
+            "bad-asset-args",
+            "Only an item carries content metadata.",
+        ));
+    }
+    let csha = match raw_csha {
+        None => None,
+        Some(v) => {
+            let hex = v
+                .as_str()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .unwrap_or_default();
+            if !is_hex_64(&hex) {
+                return Err(BntRefusal::new(
+                    "bad-asset-args",
+                    "csha must be a 64-character hex SHA-256 digest.",
+                ));
+            }
+            Some(hex)
+        }
+    };
+    let clen = match raw_clen {
+        None => None,
+        Some(v) => {
+            let n = parse_positive_u64(Some(v), "clen")?;
+            if n > crate::media_cache::MAX_OFFCHAIN_3D_BYTES as u64 {
+                return Err(BntRefusal::new(
+                    "bad-asset-args",
+                    "clen exceeds maximum off-chain media size.",
+                ));
+            }
+            Some(n)
+        }
+    };
+    if let Some(ct) = raw_ctype {
+        if ct.len() > 128 {
+            return Err(BntRefusal::new(
+                "bad-asset-args",
+                "content media type is too long.",
+            ));
+        }
+        check_text("content media type", Some(ct))?;
+    }
+    if let Some(ref media) = content {
+        if let Some(ref h) = csha {
+            if encode_hex(&sha256(&media.bytes)) != *h {
+                return Err(BntRefusal::new(
+                    "bad-asset-args",
+                    "csha does not match inline content bytes.",
+                ));
+            }
+        }
+        if let Some(len) = clen {
+            if media.bytes.len() as u64 != len {
+                return Err(BntRefusal::new(
+                    "bad-asset-args",
+                    "clen does not match inline content length.",
+                ));
+            }
+        }
+    } else if (csha.is_some() || clen.is_some()) && raw_ctype.is_none() {
+        return Err(BntRefusal::new(
+            "bad-asset-args",
+            "Off-chain content requires contentType (ctype).",
+        ));
+    }
 
     let collection = match body.get("collection") {
         None | Some(Value::Null) => None,
@@ -979,7 +1066,7 @@ pub fn validate_issue_bnt_args(
 
     let (ctype, c) = match content {
         Some(media) => (Some(media.media_type), Some(media.bytes)),
-        None => (None, None),
+        None => (raw_ctype.map(ToString::to_string), None),
     };
 
     Ok(ValidatedIssueBnt {
@@ -1002,6 +1089,8 @@ pub fn validate_issue_bnt_args(
             icon,
             ctype,
             c,
+            csha,
+            clen,
             col: collection,
             hdl,
         },
@@ -1033,9 +1122,28 @@ pub struct HandleCardTokenData {
     pub handle: String,
     pub name: String,
     pub model_media_type: String,
+    /// Inline GLB bytes for legacy on-chain deploys; empty for hybrid off-chain `csha` deploys.
     pub glb: Vec<u8>,
+    /// 64 lowercase hex SHA-256 digest of the 3D GLB model (`csha` for hybrid deploys, or sha256(c) for legacy).
+    pub model_sha256: Option<String>,
+    /// Exact byte length of the 3D GLB model (`clen` for hybrid deploys, or c.len() for legacy).
+    pub model_byte_len: Option<u64>,
     pub image_media_type: String,
     pub image_bytes: Vec<u8>,
+}
+
+/// Resolved 3D model reference from a BNT/IPT item deploy payload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BntModelRef {
+    Inline {
+        media_type: String,
+        bytes: Vec<u8>,
+    },
+    OffChain {
+        media_type: String,
+        sha256_hex: String,
+        byte_len: Option<u64>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1082,6 +1190,8 @@ pub fn handle_card_ipt_fields(args: HandleCardIptArgs) -> Result<BntDeployFields
             format!("sil is at least {BNT_MIN_SILENCE_SECONDS} seconds."),
         ));
     }
+    let glb_sha256 = encode_hex(&sha256(&args.glb));
+    let glb_len = args.glb.len() as u64;
     let fields = BntDeployFields {
         mode: BntMode::Countersign,
         kind: BntKind::Item,
@@ -1105,7 +1215,9 @@ pub fn handle_card_ipt_fields(args: HandleCardIptArgs) -> Result<BntDeployFields
             bytes: args.image_bytes,
         }),
         ctype: Some(HANDLE_CARD_MODEL_TYPE.to_string()),
-        c: Some(args.glb),
+        c: None,
+        csha: Some(glb_sha256),
+        clen: Some(glb_len),
         col: None,
         hdl: Some(handle),
     };
@@ -1128,13 +1240,29 @@ fn read_handle_card_from_fields(
     let handle = fields.hdl.clone()?;
     let icon = fields.icon.clone()?;
     let ctype = fields.ctype.clone()?;
-    let glb = fields.c.clone()?;
-    if ctype != HANDLE_CARD_MODEL_TYPE || !glb.starts_with(&GLB_MAGIC) {
+    if ctype != HANDLE_CARD_MODEL_TYPE {
         return None;
     }
     if !icon.media_type.to_ascii_lowercase().starts_with("image/") {
         return None;
     }
+    let (glb, model_sha256, model_byte_len) = if let Some(ref inline_glb) = fields.c {
+        if !inline_glb.starts_with(&GLB_MAGIC) {
+            return None;
+        }
+        (
+            inline_glb.clone(),
+            Some(encode_hex(&sha256(inline_glb))),
+            Some(inline_glb.len() as u64),
+        )
+    } else if let Some(ref csha) = fields.csha {
+        if !is_hex_64(csha) {
+            return None;
+        }
+        (Vec::new(), Some(csha.clone()), fields.clen)
+    } else {
+        return None;
+    };
     Some(HandleCardTokenData {
         name: fields
             .name
@@ -1143,17 +1271,25 @@ fn read_handle_card_from_fields(
         handle,
         model_media_type: ctype,
         glb,
+        model_sha256,
+        model_byte_len,
         image_media_type: icon.media_type,
         image_bytes: icon.bytes,
     })
 }
 
 fn read_bnt_model_from_fields(fields: &BntDeployFields) -> Option<(String, Vec<u8>)> {
+    match read_bnt_model_ref_from_fields(fields)? {
+        BntModelRef::Inline { media_type, bytes } => Some((media_type, bytes)),
+        BntModelRef::OffChain { .. } => None,
+    }
+}
+
+pub fn read_bnt_model_ref_from_fields(fields: &BntDeployFields) -> Option<BntModelRef> {
     if fields.kind != BntKind::Item {
         return None;
     }
     let ctype = fields.ctype.as_deref()?;
-    let bytes = fields.c.as_ref()?;
     let base_ct = ctype.trim().to_ascii_lowercase();
     let base_ct = base_ct
         .split(';')
@@ -1161,13 +1297,29 @@ fn read_bnt_model_from_fields(fields: &BntDeployFields) -> Option<(String, Vec<u
         .unwrap_or(&base_ct)
         .trim()
         .to_string();
-    if bytes.is_empty() || !matches!(base_ct.as_str(), "model/gltf-binary" | "model/gltf+json") {
+    if !matches!(base_ct.as_str(), "model/gltf-binary" | "model/gltf+json") {
         return None;
     }
-    if base_ct == "model/gltf-binary" && !bytes.starts_with(&GLB_MAGIC) {
-        return None;
+    if let Some(bytes) = fields.c.as_ref().filter(|b| !b.is_empty()) {
+        if base_ct == "model/gltf-binary" && !bytes.starts_with(&GLB_MAGIC) {
+            return None;
+        }
+        return Some(BntModelRef::Inline {
+            media_type: base_ct,
+            bytes: bytes.clone(),
+        });
     }
-    Some((base_ct, bytes.clone()))
+    if let Some(ref csha) = fields.csha {
+        let norm = csha.trim().to_ascii_lowercase();
+        if is_hex_64(&norm) {
+            return Some(BntModelRef::OffChain {
+                media_type: base_ct,
+                sha256_hex: norm,
+                byte_len: fields.clen,
+            });
+        }
+    }
+    None
 }
 
 fn row_matches_asset_id(row: &StoredBntRow, asset_id: &str) -> bool {
@@ -1231,6 +1383,33 @@ pub fn read_handle_card_token(
     read_handle_card_from_deploy_script(&script)
 }
 
+/// Read back any embedded or off-chain (`csha`) 3D model reference from a BNT/IPT item deploy script.
+pub fn read_bnt_model_ref_from_deploy_script(script: &[u8]) -> Option<BntModelRef> {
+    let ParsedBntScript::Deploy { fields, .. } = parse_bnt_script_output(script)? else { return None; };
+    read_bnt_model_ref_from_fields(&fields)
+}
+
+/// Read back any embedded or off-chain (`csha`) 3D model reference from the account's effective BNT ledger
+/// (durable ledger + internalized AccountStore/ToolboxDb deploys) by asset ID.
+pub fn read_bnt_model_ref(services: &AppServices, summary: &SessionSummary, asset_id: &str) -> Option<BntModelRef> {
+    let ledger = load_effective_ledger(services, summary);
+    if let Some(deploy) = ledger
+        .deploys
+        .iter()
+        .find(|d| deploy_matches_asset_id(d, asset_id))
+    {
+        if let Some(model) = read_bnt_model_ref_from_fields(&deploy.fields) {
+            return Some(model);
+        }
+    }
+    let row = ledger
+        .rows
+        .iter()
+        .find(|r| r.form == "deploy" && row_matches_asset_id(r, asset_id))?;
+    let script = decode_hex(&row.locking_script_hex).ok()?;
+    read_bnt_model_ref_from_deploy_script(&script)
+}
+
 /// Read back any embedded 3D model (model/gltf-binary or model/gltf+json) from a BNT/IPT item deploy script.
 pub fn read_bnt_model_from_deploy_script(script: &[u8]) -> Option<(String, Vec<u8>)> {
     let ParsedBntScript::Deploy { fields, .. } = parse_bnt_script_output(script)? else { return None; };
@@ -1274,6 +1453,7 @@ pub fn issue_handle_card_ipt(
     let own_ik = summary.identity_key.trim().to_ascii_lowercase();
     let default_rel_key = bnt_default_release_key_of(&own_ik).map_err(|e| e.message)?;
     let placeholder_bcn = format!("{}_0", "00".repeat(32));
+    let glb_for_cache = glb.clone();
     let packed = handle_card_ipt_fields(HandleCardIptArgs {
         handle: clean_handle,
         iss: vec![own_ik.clone()],
@@ -1290,7 +1470,16 @@ pub fn issue_handle_card_ipt(
     .map_err(|e| e.message)?;
 
     let icon = packed.icon.as_ref().ok_or_else(|| "Missing packed icon".to_string())?;
-    let content_bytes = packed.c.as_ref().ok_or_else(|| "Missing packed GLB".to_string())?;
+    let csha = packed.csha.as_ref().ok_or_else(|| "Missing packed GLB SHA-256".to_string())?;
+    let clen = packed.clen.ok_or_else(|| "Missing packed GLB byte length".to_string())?;
+    // Pre-seed the content-addressed local disk cache before broadcasting the hybrid deploy tx.
+    if let Err(err) = crate::media_cache::write_verified_cached_glb(
+        &services.media_cache_dir(),
+        csha,
+        &glb_for_cache,
+    ) {
+        eprintln!("[handle-ipt] local 3D GLB cache pre-seed skipped: {err}");
+    }
     let body = json!({
         "mode": "countersign",
         "kind": "item",
@@ -1306,10 +1495,9 @@ pub fn issue_handle_card_ipt(
             "mediaType": icon.media_type,
             "base64": base64::engine::general_purpose::STANDARD.encode(&icon.bytes),
         },
-        "content": {
-            "mediaType": packed.ctype,
-            "base64": base64::engine::general_purpose::STANDARD.encode(content_bytes),
-        },
+        "contentType": packed.ctype,
+        "contentSha256": csha,
+        "contentLength": clen,
     });
 
     let reply = issue_countersigned_asset(services, summary, deriver, &body, origin);
@@ -1486,6 +1674,17 @@ pub fn encode_bnt_payload(fields: &BntDeployFields) -> Result<Vec<u8>, BntRefusa
     }
     if let Some(ref c) = fields.c {
         map.push(("c".into(), CborVal::Bytes(c.clone())));
+    }
+    if let Some(ref csha) = fields.csha {
+        let raw = decode_hex(csha)
+            .map_err(|_| BntRefusal::new("bad-asset-args", "Invalid csha hex."))?;
+        if raw.len() != 32 {
+            return Err(BntRefusal::new("bad-asset-args", "csha must be 32 bytes."));
+        }
+        map.push(("csha".into(), CborVal::Bytes(raw)));
+    }
+    if let Some(clen) = fields.clen {
+        map.push(("clen".into(), CborVal::Uint(clen)));
     }
     if let Some(ref col) = fields.col {
         let raw = decode_hex(col)
@@ -2144,6 +2343,8 @@ pub fn decode_bnt_payload(bytes: &[u8]) -> Option<BntDeployFields> {
     let mut icon: Option<BntMedia> = None;
     let mut ctype: Option<String> = None;
     let mut c: Option<Vec<u8>> = None;
+    let mut csha: Option<String> = None;
+    let mut clen: Option<u64> = None;
     let mut col: Option<String> = None;
     let mut hdl: Option<String> = None;
     let mut crit: Option<Vec<String>> = None;
@@ -2272,6 +2473,14 @@ pub fn decode_bnt_payload(bytes: &[u8]) -> Option<BntDeployFields> {
                 CborVal::Bytes(b) if !b.is_empty() && b.len() <= BNT_MAX_CONTENT_BYTES => c = Some(b),
                 _ => return None,
             },
+            "csha" => match val {
+                CborVal::Bytes(b) if b.len() == 32 => csha = Some(encode_hex(&b)),
+                _ => return None,
+            },
+            "clen" => match val {
+                CborVal::Uint(n) if n >= 1 => clen = Some(n),
+                _ => return None,
+            },
             "col" => match val {
                 CborVal::Bytes(b) if b.len() == 20 => col = Some(encode_hex(&b)),
                 _ => return None,
@@ -2352,7 +2561,7 @@ pub fn decode_bnt_payload(bytes: &[u8]) -> Option<BntDeployFields> {
     }
     match kind {
         BntKind::Token => {
-            if sym.is_none() || c.is_some() || ctype.is_some() || col.is_some() {
+            if sym.is_none() || c.is_some() || ctype.is_some() || csha.is_some() || clen.is_some() || col.is_some() {
                 return None;
             }
             if (max.is_some() || size.is_some()) && !auth {
@@ -2362,6 +2571,18 @@ pub fn decode_bnt_payload(bytes: &[u8]) -> Option<BntDeployFields> {
         BntKind::Item => {
             if name.is_none() || dec.is_some() || auth || max.is_some() || size.is_some() {
                 return None;
+            }
+            if let Some(ref inline_c) = c {
+                if let Some(ref h) = csha {
+                    if encode_hex(&sha256(inline_c)) != *h {
+                        return None;
+                    }
+                }
+                if let Some(len) = clen {
+                    if inline_c.len() as u64 != len {
+                        return None;
+                    }
+                }
             }
         }
     }
@@ -2385,6 +2606,8 @@ pub fn decode_bnt_payload(bytes: &[u8]) -> Option<BntDeployFields> {
         icon,
         ctype,
         c,
+        csha,
+        clen,
         col,
         hdl,
     })
@@ -3216,6 +3439,8 @@ fn hydrate_discovered_row_into_ledger(
                 icon: None,
                 ctype: None,
                 c: None,
+                csha: None,
+                clen: None,
                 col,
                 hdl: None,
             },
@@ -14783,6 +15008,8 @@ pub(crate) mod tests {
             icon: None,
             ctype: None,
             c: None,
+            csha: None,
+            clen: None,
             col: None,
             hdl: None,
         };
@@ -14902,6 +15129,8 @@ pub(crate) mod tests {
             }),
             ctype: Some("model/gltf-binary".to_string()),
             c: Some(glb_bytes.clone()),
+            csha: None,
+            clen: None,
             col: Some("bb".repeat(20)),
             hdl: None,
         };
@@ -15045,6 +15274,8 @@ pub(crate) mod tests {
             icon: None,
             ctype: None,
             c: None,
+            csha: None,
+            clen: None,
             col: None,
             hdl: None,
         };

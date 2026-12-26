@@ -206,6 +206,11 @@ fn render_model_frame(
 pub fn DeferredModelViewer(
     src: String,
     alt: String,
+    #[props(default)] inline_bytes: Option<Arc<[u8]>>,
+    #[props(default)] expected_sha256: Option<String>,
+    #[props(default)] expected_byte_len: Option<u64>,
+    #[props(default)] cache_dir: Option<std::path::PathBuf>,
+    #[props(default)] fallback_icon_url: Option<String>,
     #[props(default)] on_open_external: Option<EventHandler<String>>,
 ) -> Element {
     let viewer = use_aeon_machine::<ModelViewerMachine>();
@@ -214,31 +219,75 @@ pub fn DeferredModelViewer(
     let cur_pitch = viewer.context().pitch_deg;
     let cur_zoom = viewer.context().zoom_pct;
     let mut pointer_state = use_signal(|| (Option::<(f64, f64, f64, f64)>::None, 0i64));
-    let is_remote = src.starts_with("http://") || src.starts_with("https://");
-    let is_allowed_remote =
-        is_remote && handcash_shell::bridge_protocol::is_allowed_https_or_loopback_url(&src);
-    let remote_glb = use_resource(use_reactive((&src, &attempt), move |(url, _attempt)| async move {
-        if !handcash_shell::bridge_protocol::is_allowed_https_or_loopback_url(&url) {
-            return None;
-        }
-        let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(15))
-            .build()
-            .ok()?;
-        let resp = client.get(&url).send().await.ok()?;
-        if !resp.status().is_success() {
-            return None;
-        }
-        let bytes = resp.bytes().await.ok()?;
-        if bytes.is_empty() || bytes.len() > 20 * 1024 * 1024 {
-            return None;
-        }
-        Some(bytes.to_vec())
-    }));
+    let has_inline_bytes = inline_bytes.is_some();
+    let has_sha_commitment = expected_sha256.is_some();
+    let is_remote = !has_inline_bytes
+        && (has_sha_commitment || src.starts_with("http://") || src.starts_with("https://"));
+    let is_allowed_remote = if !is_remote {
+        false
+    } else if has_sha_commitment {
+        src.is_empty() || handcash_shell::bridge_protocol::is_allowed_https_or_loopback_url(&src)
+    } else {
+        handcash_shell::bridge_protocol::is_allowed_https_or_loopback_url(&src)
+    };
+    let cache_dir_for_fetch = cache_dir.unwrap_or_else(crate::media_cache::default_cache_dir);
+    let remote_glb = use_resource(use_reactive(
+        (&src, &expected_sha256, &expected_byte_len, &attempt),
+        move |(url, sha_opt, len_opt, _attempt)| {
+            let cache_dir = cache_dir_for_fetch.clone();
+            async move {
+                if let Some(sha) = sha_opt {
+                    let base_url = reqwest::Url::parse(&url)
+                        .ok()
+                        .map(|u| u.origin().ascii_serialization())
+                        .filter(|o| o != "null")
+                        .unwrap_or_else(|| crate::health::PUBLIC_BRC_CLOUD_ORIGIN.to_string());
+                    return crate::media_cache::fetch_verified_glb(
+                        &cache_dir,
+                        &base_url,
+                        &sha,
+                        len_opt,
+                    )
+                    .await;
+                }
+                if !handcash_shell::bridge_protocol::is_allowed_https_or_loopback_url(&url) {
+                    return Err(crate::media_cache::MediaFetchError::InvalidUrl);
+                }
+                let client = reqwest::Client::builder()
+                    .timeout(std::time::Duration::from_secs(15))
+                    .build()
+                    .map_err(|e| crate::media_cache::MediaFetchError::Network(e.to_string()))?;
+                let resp = client
+                    .get(&url)
+                    .send()
+                    .await
+                    .map_err(|e| crate::media_cache::MediaFetchError::Network(e.to_string()))?;
+                if !resp.status().is_success() {
+                    return Err(crate::media_cache::MediaFetchError::Network(format!(
+                        "HTTP {}",
+                        resp.status().as_u16()
+                    )));
+                }
+                let bytes = resp
+                    .bytes()
+                    .await
+                    .map_err(|e| crate::media_cache::MediaFetchError::Network(e.to_string()))?;
+                if bytes.is_empty() || bytes.len() > 20 * 1024 * 1024 {
+                    return Err(crate::media_cache::MediaFetchError::TooLarge {
+                        max: 20 * 1024 * 1024,
+                    });
+                }
+                Ok(bytes.to_vec())
+            }
+        },
+    ));
     let is_dragging = pointer_state.read().0.is_some();
-    let parsed_source = use_memo(use_reactive((&src,), move |(s,)| {
-        let inline_bytes = crate::native_media_auth::decode_glb_data_uri(&s);
-        let bytes = inline_bytes.or_else(|| remote_glb.read().clone().flatten())?;
+    let parsed_source = use_memo(use_reactive((&src, &inline_bytes), move |(s, direct_bytes)| {
+        let bytes = direct_bytes
+            .as_ref()
+            .map(|b| b.to_vec())
+            .or_else(|| crate::native_media_auth::decode_glb_data_uri(&s))
+            .or_else(|| remote_glb.read().as_ref().and_then(|r| r.as_ref().ok()).cloned())?;
         let hash = handcash_primitives::encoding::sha256(&bytes);
         match crate::handle_card_3d::parse_glb_scene(&bytes) {
             Ok(scene) => Some(CachedGlbSource {
@@ -264,9 +313,15 @@ pub fn DeferredModelViewer(
     let has_valid_glb = frame.as_ref().is_some_and(|f| {
         f.shaded_uri.is_some() || f.wireframe_svg_uri.is_some()
     });
+    let remote_fetch_err = remote_glb
+        .read()
+        .as_ref()
+        .and_then(|r| r.as_ref().err().cloned());
     let still_fetching = is_allowed_remote && frame.is_none() && remote_glb.read().is_none();
     let err_msg = if is_remote && !is_allowed_remote {
         Some("Model URL must use https:// or loopback http://".to_string())
+    } else if let Some(ref fetch_err) = remote_fetch_err {
+        Some(fetch_err.user_message())
     } else {
         match frame.as_ref().and_then(|f| f.wireframe_error.clone()) {
             Some(e) => Some(e),
@@ -276,6 +331,9 @@ pub fn DeferredModelViewer(
             _ => None,
         }
     };
+    let is_integrity_error = remote_fetch_err
+        .as_ref()
+        .is_some_and(crate::media_cache::MediaFetchError::is_integrity_error);
     let pending_transition = match (viewer.state(), has_valid_glb, err_msg.clone()) {
         (ModelViewerState::Loading, true, _) => Some(ModelViewerEvent::Ready),
         (ModelViewerState::Loading, false, Some(error)) => Some(ModelViewerEvent::Fail { error }),
@@ -434,8 +492,25 @@ pub fn DeferredModelViewer(
                     span { "Loading 3D model…" }
                 }
             } else {
+                if let Some(ref icon_url) = fallback_icon_url {
+                    div { class: "collectable-model-preview",
+                        crate::ui::artwork::ArtworkImage {
+                            class: "collectable-media-img".to_string(),
+                            src: icon_url.clone(),
+                            alt: alt.clone(),
+                            width: 148,
+                            height: 148,
+                        }
+                    }
+                }
                 div { class: "collectable-model-fallback", role: "alert",
-                    strong { "3D preview unavailable" }
+                    strong {
+                        if is_integrity_error {
+                            "3D model verification failed"
+                        } else {
+                            "3D preview unavailable"
+                        }
+                    }
                     span { "{viewer.context().error.clone().or_else(|| err_msg.clone()).unwrap_or_default()}" }
                     div { class: "actions",
                         button::Root {
@@ -444,12 +519,14 @@ pub fn DeferredModelViewer(
                             onclick: move |_| { crate::sound::click(); viewer.send(ModelViewerEvent::Retry) },
                             button::Label { "Try again" }
                         }
-                        if let Some(cb) = on_open_external {
-                            button::Root {
-                                variant: button::ButtonVariant::Ghost,
-                                class: "btn btn-ghost",
-                                onclick: move |_| { crate::sound::click(); cb.call(open_src.clone()) },
-                                button::Label { "Open externally" }
+                        if !is_integrity_error {
+                            if let Some(cb) = on_open_external {
+                                button::Root {
+                                    variant: button::ButtonVariant::Ghost,
+                                    class: "btn btn-ghost",
+                                    onclick: move |_| { crate::sound::click(); cb.call(open_src.clone()) },
+                                    button::Label { "Open externally" }
+                                }
                             }
                         }
                     }
@@ -1465,26 +1542,44 @@ pub fn BntAssetDetailsPanel(
     let deploy_meta = asset.deploy.clone();
     let col_meta = asset.collection.clone();
     let first_issuer_meta = asset.issuers.first().cloned();
-    let inline_glb_src = {
+    let bnt_model_ref = {
         let svc_glb = Arc::clone(&services);
         let aid_glb = asset.asset_id.clone();
         let img_glb = asset.image_url.clone();
-        use_hook(move || {
+        use_hook(move || -> Option<(String, Option<Arc<[u8]>>, Option<String>, Option<u64>)> {
             if !is_item {
                 return None;
             }
-            if crate::ui::collectables::is_glb_model_item("", img_glb.as_deref()) {
-                return img_glb.clone();
+            if let Some(summary) = svc_glb.current_session_summary() {
+                if let Some(model_ref) =
+                    crate::bnt_native::read_bnt_model_ref(&svc_glb, &summary, &aid_glb)
+                {
+                    return match model_ref {
+                        crate::bnt_native::BntModelRef::Inline { bytes, .. } => {
+                            Some((String::new(), Some(Arc::from(bytes)), None, None))
+                        }
+                        crate::bnt_native::BntModelRef::OffChain {
+                            sha256_hex,
+                            byte_len,
+                            ..
+                        } => {
+                            let url = crate::media_cache::brc_cloud_media_3d_url(
+                                crate::health::PUBLIC_BRC_CLOUD_ORIGIN,
+                                &sha256_hex,
+                            );
+                            Some((url, None, Some(sha256_hex), byte_len))
+                        }
+                    };
+                }
             }
-            let summary = svc_glb.current_session_summary()?;
-            let (media_type, model_bytes) =
-                crate::bnt_native::read_bnt_model_bytes(&svc_glb, &summary, &aid_glb)?;
-            use base64::Engine as _;
-            let b64 = base64::engine::general_purpose::STANDARD.encode(&model_bytes);
-            Some(format!("data:{media_type};base64,{b64}"))
+            if crate::ui::collectables::is_glb_model_item("", img_glb.as_deref()) {
+                return img_glb.map(|u| (u, None, None, None));
+            }
+            None
         })
     };
-    let is_glb_model = is_item && inline_glb_src.is_some();
+    let is_glb_model = is_item && bnt_model_ref.is_some();
+    let model_cache_dir = services.media_cache_dir();
 
     rsx! {
         div {
@@ -1505,10 +1600,15 @@ pub fn BntAssetDetailsPanel(
                         "collectable-media collectable-media-md"
                     },
                     if is_glb_model {
-                        if let Some(ref model_src) = inline_glb_src {
+                        if let Some((ref model_src, ref inline_bytes, ref expected_sha, expected_len)) = bnt_model_ref {
                             DeferredModelViewer {
                                 src: model_src.clone(),
                                 alt: label.clone(),
+                                inline_bytes: inline_bytes.clone(),
+                                expected_sha256: expected_sha.clone(),
+                                expected_byte_len: expected_len,
+                                cache_dir: Some(model_cache_dir.clone()),
+                                fallback_icon_url: asset.image_url.clone(),
                                 on_open_external: Some(EventHandler::new({
                                     let svc_model = try_use_context::<Arc<crate::state::AppServices>>();
                                     let model_alt = label.clone();
