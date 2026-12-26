@@ -9,7 +9,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, RwLock};
 
 /// Canonical platform identifier shared with Aeon CSS (`data-aeon-platform`),
 /// device pairing metadata, and release update checks.
@@ -107,6 +107,31 @@ pub trait DeviceAuth: Send + Sync {
     fn enroll(&self, secret: &[u8], prompt: &str) -> Result<(), String>;
     fn unlock(&self, prompt: &str) -> Result<Vec<u8>, String>;
     fn clear(&self) -> Result<(), String>;
+}
+
+fn device_auth_slot() -> &'static RwLock<Option<Arc<dyn DeviceAuth>>> {
+    static SLOT: OnceLock<RwLock<Option<Arc<dyn DeviceAuth>>>> = OnceLock::new();
+    SLOT.get_or_init(|| RwLock::new(None))
+}
+
+/// Register the host platform's concrete [`DeviceAuth`] adapter (e.g. Android BiometricPrompt
+/// or iOS LocalAuthentication) so shared app layers can query and invoke biometric unlock.
+pub fn register_device_auth(auth: Arc<dyn DeviceAuth>) {
+    if let Ok(mut guard) = device_auth_slot().write() {
+        *guard = Some(auth);
+    }
+}
+
+/// Clear any registered [`DeviceAuth`] adapter (primarily for unit tests).
+pub fn clear_registered_device_auth() {
+    if let Ok(mut guard) = device_auth_slot().write() {
+        *guard = None;
+    }
+}
+
+/// Return the registered [`DeviceAuth`] adapter, if the host shell wired one.
+pub fn registered_device_auth() -> Option<Arc<dyn DeviceAuth>> {
+    device_auth_slot().read().ok().and_then(|g| g.clone())
 }
 
 /// OS clipboard access.
