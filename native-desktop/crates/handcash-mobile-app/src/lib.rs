@@ -1,6 +1,6 @@
 // Copyright HandCash. Licensed under the Apache License, Version 2.0.
-//! Pure-Rust native mobile entrypoint hosting the shared `HandCashTreeApp` (`handcash-app` +
-//! `aeon-native`) on Android (`GameActivity` `cdylib`) and iOS (`staticlib`, Phase 5).
+//! Pure-Rust native mobile entrypoint hosting the shared Desktop `HandCashBootstrapApp`
+//! (`handcash-app` VirtualDom + `aeon-native`) on Android (`GameActivity` `cdylib`) and iOS (`staticlib`, Phase 5).
 //!
 //! Storage invariant (upgrade-safe with `HANDCASH-MOBILE` Capacitor installs):
 //! - `user_data_dir` = Android `Context.getFilesDir()`
@@ -143,7 +143,8 @@ pub fn installed_platform_host() -> Option<PlatformHost> {
 #[cfg(target_os = "android")]
 mod android_entry {
     use super::*;
-    use handcash_app::{AppServices, StartupPhase};
+    use dioxus::prelude::VirtualDom;
+    use handcash_app::{AppServices, HandCashBootstrapApp, StartupHandle, StartupPhase};
     use jni::objects::{JClass, JString};
     use jni::sys::jfloat;
     use jni::JNIEnv;
@@ -353,11 +354,9 @@ mod android_entry {
             ..Default::default()
         };
 
-        aeon_native::run_tree_app_android(
-            handcash_app::native_ui::HandCashTreeApp::from_startup_rx(rx),
-            config,
-            app,
-        );
+        let dom = VirtualDom::new(HandCashBootstrapApp);
+        dom.provide_root_context(StartupHandle { rx });
+        aeon_native::run_virtual_dom_android(dom, config, app);
     }
 }
 

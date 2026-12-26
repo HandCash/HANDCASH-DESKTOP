@@ -191,7 +191,16 @@ pub fn build_shell_reservation_css(darwin_titlebar_inset: bool) -> String {
 }}
 [data-aeon-scope="appShell"][data-aeon-part="root"].app-shell > [data-aeon-part="header"].titlebar.aeon-titlebar {{
   min-height: 0;
-  padding: 12px 20px;
+  padding-top: calc(12px + env(safe-area-inset-top, 0px));
+  padding-right: calc(20px + env(safe-area-inset-right, 0px));
+  padding-bottom: 12px;
+  padding-left: calc(20px + env(safe-area-inset-left, 0px));
+}}
+[data-aeon-scope="appShell"][data-aeon-part="root"].app-shell:not([data-app-state="ready"]) > [data-aeon-part="content"].stage {{
+  padding-top: env(safe-area-inset-top, 0px);
+  padding-right: env(safe-area-inset-right, 0px);
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+  padding-left: env(safe-area-inset-left, 0px);
 }}
 [data-aeon-scope="appShell"][data-aeon-part="root"].app-shell > [data-aeon-part="content"].stage {{
   min-height: 0;
@@ -202,6 +211,16 @@ pub fn build_shell_reservation_css(darwin_titlebar_inset: bool) -> String {
   [data-aeon-scope="appShell"][data-aeon-part="root"].app-shell[data-app-state="ready"] {{
     --aeon-shell-dock: {compact_dock_px}px;
     {compact_insets}
+  }}
+  [data-aeon-scope="appShell"][data-aeon-part="root"].app-shell[data-app-state="ready"] > [data-aeon-part="content"].stage {{
+    padding-left: calc(10px + env(safe-area-inset-left, 0px)) !important;
+    padding-right: calc(10px + env(safe-area-inset-right, 0px)) !important;
+    padding-bottom: calc(10px + env(safe-area-inset-bottom, 0px)) !important;
+  }}
+  [data-aeon-scope="appShell"][data-aeon-part="root"].app-shell .wallet-nav-bar {{
+    margin-right: calc(8px + env(safe-area-inset-right, 0px));
+    margin-bottom: calc(8px + env(safe-area-inset-bottom, 0px));
+    margin-left: calc(8px + env(safe-area-inset-left, 0px));
   }}
   [data-aeon-scope="toast"][data-aeon-part="viewport"].update-toast-viewport,
   [data-aeon-scope="toast"][data-aeon-part="viewport"].screenshot-toast-viewport {{
@@ -375,5 +394,59 @@ mod tests {
         let ct_vp = compact.tree.nodes.iter().flatten().find(|n| n.attr("data-aeon-scope") == Some("toast") && n.attr("data-aeon-part") == Some("viewport")).expect("compact toast viewport");
         let ct_rect = compact.layout.get(ct_vp.id).expect("compact toast layout").abs_rect;
         assert!(ct_rect.y + ct_rect.height <= 760.0 - 95.0, "compact toast must clear 80px dock + 16px margin, got {ct_rect:?}");
+    }
+
+    #[cfg(feature = "aeon")]
+    #[test]
+    fn mobile_safe_area_insets_clear_android_status_bar() {
+        use aeon_ui::aeon_primitives::AsideState;
+        use aeon_ui::{app_shell, AeonMode};
+        use dioxus::prelude::*;
+
+        fn mobile_shell_fixture() -> Element {
+            let css = crate::theme::HANDCASH_AEON_CSS.as_str();
+            let ov = crate::theme::build_theme_override_css(&crate::theme::ResolvedTheme::dark_handcash());
+            rsx! {
+                style { "data-aeon-default-styles": "included", "{css}" }
+                style { "{ov}" }
+                div {
+                    class: "hc-root",
+                    "data-hc": "",
+                    "data-aeon-theme": "handcash",
+                    "data-aeon-mode": AeonMode::Dark.as_str(),
+                    app_shell::Root {
+                        aside: AsideState::Collapsed,
+                        dock_visible: false,
+                        observe_layout_mode: false,
+                        class: "app-shell",
+                        "data-app-state": "ready",
+                        app_shell::Header {
+                            class: "titlebar aeon-titlebar",
+                            span { class: "brand-name", "HandCash" }
+                        }
+                        app_shell::Content {
+                            class: "stage",
+                            div { class: "stage-body", "Main content" }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut session = aeon_native::AeonNativeSession::new(mobile_shell_fixture, 390.0, 844.0);
+        let safe = aeon_native::InsetEdges::new(48.0, 0.0, 24.0, 0.0);
+        session.set_viewport_insets(aeon_native::ViewportInsets::new(safe, aeon_native::InsetEdges::default()));
+        session.sync();
+
+        let header = session.tree.nodes.iter().flatten().find(|n| n.attr("data-aeon-part") == Some("header")).expect("header");
+        let brand = session.tree.nodes.iter().flatten().find(|n| n.attr("class") == Some("brand-name")).expect("brand");
+        let content = session.tree.nodes.iter().flatten().find(|n| n.attr("data-aeon-part") == Some("content")).expect("content");
+        let h_rect = session.layout.get(header.id).expect("header layout").abs_rect;
+        let b_rect = session.layout.get(brand.id).expect("brand layout").abs_rect;
+        let c_rect = session.layout.get(content.id).expect("content layout").abs_rect;
+
+        assert!(b_rect.y >= 58.0, "brand content must clear 48px status bar + 12px padding, got y={}", b_rect.y);
+        assert!(h_rect.height >= 72.0, "header must expand for 48px top safe-area inset, got h={}", h_rect.height);
+        assert!(c_rect.y >= h_rect.height - 1.0, "stage must sit below expanded header: c_y={} h={}", c_rect.y, h_rect.height);
     }
 }
