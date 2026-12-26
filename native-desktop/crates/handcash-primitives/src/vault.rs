@@ -109,6 +109,15 @@ impl VaultRecord {
             true
         }
     }
+
+    pub fn has_device_factor(&self) -> bool {
+        self.version == 3
+            && self
+                .wraps
+                .as_ref()
+                .and_then(|w| w.device.as_ref())
+                .is_some_and(|d| d.enrolled)
+    }
 }
 
 #[derive(Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
@@ -400,6 +409,143 @@ pub fn unlock_vault_with_password(
         mnemonic,
         record: record.clone(),
     })
+}
+
+/// Encode a 32-byte vault DEK as UTF-8 base64 for OS device-auth storage,
+/// matching Capacitor `src/wallet/vault.ts` (`dekToB64`).
+pub fn encode_device_dek(dek: &[u8; 32]) -> Zeroizing<Vec<u8>> {
+    Zeroizing::new(BASE64.encode(dek).into_bytes())
+}
+
+/// Decode a device-auth secret into a 32-byte vault DEK. Accepts either raw 32 bytes
+/// or UTF-8 standard base64 (as stored by Capacitor `DeviceAuthPlugin.java`).
+pub fn decode_device_dek(secret: &[u8]) -> Result<Zeroizing<[u8; 32]>, VaultError> {
+    if secret.len() == 32 {
+        let mut out = Zeroizing::new([0u8; 32]);
+        out.copy_from_slice(secret);
+        return Ok(out);
+    }
+    let text = std::str::from_utf8(secret)
+        .map_err(|_| VaultError::CorruptVault("device unlock secret is not valid UTF-8".into()))?
+        .trim();
+    let decoded = Zeroizing::new(
+        BASE64
+            .decode(text)
+            .map_err(|_| VaultError::CorruptVault("device unlock secret is not valid base64".into()))?,
+    );
+    if decoded.len() != 32 {
+        return Err(VaultError::CorruptVault("device unlock DEK is not 32 bytes".into()));
+    }
+    let mut out = Zeroizing::new([0u8; 32]);
+    out.copy_from_slice(&decoded);
+    Ok(out)
+}
+
+/// Unlock an existing v3 HandCash vault directly using its unwrapped 32-byte DEK
+/// (e.g. recovered from Android BiometricPrompt / Keystore or iOS Keychain).
+pub fn unlock_vault_with_dek(
+    record: &VaultRecord,
+    dek: &[u8; 32],
+) -> Result<UnlockedVault, VaultError> {
+    if record.version != 3 {
+        return Err(VaultError::CorruptVault(
+            "device unlock requires a v3 vault".into(),
+        ));
+    }
+    let plain_bytes = aes_gcm_decrypt(dek, &record.ciphertext, &record.iv)?;
+    let plain_str = Zeroizing::new(
+        String::from_utf8(plain_bytes.to_vec())
+            .map_err(|_| VaultError::CorruptVault("decrypted vault secret is not UTF-8".into()))?,
+    );
+    let (master, mnemonic) = parse_secret(&plain_str)?;
+    Ok(UnlockedVault {
+        master,
+        mnemonic,
+        record: record.clone(),
+    })
+}
+
+/// Unwrap a v3 vault's 32-byte DEK using the current password, or migrate a legacy v1/v2
+/// vault to v3 first and return `(v3_record, dek)`.
+pub fn prepare_v3_device_wrap(
+    record: &VaultRecord,
+    password: &str,
+) -> Result<(VaultRecord, Zeroizing<[u8; 32]>), VaultError> {
+    if record.version == 3 {
+        let pw_wrap = record
+            .wraps
+            .as_ref()
+            .and_then(|w| w.password.as_ref())
+            .ok_or_else(|| VaultError::CorruptVault("v3 vault has no password wrap".into()))?;
+        let salt = BASE64
+            .decode(pw_wrap.salt.trim())
+            .map_err(|_| VaultError::CorruptVault("invalid password salt".into()))?;
+        let kek = derive_pbkdf2_key(password, &salt);
+        let dek_vec = aes_gcm_decrypt(&kek, &pw_wrap.ciphertext, &pw_wrap.iv)?;
+        if dek_vec.len() != 32 {
+            return Err(VaultError::CorruptVault("unwrapped DEK is not 32 bytes".into()));
+        }
+        let mut dek = Zeroizing::new([0u8; 32]);
+        dek.copy_from_slice(&dek_vec);
+        // Verify the DEK actually decrypts the vault payload before enrolling it.
+        let _ = aes_gcm_decrypt(&dek, &record.ciphertext, &record.iv)?;
+        let mut next = record.clone();
+        let wraps = next.wraps.get_or_insert_with(VaultWraps::default);
+        wraps.device = Some(DeviceWrap { enrolled: true });
+        Ok((next, dek))
+    } else {
+        let unlocked = unlock_vault_with_password(record, password)?;
+        let secret = serialize_secret(&unlocked.master, unlocked.mnemonic.as_deref());
+        let mut dek = Zeroizing::new([0u8; 32]);
+        rand::rngs::OsRng.fill_bytes(&mut *dek);
+        let (ciphertext, iv) = aes_gcm_encrypt(&dek, secret.as_bytes())?;
+        let mut salt = [0u8; 16];
+        rand::rngs::OsRng.fill_bytes(&mut salt);
+        let kek = derive_pbkdf2_key(password, &salt);
+        let (wrap_ct, wrap_iv) = aes_gcm_encrypt(&kek, &*dek)?;
+        let mut next = record.clone();
+        next.version = 3;
+        next.ciphertext = ciphertext;
+        next.iv = iv;
+        next.salt = None;
+        next.wraps = Some(VaultWraps {
+            password: Some(PasswordWrap {
+                salt: BASE64.encode(salt),
+                iv: wrap_iv,
+                ciphertext: wrap_ct,
+            }),
+            device: Some(DeviceWrap { enrolled: true }),
+        });
+        Ok((next, dek))
+    }
+}
+
+/// Remove the device wrap from a v3 vault, requiring a password wrap to remain.
+pub fn remove_device_wrap(record: &VaultRecord) -> Result<VaultRecord, VaultError> {
+    if !record.has_password_factor() {
+        return Err(VaultError::InvalidPassword(
+            "Add a HandCash password before turning off device unlock".into(),
+        ));
+    }
+    let mut next = record.clone();
+    if let Some(ref mut wraps) = next.wraps {
+        wraps.device = None;
+    }
+    Ok(next)
+}
+
+/// Remove the password wrap from a v3 vault, requiring a device wrap to remain.
+pub fn remove_password_wrap(record: &VaultRecord) -> Result<VaultRecord, VaultError> {
+    if !record.has_device_factor() {
+        return Err(VaultError::InvalidPassword(
+            "Device unlock must be enrolled before removing the password".into(),
+        ));
+    }
+    let mut next = record.clone();
+    if let Some(ref mut wraps) = next.wraps {
+        wraps.password = None;
+    }
+    Ok(next)
 }
 
 /// Encrypt a vault master + optional mnemonic as a standard v3 DEK-wrapped `VaultRecord`.

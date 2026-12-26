@@ -222,6 +222,9 @@ pub struct SettingsSubState {
     pub service_messagebox_draft: String,
     pub service_overlay_draft: String,
     pub service_status: Option<String>,
+    pub device_auth_password_draft: String,
+    pub device_auth_busy: bool,
+    pub device_auth_status: Option<String>,
 }
 
 impl std::fmt::Debug for SettingsSubState {
@@ -2947,11 +2950,96 @@ pub fn project_setting_subpage(
                 .services
                 .device_lock_mode()
                 .unwrap_or_else(|| "password".to_string());
+            let dev_status = vm.services.device_auth_status();
+            let dev_label = dev_status
+                .biometry_label
+                .as_deref()
+                .unwrap_or("Device unlock");
+            let vault_has_device = vm.services.vault_has_device_factor();
+            let vault_has_password = vm.services.vault_has_password_factor();
+            let no_lock = vm.services.is_no_device_lock();
             builder
                 .h2(panel)
                 .inline_style("margin:0;font-size:16px;")
                 .text("Unlock & device lock");
             builder.p(panel).text(format!("Lock mode: {mode}"));
+            if dev_status.available {
+                let hw = if dev_status.strongbox_backed {
+                    "StrongBox"
+                } else if dev_status.hardware_backed {
+                    "Hardware keystore"
+                } else {
+                    "OS keystore"
+                };
+                builder.p(panel).text(format!(
+                    "{dev_label}: {} ({hw})",
+                    if vault_has_device && dev_status.enrolled {
+                        "enabled"
+                    } else {
+                        "available"
+                    }
+                ));
+                if let Some(ref msg) = vm.settings_sub.device_auth_status {
+                    builder.p(panel).text(msg.clone());
+                }
+                if vault_has_device && dev_status.enrolled {
+                    if vault_has_password {
+                        let mut disable_b = builder
+                            .button(panel)
+                            .class("btn btn-ghost");
+                        if !vm.settings_sub.device_auth_busy {
+                            disable_b = disable_b.clickable();
+                        }
+                        let disable_btn = disable_b
+                            .text(if vm.settings_sub.device_auth_busy {
+                                "Updating…"
+                            } else {
+                                "Disable device unlock"
+                            })
+                            .finish();
+                        if !vm.settings_sub.device_auth_busy {
+                            actions.on_click(disable_btn, TreeAction::DisableDeviceUnlock);
+                        }
+                    }
+                } else {
+                    if !no_lock {
+                        builder.div(panel).class("auth-field").children(|b, field| {
+                            b.label(field)
+                                .attr("for", "settings-device-auth-password")
+                                .text("Current wallet password");
+                            let pw_id = b
+                                .input(field)
+                                .class("field-input")
+                                .attr("id", "settings-device-auth-password")
+                                .attr("type", "password")
+                                .attr("placeholder", "Enter wallet password to enable")
+                                .attr("aria-label", "Current wallet password")
+                                .input_value(vm.settings_sub.device_auth_password_draft.clone())
+                                .listener("input")
+                                .listener("submit")
+                                .finish();
+                            actions.on_input(pw_id, InputField::SettingsDeviceAuthPassword);
+                            actions.on_submit(pw_id, TreeAction::EnableDeviceUnlock);
+                        });
+                    }
+                    let mut enable_b = builder
+                        .button(panel)
+                        .class("btn btn-primary");
+                    if !vm.settings_sub.device_auth_busy {
+                        enable_b = enable_b.clickable();
+                    }
+                    let enable_btn = enable_b
+                        .text(if vm.settings_sub.device_auth_busy {
+                            "Confirm on device…"
+                        } else {
+                            "Enable device unlock"
+                        })
+                        .finish();
+                    if !vm.settings_sub.device_auth_busy {
+                        actions.on_click(enable_btn, TreeAction::EnableDeviceUnlock);
+                    }
+                }
+            }
             let lock_btn = builder
                 .button(panel)
                 .class("btn btn-ghost")

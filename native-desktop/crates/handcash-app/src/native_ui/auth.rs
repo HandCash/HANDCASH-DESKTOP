@@ -75,8 +75,14 @@ pub struct AuthFormState {
     pub protect_mode: OnboardProtectMode,
     pub protect_none_allowed: bool,
     pub protect_device_available: bool,
+    pub protect_device_label: String,
+    pub protect_busy: bool,
     pub protect_password: String,
     pub protect_confirm: String,
+    /// Device biometric unlock availability on the lock screen.
+    pub unlock_device_available: bool,
+    pub unlock_device_label: String,
+    pub unlock_has_password: bool,
     /// One-time password for legacy encrypted BRC-39 cloud backup during `OnboardStep::History`.
     pub history_legacy_password: String,
 }
@@ -134,8 +140,13 @@ impl Default for AuthFormState {
             protect_mode: OnboardProtectMode::None,
             protect_none_allowed: true,
             protect_device_available: false,
+            protect_device_label: "Device unlock".to_string(),
+            protect_busy: false,
             protect_password: String::new(),
             protect_confirm: String::new(),
+            unlock_device_available: false,
+            unlock_device_label: "Device unlock".to_string(),
+            unlock_has_password: true,
             history_legacy_password: String::new(),
         }
     }
@@ -1204,7 +1215,7 @@ fn project_protect_step(
             b.p(wrap)
                 .class("auth-subtitle")
                 .inline_style("margin:0;opacity:0.82;font-size:13px;line-height:1.45;")
-                .text("Choose how HandCash unlocks on this computer. You can change this later in Settings.");
+                .text("Choose how HandCash unlocks on this device. You can change this later in Settings.");
             b.div(wrap)
                 .class("onboard-option-list")
                 .role("radiogroup")
@@ -1213,14 +1224,15 @@ fn project_protect_step(
                     for opt in OnboardProtectMode::ALL {
                         let no_keystore = opt == OnboardProtectMode::None && !form.protect_none_allowed;
                         let unavailable_device = opt.needs_device() && !form.protect_device_available;
-                        let disabled = no_keystore || unavailable_device;
+                        let disabled = no_keystore || unavailable_device || form.protect_busy;
                         let selected = form.protect_mode == opt;
+                        let title = opt.title_with_label(&form.protect_device_label);
                         let desc = if no_keystore {
-                            NO_KEYSTORE_COPY
+                            NO_KEYSTORE_COPY.to_string()
                         } else if unavailable_device {
-                            "Touch ID is not available on this device"
+                            format!("{} is not available on this device", form.protect_device_label)
                         } else {
-                            opt.description()
+                            opt.description().to_string()
                         };
                         let cls = match (selected, disabled) {
                             (true, true) => "onboard-option-card is-selected is-disabled",
@@ -1240,7 +1252,7 @@ fn project_protect_step(
                         let btn_id = btn_b
                             .children(|b, card| {
                                 b.div(card).class("onboard-option-head").children(|b, head| {
-                                    b.span(head).class("onboard-option-title").text(opt.title());
+                                    b.span(head).class("onboard-option-title").text(title);
                                 });
                                 b.span(card).class("onboard-option-desc").text(desc);
                             })
@@ -1294,14 +1306,19 @@ fn project_protect_step(
                 .class("actions")
                 .inline_style("display:flex;flex-direction:row;flex-wrap:wrap;gap:10px;align-items:center;width:100%;")
                 .children(|b, row| {
-                    let finish_id = b
+                    let mut finish_b = b
                         .button(row)
                         .class("btn btn-primary")
-                        .inline_style("flex:1 1 auto;")
-                        .clickable()
-                        .text("Continue")
+                        .inline_style("flex:1 1 auto;");
+                    if !form.protect_busy {
+                        finish_b = finish_b.clickable();
+                    }
+                    let finish_id = finish_b
+                        .text(if form.protect_busy { "Confirm on device…" } else { "Continue" })
                         .finish();
-                    actions.on_click(finish_id, TreeAction::SubmitOnboardProtect);
+                    if !form.protect_busy {
+                        actions.on_click(finish_id, TreeAction::SubmitOnboardProtect);
+                    }
 
                     let back_id = b
                         .button(row)
@@ -1542,9 +1559,13 @@ fn project_unlock(
                         .class("btn btn-ghost")
                         .inline_style("width:100%;")
                         .clickable()
-                        .text("Use password instead")
+                        .text(if form.unlock_has_password {
+                            "Use password instead"
+                        } else {
+                            "Cancel"
+                        })
                         .finish();
-                    actions.on_click(fallback_id, TreeAction::SetAuthMode(AuthFormMode::Unlock));
+                    actions.on_click(fallback_id, TreeAction::CancelDeviceUnlock);
                 }
             });
         return;
@@ -1642,39 +1663,71 @@ fn project_unlock(
             });
     }
 
-    b.div(content).class("auth-field").children(|b, field| {
-        b.label(field)
-            .attr("for", "auth-unlock-password")
-            .text("Wallet password");
-        let pw_id = b
-            .input(field)
-            .class("field-input")
-            .attr("id", "auth-unlock-password")
-            .inline_style("width:100%;min-width:0;max-width:100%;box-sizing:border-box;")
-            .attr("type", "password")
-            .attr("placeholder", "Wallet password")
-            .attr("aria-label", "Wallet password")
-            .input_value(form.password.clone())
-            .listener("input")
-            .listener("submit")
+    if form.unlock_device_available {
+        let bio_label = if form.unlock_device_label.trim().is_empty() {
+            "Unlock with biometrics".to_string()
+        } else {
+            format!("Unlock with {}", form.unlock_device_label)
+        };
+        let bio_id = b
+            .button(content)
+            .class("btn btn-primary")
+            .inline_style("width:100%;")
+            .clickable()
+            .text(bio_label)
             .finish();
-        actions.on_input(pw_id, InputField::AuthPassword);
-        actions.on_submit(pw_id, TreeAction::SubmitUnlock);
-    });
+        actions.on_click(bio_id, TreeAction::StartDeviceUnlock);
+    }
 
-    b.div(content)
-        .class("actions")
-        .inline_style("display:flex;flex-direction:row;flex-wrap:wrap;gap:10px;align-items:center;width:100%;")
-        .children(|b, row| {
-            let submit_id = b
-                .button(row)
-                .class("btn btn-primary")
-                .inline_style("flex:1 1 auto;")
-                .clickable()
-                .text("Unlock")
+    if form.unlock_has_password || !form.unlock_device_available {
+        b.div(content).class("auth-field").children(|b, field| {
+            b.label(field)
+                .attr("for", "auth-unlock-password")
+                .text("Wallet password");
+            let pw_id = b
+                .input(field)
+                .class("field-input")
+                .attr("id", "auth-unlock-password")
+                .inline_style("width:100%;min-width:0;max-width:100%;box-sizing:border-box;")
+                .attr("type", "password")
+                .attr("placeholder", "Wallet password")
+                .attr("aria-label", "Wallet password")
+                .input_value(form.password.clone())
+                .listener("input")
+                .listener("submit")
                 .finish();
-            actions.on_click(submit_id, TreeAction::SubmitUnlock);
+            actions.on_input(pw_id, InputField::AuthPassword);
+            actions.on_submit(pw_id, TreeAction::SubmitUnlock);
         });
+
+        b.div(content)
+            .class("actions")
+            .inline_style("display:flex;flex-direction:row;flex-wrap:wrap;gap:10px;align-items:center;width:100%;")
+            .children(|b, row| {
+                let submit_cls = if form.unlock_device_available {
+                    "btn btn-ghost"
+                } else {
+                    "btn btn-primary"
+                };
+                let submit_id = b
+                    .button(row)
+                    .class(submit_cls)
+                    .inline_style("flex:1 1 auto;")
+                    .clickable()
+                    .text("Unlock")
+                    .finish();
+                actions.on_click(submit_id, TreeAction::SubmitUnlock);
+            });
+    } else if !form.offer_restore_on_lock {
+        let restore_id = b
+            .button(content)
+            .class("btn btn-ghost")
+            .inline_style("width:100%;")
+            .clickable()
+            .text("Restore from backup")
+            .finish();
+        actions.on_click(restore_id, TreeAction::SetAuthMode(AuthFormMode::Shares));
+    }
 }
 
 fn project_restore(

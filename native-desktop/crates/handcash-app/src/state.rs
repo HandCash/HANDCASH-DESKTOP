@@ -4437,9 +4437,134 @@ impl AppServices {
         self.durable.safe_storage_available()
     }
 
-    /// Mirrors `src/wallet/applyOnboardLock.ts` for the modes this build can
-    /// honour (`none`, `password`). Device unlock has no native port yet, so
-    /// `device` / `both` are refused rather than faked.
+    /// Hardware/OS biometric & device-credential availability from the host shell.
+    pub fn device_auth_status(&self) -> handcash_platform::DeviceAuthStatus {
+        handcash_platform::registered_device_auth()
+            .map(|auth| auth.status())
+            .unwrap_or_default()
+    }
+
+    /// True when the stored v3 vault has an enrolled device-unlock wrap.
+    pub fn vault_has_device_factor(&self) -> bool {
+        self.load_vault_record()
+            .map(|v| v.has_device_factor())
+            .unwrap_or(false)
+    }
+
+    /// True when the stored vault can be unlocked with a password.
+    pub fn vault_has_password_factor(&self) -> bool {
+        self.load_vault_record()
+            .map(|v| v.has_password_factor())
+            .unwrap_or(false)
+    }
+
+    /// True when this device can unlock the stored vault via biometrics / device lock.
+    pub fn can_unlock_with_device(&self) -> bool {
+        self.vault_has_device_factor() && self.device_auth_status().enrolled
+    }
+
+    /// Unlock the vault via native biometric / device credential (`BiometricPrompt` / Keychain).
+    /// Blocks while the OS prompt is visible; callers must invoke off the UI thread.
+    pub fn unlock_with_device(&self, reason: &str) -> Result<SessionSummary, String> {
+        let record = self
+            .load_vault_record()
+            .ok_or_else(|| "No wallet vault found on this device.".to_string())?;
+        if !record.has_device_factor() {
+            return Err("Device unlock is not enabled for this wallet.".into());
+        }
+        let auth = handcash_platform::registered_device_auth()
+            .ok_or_else(|| "Device unlock is not available on this device.".to_string())?;
+        let secret = auth.unlock(reason)?;
+        let dek = handcash_primitives::vault::decode_device_dek(&secret)
+            .map_err(|e| e.to_string())?;
+        let unlocked = handcash_primitives::vault::unlock_vault_with_dek(&record, &dek)
+            .map_err(|e| e.to_string())?;
+        self.activate_unlocked(unlocked)
+    }
+
+    /// Enable biometric / device unlock using the current password to unwrap the vault DEK.
+    /// Blocks while the OS enrollment prompt is visible; callers must invoke off the UI thread.
+    pub fn enable_device_unlock(&self, current_password: &str, reason: &str) -> Result<(), String> {
+        let auth = handcash_platform::registered_device_auth()
+            .ok_or_else(|| "Device unlock is not available on this device.".to_string())?;
+        if !auth.status().available {
+            return Err("Device unlock is not available on this device.".into());
+        }
+        let record = self
+            .load_vault_record()
+            .ok_or_else(|| "No wallet vault found on this device.".to_string())?;
+        let (v3_record, dek) =
+            handcash_primitives::vault::prepare_v3_device_wrap(&record, current_password)
+                .map_err(|e| e.to_string())?;
+        let encoded = handcash_primitives::vault::encode_device_dek(&dek);
+        auth.enroll(&encoded, reason)?;
+        let json = serde_json::to_string(&v3_record).map_err(|e| e.to_string())?;
+        self.durable
+            .try_set(VAULT_STORAGE_KEY, &json, false)
+            .map_err(|e| format!("Failed to save vault with device unlock: {e}"))?;
+        let next_mode = if self.has_memorable_password() {
+            "both"
+        } else {
+            "device"
+        };
+        self.set_device_lock_mode(next_mode);
+        Ok(())
+    }
+
+    /// Enable biometric / device unlock for a passwordless (`none`) wallet using its open secret.
+    /// Removes the open-secret password wrap so the wallet is strictly protected by device auth.
+    pub fn enable_device_unlock_from_open(&self, reason: &str) -> Result<(), String> {
+        let open_secret = self
+            .open_unlock_secret()
+            .ok_or_else(|| "No open device secret found.".to_string())?;
+        let auth = handcash_platform::registered_device_auth()
+            .ok_or_else(|| "Device unlock is not available on this device.".to_string())?;
+        if !auth.status().available {
+            return Err("Device unlock is not available on this device.".into());
+        }
+        let record = self
+            .load_vault_record()
+            .ok_or_else(|| "No wallet vault found on this device.".to_string())?;
+        let (v3_record, dek) =
+            handcash_primitives::vault::prepare_v3_device_wrap(&record, &open_secret)
+                .map_err(|e| e.to_string())?;
+        let encoded = handcash_primitives::vault::encode_device_dek(&dek);
+        auth.enroll(&encoded, reason)?;
+        let final_record = handcash_primitives::vault::remove_password_wrap(&v3_record)
+            .map_err(|e| e.to_string())?;
+        let json = serde_json::to_string(&final_record).map_err(|e| e.to_string())?;
+        self.durable
+            .try_set(VAULT_STORAGE_KEY, &json, false)
+            .map_err(|e| format!("Failed to save vault with device unlock: {e}"))?;
+        self.clear_open_unlock_secret();
+        self.set_device_lock_mode("device");
+        Ok(())
+    }
+
+    /// Disable biometric / device unlock. Requires a password factor to remain.
+    pub fn disable_device_unlock(&self) -> Result<(), String> {
+        let record = self
+            .load_vault_record()
+            .ok_or_else(|| "No wallet vault found on this device.".to_string())?;
+        if !record.has_device_factor() {
+            return Ok(());
+        }
+        let next = handcash_primitives::vault::remove_device_wrap(&record)
+            .map_err(|e| e.to_string())?;
+        let json = serde_json::to_string(&next).map_err(|e| e.to_string())?;
+        // Persist the vault first so a failed write never leaves a vault referencing a cleared seal.
+        self.durable
+            .try_set(VAULT_STORAGE_KEY, &json, false)
+            .map_err(|e| format!("Failed to save updated vault: {e}"))?;
+        if let Some(auth) = handcash_platform::registered_device_auth() {
+            let _ = auth.clear();
+        }
+        self.set_device_lock_mode("password");
+        Ok(())
+    }
+
+    /// Mirrors `src/wallet/applyOnboardLock.ts` for all supported modes
+    /// (`none`, `password`, `device`, `both`).
     pub fn apply_onboard_lock(
         &self,
         wrap_password: &str,
@@ -4475,7 +4600,63 @@ impl AppServices {
                 self.durable.remove(VAULT_ONBOARD_PENDING_KEY);
                 Ok(())
             }
-            _ => Err("Device unlock is not available on this device".into()),
+            "device" => {
+                let auth = handcash_platform::registered_device_auth()
+                    .ok_or_else(|| "Device unlock is not available on this device.".to_string())?;
+                if !auth.status().available {
+                    return Err("Device unlock is not available on this device.".into());
+                }
+                let record = self
+                    .load_vault_record()
+                    .ok_or_else(|| "No wallet vault found on this device.".to_string())?;
+                let (v3_record, dek) =
+                    handcash_primitives::vault::prepare_v3_device_wrap(&record, wrap_password)
+                        .map_err(|e| e.to_string())?;
+                let encoded = handcash_primitives::vault::encode_device_dek(&dek);
+                auth.enroll(&encoded, "Enable device unlock")?;
+                let final_record = handcash_primitives::vault::remove_password_wrap(&v3_record)
+                    .map_err(|e| e.to_string())?;
+                let json = serde_json::to_string(&final_record).map_err(|e| e.to_string())?;
+                self.durable
+                    .try_set(VAULT_STORAGE_KEY, &json, false)
+                    .map_err(|e| format!("Failed to save vault with device unlock: {e}"))?;
+                self.clear_open_unlock_secret();
+                self.set_device_lock_mode("device");
+                self.durable.remove(VAULT_ONBOARD_PENDING_KEY);
+                Ok(())
+            }
+            "both" => {
+                let auth = handcash_platform::registered_device_auth()
+                    .ok_or_else(|| "Device unlock is not available on this device.".to_string())?;
+                if !auth.status().available {
+                    return Err("Device unlock is not available on this device.".into());
+                }
+                let user_password = user_password.unwrap_or_default();
+                if let Some(err) = handcash_primitives::vault::password_policy_error(user_password)
+                {
+                    return Err(err);
+                }
+                if user_password != wrap_password {
+                    self.change_password(wrap_password, user_password)?;
+                }
+                let record = self
+                    .load_vault_record()
+                    .ok_or_else(|| "No wallet vault found on this device.".to_string())?;
+                let (v3_record, dek) =
+                    handcash_primitives::vault::prepare_v3_device_wrap(&record, user_password)
+                        .map_err(|e| e.to_string())?;
+                let encoded = handcash_primitives::vault::encode_device_dek(&dek);
+                auth.enroll(&encoded, "Enable device unlock")?;
+                let json = serde_json::to_string(&v3_record).map_err(|e| e.to_string())?;
+                self.durable
+                    .try_set(VAULT_STORAGE_KEY, &json, false)
+                    .map_err(|e| format!("Failed to save vault with device unlock: {e}"))?;
+                self.clear_open_unlock_secret();
+                self.set_device_lock_mode("both");
+                self.durable.remove(VAULT_ONBOARD_PENDING_KEY);
+                Ok(())
+            }
+            _ => Err("Unsupported device lock mode".into()),
         }
     }
 

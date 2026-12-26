@@ -157,14 +157,28 @@ impl OnboardProtectMode {
         match self {
             Self::None => "None",
             Self::Password => "Password",
-            Self::Device => "Touch ID",
-            Self::Both => "Password + Touch ID",
+            Self::Device => if cfg!(target_os = "macos") { "Touch ID" } else if cfg!(target_os = "ios") { "Face ID / Touch ID" } else { "Biometrics / Device lock" },
+            Self::Both => if cfg!(target_os = "macos") { "Password + Touch ID" } else if cfg!(target_os = "ios") { "Password + Face ID" } else { "Password + Biometrics" },
+        }
+    }
+
+    pub fn title_with_label(self, device_label: &str) -> String {
+        let label = device_label.trim();
+        match self {
+            Self::None => "None".to_string(),
+            Self::Password => "Password".to_string(),
+            Self::Device => if label.is_empty() { self.title().to_string() } else { label.to_string() },
+            Self::Both => if label.is_empty() { self.title().to_string() } else { format!("Password + {label}") },
         }
     }
 
     pub const fn description(self) -> &'static str {
         match self {
-            Self::None => "Open this wallet on this computer without a prompt.",
+            Self::None => if cfg!(any(target_os = "android", target_os = "ios")) {
+                "Open this wallet on this device without a prompt."
+            } else {
+                "Open this wallet on this computer without a prompt."
+            },
             Self::Password => "Unlock with a HandCash password you choose.",
             Self::Device => "Unlock with this device’s fingerprint or lock screen.",
             Self::Both => "Either your password or this device can unlock.",

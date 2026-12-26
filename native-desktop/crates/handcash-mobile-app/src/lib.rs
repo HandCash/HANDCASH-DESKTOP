@@ -124,9 +124,11 @@ pub fn install_android_host(
     device_auth: Arc<AndroidDeviceAuth>,
 ) -> PlatformHost {
     sealer.register_with_shell_seal();
+    let device_auth_dyn: Arc<dyn DeviceAuth> = device_auth;
+    handcash_platform::register_device_auth(Arc::clone(&device_auth_dyn));
     let mut host = install_android_app_paths(paths);
     host.sealer = sealer as Arc<dyn KeychainSealer>;
-    host.device_auth = device_auth as Arc<dyn DeviceAuth>;
+    host.device_auth = device_auth_dyn;
     if let Ok(mut guard) = platform_host_slot().write() {
         *guard = Some(host.clone());
     }
@@ -266,6 +268,7 @@ mod android_entry {
             android_adapters::jni_bridge::JniDeviceAuthBackend::new(auth_vm, auth_ref),
         )));
         sealer.register_with_shell_seal();
+        handcash_platform::register_device_auth(device_auth.clone() as Arc<dyn DeviceAuth>);
 
         if let Some(paths) = injected_android_paths() {
             let _ = install_android_host(paths, sealer, device_auth);
