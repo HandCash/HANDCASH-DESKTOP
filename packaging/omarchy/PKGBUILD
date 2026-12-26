@@ -2,7 +2,7 @@
 
 pkgname=handcash-bin
 _name=handcash
-pkgver=2.1.7
+pkgver=2.2.4
 pkgrel=1
 pkgdesc="Official HandCash Desktop wallet (BETA) — self-custodial BRC-100 wallet"
 arch=('x86_64' 'aarch64')
@@ -37,8 +37,8 @@ source=("$_name.desktop")
 source_x86_64=("$url/releases/download/v$pkgver/HandCash-$pkgver-x64-linux.zip")
 source_aarch64=("$url/releases/download/v$pkgver/HandCash-$pkgver-arm64-linux.zip")
 sha256sums=('4c979049d7bb897cda24961a76c43bfe542214808d010e61835619927f0a85b2')
-sha256sums_x86_64=('d739a817c1a2ff7ca6f7221ef082465bfa5be81f1bab0e960114acafeeb8ba5b')
-sha256sums_aarch64=('ad4733243e7f2435509847a9d8ed8a1c46a469980d0b59a0ba259cc5e7173c7c')
+sha256sums_x86_64=('2288d39aa6d385cd69cd2176b019b653fb381dfa8af57bb6f6bb6b568e173944')
+sha256sums_aarch64=('34dca49cbd22f161163eb4441a9dad410df3f4b273847d1f77267e28001d2692')
 
 package() {
   cd "$srcdir/HandCash"
