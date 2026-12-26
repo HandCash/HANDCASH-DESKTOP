@@ -149,6 +149,18 @@ pub fn activity_is_double_spent(
         || raw_reason.contains("utxo_spent")
 }
 
+fn is_incoming_or_mint(row: &ActivityRow, meta: Option<&ActivityDisplayMeta>) -> bool {
+    if !is_spent(row) {
+        return true;
+    }
+    let method = meta
+        .and_then(|m| m.method.as_deref())
+        .unwrap_or(row.kind.as_str())
+        .trim()
+        .to_ascii_lowercase();
+    method.contains("mint") || method.contains("issue")
+}
+
 /// Human-readable status label matching TS `settlementCopy.ts` / `activityRowState.ts`.
 pub fn activity_status_label(
     row: &ActivityRow,
@@ -173,8 +185,20 @@ pub fn activity_status_label(
             }
         }
         "seen" => "Seen on network".into(),
-        "sent" => "Sent".into(),
-        "signed" => "Signed".into(),
+        "sent" => {
+            if is_incoming_or_mint(row, meta) {
+                "Unconfirmed".into()
+            } else {
+                "Sent".into()
+            }
+        }
+        "signed" => {
+            if is_incoming_or_mint(row, meta) {
+                "Unconfirmed".into()
+            } else {
+                "Signed".into()
+            }
+        }
         "settled" => {
             if let Some(h) = meta.and_then(|m| m.block_height) {
                 format!("Confirmed · block #{h}")

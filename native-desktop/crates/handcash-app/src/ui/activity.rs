@@ -128,6 +128,18 @@ pub fn activity_is_double_spent(
         || raw_reason.contains("utxo_spent")
 }
 
+fn is_incoming_or_mint(row: &ActivityRow, meta: Option<&ActivityDisplayMeta>) -> bool {
+    if !is_spent(row) {
+        return true;
+    }
+    let method = meta
+        .and_then(|m| m.method.as_deref())
+        .unwrap_or(row.kind.as_str())
+        .trim()
+        .to_ascii_lowercase();
+    method.contains("mint") || method.contains("issue")
+}
+
 /// Human-readable status label matching TS `settlementCopy.ts` / `activityRowState.ts`.
 pub fn activity_status_label(
     row: &ActivityRow,
@@ -152,8 +164,20 @@ pub fn activity_status_label(
             }
         }
         "seen" => "Seen on network".into(),
-        "sent" => "Sent".into(),
-        "signed" => "Signed".into(),
+        "sent" => {
+            if is_incoming_or_mint(row, meta) {
+                "Unconfirmed".into()
+            } else {
+                "Sent".into()
+            }
+        }
+        "signed" => {
+            if is_incoming_or_mint(row, meta) {
+                "Unconfirmed".into()
+            } else {
+                "Signed".into()
+            }
+        }
         "settled" => {
             if let Some(h) = meta.and_then(|m| m.block_height) {
                 format!("Confirmed · block #{h}")
@@ -1806,15 +1830,10 @@ pub fn ActivityFeed(
                         let lc_state = activity_lifecycle_state(row, row_meta.as_ref());
                         let display_title = activity_row_title(row, row_meta.as_ref());
                         let amount_str = signed_amount_label(row, row_meta.as_ref(), currency, fiat_code, &fx_rates);
-                        let show_when = !show_view_all;
                         let right_sub: Option<String> = activity_row_state_label(row, row_meta.as_ref())
                             .or_else(|| {
-                                if show_when {
-                                    let w = format_activity_when(row.sort_ts_ms, now);
-                                    if w != "—" { Some(w) } else { None }
-                                } else {
-                                    None
-                                }
+                                let w = format_activity_when(row.sort_ts_ms, now);
+                                if w != "—" { Some(w) } else { None }
                             });
                         let subtitle: Option<String> = activity_row_subtitle(row, row_meta.as_ref());
                         let row_clone = (*row).clone();
@@ -2004,6 +2023,8 @@ pub fn ActivityFeed(
         }
     };
 
+    let has_rows = !filtered_rows.is_empty() || !snap.migration_jobs.is_empty();
+
     if embedded {
         rsx! {
             div {
@@ -2011,6 +2032,9 @@ pub fn ActivityFeed(
                 "data-aeon-scope": "activity-feed",
                 {head}
                 {body}
+                if has_rows {
+                    div { class: "history-bottom-fade", "aria-hidden": "true" }
+                }
             }
         }
     } else {
@@ -2020,6 +2044,9 @@ pub fn ActivityFeed(
                 "data-aeon-scope": "recent-activity",
                 {head}
                 {body}
+                if has_rows {
+                    div { class: "history-bottom-fade", "aria-hidden": "true" }
+                }
             }
         }
     }
@@ -4537,6 +4564,31 @@ mod activity_subcomponent_tests {
         let pending_row = row("payment", "out", -5000, "pending", "Outgoing", None, None);
         assert_eq!(activity_lifecycle_state(&pending_row, None), "signed");
         assert_eq!(activity_status_label(&pending_row, None), "Signed");
+        // Incoming and minted items in broadcast/accepted state must not say Sent.
+        let outgoing_sent = row("payment", "out", -5000, "broadcast", "Outgoing", None, None);
+        assert_eq!(activity_status_label(&outgoing_sent, None), "Sent");
+        assert_eq!(crate::activity_display::activity_status_label(&outgoing_sent, None), "Sent");
+        let incoming_item = row("item", "in", 1, "broadcast", "Candy Cane", None, None);
+        let incoming_item_meta = ActivityDisplayMeta {
+            is_item: true,
+            is_token: true,
+            token_amount_display: Some("1".into()),
+            arc_status: Some("SENT_TO_NETWORK".into()),
+            ..Default::default()
+        };
+        assert_eq!(activity_status_label(&incoming_item, Some(&incoming_item_meta)), "Unconfirmed");
+        assert_eq!(crate::activity_display::activity_status_label(&incoming_item, Some(&incoming_item_meta)), "Unconfirmed");
+        let minted_item = row("bnt-mint", "out", -120, "broadcast", "Candy Cane", None, None);
+        let minted_item_meta = ActivityDisplayMeta {
+            is_item: true,
+            is_token: true,
+            method: Some("bnt-mint".into()),
+            token_amount_display: Some("1".into()),
+            arc_status: Some("SENT_TO_NETWORK".into()),
+            ..Default::default()
+        };
+        assert_eq!(activity_status_label(&minted_item, Some(&minted_item_meta)), "Unconfirmed");
+        assert_eq!(crate::activity_display::activity_status_label(&minted_item, Some(&minted_item_meta)), "Unconfirmed");
         // Stale arc_status=REJECTED on an actively queued row with no failure_reason stays retrying.
         let queued_stale_rej = row("sweep", "out", -206, "queued", "Vault sweep", None, None);
         let queued_stale_meta = ActivityDisplayMeta {

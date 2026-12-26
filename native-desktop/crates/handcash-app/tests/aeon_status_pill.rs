@@ -64,6 +64,7 @@ fn StatusPillHarness(state: WalletStatusState) -> Element {
                                 TextOverflowCarousel {
                                     label: view.label.to_string(),
                                     class: "status-pill-label".to_string(),
+                                    animate_on_aeon: true,
                                 }
                             }
                         }
@@ -210,4 +211,142 @@ async fn clicking_status_pill_in_handcash_app_renders_visible_syncing_label() {
             "pill must stay sized around visible Syncing label: before={pill_before:?} after={pill_after:?} label={label_after:?}"
         );
     });
+}
+
+fn advance_session_motion(session: &mut AeonNativeSession, now_secs: f64) -> bool {
+    let target_styles: std::collections::HashMap<_, _> = session
+        .layout
+        .nodes
+        .iter()
+        .map(|(&id, node)| (id, node.style.clone()))
+        .collect();
+    let mut motion = aeon_native::motion::MotionEngine::default();
+    let mut init_styles = target_styles.clone();
+    let _ = motion.apply(&mut init_styles, 0.0, false);
+    let _ = motion.apply_carousels(
+        &session.layout.text_carousels,
+        &mut session.layout.carousel_offsets,
+        0.0,
+        false,
+    );
+    let mut styles = target_styles;
+    let active_style = motion.apply(&mut styles, now_secs, false);
+    for (id, style) in styles {
+        if let Some(node) = session.layout.nodes.get_mut(&id) {
+            node.style = style;
+        }
+    }
+    let active_carousel = motion.apply_carousels(
+        &session.layout.text_carousels,
+        &mut session.layout.carousel_offsets,
+        now_secs,
+        false,
+    );
+    active_style || active_carousel
+}
+
+#[test]
+fn overflowing_status_pill_animates_repeating_marquee_while_synced_stays_static() {
+    let mut synced = AeonNativeSession::from_virtual_dom(
+        VirtualDom::new_with_props(
+            StatusPillHarness,
+            StatusPillHarnessProps {
+                state: WalletStatusState::Synced,
+            },
+        ),
+        984.,
+        652.,
+    );
+    let synced_label = find_class(&synced, "status-pill-label");
+    assert_eq!(
+        synced.tree.get(synced_label).and_then(|n| n.attr("data-aeon-state")),
+        Some("fit")
+    );
+    let synced_items = synced
+        .tree
+        .nodes
+        .iter()
+        .flatten()
+        .filter(|n| {
+            n.attr("data-aeon-part") == Some("item")
+                && synced.tree.ancestors(n.id).contains(&synced_label)
+        })
+        .count();
+    assert_eq!(synced_items, 1, "Synced fits without duplicating marquee item");
+    assert!(!advance_session_motion(&mut synced, 4.5), "Synced pill should stay 0Hz static");
+
+    for (state, expected_label) in [
+        (WalletStatusState::Refreshing, "Syncing"),
+        (WalletStatusState::BridgeOff, "Bridge off"),
+    ] {
+        let mut session = AeonNativeSession::from_virtual_dom(
+            VirtualDom::new_with_props(StatusPillHarness, StatusPillHarnessProps { state }),
+            984.,
+            652.,
+        );
+        let label_id = find_class(&session, "status-pill-label");
+        assert_eq!(
+            session.tree.get(label_id).and_then(|n| n.attr("data-aeon-state")),
+            Some("carousel"),
+            "{expected_label} must enter carousel state"
+        );
+        let viewport_id = session
+            .tree
+            .nodes
+            .iter()
+            .flatten()
+            .find(|n| {
+                n.attr("data-aeon-part") == Some("viewport")
+                    && session.tree.ancestors(n.id).contains(&label_id)
+            })
+            .expect("carousel viewport")
+            .id;
+        let track_id = session
+            .tree
+            .nodes
+            .iter()
+            .flatten()
+            .find(|n| {
+                n.attr("data-aeon-part") == Some("track")
+                    && session.tree.ancestors(n.id).contains(&label_id)
+            })
+            .expect("carousel track")
+            .id;
+        let items: Vec<_> = session
+            .tree
+            .nodes
+            .iter()
+            .flatten()
+            .filter(|n| {
+                n.attr("data-aeon-part") == Some("item")
+                    && session.tree.ancestors(n.id).contains(&track_id)
+            })
+            .collect();
+        assert_eq!(items.len(), 2, "{expected_label} must render duplicated marquee items");
+        assert_eq!(items[1].attr("aria-hidden"), Some("true"));
+
+        let vp_rect = session.layout.get(viewport_id).unwrap().abs_rect;
+        let track_rect = session.layout.get(track_id).unwrap().abs_rect;
+        assert!(
+            track_rect.width > vp_rect.width * 1.5,
+            "{expected_label} track must keep full 2x intrinsic width: vp={vp_rect:?} track={track_rect:?}"
+        );
+
+        assert!(
+            advance_session_motion(&mut session, 4.5),
+            "{expected_label} carousel animation must be active"
+        );
+        let tr = session
+            .layout
+            .get(track_id)
+            .and_then(|n| n.style.transform)
+            .expect("animated track transform at t=4.5s");
+        match tr.translate_x {
+            aeon_native::Length::Percent(p) => assert!(
+                (p + 25.0).abs() < 1.0,
+                "expected ~-25% translateX halfway through 9s loop for {expected_label}, got {p}%"
+            ),
+            other => panic!("expected percent translateX for {expected_label}, got {other:?}"),
+        }
+    }
 }
