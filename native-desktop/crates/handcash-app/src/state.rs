@@ -1023,7 +1023,7 @@ pub struct WalletSnapshot {
     pub balance: BalanceSummary,
     pub items: Arc<Vec<ItemCardRow>>,
     pub items_total: u64,
-    pub item_art: Arc<HashMap<String, String>>,
+    pub item_art: Arc<HashMap<String, Arc<str>>>,
     pub item_meta: Arc<HashMap<String, ItemDisplayMeta>>,
     pub bnt_assets: Arc<Vec<crate::bnt_native::SnapshotBntAsset>>,
     pub held_coins: HeldCoins,
@@ -1237,6 +1237,14 @@ pub fn apply_inscription_resolutions(
     let Ok(Value::Object(cache)) = serde_json::from_str::<Value>(raw) else {
         return;
     };
+    apply_inscription_resolutions_map(&cache, items, item_meta);
+}
+
+fn apply_inscription_resolutions_map(
+    cache: &serde_json::Map<String, Value>,
+    items: &mut [ItemCardRow],
+    item_meta: &mut HashMap<String, ItemDisplayMeta>,
+) {
     for item in items.iter_mut() {
         let out_dot = item.outpoint.trim().to_ascii_lowercase().replace('_', ".");
         let out_us = origin_art_key(&item.outpoint);
@@ -1502,7 +1510,7 @@ pub fn fill_item_art_from_cache_with_meta(
     raw: &str,
     items: &[ItemCardRow],
     item_meta: &HashMap<String, ItemDisplayMeta>,
-    item_art: &mut HashMap<String, String>,
+    item_art: &mut HashMap<String, Arc<str>>,
 ) {
     let Ok(cache) = serde_json::from_str::<Value>(raw) else {
         return;
@@ -1510,6 +1518,16 @@ pub fn fill_item_art_from_cache_with_meta(
     let Some(cache) = cache.as_object() else {
         return;
     };
+    fill_item_art_from_cache_map(cache, items, item_meta, item_art);
+}
+
+fn fill_item_art_from_cache_map(
+    cache: &serde_json::Map<String, Value>,
+    items: &[ItemCardRow],
+    item_meta: &HashMap<String, ItemDisplayMeta>,
+    item_art: &mut HashMap<String, Arc<str>>,
+) {
+    let mut shared_by_origin: HashMap<String, Arc<str>> = HashMap::new();
     for item in items {
         // A fallback URL must not mask the locally derived inscription bytes.
         if item_art.get(&item.outpoint).is_some_and(|src| src.starts_with("data:")) {
@@ -1522,17 +1540,26 @@ pub fn fill_item_art_from_cache_with_meta(
         let hit = [media_orig, item.origin_outpoint.as_str(), item.outpoint.as_str()]
             .into_iter()
             .filter(|o| !o.trim().is_empty())
-            .find_map(|o| cache.get(&origin_art_key(o)));
-        let Some(entry) = hit else {
+            .find_map(|o| {
+                let k = origin_art_key(o);
+                cache.get(&k).map(|entry| (k, entry))
+            });
+        let Some((origin_k, entry)) = hit else {
             continue;
         };
+        if let Some(shared) = shared_by_origin.get(&origin_k) {
+            item_art.insert(item.outpoint.clone(), Arc::clone(shared));
+            continue;
+        }
         let mime = entry
             .get("mime")
             .and_then(Value::as_str)
             .unwrap_or_default();
         let b64 = entry.get("b64").and_then(Value::as_str).unwrap_or_default();
         if mime.to_ascii_lowercase().starts_with("image/") && !b64.is_empty() {
-            item_art.insert(item.outpoint.clone(), format!("data:{mime};base64,{b64}"));
+            let uri: Arc<str> = Arc::from(format!("data:{mime};base64,{b64}"));
+            shared_by_origin.insert(origin_k, Arc::clone(&uri));
+            item_art.insert(item.outpoint.clone(), uri);
         }
     }
 }
@@ -1542,7 +1569,7 @@ pub fn fill_item_art_from_cache_with_meta(
 pub fn fill_item_art_from_cache(
     raw: &str,
     items: &[ItemCardRow],
-    item_art: &mut HashMap<String, String>,
+    item_art: &mut HashMap<String, Arc<str>>,
 ) {
     fill_item_art_from_cache_with_meta(raw, items, &HashMap::new(), item_art);
 }
@@ -1687,8 +1714,8 @@ fn lookup_inscription_meta(
 fn resolve_activity_image(
     explicit: Option<&str>,
     candidate_keys: &[Option<&str>],
-    art_by_key: &HashMap<String, String>,
-    mem_art: Option<&HashMap<String, Option<String>>>,
+    art_by_key: &HashMap<String, Arc<str>>,
+    mem_art: Option<&HashMap<String, Option<Arc<str>>>>,
     durable_art: Option<&serde_json::Map<String, Value>>,
     _chain: &str,
 ) -> Option<String> {
@@ -1715,14 +1742,14 @@ fn resolve_activity_image(
     // 1. Local snapshot art map (already includes engine blob data URIs).
     for k in &norm_keys {
         if let Some(uri) = art_by_key.get(k) {
-            return Some(uri.clone());
+            return Some(uri.to_string());
         }
     }
     // 2. Session memory art cache.
     if let Some(mem) = mem_art {
         for k in &norm_keys {
             if let Some(Some(uri)) = mem.get(k) {
-                return Some(uri.clone());
+                return Some(uri.to_string());
             }
         }
     }
@@ -2069,7 +2096,7 @@ pub fn parse_brc38_readonly_snapshot(json: &str, _chain: &str) -> Result<WalletS
     let mut spendable_sats: u64 = 0;
     let mut spendable_utxo_count: u64 = 0;
     let mut items: Vec<ItemCardRow> = Vec::new();
-    let mut item_art: HashMap<String, String> = HashMap::new();
+    let mut item_art: HashMap<String, Arc<str>> = HashMap::new();
     let mut item_meta: HashMap<String, ItemDisplayMeta> = HashMap::new();
 
     if let Some(rows) = tables.get("outputs").and_then(Value::as_array) {
@@ -2134,7 +2161,7 @@ pub fn parse_brc38_readonly_snapshot(json: &str, _chain: &str) -> Result<WalletS
                                 let b64 = base64::engine::general_purpose::STANDARD.encode(&ord.body);
                                 item_art.insert(
                                     outpoint.clone(),
-                                    format!("data:{};base64,{b64}", ord.content_type),
+                                    Arc::from(format!("data:{};base64,{b64}", ord.content_type)),
                                 );
                             }
                         }
@@ -2251,7 +2278,7 @@ struct CachedToolboxItem {
     mime: String,
     origin_outpoint: String,
     issuer_key: Option<String>,
-    art: Option<String>,
+    art: Option<Arc<str>>,
     meta: Option<ItemDisplayMeta>,
 }
 
@@ -2268,11 +2295,11 @@ pub struct AppServices {
     pub scan_login: Arc<crate::scan_login::ScanLoginManager>,
     pub session: Mutex<Option<ActiveSession>>,
     /// In-memory session cache of resolved item art (`origin_key -> Some(data_uri) | None` for misses).
-    item_art_mem: Mutex<HashMap<String, Option<String>>>,
+    item_art_mem: Mutex<HashMap<String, Option<Arc<str>>>>,
     /// In-memory session cache of immutable per-outpoint toolbox hydration (`(outpoint, art_blob_hash)`).
     toolbox_item_cache: Mutex<HashMap<(String, Option<String>), CachedToolboxItem>>,
     /// In-memory session cache of engine-store art blobs (`art_blob_hash -> Option<data_uri>`).
-    engine_blob_art_cache: Mutex<HashMap<String, Option<String>>>,
+    engine_blob_art_cache: Mutex<HashMap<String, Option<Arc<str>>>>,
     /// Per-account in-memory snapshot cache (`account_id -> WalletSnapshot`, O(1) Arc clones)
     /// so switching accounts is instant without blocking the UI thread on SQLite scans.
     snapshot_cache: Mutex<HashMap<String, WalletSnapshot>>,
@@ -5140,6 +5167,9 @@ impl AppServices {
         if let Ok(mut cache) = self.toolbox_item_cache.lock() {
             cache.clear();
         }
+        if let Ok(mut blob_art) = self.engine_blob_art_cache.lock() {
+            blob_art.clear();
+        }
         if let Ok(mut snaps) = self.snapshot_cache.lock() {
             snaps.clear();
         }
@@ -5290,6 +5320,18 @@ impl AppServices {
             snap.activity_next_cursor = cursor;
         }
 
+        // Parse large durable inscription/art JSON caches ONCE per snapshot (instead of 3x).
+        let res_cache_val = self
+            .durable
+            .get(INSCRIPTION_RESOLUTION_KEY)
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok());
+        let res_cache = res_cache_val.as_ref().and_then(Value::as_object);
+        let art_cache_val = self
+            .durable
+            .get(ITEM_ART_CACHE_KEY)
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok());
+        let art_cache = art_cache_val.as_ref().and_then(Value::as_object);
+
         // 2b. Upgrade item authenticity & verified origins from local BRC-150 proven cache,
         //     shared TS collectables list cache, and inscription resolution cache BEFORE art lookup.
         {
@@ -5297,8 +5339,8 @@ impl AppServices {
             let meta_mut = Arc::make_mut(&mut snap.item_meta);
             self.apply_proven_collectables(&summary.chain, items_mut);
             self.apply_collectables_list_cache(&summary, items_mut, meta_mut);
-            if let Some(raw) = self.durable.get(INSCRIPTION_RESOLUTION_KEY) {
-                apply_inscription_resolutions(&raw, items_mut, meta_mut);
+            if let Some(cache) = res_cache {
+                apply_inscription_resolutions_map(cache, items_mut, meta_mut);
             }
         }
 
@@ -5321,13 +5363,13 @@ impl AppServices {
                     .filter(|o| !o.trim().is_empty())
                     .find_map(|o| mem.get(&origin_art_key(o)).and_then(|v| v.as_ref()));
                 if let Some(uri) = hit {
-                    art_map.insert(item.outpoint.clone(), uri.clone());
+                    art_map.insert(item.outpoint.clone(), Arc::clone(uri));
                 }
             }
         }
-        if let Some(raw) = self.durable.get(ITEM_ART_CACHE_KEY) {
-            fill_item_art_from_cache_with_meta(
-                &raw,
+        if let Some(cache) = art_cache {
+            fill_item_art_from_cache_map(
+                cache,
                 &snap.items,
                 &snap.item_meta,
                 Arc::make_mut(&mut snap.item_art),
@@ -5352,6 +5394,8 @@ impl AppServices {
             Arc::make_mut(&mut snap.activity_meta),
             &snap.items,
             &snap.item_art,
+            res_cache,
+            art_cache,
         );
         if engine_has_state {
             self.enrich_activity_from_ledger_assets(
@@ -5361,6 +5405,8 @@ impl AppServices {
                 &snap.items,
                 &snap.item_meta,
                 &snap.item_art,
+                res_cache,
+                art_cache,
             );
             self.enrich_activity_from_tx_lifecycle(
                 &summary,
@@ -5421,6 +5467,11 @@ impl AppServices {
             }
         }
         if let Ok(mut cache) = self.snapshot_cache.lock() {
+            if !cache.contains_key(&summary.account_id) && cache.len() >= 2 {
+                if let Some(evict_key) = cache.keys().find(|k| *k != &summary.account_id).cloned() {
+                    cache.remove(&evict_key);
+                }
+            }
             cache.insert(summary.account_id.clone(), snap.clone());
         }
         snap
@@ -5647,7 +5698,7 @@ impl AppServices {
                                 base64::engine::general_purpose::STANDARD.encode(&ord.body);
                             item_art.insert(
                                 item.outpoint.clone(),
-                                format!("data:{};base64,{b64}", ord.content_type),
+                                Arc::from(format!("data:{};base64,{b64}", ord.content_type)),
                             );
                         }
                     }
@@ -5839,13 +5890,23 @@ impl AppServices {
             }
         }
 
+        let res_cache_val = self
+            .durable
+            .get(INSCRIPTION_RESOLUTION_KEY)
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok());
+        let res_cache = res_cache_val.as_ref().and_then(Value::as_object);
+        let art_cache_val = self
+            .durable
+            .get(ITEM_ART_CACHE_KEY)
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok());
+        let art_cache = art_cache_val.as_ref().and_then(Value::as_object);
         {
             let items_mut = Arc::make_mut(&mut snap.items);
             let meta_mut = Arc::make_mut(&mut snap.item_meta);
             self.apply_proven_collectables(&summary.chain, items_mut);
             self.apply_collectables_list_cache(summary, items_mut, meta_mut);
-            if let Some(raw) = self.durable.get(INSCRIPTION_RESOLUTION_KEY) {
-                apply_inscription_resolutions(&raw, items_mut, meta_mut);
+            if let Some(cache) = res_cache {
+                apply_inscription_resolutions_map(cache, items_mut, meta_mut);
             }
         }
         if let Ok(mem) = self.item_art_mem.lock() {
@@ -5864,13 +5925,13 @@ impl AppServices {
                     .filter(|o| !o.trim().is_empty())
                     .find_map(|o| mem.get(&origin_art_key(o)).and_then(|v| v.as_ref()));
                 if let Some(uri) = hit {
-                    art_map.insert(item.outpoint.clone(), uri.clone());
+                    art_map.insert(item.outpoint.clone(), Arc::clone(uri));
                 }
             }
         }
-        if let Some(raw) = self.durable.get(ITEM_ART_CACHE_KEY) {
-            fill_item_art_from_cache_with_meta(
-                &raw,
+        if let Some(cache) = art_cache {
+            fill_item_art_from_cache_map(
+                cache,
                 &snap.items,
                 &snap.item_meta,
                 Arc::make_mut(&mut snap.item_art),
@@ -5887,6 +5948,8 @@ impl AppServices {
             Arc::make_mut(&mut snap.activity_meta),
             &snap.items,
             &snap.item_art,
+            res_cache,
+            art_cache,
         );
         snap.activity_total = snap.activity_total.max(snap.activity.len() as u64);
 
@@ -6058,7 +6121,7 @@ impl AppServices {
                             match art_opt {
                                 Some((mime, body)) => {
                                     let b64 = base64::engine::general_purpose::STANDARD.encode(&body);
-                                    let uri = format!("data:{mime};base64,{b64}");
+                                    let uri: Arc<str> = Arc::from(format!("data:{mime};base64,{b64}"));
                                     if let Ok(mut mem) = svc.item_art_mem.lock() {
                                         mem.insert(origin.clone(), Some(uri));
                                     }
@@ -6906,7 +6969,9 @@ impl AppServices {
         rows: &mut Vec<ActivityRow>,
         activity_meta: &mut HashMap<String, ActivityDisplayMeta>,
         items: &[ItemCardRow],
-        item_art: &HashMap<String, String>,
+        item_art: &HashMap<String, Arc<str>>,
+        res_cache: Option<&serde_json::Map<String, Value>>,
+        art_cache: Option<&serde_json::Map<String, Value>>,
     ) {
         let scoped = format!(
             "{APP_ACTIVITY_STORAGE_KEY}:{}:{}",
@@ -6928,16 +6993,6 @@ impl AppServices {
             return;
         };
 
-        let res_cache_val = self
-            .durable
-            .get(INSCRIPTION_RESOLUTION_KEY)
-            .and_then(|s| serde_json::from_str::<Value>(&s).ok());
-        let res_cache = res_cache_val.as_ref().and_then(Value::as_object);
-        let art_cache_val = self
-            .durable
-            .get(ITEM_ART_CACHE_KEY)
-            .and_then(|s| serde_json::from_str::<Value>(&s).ok());
-        let art_cache = art_cache_val.as_ref().and_then(Value::as_object);
         let mem_art_guard = self.item_art_mem.lock().ok();
 
         let mut by_txid_dir: HashMap<(String, String), usize> = HashMap::new();
@@ -6950,7 +7005,7 @@ impl AppServices {
             }
         }
         let mut proven_outpoints: HashSet<String> = HashSet::new();
-        let mut art_by_key: HashMap<String, String> = HashMap::new();
+        let mut art_by_key: HashMap<String, Arc<str>> = HashMap::new();
         let mut item_name_by_key: HashMap<String, String> = HashMap::new();
         for item in items {
             let op_us = origin_art_key(&item.outpoint);
@@ -7703,7 +7758,9 @@ impl AppServices {
         activity_meta: &mut HashMap<String, ActivityDisplayMeta>,
         items: &[ItemCardRow],
         item_meta: &HashMap<String, ItemDisplayMeta>,
-        item_art: &HashMap<String, String>,
+        item_art: &HashMap<String, Arc<str>>,
+        res_cache: Option<&serde_json::Map<String, Value>>,
+        art_cache: Option<&serde_json::Map<String, Value>>,
     ) {
         let txids: Vec<String> = rows
             .iter()
@@ -7732,19 +7789,9 @@ impl AppServices {
             by_txid.entry(asset.txid.clone()).or_default().push(asset);
         }
 
-        let res_cache_val = self
-            .durable
-            .get(INSCRIPTION_RESOLUTION_KEY)
-            .and_then(|s| serde_json::from_str::<Value>(&s).ok());
-        let res_cache = res_cache_val.as_ref().and_then(Value::as_object);
-        let art_cache_val = self
-            .durable
-            .get(ITEM_ART_CACHE_KEY)
-            .and_then(|s| serde_json::from_str::<Value>(&s).ok());
-        let art_cache = art_cache_val.as_ref().and_then(Value::as_object);
         let mem_art_guard = self.item_art_mem.lock().ok();
 
-        let mut art_by_key: HashMap<String, String> = HashMap::new();
+        let mut art_by_key: HashMap<String, Arc<str>> = HashMap::new();
         let mut proven_keys: HashSet<String> = HashSet::new();
         let mut held_name_by_key: HashMap<String, String> = HashMap::new();
         let mut held_app_by_key: HashMap<String, String> = HashMap::new();
@@ -8012,7 +8059,7 @@ impl AppServices {
                     if img.as_deref().is_none_or(|s| !s.starts_with("data:")) {
                         if let Some(ref hash) = a.art_blob_hash {
                             if let Some(data_uri) = self.resolve_blob_art_cached(&summary.account_id, summary.generation, hash, None) {
-                                img = Some(data_uri);
+                                img = Some(data_uri.to_string());
                             }
                         }
                     }
@@ -8089,18 +8136,19 @@ impl AppServices {
         generation: u64,
         hash: &str,
         mime_hint: Option<&str>,
-    ) -> Option<String> {
+    ) -> Option<Arc<str>> {
         if let Ok(cache) = self.engine_blob_art_cache.lock() {
             if let Some(cached) = cache.get(hash) {
                 return cached.clone();
             }
         }
-        let resolved = self
+        let resolved: Option<Arc<str>> = self
             .engine
             .block_on(self.engine.read_blob(account_id, generation, hash.to_string()))
             .ok()
             .flatten()
-            .and_then(|bytes| decode_engine_art_blob(&bytes, mime_hint));
+            .and_then(|bytes| decode_engine_art_blob(&bytes, mime_hint))
+            .map(Arc::<str>::from);
         if let Ok(mut cache) = self.engine_blob_art_cache.lock() {
             cache.insert(hash.to_string(), resolved.clone());
         }
@@ -15284,15 +15332,15 @@ mod tests {
             item("def.2", "def_2"),
             item("have.0", "abc_0"),
         ];
-        let mut art = HashMap::new();
-        art.insert("have.0".to_string(), "data:keep".to_string());
+        let mut art: HashMap<String, Arc<str>> = HashMap::new();
+        art.insert("have.0".to_string(), Arc::from("data:keep"));
         fill_item_art_from_cache(raw, &items, &mut art);
         assert_eq!(
-            art.get("out.1").map(String::as_str),
+            art.get("out.1").map(|s| s.as_ref()),
             Some("data:image/png;base64,QUJD")
         );
         assert!(!art.contains_key("def.2"));
-        assert_eq!(art.get("have.0").map(String::as_str), Some("data:keep"));
+        assert_eq!(art.get("have.0").map(|s| s.as_ref()), Some("data:keep"));
     }
 
     #[test]
@@ -15368,10 +15416,10 @@ mod tests {
             format!("{tx_media}_0"): { "mime": "image/png", "b64": "QUJD", "at": 1 }
         })
         .to_string();
-        let mut art = HashMap::new();
+        let mut art: HashMap<String, Arc<str>> = HashMap::new();
         fill_item_art_from_cache_with_meta(&art_raw, &items, &meta, &mut art);
         assert_eq!(
-            art.get(&tip).map(String::as_str),
+            art.get(&tip).map(|s| s.as_ref()),
             Some("data:image/png;base64,QUJD")
         );
     }

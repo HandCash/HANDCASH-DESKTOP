@@ -110,7 +110,11 @@ fn export_brc38_json_inner(
                     .query_row("SELECT data FROM blobs WHERE sha256 = ?1", [&h], |r| r.get(0))
                     .ok()?;
                 let b64 = BASE64.encode(&bytes);
-                blob_cache.insert(h, b64.clone());
+                // Only cache small reusable blobs (scripts/BUMPs); caching unique rawTx/BEEF
+                // blobs duplicates the entire export payload in memory alongside `doc`.
+                if bytes.len() <= 4096 {
+                    blob_cache.insert(h, b64.clone());
+                }
                 Some(b64)
             };
 
@@ -497,7 +501,9 @@ pub fn export_brc38_delta_json(
                     .query_row("SELECT data FROM blobs WHERE sha256 = ?1", [&h], |r| r.get(0))
                     .ok()?;
                 let b64 = BASE64.encode(&bytes);
-                blob_cache.insert(h, b64.clone());
+                if bytes.len() <= 4096 {
+                    blob_cache.insert(h, b64.clone());
+                }
                 Some(b64)
             };
 

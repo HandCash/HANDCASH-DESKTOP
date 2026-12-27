@@ -52,6 +52,11 @@ const MAX_BRC150_WAVE_FRONTIER_TXS: usize = 60;
 const MAX_BRC150_PASS_WAVES: usize = 128;
 const MAX_BRC150_CLOSURE_FETCH_TXS: usize = 256;
 const MAX_BRC150_CLOSURE_NET_SECS: u64 = 25;
+/// Cap on BEEF blob size loaded by background sync/verification loops so a single
+/// oversized ancestor bundle cannot spike RSS or stall Tokio workers every tick.
+const MAX_BG_BEEF_BYTES: usize = 16 * 1024 * 1024;
+/// Byte ceiling for the shared in-memory BEEF workspace during BRC-150 waves.
+const MAX_SHARED_BEEF_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -513,7 +518,14 @@ pub(crate) fn find_local_mined_double_spend(
     store: &AccountStore,
     txid: &str,
 ) -> Option<(String, String)> {
-    let (kind, bytes) = store.get_tx_source_bytes(txid).ok()??;
+    // Only the subject transaction's inputs are needed — prefer the compact raw tx
+    // over `beef_blob_hash` so a large ancestor BEEF is never parsed just for inputs.
+    if let Ok(Some(raw)) = store.get_tx_raw_bytes(txid) {
+        return find_local_mined_double_spend_from_bytes(store, txid, "raw", &raw);
+    }
+    let (kind, bytes) = store
+        .get_tx_source_bytes_capped(txid, MAX_BG_BEEF_BYTES)
+        .ok()??;
     find_local_mined_double_spend_from_bytes(store, txid, &kind, &bytes)
 }
 
@@ -812,7 +824,9 @@ pub async fn run_lane2_sync_pass(ctx: &BackgroundContext) -> Lane2SyncSummary {
     //     rejected/invalidated or fails local P2PKH verification so they can never be spent.
     if let Ok(cached_txids) = ctx.store.list_spendable_cached_txids() {
         for cached_tid in cached_txids {
-            if let Ok(Some((kind, bytes))) = ctx.store.get_tx_source_bytes(&cached_tid) {
+            if let Ok(Some((kind, bytes))) =
+                ctx.store.get_tx_source_bytes_capped(&cached_tid, MAX_BG_BEEF_BYTES)
+            {
                 let check = if kind == "beef" {
                     handcash_bitcoin::beef::Beef::from_bytes(&bytes)
                         .map_err(|e| format!("invalid cached BEEF: {e}"))
@@ -1070,31 +1084,32 @@ pub async fn run_lane2_sync_pass(ctx: &BackgroundContext) -> Lane2SyncSummary {
                     out.broadcasts_rejected += 1;
                     continue;
                 }
-                if let Ok(Some((kind, bytes))) = ctx.store.get_tx_source_bytes(&txid) {
-                    if kind == "beef" {
-                        if let Some((anc_txid, anc_reason)) =
-                            find_permanently_rejected_ancestor(&ctx.store, &bytes)
-                        {
-                            let _ = ctx.store.mark_tx_blocked_by_rejected_ancestor(
-                                &txid,
-                                &anc_txid,
-                                &anc_reason,
-                                ts,
-                            );
-                            out.broadcasts_rejected += 1;
-                            continue;
-                        }
+                let cached_beef = ctx
+                    .store
+                    .get_tx_source_bytes_capped(&txid, MAX_BG_BEEF_BYTES)
+                    .ok()
+                    .flatten()
+                    .filter(|(kind, _)| kind == "beef")
+                    .map(|(_, bytes)| bytes);
+                if let Some(ref bytes) = cached_beef {
+                    if let Some((anc_txid, anc_reason)) =
+                        find_permanently_rejected_ancestor(&ctx.store, bytes)
+                    {
+                        let _ = ctx.store.mark_tx_blocked_by_rejected_ancestor(
+                            &txid,
+                            &anc_txid,
+                            &anc_reason,
+                            ts,
+                        );
+                        out.broadcasts_rejected += 1;
+                        continue;
                     }
                 }
                 match ctx.broadcaster.fetch_arcade_tx_status(&txid).await {
                     ArcadeTxQueryStatus::SeenOnNetwork { status } => {
-                        let extra_ancestors = ctx
-                            .store
-                            .get_tx_source_bytes(&txid)
-                            .ok()
-                            .flatten()
-                            .filter(|(kind, _)| kind == "beef")
-                            .map(|(_, bytes)| handcash_net::unproven_ancestor_txids(&bytes))
+                        let extra_ancestors = cached_beef
+                            .as_deref()
+                            .map(handcash_net::unproven_ancestor_txids)
                             .unwrap_or_default();
                         let _ = ctx.store.mark_tx_seen_with_ancestors(
                             &txid,
@@ -1112,11 +1127,10 @@ pub async fn run_lane2_sync_pass(ctx: &BackgroundContext) -> Lane2SyncSummary {
                         // If Arcade is stuck on a missing parent, check whether any unproven
                         // ancestor is already confirmed double-spent before looping fallbacks.
                         if is_missing_parent_reason(&reason) {
-                            if let Ok(Some((kind, bytes))) = ctx.store.get_tx_source_bytes(&txid) {
-                                if kind == "beef"
-                                    && detect_and_void_double_spent_ancestors(&ctx, &txid, &bytes, true, ts)
-                                        .await
-                                        .is_some()
+                            if let Some(ref bytes) = cached_beef {
+                                if detect_and_void_double_spent_ancestors(&ctx, &txid, bytes, true, ts)
+                                    .await
+                                    .is_some()
                                 {
                                     out.broadcasts_rejected += 1;
                                     continue;
@@ -1963,7 +1977,15 @@ async fn run_brc150_pass_detailed(
                 break;
             }
         }
-        if shared_beef.txs.len() > 256 {
+        let shared_beef_est_bytes: usize = shared_beef
+            .txs
+            .values()
+            .map(|tx| {
+                tx.inputs.iter().map(|i| i.unlocking_script.len() + 48).sum::<usize>()
+                    + tx.outputs.iter().map(|o| o.locking_script.len() + 16).sum::<usize>()
+            })
+            .sum();
+        if shared_beef.txs.len() > 256 || shared_beef_est_bytes > MAX_SHARED_BEEF_BYTES {
             shared_beef.txs.clear();
             shared_beef.bumps.clear();
         }
@@ -2250,7 +2272,7 @@ fn merge_local_bump_for_tx(ctx: &BackgroundContext, beef: &mut Beef, txid: &str)
 /// and `get_tx_bump_bytes` for mined txs stored via `mark_tx_mined` or BRC-38 import.
 fn hydrate_tx_from_local_store(ctx: &BackgroundContext, beef: &mut Beef, txid: &str) -> bool {
     let mut merged_any = false;
-    if let Ok(Some((kind, bytes))) = ctx.store.get_tx_source_bytes(txid) {
+    if let Ok(Some((kind, bytes))) = ctx.store.get_tx_source_bytes_capped(txid, MAX_BG_BEEF_BYTES) {
         if kind == "beef" {
             if let Ok(parsed) = Beef::from_bytes(&bytes) {
                 beef.merge_beef(parsed);

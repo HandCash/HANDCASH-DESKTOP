@@ -503,6 +503,26 @@ impl AccountStore {
 
     /// Look up the local BEEF or raw transaction bytes for a txid from cold storage.
     pub fn get_tx_source_bytes(&self, txid: &str) -> Result<Option<(String, Vec<u8>)>, StorageError> {
+        self.get_tx_source_bytes_with_beef_cap(txid, None)
+    }
+
+    /// Like [`Self::get_tx_source_bytes`], but skips `beef_blob_hash` when the stored BEEF
+    /// exceeds `max_beef_bytes` (checked via `length(data)` before allocating), falling back
+    /// to `raw_blob_hash`. Prevents background sync/verification loops from loading bloated
+    /// multi-hundred-MB BEEF blobs on every tick.
+    pub fn get_tx_source_bytes_capped(
+        &self,
+        txid: &str,
+        max_beef_bytes: usize,
+    ) -> Result<Option<(String, Vec<u8>)>, StorageError> {
+        self.get_tx_source_bytes_with_beef_cap(txid, Some(max_beef_bytes))
+    }
+
+    fn get_tx_source_bytes_with_beef_cap(
+        &self,
+        txid: &str,
+        max_beef_bytes: Option<usize>,
+    ) -> Result<Option<(String, Vec<u8>)>, StorageError> {
         let key = txid.trim().to_ascii_lowercase();
         self.with_reader(|conn| {
             let hashes: Option<(Option<String>, Option<String>)> = conn
@@ -516,13 +536,26 @@ impl AccountStore {
                 return Ok(None);
             };
             if let Some(h) = beef_hash {
-                if let Some(bytes) = conn
-                    .query_row("SELECT data FROM blobs WHERE sha256 = ?1", [&h], |r| {
-                        r.get::<_, Vec<u8>>(0)
-                    })
-                    .optional()?
-                {
-                    return Ok(Some(("beef".into(), bytes)));
+                let within_cap = match max_beef_bytes {
+                    Some(cap) => conn
+                        .query_row(
+                            "SELECT length(data) FROM blobs WHERE sha256 = ?1",
+                            [&h],
+                            |r| r.get::<_, i64>(0),
+                        )
+                        .optional()?
+                        .is_some_and(|len| len >= 0 && (len as usize) <= cap),
+                    None => true,
+                };
+                if within_cap {
+                    if let Some(bytes) = conn
+                        .query_row("SELECT data FROM blobs WHERE sha256 = ?1", [&h], |r| {
+                            r.get::<_, Vec<u8>>(0)
+                        })
+                        .optional()?
+                    {
+                        return Ok(Some(("beef".into(), bytes)));
+                    }
                 }
             }
             if let Some(h) = raw_hash {

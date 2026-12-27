@@ -547,7 +547,7 @@ struct GroupedInventory {
 struct GlobalGroupCacheEntry {
     items_arc: Arc<Vec<ItemCardRow>>,
     meta_arc: Arc<std::collections::HashMap<String, crate::state::ItemDisplayMeta>>,
-    art_arc: Arc<std::collections::HashMap<String, String>>,
+    art_arc: Arc<std::collections::HashMap<String, Arc<str>>>,
     bnt_arc: Arc<Vec<crate::bnt_native::SnapshotBntAsset>>,
     chain: String,
     query: String,
@@ -910,7 +910,7 @@ fn group_by_identity(
                             let art = snap
                                 .item_art
                                 .get(&f.outpoint)
-                                .map(|u| SharedArtworkSrc::new(u.as_str()))
+                                .map(|u| SharedArtworkSrc::new(Arc::clone(u)))
                                 .or_else(|| {
                                     let raw = f.image_url.trim();
                                     if !raw.is_empty() && !raw.starts_with("art:") {
@@ -1431,7 +1431,7 @@ fn collect_items_list(
                 for item in resolved.iter().take(shown).copied() {
                     { collect_grid_card(
                         item,
-                        snap.item_art.get(&item.outpoint).cloned(),
+                        snap.item_art.get(&item.outpoint).map(|u| u.to_string()),
                         selected_set.contains(&item.outpoint),
                         nav_child,
                         selected_outpoints,
@@ -1446,7 +1446,7 @@ fn collect_items_list(
                 for item in resolved.iter().take(shown).copied() {
                     { collect_list_row(
                         item,
-                        snap.item_art.get(&item.outpoint).cloned(),
+                        snap.item_art.get(&item.outpoint).map(|u| u.to_string()),
                         selected_set.contains(&item.outpoint),
                         nav_child,
                         selected_outpoints,
@@ -2414,7 +2414,7 @@ pub fn CollectableDetailsPanel(
     let item = snap.items.iter().find(|i| i.outpoint == outpoint).cloned();
     let art_url = item
         .as_ref()
-        .and_then(|i| snap.item_art.get(&i.outpoint).cloned());
+        .and_then(|i| snap.item_art.get(&i.outpoint).map(|u| u.to_string()));
 
     let desired_dock = item.as_ref().map(|it| {
         let is_model = is_glb_model_item(&it.mime, art_url.as_deref());
@@ -2790,7 +2790,7 @@ fn preview_media(items: &[ItemCardRow], snap: &WalletSnapshot) -> Element {
                             rsx! {
                                 span { key: "{item.outpoint}", class: "deferred-image", style: "{face_style}",
                                     if let Some(art) = snap.item_art.get(&item.outpoint) {
-                                        ArtworkImage { src: art.clone(), alt: item.name.clone(), width: 40, height: 40 }
+                                        ArtworkImage { src: art.to_string(), alt: item.name.clone(), width: 40, height: 40 }
                                     } else {
                                         CollectablesIcon { size: 20 }
                                     }
@@ -2806,7 +2806,7 @@ fn preview_media(items: &[ItemCardRow], snap: &WalletSnapshot) -> Element {
         for item in shown {
             div { class: "collectable-media collectable-media-sm", key: "{item.outpoint}",
                 if let Some(art) = snap.item_art.get(&item.outpoint) {
-                    ArtworkImage { class: "collectable-img", src: art.clone(), alt: item.name.clone(), width: 48, height: 48 }
+                    ArtworkImage { class: "collectable-img", src: art.to_string(), alt: item.name.clone(), width: 48, height: 48 }
                 } else {
                     span { class: "collectable-media-fallback", "aria-hidden": "true",
                         CollectablesIcon { size: 22 }
@@ -3479,7 +3479,7 @@ pub fn BurnAssetPanel(
     let fee = economics.estimated_fee_sats;
     let net_sign = if recovered >= fee { "+" } else { "−" };
     let net_abs = recovered.abs_diff(fee);
-    let first_art = snap.item_art.get(&first.outpoint).cloned();
+    let first_art = snap.item_art.get(&first.outpoint).map(|u| u.to_string());
 
     rsx! {
         div {
@@ -3525,7 +3525,7 @@ pub fn BurnAssetPanel(
                                                         rsx! {
                                                             span { key: "{item.outpoint}", class: "deferred-image", style: "{face_style}",
                                                                 if let Some(art) = snap.item_art.get(&item.outpoint) {
-                                                                    ArtworkImage { src: art.clone(), width: 40, height: 40 }
+                                                                    ArtworkImage { src: art.to_string(), width: 40, height: 40 }
                                                                 } else {
                                                                     CollectablesIcon { size: 20 }
                                                                 }
@@ -3993,7 +3993,7 @@ mod burn_economics_ts_port_tests {
             );
             art.insert(
                 outpoint,
-                "data:image/png;base64,iVBORw0KGgo=".to_string(),
+                Arc::from("data:image/png;base64,iVBORw0KGgo="),
             );
         }
         let mut snap = WalletSnapshot::default();
@@ -4402,7 +4402,7 @@ mod burn_economics_ts_port_tests {
                             None
                         };
                         if let Some(ref a) = props.art {
-                            art_map.insert(op.clone(), a.clone());
+                            art_map.insert(op.clone(), Arc::from(a.as_str()));
                         }
                         items.push(ItemCardRow {
                             outpoint: op.clone(),
@@ -4572,7 +4572,7 @@ mod burn_economics_ts_port_tests {
                 for i in 0..props.count {
                     let op = format!("{:064x}.0", i + 100);
                     outpoints.push(op.clone());
-                    art_map.insert(op.clone(), props.art.clone());
+                    art_map.insert(op.clone(), Arc::from(props.art.as_str()));
                     items.push(ItemCardRow {
                         outpoint: op.clone(),
                         origin_outpoint: op,
