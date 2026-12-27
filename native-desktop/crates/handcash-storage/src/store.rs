@@ -4456,9 +4456,9 @@ impl AccountStore {
                    AND i.authenticity_status != 'proven_brc150'
                    AND u.state IN ('spendable', 'reserved', 'unconfirmed_change')
                  ORDER BY
-                   CASE WHEN i.authenticity_reason IS NULL OR i.authenticity_reason IN ('', 'imported_brc38', 'overlay_hydrating') THEN 0 ELSE 1 END ASC,
-                   CASE WHEN (i.authenticity_reason IS NULL OR i.authenticity_reason IN ('', 'imported_brc38', 'overlay_hydrating')) AND i.art_blob_hash IS NULL THEN 0 ELSE 1 END ASC,
-                   CASE WHEN i.authenticity_reason IS NULL OR i.authenticity_reason IN ('', 'imported_brc38', 'overlay_hydrating') THEN -i.sort_key ELSE i.updated_at_ms END ASC,
+                   CASE WHEN i.authenticity_reason IS NULL OR i.authenticity_reason IN ('', 'pending', 'imported_brc38', 'overlay_hydrating', 'replayed_custody_journal') THEN 0 ELSE 1 END ASC,
+                   CASE WHEN (i.authenticity_reason IS NULL OR i.authenticity_reason IN ('', 'pending', 'imported_brc38', 'overlay_hydrating', 'replayed_custody_journal')) AND i.art_blob_hash IS NULL THEN 0 ELSE 1 END ASC,
+                   CASE WHEN i.authenticity_reason IS NULL OR i.authenticity_reason IN ('', 'pending', 'imported_brc38', 'overlay_hydrating', 'replayed_custody_journal') THEN -i.sort_key ELSE i.updated_at_ms END ASC,
                    i.sort_key DESC
                  LIMIT ?1",
             )?;

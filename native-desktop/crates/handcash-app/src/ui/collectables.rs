@@ -546,6 +546,7 @@ struct GroupedInventory {
 
 struct GlobalGroupCacheEntry {
     items_arc: Arc<Vec<ItemCardRow>>,
+    items_total: u64,
     meta_arc: Arc<std::collections::HashMap<String, crate::state::ItemDisplayMeta>>,
     art_arc: Arc<std::collections::HashMap<String, Arc<str>>>,
     bnt_arc: Arc<Vec<crate::bnt_native::SnapshotBntAsset>>,
@@ -557,6 +558,7 @@ struct GlobalGroupCacheEntry {
 impl GlobalGroupCacheEntry {
     fn matches(&self, snap: &WalletSnapshot, chain: &str, query: &str) -> bool {
         Arc::ptr_eq(&self.items_arc, &snap.items)
+            && self.items_total == snap.items_total
             && Arc::ptr_eq(&self.meta_arc, &snap.item_meta)
             && Arc::ptr_eq(&self.art_arc, &snap.item_art)
             && Arc::ptr_eq(&self.bnt_arc, &snap.bnt_assets)
@@ -591,6 +593,7 @@ fn store_global_group_cache(
     if let Ok(mut guard) = lock.lock() {
         *guard = Some(GlobalGroupCacheEntry {
             items_arc: Arc::clone(&snap.items),
+            items_total: snap.items_total,
             meta_arc: Arc::clone(&snap.item_meta),
             art_arc: Arc::clone(&snap.item_art),
             bnt_arc: Arc::clone(&snap.bnt_assets),
@@ -959,7 +962,7 @@ fn group_by_identity(
 
 /// An item is ready to display when it has a verified BRC-150 proof, artwork, attribution/metadata,
 /// or a non-empty name. Completely empty unscanned placeholders stay hidden behind the pending counter.
-fn is_item_ready_for_display(item: &ItemCardRow, snap: &WalletSnapshot) -> bool {
+pub(crate) fn is_item_ready_for_display(item: &ItemCardRow, snap: &WalletSnapshot) -> bool {
     if authenticity_display(&item.authenticity_status).1 == "brc150" {
         return true;
     }
@@ -991,6 +994,44 @@ fn is_item_ready_for_display(item: &ItemCardRow, snap: &WalletSnapshot) -> bool 
     !item.name.trim().is_empty()
 }
 
+/// Whether `item` is still awaiting its initial background BRC-150 / artwork scan.
+/// Items that are already displayable or that have already been attempted by the scanner
+/// (carrying a non-placeholder `authenticity_reason` or `invalid` status) are no longer
+/// counted as pending scan, preventing the banner from getting stuck on unprovable rows.
+pub(crate) fn is_item_pending_scan(item: &ItemCardRow, snap: &WalletSnapshot) -> bool {
+    if is_item_ready_for_display(item, snap) {
+        return false;
+    }
+    let status = item.authenticity_status.trim();
+    if status.eq_ignore_ascii_case("invalid") {
+        return false;
+    }
+    if status.eq_ignore_ascii_case("pending") || status.eq_ignore_ascii_case("verifying") {
+        return true;
+    }
+    matches!(
+        item.authenticity_reason.as_deref().map(str::trim),
+        None | Some("")
+            | Some("pending")
+            | Some("verifying")
+            | Some("imported_brc38")
+            | Some("overlay_hydrating")
+            | Some("replayed_custody_journal")
+    )
+}
+
+/// Total items still awaiting background scan: unattempted unready rows in the loaded snapshot
+/// plus any unloaded rows beyond the snapshot page cap.
+pub(crate) fn pending_scan_count_for_snapshot(snap: &WalletSnapshot) -> u64 {
+    let pending_in_snap = snap
+        .items
+        .iter()
+        .filter(|item| is_item_pending_scan(item, snap))
+        .count() as u64;
+    let unloaded = snap.items_total.saturating_sub(snap.items.len() as u64);
+    pending_in_snap.saturating_add(unloaded)
+}
+
 fn compute_grouped_inventory(
     snap: &WalletSnapshot,
     services: &AppServices,
@@ -998,13 +1039,7 @@ fn compute_grouped_inventory(
     q: &str,
 ) -> Arc<GroupedInventory> {
     let searching = !q.trim().is_empty();
-    let unready_in_snap = snap
-        .items
-        .iter()
-        .filter(|item| !is_item_ready_for_display(item, snap))
-        .count() as u64;
-    let unloaded = snap.items_total.saturating_sub(snap.items.len() as u64);
-    let pending_scan_count = unready_in_snap.saturating_add(unloaded);
+    let pending_scan_count = pending_scan_count_for_snapshot(snap);
     let filtered: Vec<usize> = if searching {
         snap.items
             .iter()
@@ -1531,7 +1566,7 @@ pub fn InventoryPanel(
     let mut lit_shelves = use_signal(BTreeMap::<String, (u64, usize)>::new);
     let last_prefetch_key =
         use_hook(|| std::rc::Rc::new(std::cell::RefCell::new((String::new(), 0usize))));
-    type GroupCacheKey = (usize, usize, usize, usize, String, String);
+    type GroupCacheKey = (usize, u64, usize, usize, usize, String, String);
     let last_grouped =
         use_hook(|| std::rc::Rc::new(std::cell::RefCell::new(Option::<Arc<GroupedInventory>>::None)));
     let last_seq = use_hook(|| {
@@ -1564,6 +1599,7 @@ pub fn InventoryPanel(
     let has_any_assets = !snap.items.is_empty() || !snap.bnt_assets.is_empty();
     let cache_key: GroupCacheKey = (
         Arc::as_ptr(&snap.items) as usize,
+        snap.items_total,
         Arc::as_ptr(&snap.item_meta) as usize,
         Arc::as_ptr(&snap.item_art) as usize,
         Arc::as_ptr(&snap.bnt_assets) as usize,
@@ -1848,17 +1884,9 @@ pub fn InventoryPanel(
         }
     }
 
-    let pending_scan_count: u64 = active_grouped.as_ref().map_or_else(
-        || {
-            let unready = snap
-                .items
-                .iter()
-                .filter(|it| !is_item_ready_for_display(it, &snap))
-                .count() as u64;
-            unready.saturating_add(snap.items_total.saturating_sub(snap.items.len() as u64))
-        },
-        |g| g.pending_scan_count,
-    );
+    let pending_scan_count: u64 = active_grouped
+        .as_ref()
+        .map_or_else(|| pending_scan_count_for_snapshot(&snap), |g| g.pending_scan_count);
     let lit_snapshot = lit_shelves.read().clone();
 
     let shelves_len = active_grouped.as_ref().map_or(0, |g| g.shelves.len());
@@ -1929,6 +1957,11 @@ pub fn InventoryPanel(
                                 div { class: "friends-empty",
                                     strong { "Scanning {group_thousands(grouped.pending_scan_count)} collectables…" }
                                     span { "Items appear automatically as their proofs and artwork finish scanning." }
+                                }
+                            } else if !searching {
+                                div { class: "friends-empty",
+                                    strong { "No collectables here" }
+                                    span { "Items and tokens sent to this wallet show up here." }
                                 }
                             } else {
                                 div { class: "friends-empty",
@@ -4913,6 +4946,87 @@ mod burn_economics_ts_port_tests {
         let grouped = compute_grouped_inventory(&snap, &services, "main", "");
         assert_eq!(grouped.visible_outpoints, vec![ready_op]);
         assert_eq!(grouped.pending_scan_count, 9);
+        assert!(!grouped.filtered_empty);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn attempted_unproven_empty_items_do_not_stay_pending_scan() {
+        let tmp = std::env::temp_dir().join(format!(
+            "hc-attempted-pending-scan-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let services = AppServices::open_in(tmp.clone(), false).expect("open services");
+
+        let proven_1 = format!("{}.0", "11".repeat(32));
+        let proven_2 = format!("{}.0", "22".repeat(32));
+        let attempted_1 = format!("{}.0", "33".repeat(32));
+        let attempted_2 = format!("{}.0", "44".repeat(32));
+        let mut snap = WalletSnapshot::default();
+        snap.items_total = 4;
+        snap.items = Arc::new(vec![
+            ItemCardRow {
+                outpoint: proven_1.clone(),
+                origin_outpoint: proven_1.clone(),
+                basket: "1sat".into(),
+                name: "HandCash Item 1".into(),
+                mime: "image/png".into(),
+                authenticity_status: "proven_brc150".into(),
+                authenticity_reason: None,
+                verified_at_ms: Some(1),
+                issuer_key: None,
+                art_blob_hash: None,
+                sort_key: 4,
+            },
+            ItemCardRow {
+                outpoint: proven_2.clone(),
+                origin_outpoint: proven_2.clone(),
+                basket: "1sat".into(),
+                name: "HandCash Item 2".into(),
+                mime: "image/png".into(),
+                authenticity_status: "proven_brc150".into(),
+                authenticity_reason: None,
+                verified_at_ms: Some(2),
+                issuer_key: None,
+                art_blob_hash: None,
+                sort_key: 3,
+            },
+            ItemCardRow {
+                outpoint: attempted_1.clone(),
+                origin_outpoint: attempted_1,
+                basket: "1sat".into(),
+                name: String::new(),
+                mime: String::new(),
+                authenticity_status: "unproven".into(),
+                authenticity_reason: Some("origin output has no ord envelope".into()),
+                verified_at_ms: None,
+                issuer_key: None,
+                art_blob_hash: None,
+                sort_key: 2,
+            },
+            ItemCardRow {
+                outpoint: attempted_2.clone(),
+                origin_outpoint: attempted_2,
+                basket: "1sat".into(),
+                name: String::new(),
+                mime: String::new(),
+                authenticity_status: "invalid".into(),
+                authenticity_reason: None,
+                verified_at_ms: None,
+                issuer_key: None,
+                art_blob_hash: None,
+                sort_key: 1,
+            },
+        ]);
+
+        let grouped = compute_grouped_inventory(&snap, &services, "main", "");
+        assert_eq!(grouped.visible_outpoints, vec![proven_1, proven_2]);
+        assert_eq!(grouped.pending_scan_count, 0);
         assert!(!grouped.filtered_empty);
 
         let _ = std::fs::remove_dir_all(&tmp);

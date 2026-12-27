@@ -325,19 +325,12 @@ pub fn project_collectables_section(
 ) {
     let st = vm.collectables;
     let q = st.search.trim().to_ascii_lowercase();
-    let is_scanned = |it: &handcash_storage::ItemCardRow| -> bool {
-        it.authenticity_status == "proven_brc150"
-            || it.authenticity_status == "brc150"
-            || it.art_blob_hash.is_some()
-    };
-    let unscanned_in_page = vm.snap.items.iter().filter(|it| !is_scanned(it)).count() as u64;
-    let unloaded_count = vm.snap.items_total.saturating_sub(vm.snap.items.len() as u64);
-    let unscanned_count = unscanned_in_page.saturating_add(unloaded_count);
+    let unscanned_count = crate::ui::collectables::pending_scan_count_for_snapshot(vm.snap);
     let filtered: Vec<_> = vm
         .snap
         .items
         .iter()
-        .filter(|it| is_scanned(it))
+        .filter(|it| crate::ui::collectables::is_item_ready_for_display(it, vm.snap))
         .filter(|it| q.is_empty() || it.name.to_ascii_lowercase().contains(&q))
         .collect();
 
@@ -425,6 +418,8 @@ pub fn project_collectables_section(
                 "No collectables yet.".to_string()
             } else if q.is_empty() && unscanned_count > 0 {
                 format!("{unscanned_count} collectables pending scan…")
+            } else if q.is_empty() {
+                "No collectables yet.".to_string()
             } else {
                 "No collectables match that search.".to_string()
             });

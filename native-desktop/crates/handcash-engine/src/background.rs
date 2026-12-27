@@ -1843,7 +1843,11 @@ async fn run_brc150_pass_detailed(
     let had_unattempted = items.iter().any(|it| {
         matches!(
             it.authenticity_reason.as_deref(),
-            None | Some("") | Some("imported_brc38") | Some("overlay_hydrating")
+            None | Some("")
+                | Some("pending")
+                | Some("imported_brc38")
+                | Some("overlay_hydrating")
+                | Some("replayed_custody_journal")
         )
     });
     let mut proven_count = 0u64;
@@ -2201,7 +2205,7 @@ async fn run_brc150_pass_detailed(
         }
     }
 
-    if unflushed_proven > 0 {
+    if unflushed_proven > 0 || (had_unattempted && unproven_count > 0) {
         ctx.projector.mark_dirty(
             &ctx.account_id,
             ctx.generation,
