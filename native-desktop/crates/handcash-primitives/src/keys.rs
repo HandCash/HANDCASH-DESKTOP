@@ -291,6 +291,13 @@ pub fn generate_mnemonic_24() -> Result<(String, Zeroizing<Vec<u8>>), KeyError> 
     Ok((mn.to_string(), entropy))
 }
 
+/// Encode BIP-39 entropy bytes (16..=32 bytes in steps of 4) into a canonical English mnemonic.
+pub fn entropy_to_mnemonic(entropy: &[u8]) -> Result<String, KeyError> {
+    let mn = Mnemonic::from_entropy_in(Language::English, entropy)
+        .map_err(|e| KeyError::InvalidMnemonic(e.to_string()))?;
+    Ok(mn.to_string())
+}
+
 /// Normalize whitespace and validate a BIP-39 English recovery phrase, returning `(canonical_phrase, entropy)`.
 pub fn parse_mnemonic(phrase: &str) -> Result<(String, Zeroizing<Vec<u8>>), KeyError> {
     let normalized = phrase

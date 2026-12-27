@@ -116,6 +116,31 @@ pub fn ImportSecretForm(
                         oninput: move |e| fields_sig.write().secondary = e.value(),
                     }
                 }
+            } else if kind == ImportSourceKind::HandCashSsss {
+                field::Root { class: "field",
+                    field::Label { r#for: "import-hc-ssss-user", "Legacy recovery phrase" }
+                    textarea {
+                        id: "import-hc-ssss-user",
+                        class: "input mono",
+                        rows: 3,
+                        value: "{fields.primary}",
+                        placeholder: "12 words from your legacy HandCash wallet (or 32-char hex share)",
+                        disabled: saving,
+                        oninput: move |e| fields_sig.write().primary = e.value(),
+                    }
+                }
+                field::Root { class: "field",
+                    field::Label { r#for: "import-hc-ssss-cloud", "Extra cloud share from support" }
+                    textarea {
+                        id: "import-hc-ssss-cloud",
+                        class: "input mono",
+                        rows: 3,
+                        value: "{fields.secondary}",
+                        placeholder: "12 words or 32-char hex share from HandCash support",
+                        disabled: saving,
+                        oninput: move |e| fields_sig.write().secondary = e.value(),
+                    }
+                }
             } else if matches!(kind, ImportSourceKind::Phrase | ImportSourceKind::Twetch) {
                 field::Root { class: "field",
                     field::Label { r#for: "import-phrase-words", "Recovery phrase" }
@@ -884,6 +909,7 @@ pub fn ImportPanel() -> Element {
 
     let picked_kind = import_ctx.kind.as_deref().and_then(|k| match k {
         "handcash" => Some(ImportSourceKind::HandCash),
+        "handcash-ssss" => Some(ImportSourceKind::HandCashSsss),
         "twetch" => Some(ImportSourceKind::Twetch),
         "yours" => Some(ImportSourceKind::Yours),
         "phrase" => Some(ImportSourceKind::Phrase),
@@ -1347,7 +1373,7 @@ pub fn ImportPanel() -> Element {
             if show_kind_picker {
                 SettingsSection { title: "From a wallet".to_string(), part: Some("kinds".to_string()),
                     ul { class: "settings-list",
-                        for kind in [ImportSourceKind::HandCash, ImportSourceKind::Twetch, ImportSourceKind::Yours] {
+                        for kind in [ImportSourceKind::HandCash, ImportSourceKind::HandCashSsss, ImportSourceKind::Twetch, ImportSourceKind::Yours] {
                             li { key: "{kind.as_str()}", class: "settings-nav-item",
                                 button {
                                     r#type: "button",
@@ -1427,6 +1453,8 @@ mod tests {
         assert!(secret_fields_ready(ImportSourceKind::HandCash, &combined));
         let split = SecretFields { primary: "xprv111".into(), secondary: "xprv222".into(), ..Default::default() };
         assert!(secret_fields_ready(ImportSourceKind::HandCash, &split));
+        assert!(!secret_fields_ready(ImportSourceKind::HandCashSsss, &one));
+        assert!(secret_fields_ready(ImportSourceKind::HandCashSsss, &split));
         assert!(secret_fields_ready(ImportSourceKind::Phrase, &one));
     }
 }

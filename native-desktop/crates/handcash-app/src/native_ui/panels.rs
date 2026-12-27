@@ -1926,23 +1926,36 @@ pub fn project_legacy_import_panel(
         .inline_style("margin:0;font-size:12px;opacity:0.75;")
         .text(st.kind.hint());
 
+    let primary_placeholder = match st.kind {
+        ImportSourceKind::HandCash => "First HandCash xprv key (or paste both)",
+        ImportSourceKind::HandCashSsss => "12-word legacy HandCash phrase (or 32-char hex share)",
+        ImportSourceKind::Twetch => "12-word Twetch recovery phrase",
+        ImportSourceKind::Yours => "Yours backup JSON",
+        ImportSourceKind::Phrase => "12 or 24-word recovery phrase",
+        ImportSourceKind::Wif => "One or more WIF private keys",
+    };
     let p_id = builder
         .input(panel)
         .class("field-input")
         .attr("type", "password")
-        .attr("placeholder", "Primary key, phrase, or WIF")
+        .attr("placeholder", primary_placeholder)
         .attr("aria-label", "Import secret")
         .input_value(st.primary.clone())
         .listener("input")
         .finish();
     actions.on_input(p_id, InputField::ImportPrimary);
 
-    if st.kind == ImportSourceKind::HandCash {
+    if matches!(st.kind, ImportSourceKind::HandCash | ImportSourceKind::HandCashSsss) {
+        let secondary_placeholder = if st.kind == ImportSourceKind::HandCashSsss {
+            "Extra cloud share from support (12 words or 32-char hex)"
+        } else {
+            "Second HandCash xprv key"
+        };
         let s_id = builder
             .input(panel)
             .class("field-input")
             .attr("type", "password")
-            .attr("placeholder", "Second HandCash xprv key")
+            .attr("placeholder", secondary_placeholder)
             .attr("aria-label", "Import second key")
             .input_value(st.secondary.clone())
             .listener("input")

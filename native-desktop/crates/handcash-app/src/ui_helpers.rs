@@ -13,6 +13,7 @@ pub const DEFAULT_AUTO_PAY_WINDOW_HOURS: u32 = 24;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ImportSourceKind {
     HandCash,
+    HandCashSsss,
     Twetch,
     Yours,
     Phrase,
@@ -22,6 +23,7 @@ pub enum ImportSourceKind {
 impl ImportSourceKind {
     pub const ALL: &'static [Self] = &[
         Self::HandCash,
+        Self::HandCashSsss,
         Self::Twetch,
         Self::Yours,
         Self::Phrase,
@@ -31,6 +33,7 @@ impl ImportSourceKind {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::HandCash => "handcash",
+            Self::HandCashSsss => "handcash-ssss",
             Self::Twetch => "twetch",
             Self::Yours => "yours",
             Self::Phrase => "phrase",
@@ -41,6 +44,7 @@ impl ImportSourceKind {
     pub const fn label(self) -> &'static str {
         match self {
             Self::HandCash => "HandCash",
+            Self::HandCashSsss => "Legacy HandCash (SSSS)",
             Self::Twetch => "Twetch",
             Self::Yours => "Yours Wallet",
             Self::Phrase => "Recovery phrase",
@@ -51,6 +55,7 @@ impl ImportSourceKind {
     pub const fn hint(self) -> &'static str {
         match self {
             Self::HandCash => "The two keys from HandCash → Settings → Export keys",
+            Self::HandCashSsss => "Your 12-word legacy HandCash phrase plus the extra cloud share from support",
             Self::Twetch => "Your 12-word Twetch recovery phrase",
             Self::Yours => "The key file from Yours → Settings → Export keys",
             Self::Phrase => "12 or 24 words from any BSV wallet",
@@ -59,7 +64,7 @@ impl ImportSourceKind {
     }
 
     pub const fn is_wallet_brand(self) -> bool {
-        matches!(self, Self::HandCash | Self::Twetch | Self::Yours)
+        matches!(self, Self::HandCash | Self::HandCashSsss | Self::Twetch | Self::Yours)
     }
 }
 
@@ -91,6 +96,9 @@ pub fn secret_fields_ready(kind: ImportSourceKind, fields: &SecretFields) -> boo
         let has_second = !fields.secondary.trim().is_empty();
         let has_two_xprvs = fields.primary.matches("xprv").count() >= 2;
         return has_second || has_two_xprvs;
+    }
+    if kind == ImportSourceKind::HandCashSsss {
+        return !fields.secondary.trim().is_empty();
     }
     true
 }

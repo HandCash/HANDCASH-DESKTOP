@@ -21,8 +21,8 @@ use handcash_bitcoin::tx::{Transaction, TxOutput};
 use handcash_engine::send::DEFAULT_SAT_PER_KB;
 use handcash_primitives::encoding::{decode_hex, encode_hex};
 use handcash_primitives::keys::{
-    decode_p2pkh_address, decrypt_brc2, derive_mnemonic_hd_path, hash160,
-    parse_mnemonic, sign_ecdsa_der, Bip32Node, SecretKeyBytes,
+    decode_p2pkh_address, decrypt_brc2, derive_mnemonic_hd_path, entropy_to_mnemonic, hash160,
+    mnemonic_to_seed, parse_mnemonic, sign_ecdsa_der, Bip32Node, SecretKeyBytes,
 };
 use flate2::read::GzDecoder;
 use ring::agreement::{self, EphemeralPrivateKey, UnparsedPublicKey, ECDH_P256};
@@ -271,7 +271,11 @@ impl StoredLegacySource {
 
     pub fn handcash_keyring(&self) -> Result<Option<HandCashKeyring>, String> {
         let Some((ref first, ref second)) = self.handcash_shares else { return Ok(None); };
-        HandCashKeyring::from_extended_keys(first, second).map(Some)
+        match self.kind {
+            ImportSourceKind::HandCash => HandCashKeyring::from_extended_keys(first, second).map(Some),
+            ImportSourceKind::HandCashSsss => HandCashKeyring::from_ssss_shares(first, second).map(Some),
+            _ => Ok(None),
+        }
     }
 
     pub fn browser_items(&self) -> Vec<ImportBrowserItem> {
@@ -404,6 +408,7 @@ struct SealedSourcesEnvelope {
 fn kind_from_str(raw: &str) -> ImportSourceKind {
     match raw {
         "handcash" => ImportSourceKind::HandCash,
+        "handcash-ssss" => ImportSourceKind::HandCashSsss,
         "twetch" => ImportSourceKind::Twetch,
         "yours" => ImportSourceKind::Yours,
         "wif" => ImportSourceKind::Wif,
@@ -613,7 +618,7 @@ fn encode_js_sources_raw(services: &AppServices, scope: &AccountScope, items: &[
 fn to_js_source_value(src: &StoredLegacySource) -> Option<serde_json::Value> {
     let secret = src.js_secret.clone().or_else(|| {
         if let Some((ref first, ref second)) = src.handcash_shares {
-            Some(serde_json::json!({ "kind": "handcash", "first": first, "second": second }))
+            Some(serde_json::json!({ "kind": src.kind.as_str(), "first": first, "second": second }))
         } else {
             None
         }
@@ -723,7 +728,7 @@ fn convert_js_source(val: &serde_json::Value, testnet: bool) -> Option<StoredLeg
 
     let secret = val.get("secret")?;
     let fields = match kind {
-        ImportSourceKind::HandCash => SecretFields {
+        ImportSourceKind::HandCash | ImportSourceKind::HandCashSsss => SecretFields {
             primary: secret.get("first").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
             secondary: secret.get("second").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
             passphrase: String::new(),
@@ -802,7 +807,7 @@ fn convert_js_source(val: &serde_json::Value, testnet: bool) -> Option<StoredLeg
             src.cached_cash_sats = cash_sats;
             src.cached_item_count = item_count;
         }
-        if kind == ImportSourceKind::HandCash {
+        if matches!(kind, ImportSourceKind::HandCash | ImportSourceKind::HandCashSsss) {
             if let Ok(Some(mut keyring)) = src.handcash_keyring() {
                 let mut seen: BTreeSet<String> = src.keys.iter().map(|k| k.address.clone()).collect();
                 if let Some(addrs) = scan.get("addresses").and_then(|v| v.as_array()) {
@@ -1943,12 +1948,119 @@ pub fn describe_key_pair_problem(first: &str, second: &str) -> Option<String> {
     None
 }
 
-/// Full HandCash two-party multiplicative HD keyring (`d = (d1 * d2) mod n`).
+/// GF(256) multiplication with AES irreducible polynomial `0x11b` (matching `dart_ssss` `GF256`).
+fn gf256_mul(mut a: u8, mut b: u8) -> u8 {
+    let mut p: u8 = 0;
+    for _ in 0..8 {
+        if (b & 1) != 0 {
+            p ^= a;
+        }
+        let hi = (a & 0x80) != 0;
+        a <<= 1;
+        if hi {
+            a ^= 0x1b;
+        }
+        b >>= 1;
+    }
+    p
+}
+
+/// Multiplicative inverse in GF(256) (`a^254`, with `0 -> 0`).
+fn gf256_inv(a: u8) -> u8 {
+    if a == 0 {
+        return 0;
+    }
+    let mut result: u8 = 1;
+    let mut base = a;
+    let mut exp: u8 = 254;
+    while exp > 0 {
+        if (exp & 1) != 0 {
+            result = gf256_mul(result, base);
+        }
+        base = gf256_mul(base, base);
+        exp >>= 1;
+    }
+    result
+}
+
+fn gf256_div(dividend: u8, divisor: u8) -> u8 {
+    if dividend == 0 {
+        return 0;
+    }
+    gf256_mul(dividend, gf256_inv(divisor))
+}
+
+/// Parse a legacy HandCash SSSS share: either a BIP-39 recovery phrase (typically 12 words)
+/// or a raw hex entropy share (typically 32 hex chars / 16 bytes).
+/// Returns `(normalized_input, entropy_bytes)`.
+fn parse_ssss_share(raw: &str, field_name: &str) -> Result<(String, Vec<u8>), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(format!("{field_name} is empty."));
+    }
+    if let Ok((canonical, entropy)) = parse_mnemonic(trimmed) {
+        return Ok((canonical, entropy.to_vec()));
+    }
+    let compact: String = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed)
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect::<String>()
+        .to_ascii_lowercase();
+    if matches!(compact.len(), 32 | 40 | 48 | 56 | 64) && compact.bytes().all(|b| b.is_ascii_hexdigit()) {
+        let bytes = decode_hex(&compact)
+            .map_err(|_| format!("{field_name} is not valid hex."))?;
+        return Ok((compact, bytes));
+    }
+    Err(format!("{field_name} must be a valid 12-word recovery phrase or 32-character hex share."))
+}
+
+/// Recompose two legacy HandCash SSSS shares into master BIP-39 entropy bytes.
+/// Matches `handcash_mobile_app` `EntropyFactory.recomposeEntropy` + `dart_ssss` `SecretScheme(2, 2)`
+/// over GF(256) (`0x11b`), using each share's leading byte (`share[0]`) as its x-coordinate.
+pub fn recompose_handcash_ssss_entropy(share_a: &[u8], share_b: &[u8]) -> Result<Vec<u8>, String> {
+    if share_a.len() != share_b.len() || !matches!(share_a.len(), 16 | 20 | 24 | 28 | 32) {
+        return Err("Legacy HandCash SSSS shares must both be valid 16..32-byte shares of matching length.".into());
+    }
+    if share_a == share_b {
+        return Err("Both fields hold the same share. Enter your recovery phrase and the extra cloud share from support.".into());
+    }
+    let x1 = share_a[0];
+    let x2 = share_b[0];
+    if x1 == x2 {
+        // Matches Dart Map literal `{ s1[0]: s1, s2[0]: s2 }` collapse when byte 0 collides.
+        return Ok(share_b.to_vec());
+    }
+    let denom = x1 ^ x2;
+    let l0 = gf256_div(x2, denom);
+    let l1 = gf256_div(x1, denom);
+    let mut out = Vec::with_capacity(share_a.len());
+    for (&y1, &y2) in share_a.iter().zip(share_b.iter()) {
+        out.push(gf256_mul(y1, l0) ^ gf256_mul(y2, l1));
+    }
+    Ok(out)
+}
+
+#[derive(Clone)]
+enum HandCashKeyringBackend {
+    Multiplicative {
+        share_one: Bip32Node,
+        share_two: Bip32Node,
+        root_cache: BTreeMap<String, (Bip32Node, Bip32Node)>,
+    },
+    SingleRoot {
+        root: Bip32Node,
+        root_cache: BTreeMap<String, Bip32Node>,
+    },
+}
+
+/// Full HandCash HD keyring supporting both two-party multiplicative xprvs (`d = (d1 * d2) mod n`)
+/// and legacy HandCash SSSS recomposed single-root wallets (`m/{root}/{index}`).
 #[derive(Clone)]
 pub struct HandCashKeyring {
-    share_one: Bip32Node,
-    share_two: Bip32Node,
-    root_cache: BTreeMap<String, (Bip32Node, Bip32Node)>,
+    backend: HandCashKeyringBackend,
 }
 
 impl HandCashKeyring {
@@ -1958,44 +2070,95 @@ impl HandCashKeyring {
         }
         let (share_one, _) = Bip32Node::from_xprv(first.trim()).map_err(|e| e.to_string())?;
         let (share_two, _) = Bip32Node::from_xprv(second.trim()).map_err(|e| e.to_string())?;
-        Ok(Self { share_one, share_two, root_cache: BTreeMap::new() })
+        Ok(Self {
+            backend: HandCashKeyringBackend::Multiplicative {
+                share_one,
+                share_two,
+                root_cache: BTreeMap::new(),
+            },
+        })
     }
 
-    fn derive_root_pair(&mut self, root_path: &str) -> Result<(Bip32Node, Bip32Node), String> {
-        if let Some(cached) = self.root_cache.get(root_path) {
-            return Ok(cached.clone());
-        }
-        let pair = if root_path.is_empty() || root_path == "m" {
-            (self.share_one.clone(), self.share_two.clone())
-        } else {
-            let a = self.share_one.derive_path(root_path).map_err(|e| format!("Invalid HandCash root path {root_path}: {e}"))?;
-            let b = self.share_two.derive_path(root_path).map_err(|e| format!("Invalid HandCash root path {root_path}: {e}"))?;
-            (a, b)
-        };
-        self.root_cache.insert(root_path.to_string(), pair.clone());
-        Ok(pair)
+    pub fn from_ssss_shares(user_share: &str, cloud_share: &str) -> Result<Self, String> {
+        let (_, s1) = parse_ssss_share(user_share, "Legacy recovery phrase")?;
+        let (_, s2) = parse_ssss_share(cloud_share, "Cloud share")?;
+        let recomposed_entropy = recompose_handcash_ssss_entropy(&s1, &s2)?;
+        let mnemonic = entropy_to_mnemonic(&recomposed_entropy)
+            .map_err(|e| format!("Failed to encode recomposed SSSS entropy: {e}"))?;
+        let seed = mnemonic_to_seed(&mnemonic, "")
+            .map_err(|e| format!("Failed to derive seed from recomposed SSSS entropy: {e}"))?;
+        let root = Bip32Node::from_seed(&seed[..])
+            .map_err(|e| format!("Failed to derive HD root from recomposed SSSS seed: {e}"))?;
+        Ok(Self {
+            backend: HandCashKeyringBackend::SingleRoot {
+                root,
+                root_cache: BTreeMap::new(),
+            },
+        })
     }
 
     pub fn private_key_at(&mut self, path: &str) -> Result<SecretKeyBytes, String> {
         let trimmed = path.trim();
-        let (k1, k2) = if trimmed == "m" {
-            (
-                self.share_one.private_key().map_err(|e| e.to_string())?,
-                self.share_two.private_key().map_err(|e| e.to_string())?,
-            )
-        } else {
-            let sep = trimmed.rfind('/').ok_or_else(|| format!("Not a HandCash path: {trimmed}"))?;
-            let root_path = &trimmed[..sep];
-            let child_index: u32 = trimmed[sep + 1..].parse().map_err(|_| format!("Not a HandCash path: {trimmed}"))?;
-            if child_index >= 0x8000_0000 {
-                return Err(format!("Hardened child not supported in HandCash path: {trimmed}"));
+        match &mut self.backend {
+            HandCashKeyringBackend::Multiplicative { share_one, share_two, root_cache } => {
+                let (k1, k2) = if trimmed == "m" {
+                    (
+                        share_one.private_key().map_err(|e| e.to_string())?,
+                        share_two.private_key().map_err(|e| e.to_string())?,
+                    )
+                } else {
+                    let sep = trimmed.rfind('/').ok_or_else(|| format!("Not a HandCash path: {trimmed}"))?;
+                    let root_path = &trimmed[..sep];
+                    let child_index: u32 = trimmed[sep + 1..].parse().map_err(|_| format!("Not a HandCash path: {trimmed}"))?;
+                    if child_index >= 0x8000_0000 {
+                        return Err(format!("Hardened child not supported in HandCash path: {trimmed}"));
+                    }
+                    let (r1, r2) = if let Some(cached) = root_cache.get(root_path) {
+                        cached.clone()
+                    } else {
+                        let pair = if root_path.is_empty() || root_path == "m" {
+                            (share_one.clone(), share_two.clone())
+                        } else {
+                            let a = share_one.derive_path(root_path).map_err(|e| format!("Invalid HandCash root path {root_path}: {e}"))?;
+                            let b = share_two.derive_path(root_path).map_err(|e| format!("Invalid HandCash root path {root_path}: {e}"))?;
+                            (a, b)
+                        };
+                        root_cache.insert(root_path.to_string(), pair.clone());
+                        pair
+                    };
+                    let c1 = r1.derive_child(child_index).map_err(|e| format!("Failed deriving share 1 at {trimmed}: {e}"))?.private_key().map_err(|e| e.to_string())?;
+                    let c2 = r2.derive_child(child_index).map_err(|e| format!("Failed deriving share 2 at {trimmed}: {e}"))?.private_key().map_err(|e| e.to_string())?;
+                    (c1, c2)
+                };
+                k1.mul_mod_n(&k2).map_err(|_| format!("Recovered an invalid key at {trimmed}."))
             }
-            let (r1, r2) = self.derive_root_pair(root_path)?;
-            let c1 = r1.derive_child(child_index).map_err(|e| format!("Failed deriving share 1 at {trimmed}: {e}"))?.private_key().map_err(|e| e.to_string())?;
-            let c2 = r2.derive_child(child_index).map_err(|e| format!("Failed deriving share 2 at {trimmed}: {e}"))?.private_key().map_err(|e| e.to_string())?;
-            (c1, c2)
-        };
-        k1.mul_mod_n(&k2).map_err(|_| format!("Recovered an invalid key at {trimmed}."))
+            HandCashKeyringBackend::SingleRoot { root, root_cache } => {
+                if trimmed == "m" {
+                    return root.private_key().map_err(|e| e.to_string());
+                }
+                let sep = trimmed.rfind('/').ok_or_else(|| format!("Not a HandCash path: {trimmed}"))?;
+                let root_path = &trimmed[..sep];
+                let child_index: u32 = trimmed[sep + 1..].parse().map_err(|_| format!("Not a HandCash path: {trimmed}"))?;
+                if child_index >= 0x8000_0000 {
+                    return Err(format!("Hardened child not supported in HandCash path: {trimmed}"));
+                }
+                let r = if let Some(cached) = root_cache.get(root_path) {
+                    cached.clone()
+                } else {
+                    let node = if root_path.is_empty() || root_path == "m" {
+                        root.clone()
+                    } else {
+                        root.derive_path(root_path).map_err(|e| format!("Invalid HandCash root path {root_path}: {e}"))?
+                    };
+                    root_cache.insert(root_path.to_string(), node.clone());
+                    node
+                };
+                r.derive_child(child_index)
+                    .map_err(|e| format!("Failed deriving key at {trimmed}: {e}"))?
+                    .private_key()
+                    .map_err(|e| e.to_string())
+            }
+        }
     }
 
     pub fn derive_initial_keys(&mut self, testnet: bool) -> Result<Vec<DerivedLegacyKey>, String> {
@@ -2303,6 +2466,14 @@ pub fn parse_import_secret(
             let mut keyring = HandCashKeyring::from_extended_keys(&first, &second)?;
             keys = keyring.derive_initial_keys(testnet)?;
             js_secret = Some(serde_json::json!({ "kind": "handcash", "first": first, "second": second }));
+            handcash_shares = Some((first, second));
+        }
+        ImportSourceKind::HandCashSsss => {
+            let (first, _) = parse_ssss_share(&fields.primary, "Legacy recovery phrase")?;
+            let (second, _) = parse_ssss_share(&fields.secondary, "Cloud share")?;
+            let mut keyring = HandCashKeyring::from_ssss_shares(&first, &second)?;
+            keys = keyring.derive_initial_keys(testnet)?;
+            js_secret = Some(serde_json::json!({ "kind": "handcash-ssss", "first": first, "second": second }));
             handcash_shares = Some((first, second));
         }
         ImportSourceKind::Yours => {
@@ -7621,5 +7792,63 @@ mod tests {
             ),
             SweepBroadcastError::MissingOrSpent(_)
         ));
+    }
+
+    #[test]
+    fn handcash_ssss_recompose_and_import_matches_dart_ssss_gf256() {
+        // Two distinct 16-byte shares: share_a as 12-word BIP-39 phrase, share_b as 32-char hex.
+        let share_a_bytes: [u8; 16] = [
+            0x03, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77,
+            0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff,
+        ];
+        let share_b_bytes: [u8; 16] = [
+            0x05, 0xa1, 0xb2, 0xc3, 0xd4, 0xe5, 0xf6, 0x07,
+            0x18, 0x29, 0x3a, 0x4b, 0x5c, 0x6d, 0x7e, 0x8f,
+        ];
+        let share_a_phrase = entropy_to_mnemonic(&share_a_bytes).unwrap();
+        let share_b_hex = encode_hex(&share_b_bytes);
+
+        // Verify GF(256) Lagrange interpolation at x=0: for byte 0 (y1=x1, y2=x2), f(0) == 0.
+        let recomposed = recompose_handcash_ssss_entropy(&share_a_bytes, &share_b_bytes).unwrap();
+        assert_eq!(recomposed.len(), 16);
+        assert_eq!(recomposed[0], 0x00);
+        // Order-independent for distinct x coordinates.
+        assert_eq!(
+            recomposed,
+            recompose_handcash_ssss_entropy(&share_b_bytes, &share_a_bytes).unwrap()
+        );
+        // Identical shares must be rejected.
+        assert!(recompose_handcash_ssss_entropy(&share_a_bytes, &share_a_bytes).is_err());
+
+        // Verify full parse_import_secret + HandCashKeyring matches direct BIP-39 -> BIP-32 m/{root}/{idx}.
+        let fields = SecretFields {
+            primary: share_a_phrase.clone(),
+            secondary: share_b_hex.clone(),
+            passphrase: String::new(),
+            label: "Old SSSS".into(),
+        };
+        let src = parse_import_secret(ImportSourceKind::HandCashSsss, &fields, false).unwrap();
+        assert_eq!(src.kind, ImportSourceKind::HandCashSsss);
+        let mut keyring = src.handcash_keyring().unwrap().expect("ssss keyring");
+
+        let expected_mnemonic = entropy_to_mnemonic(&recomposed).unwrap();
+        let expected_seed = mnemonic_to_seed(&expected_mnemonic, "").unwrap();
+        let expected_root = Bip32Node::from_seed(&expected_seed[..]).unwrap();
+        for path in ["m/0/0", "m/1/0", "m/2/0", "m/9/0"] {
+            let got = keyring.private_key_at(path).unwrap().to_hex();
+            let want = expected_root.derive_path(path).unwrap().private_key().unwrap().to_hex();
+            assert_eq!(got, want, "mismatch at {path}");
+        }
+
+        // Persistence and JS-sync round-trip.
+        let persisted = to_persisted(&src);
+        let restored = from_persisted(persisted).unwrap();
+        assert_eq!(restored.kind, ImportSourceKind::HandCashSsss);
+        assert!(restored.handcash_keyring().unwrap().is_some());
+
+        let js_val = to_js_source_value(&src).expect("js_val");
+        let from_js = from_js_source_value(&js_val, false).expect("from_js");
+        assert_eq!(from_js.kind, ImportSourceKind::HandCashSsss);
+        assert_eq!(from_js.keys[0].address, src.keys[0].address);
     }
 }
