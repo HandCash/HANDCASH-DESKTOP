@@ -351,6 +351,7 @@ mod android_entry {
             icon: None,
             width: 390.0,
             height: 844.0,
+            background: Some(aeon_native::Color::BLACK),
             ..Default::default()
         };
 

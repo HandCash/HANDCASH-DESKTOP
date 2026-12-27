@@ -3706,12 +3706,20 @@ fn UnlockSettingsPanel(mut toast: Signal<Option<ToastNotice>>) -> Element {
     let mut new_pw = use_signal(String::new);
     let mut confirm_pw = use_signal(String::new);
     let mut error_msg = use_signal(|| Option::<String>::None);
+    let mut device_busy = use_signal(|| false);
     let mut rev = use_signal(|| 0u64);
     let _ = *rev.read();
 
     let cur_mode = *mode.read();
     let no_lock = services.is_no_device_lock();
     let has_mem_pw = services.has_memorable_password();
+    let dev_status = services.device_auth_status();
+    let device_available = dev_status.available;
+    let has_device = services.vault_has_device_factor();
+    let device_label = dev_status
+        .biometry_label
+        .unwrap_or_else(|| "Fingerprint / device lock".to_string());
+    let busy = *device_busy.read();
 
     if cur_mode == "change-password" && gate_verified_pw.read().is_none() {
         let svc_gate = Arc::clone(&services);
@@ -3867,6 +3875,88 @@ fn UnlockSettingsPanel(mut toast: Signal<Option<ToastNotice>>) -> Element {
         };
     }
 
+    if cur_mode == "enable-device" {
+        let svc_en = Arc::clone(&services);
+        let pw_empty = gate_input.read().is_empty();
+        return rsx! {
+            div {
+                class: "settings-detail settings-detail-compact settings-scroll",
+                "data-aeon-scope": "settings-unlock",
+                "data-aeon-state": "enable-device",
+                div { class: "confirm-password-copy",
+                    h3 { class: "confirm-password-title", "Enable {device_label}" }
+                    p { class: "confirm-password-lede",
+                        "Confirm your HandCash password to enroll this device."
+                    }
+                }
+                form {
+                    class: "settings-form settings-form-compact",
+                    onsubmit: move |e| {
+                        e.prevent_default();
+                        if *device_busy.read() {
+                            return;
+                        }
+                        error_msg.set(None);
+                        let entered = gate_input.read().clone();
+                        device_busy.set(true);
+                        let svc = Arc::clone(&svc_en);
+                        spawn(async move {
+                            let res = tokio::task::spawn_blocking(move || {
+                                svc.enable_device_unlock(&entered, "Enable device unlock")
+                            })
+                            .await;
+                            device_busy.set(false);
+                            match res {
+                                Ok(Ok(())) => {
+                                    gate_input.set(String::new());
+                                    mode.set("overview");
+                                    let next = *rev.read() + 1;
+                                    rev.set(next);
+                                    toast.set(Some(ToastNotice {
+                                        title: "Device unlock enabled".into(),
+                                        body: None,
+                                        tone: "success",
+                                    }));
+                                }
+                                Ok(Err(err)) => error_msg.set(Some(err)),
+                                Err(err) => error_msg.set(Some(format!("Device unlock failed: {err}"))),
+                            }
+                        });
+                    },
+                    PasswordField {
+                        id: "settings-enable-device-password",
+                        label: "HandCash password",
+                        placeholder: "Your current password",
+                        value: gate_input,
+                    }
+                    if let Some(ref err) = *error_msg.read() {
+                        p { class: "error", role: "alert", "{err}" }
+                    }
+                    div { class: "actions",
+                        button::Root {
+                            variant: button::ButtonVariant::Solid,
+                            button_type: "submit",
+                            class: "btn btn-primary",
+                            disabled: pw_empty || busy,
+                            button::Label { if busy { "Working…" } else { "Enable" } }
+                        }
+                        button::Root {
+                            variant: button::ButtonVariant::Ghost,
+                            class: "btn btn-ghost",
+                            disabled: busy,
+                            onclick: move |_| { crate::sound::click();
+                                gate_input.set(String::new());
+                                error_msg.set(None);
+                                mode.set("overview");
+                            },
+                            button::Label { "Back" }
+                        }
+                    }
+                }
+            }
+        };
+    }
+
     if cur_mode == "set-password" {
         let svc_set = Arc::clone(&services);
         let new_empty = new_pw.read().is_empty();
@@ -3967,14 +4057,95 @@ fn UnlockSettingsPanel(mut toast: Signal<Option<ToastNotice>>) -> Element {
             }
             ul { class: "settings-list",
                 li {
-                    list_row::Root { "data-aeon-layout": "control",
-                        list_row::Leading {
-                            span { class: "settings-row-icon", "data-tone": "default",
-                                FingerprintIcon { size: 20 }
+                    {
+                        let svc_dev_en = Arc::clone(&services);
+                        let svc_dev_dis = Arc::clone(&services);
+                        rsx! {
+                            list_row::Root { "data-aeon-layout": "control",
+                                list_row::Leading {
+                                    span { class: "settings-row-icon", "data-tone": "default",
+                                        FingerprintIcon { size: 20 }
+                                    }
+                                }
+                                list_row::Label { "{device_label}" }
+                                list_row::Description {
+                                    if !device_available {
+                                        "Not available on this device"
+                                    } else if has_device {
+                                        "On · unlocks this device"
+                                    } else {
+                                        "Off · enable fingerprint or device lock"
+                                    }
+                                }
+                                if device_available {
+                                    list_row::Trailing {
+                                        if has_device {
+                                            button::Root {
+                                                variant: button::ButtonVariant::Ghost,
+                                                class: "btn btn-ghost",
+                                                disabled: !has_mem_pw || busy,
+                                                onclick: move |_| { crate::sound::click();
+                                                    error_msg.set(None);
+                                                    match svc_dev_dis.disable_device_unlock() {
+                                                        Ok(()) => {
+                                                            let next = *rev.read() + 1;
+                                                            rev.set(next);
+                                                            toast.set(Some(ToastNotice {
+                                                                title: "Device unlock disabled".into(),
+                                                                body: None,
+                                                                tone: "success",
+                                                            }));
+                                                        }
+                                                        Err(err) => error_msg.set(Some(err)),
+                                                    }
+                                                },
+                                                button::Label { "Disable" }
+                                            }
+                                        } else {
+                                            button::Root {
+                                                variant: button::ButtonVariant::Solid,
+                                                class: "btn btn-primary",
+                                                disabled: busy,
+                                                onclick: move |_| { crate::sound::click();
+                                                    error_msg.set(None);
+                                                    if no_lock {
+                                                        if *device_busy.read() {
+                                                            return;
+                                                        }
+                                                        device_busy.set(true);
+                                                        let svc = Arc::clone(&svc_dev_en);
+                                                        spawn(async move {
+                                                            let res = tokio::task::spawn_blocking(move || {
+                                                                svc.enable_device_unlock_from_open("Enable device unlock")
+                                                            })
+                                                            .await;
+                                                            device_busy.set(false);
+                                                            match res {
+                                                                Ok(Ok(())) => {
+                                                                    let next = *rev.read() + 1;
+                                                                    rev.set(next);
+                                                                    toast.set(Some(ToastNotice {
+                                                                        title: "Device unlock enabled".into(),
+                                                                        body: None,
+                                                                        tone: "success",
+                                                                    }));
+                                                                }
+                                                                Ok(Err(err)) => error_msg.set(Some(err)),
+                                                                Err(err) => error_msg.set(Some(format!("Device unlock failed: {err}"))),
+                                                            }
+                                                        });
+                                                    } else {
+                                                        gate_input.set(String::new());
+                                                        mode.set("enable-device");
+                                                    }
+                                                },
+                                                button::Label { if busy { "Working…" } else { "Enable" } }
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
-                        list_row::Label { "Device unlock" }
-                        list_row::Description { "Not available on this device" }
                     }
                 }
                 li {
