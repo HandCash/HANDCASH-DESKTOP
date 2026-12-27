@@ -639,17 +639,81 @@ const HISTORY_BACKUP_META_PREFIX: &str = "handcash.history-backup.meta.v1.";
 /// against the exact same R2 bucket and `HandCash-request-v1` auth.
 const VERCEL_PROXY_SAFE_UPLOAD_BYTES: usize = 3_500_000;
 
-/// Return the direct Cloudflare `brc-cloud` origin when `validated_base` is the canonical
-/// `https://handcash.io/services` proxy. Custom user backup hosts always return `None`.
-fn direct_brc_cloud_fallback_base(validated_base: &str) -> Option<&'static str> {
-    if validated_base
-        .trim()
-        .trim_end_matches('/')
-        .eq_ignore_ascii_case(handcash_primitives::HANDCASH_SERVICES_PROXY_URL)
-    {
-        Some(crate::health::PUBLIC_BRC_CLOUD_ORIGIN)
+/// Return ordered direct Cloudflare `brc-cloud` fallback origins when `validated_base`
+/// is the canonical `https://handcash.io/services` proxy. Prefers any non-proxy HTTPS
+/// `fallback_urls` advertised by the root-signed service directory before falling back
+/// to `PUBLIC_BRC_CLOUD_ORIGIN`. Custom user backup hosts always return empty.
+fn direct_brc_cloud_fallback_bases(services: &AppServices, validated_base: &str) -> Vec<String> {
+    let norm = validated_base.trim().trim_end_matches('/');
+    if !norm.eq_ignore_ascii_case(handcash_primitives::HANDCASH_SERVICES_PROXY_URL) {
+        return Vec::new();
+    }
+    let mut out: Vec<String> = Vec::new();
+    if let Some(dir) = crate::service_directory::load_cached_service_directory(services) {
+        for candidate in std::iter::once(dir.services.history_backup.base_url.as_str())
+            .chain(dir.services.history_backup.fallback_urls.iter().map(String::as_str))
+        {
+            let Ok(valid) = validate_history_backup_url(candidate) else {
+                continue;
+            };
+            if valid.eq_ignore_ascii_case(norm)
+                || valid.eq_ignore_ascii_case(crate::health::PUBLIC_BRC_CLOUD_ORIGIN)
+            {
+                continue;
+            }
+            if !out.iter().any(|existing| existing.eq_ignore_ascii_case(&valid)) {
+                out.push(valid);
+            }
+        }
+    }
+    out.push(crate::health::PUBLIC_BRC_CLOUD_ORIGIN.to_string());
+    out
+}
+
+fn canonical_history_host_label(canonical_base: &str) -> String {
+    let trimmed = canonical_base.trim().trim_end_matches('/');
+    if let Ok(parsed) = reqwest::Url::parse(trimmed) {
+        if let Some(host) = parsed.host_str() {
+            let path = parsed.path().trim_end_matches('/');
+            if path.is_empty() || path == "/" {
+                return host.to_string();
+            }
+            return format!("{host}{path}");
+        }
+    }
+    "backup host".to_string()
+}
+
+/// Format a `reqwest::Error` for history-backup logs and UI without leaking internal
+/// fallback origins (such as raw `workers.dev` URLs) or full wallet identity keys,
+/// while surfacing the real transport cause (`timeout`, `connect`, or leaf IO error).
+fn format_history_transport_error(action: &str, canonical_base: &str, err: &reqwest::Error) -> String {
+    let kind = if err.is_timeout() {
+        "timeout"
+    } else if err.is_connect() {
+        "connection error"
+    } else if err.is_body() {
+        "body transfer error"
+    } else if err.is_request() {
+        "request error"
     } else {
-        None
+        "network error"
+    };
+    let mut leaf: Option<String> = None;
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(err);
+    while let Some(src) = cur {
+        let msg = src.to_string();
+        if !msg.trim().is_empty() {
+            leaf = Some(msg);
+        }
+        cur = src.source();
+    }
+    let host = canonical_history_host_label(canonical_base);
+    match leaf {
+        Some(detail) if !detail.contains("workers.dev") && !detail.contains("/v1/wallets/") => {
+            format!("{action} ({kind} via {host}): {detail}")
+        }
+        _ => format!("{action} ({kind} via {host})"),
     }
 }
 
@@ -871,7 +935,7 @@ async fn upload_brc39_cloud_for_account_with_base(
             .unwrap_or(false);
     let local_outputs = if has_any_outputs { 1 } else { 0 };
     let meta = read_history_backup_meta(services, chain, identity_key);
-    let direct_fallback = direct_brc_cloud_fallback_base(&validated_base);
+    let direct_fallbacks = direct_brc_cloud_fallback_bases(services, &validated_base);
     let head_client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(20))
@@ -887,21 +951,22 @@ async fn upload_brc39_cloud_for_account_with_base(
         }
         head_req.send().await
     };
-    if let Some(direct_base) = direct_fallback {
+    for direct_base in &direct_fallbacks {
         let should_retry_head = match &head_res {
             Err(_) => true,
             Ok(r) => r.status().as_u16() >= 500,
         };
-        if should_retry_head {
-            head_url = history_backup_object_url(direct_base, identity_key);
-            let head_headers = signed_identity_request_headers(root, "history", "HEAD", &head_url, "", &[], now_ms(), "", "", "")?;
-            let mut head_req = head_client.head(&head_url);
-            for (k, v) in head_headers {
-                head_req = head_req.header(k, v);
-            }
-            if let Ok(r) = head_req.send().await {
-                head_res = Ok(r);
-            }
+        if !should_retry_head {
+            break;
+        }
+        head_url = history_backup_object_url(direct_base, identity_key);
+        let head_headers = signed_identity_request_headers(root, "history", "HEAD", &head_url, "", &[], now_ms(), "", "", "")?;
+        let mut head_req = head_client.head(&head_url);
+        for (k, v) in head_headers {
+            head_req = head_req.header(k, v);
+        }
+        if let Ok(r) = head_req.send().await {
+            head_res = Ok(r);
         }
     }
     let _ = head_url;
@@ -943,9 +1008,12 @@ async fn upload_brc39_cloud_for_account_with_base(
         }
         Err(e) => {
             if !force_manual {
-                return Err(format!(
-                    "Refused BRC-39 upload: remote metadata is unavailable ({e})."
-                ));
+                let detail = format_history_transport_error(
+                    "remote metadata is unavailable",
+                    &validated_base,
+                    &e,
+                );
+                return Err(format!("Refused BRC-39 upload: {detail}."));
             }
             (false, None, None, None, None)
         }
@@ -991,63 +1059,90 @@ async fn upload_brc39_cloud_for_account_with_base(
     let if_match_val = remote_etag.as_deref().unwrap_or("");
     // Bypass Vercel's 4.5 MB proxy payload limit directly to Cloudflare `brc-cloud` when
     // uploading large HandCash-hosted backups (> 3.5 MB).
-    let primary_put_base = match direct_fallback {
-        Some(direct_base) if ciphertext_bytes.len() > VERCEL_PROXY_SAFE_UPLOAD_BYTES => direct_base,
-        _ => validated_base.as_str(),
-    };
-    let mut put_bases: Vec<&str> = vec![primary_put_base];
-    if let Some(direct_base) = direct_fallback {
-        if primary_put_base != direct_base {
-            put_bases.push(direct_base);
+    let mut put_bases: Vec<&str> = Vec::new();
+    if ciphertext_bytes.len() > VERCEL_PROXY_SAFE_UPLOAD_BYTES && !direct_fallbacks.is_empty() {
+        for fb in &direct_fallbacks {
+            put_bases.push(fb.as_str());
+        }
+    } else {
+        put_bases.push(validated_base.as_str());
+        for fb in &direct_fallbacks {
+            put_bases.push(fb.as_str());
         }
     }
     let mut ts = now_ms();
     let mut resp_opt: Option<reqwest::Response> = None;
     let mut last_send_err: Option<String> = None;
-    for (attempt_idx, put_base) in put_bases.iter().enumerate() {
-        ts = now_ms();
-        let exported_at = ts.to_string();
-        let put_url = history_backup_object_url(put_base, identity_key);
-        let headers = signed_identity_request_headers_with_if_match(
-            root,
-            "history",
-            "PUT",
-            &put_url,
-            BRC39_MEDIA,
-            ciphertext_bytes,
-            ts,
-            &exported_at,
-            &sats_str,
-            &act_str,
-            if_match_val,
-        )?;
-        let mut req = put_client
-            .put(&put_url)
-            .header("Content-Type", BRC39_MEDIA)
-            .header("X-HandCash-Exported-At", &exported_at)
-            .header("X-HandCash-Spendable-Sats", &sats_str)
-            .header("X-HandCash-Action-Count", &act_str)
-            .body(ciphertext_bytes.to_vec());
-        if !if_match_val.is_empty() {
-            req = req.header("If-Match", if_match_val);
-        }
-        for (k, v) in headers {
-            req = req.header(k, v);
-        }
-        let has_fallback = attempt_idx + 1 < put_bases.len();
-        match req.send().await {
-            Ok(r) => {
-                let st = r.status().as_u16();
-                if has_fallback && (st == 413 || st >= 500) {
-                    continue;
-                }
-                resp_opt = Some(r);
-                break;
+    const MAX_ATTEMPTS_PER_BASE: usize = 2;
+    let retry_delay = if cfg!(test) {
+        Duration::from_millis(50)
+    } else {
+        Duration::from_millis(1_500)
+    };
+    'bases: for (base_idx, put_base) in put_bases.iter().enumerate() {
+        let has_next_base = base_idx + 1 < put_bases.len();
+        for attempt in 0..MAX_ATTEMPTS_PER_BASE {
+            let has_retry = attempt + 1 < MAX_ATTEMPTS_PER_BASE;
+            ts = now_ms();
+            let exported_at = ts.to_string();
+            let put_url = history_backup_object_url(put_base, identity_key);
+            let headers = signed_identity_request_headers_with_if_match(
+                root,
+                "history",
+                "PUT",
+                &put_url,
+                BRC39_MEDIA,
+                ciphertext_bytes,
+                ts,
+                &exported_at,
+                &sats_str,
+                &act_str,
+                if_match_val,
+            )?;
+            let mut req = put_client
+                .put(&put_url)
+                .header("Content-Type", BRC39_MEDIA)
+                .header("X-HandCash-Exported-At", &exported_at)
+                .header("X-HandCash-Spendable-Sats", &sats_str)
+                .header("X-HandCash-Action-Count", &act_str)
+                .body(ciphertext_bytes.to_vec());
+            if !if_match_val.is_empty() {
+                req = req.header("If-Match", if_match_val);
             }
-            Err(e) => {
-                last_send_err = Some(format!("Cloud backup upload failed: {e}"));
-                if has_fallback {
-                    continue;
+            for (k, v) in headers {
+                req = req.header(k, v);
+            }
+            match req.send().await {
+                Ok(r) => {
+                    let st = r.status().as_u16();
+                    if st == 413 && has_next_base {
+                        break;
+                    }
+                    if st >= 500 {
+                        if has_retry {
+                            tokio::time::sleep(retry_delay).await;
+                            continue;
+                        }
+                        if has_next_base {
+                            break;
+                        }
+                    }
+                    resp_opt = Some(r);
+                    break 'bases;
+                }
+                Err(e) => {
+                    last_send_err = Some(format_history_transport_error(
+                        "Cloud backup upload failed",
+                        &validated_base,
+                        &e,
+                    ));
+                    if has_retry {
+                        tokio::time::sleep(retry_delay).await;
+                        continue;
+                    }
+                    if has_next_base {
+                        break;
+                    }
                 }
             }
         }
@@ -1119,9 +1214,10 @@ pub async fn download_brc39_cloud_for_key(
     let Some(base) = resolved_history_base_url(services) else {
         return Err("Cloud history backup is disabled (file-only mode).".into());
     };
+    let direct_fallbacks = direct_brc_cloud_fallback_bases(services, &base);
     let mut get_bases: Vec<&str> = vec![base.as_str()];
-    if let Some(direct_base) = direct_brc_cloud_fallback_base(&base) {
-        get_bases.push(direct_base);
+    for direct_base in &direct_fallbacks {
+        get_bases.push(direct_base.as_str());
     }
     let client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(15))
@@ -1150,7 +1246,11 @@ pub async fn download_brc39_cloud_for_key(
                 break;
             }
             Err(e) => {
-                last_err = Some(format!("Cloud backup download failed: {e}"));
+                last_err = Some(format_history_transport_error(
+                    "Cloud backup download failed",
+                    &base,
+                    &e,
+                ));
                 if has_fallback {
                     continue;
                 }
@@ -1223,9 +1323,10 @@ pub async fn merge_arrived_for_spend_with_base(
         )
     };
     let validated_base = validate_history_backup_url(base)?;
+    let direct_fallbacks = direct_brc_cloud_fallback_bases(services, &validated_base);
     let mut get_bases: Vec<&str> = vec![validated_base.as_str()];
-    if let Some(direct_base) = direct_brc_cloud_fallback_base(&validated_base) {
-        get_bases.push(direct_base);
+    for direct_base in &direct_fallbacks {
+        get_bases.push(direct_base.as_str());
     }
     let client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(15))
@@ -1254,7 +1355,12 @@ pub async fn merge_arrived_for_spend_with_base(
                 break;
             }
             Err(e) => {
-                last_err = Some(format!("This wallet moved here but its history could not be loaded ({e}), so it was not spent. Check the connection and try again."));
+                let detail = format_history_transport_error(
+                    "This wallet moved here but its history could not be loaded",
+                    &validated_base,
+                    &e,
+                );
+                last_err = Some(format!("{detail}, so it was not spent. Check the connection and try again."));
                 if has_fallback {
                     continue;
                 }
@@ -6835,5 +6941,120 @@ mod tests {
         assert_eq!(cleared.retry_after_ms, None);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn history_backup_fallback_bases_and_error_sanitization() {
+        let dir = std::env::temp_dir().join(format!(
+            "hc-fallback-bases-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let svc = AppServices::open_in(dir.clone(), false).unwrap();
+
+        // Custom user hosts never fall back to HandCash/workers.dev.
+        assert!(direct_brc_cloud_fallback_bases(&svc, "https://backup.example.com").is_empty());
+
+        // Canonical proxy falls back to PUBLIC_BRC_CLOUD_ORIGIN when no signed directory is cached.
+        assert_eq!(
+            direct_brc_cloud_fallback_bases(&svc, handcash_primitives::HANDCASH_SERVICES_PROXY_URL),
+            vec![crate::health::PUBLIC_BRC_CLOUD_ORIGIN.to_string()]
+        );
+
+        // Canonical host label strips scheme/trailing slash cleanly.
+        assert_eq!(
+            canonical_history_host_label(handcash_primitives::HANDCASH_SERVICES_PROXY_URL),
+            "handcash.io/services"
+        );
+        assert_eq!(
+            canonical_history_host_label("https://backup.example.com/"),
+            "backup.example.com"
+        );
+
+        // Transport error formatting never leaks raw workers.dev URLs or wallet identity keys.
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let client = reqwest::Client::builder()
+                .connect_timeout(Duration::from_millis(200))
+                .timeout(Duration::from_millis(200))
+                .build()
+                .unwrap();
+            let err = client
+                .put("http://127.0.0.1:1/v1/wallets/5794b9d70694c470e35a0cbac67013f80e24d831257a46b510d2883751b7994839/wallet.brc39")
+                .send()
+                .await
+                .unwrap_err();
+            let formatted = format_history_transport_error(
+                "Cloud backup upload failed",
+                handcash_primitives::HANDCASH_SERVICES_PROXY_URL,
+                &err,
+            );
+            assert!(formatted.contains("handcash.io/services"), "got: {formatted}");
+            assert!(!formatted.contains("workers.dev"), "leaked workers.dev: {formatted}");
+            assert!(!formatted.contains("/v1/wallets/"), "leaked wallet path: {formatted}");
+            assert!(!formatted.contains("5794b9d70694"), "leaked identity key: {formatted}");
+        });
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn history_backup_put_retries_transient_503_and_succeeds() {
+        use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let put_attempts = Arc::new(AtomicUsize::new(0));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let put_attempts_srv = Arc::clone(&put_attempts);
+            let server = tokio::spawn(async move {
+                for _ in 0..8 {
+                    let Ok((mut stream, _)) = listener.accept().await else { break; };
+                    let mut buf = vec![0u8; 8192];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    let resp = if first_line.starts_with("HEAD ") {
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    } else if first_line.starts_with("PUT ") {
+                        let prev = put_attempts_srv.fetch_add(1, Ordering::SeqCst);
+                        if prev == 0 {
+                            "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        } else {
+                            "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        }
+                    } else {
+                        "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    };
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                }
+            });
+
+            let dir = std::env::temp_dir().join(format!("hc-put-retry-{}", now_ms()));
+            let svc = AppServices::open_in(dir.clone(), true).unwrap();
+            let (sum, _) = svc.create_vault("alice", "Pass1234!", "test").unwrap();
+            let txid = "44".repeat(32);
+            let brc38 = json!({
+                "brc": 38,
+                "tables": {
+                    "outputBaskets": [{ "basketId": 1, "name": "default" }],
+                    "transactions": [{ "transactionId": 1, "txid": txid, "status": "completed", "satoshis": 1000 }],
+                    "outputs": [{ "outputId": 1, "transactionId": 1, "txid": txid, "vout": 0, "satoshis": 1000, "basketId": 1, "spendable": true, "change": false }]
+                }
+            });
+            svc.engine.import_brc38(&sum.account_id, sum.generation, brc38.to_string()).await.unwrap();
+
+            let base = format!("http://127.0.0.1:{}", addr.port());
+            let res = upload_brc39_cloud_with_base(&svc, &base, b"payload", true, false).await;
+            assert!(res.is_ok(), "expected retry to recover from transient 503: {res:?}");
+            assert_eq!(put_attempts.load(Ordering::SeqCst), 2);
+
+            server.abort();
+            let _ = std::fs::remove_dir_all(&dir);
+        });
     }
 }
