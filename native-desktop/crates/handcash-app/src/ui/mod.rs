@@ -452,15 +452,12 @@ pub fn HandCashApp() -> Element {
                                 span {
                                     class: "status-pill-sizer",
                                     aria_hidden: true,
-                                    if cfg!(feature = "aeon") && status_view.label.chars().count() > 6 {
-                                        "{status_view.label}"
-                                    } else {
-                                        "Synced"
-                                    }
+                                    "Synced"
                                 }
                                 primitives::TextOverflowCarousel {
                                     label: status_view.label.to_string(),
                                     class: "status-pill-label".to_string(),
+                                    animate_on_aeon: true,
                                 }
                             }
                         } else {
@@ -475,15 +472,12 @@ pub fn HandCashApp() -> Element {
                                 span {
                                     class: "status-pill-sizer",
                                     aria_hidden: true,
-                                    if cfg!(feature = "aeon") && status_view.label.chars().count() > 6 {
-                                        "{status_view.label}"
-                                    } else {
-                                        "Synced"
-                                    }
+                                    "Synced"
                                 }
                                 primitives::TextOverflowCarousel {
                                     label: status_view.label.to_string(),
                                     class: "status-pill-label".to_string(),
+                                    animate_on_aeon: true,
                                 }
                             }
                         }

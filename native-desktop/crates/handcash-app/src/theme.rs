@@ -1283,10 +1283,15 @@ html, body {{
   white-space: nowrap;
   text-overflow: ellipsis;
 }}
+[data-aeon-scope="text-overflow"][data-aeon-state="carousel"] > [data-aeon-part="viewport"],
+[data-aeon-scope="text-overflow"][data-aeon-state="paused"] > [data-aeon-part="viewport"] {{
+  text-overflow: clip;
+}}
 [data-aeon-scope="text-overflow"] [data-aeon-part="track"] {{
   display: inline-flex;
   align-items: center;
-  gap: 2rem;
+  flex-shrink: 0;
+  gap: 0;
   width: max-content;
   max-width: none;
   white-space: nowrap;
@@ -1296,16 +1301,21 @@ html, body {{
   flex-shrink: 0;
   white-space: nowrap;
 }}
+[data-aeon-scope="text-overflow"][data-aeon-state="carousel"] [data-aeon-part="item"],
+[data-aeon-scope="text-overflow"][data-aeon-state="paused"] [data-aeon-part="item"] {{
+  padding-right: 2rem;
+}}
 [data-aeon-scope="text-overflow"][data-aeon-state="carousel"] [data-aeon-part="track"] {{
   animation: aeon-text-overflow-carousel var(--aeon-text-overflow-duration, 9s) linear infinite;
 }}
+[data-aeon-scope="text-overflow"][data-aeon-state="carousel"]:hover [data-aeon-part="track"],
 [data-aeon-scope="text-overflow"][data-aeon-state="paused"] [data-aeon-part="track"] {{
   animation: aeon-text-overflow-carousel var(--aeon-text-overflow-duration, 9s) linear infinite;
   animation-play-state: paused;
 }}
 @keyframes aeon-text-overflow-carousel {{
-  from {{ transform: translateX(0); }}
-  to {{ transform: translateX(calc(-50% - 1rem)); }}
+  from {{ transform: translateX(0%); }}
+  to {{ transform: translateX(-50%); }}
 }}
 @media (prefers-reduced-motion: reduce) {{
   [data-aeon-scope="text-overflow"][data-aeon-state="carousel"] [data-aeon-part="track"],
@@ -1336,7 +1346,8 @@ html, body {{
 .status-pill [data-aeon-scope="text-overflow"] [data-aeon-part="track"] {{
   display: inline-flex;
   align-items: center;
-  gap: 24px;
+  flex-shrink: 0;
+  gap: 0;
   width: max-content;
   max-width: none;
   white-space: nowrap;
@@ -1345,6 +1356,10 @@ html, body {{
   display: inline-block;
   flex-shrink: 0;
   white-space: nowrap;
+}}
+.status-pill [data-aeon-scope="text-overflow"][data-aeon-state="carousel"] [data-aeon-part="item"],
+.status-pill [data-aeon-scope="text-overflow"][data-aeon-state="paused"] [data-aeon-part="item"] {{
+  padding-right: 24px;
 }}
 /* Constrain text inputs and textareas so they never overflow their containers */
 .field,
@@ -2589,11 +2604,17 @@ textarea,
   width: 100%;
   min-width: 0;
   max-width: 100%;
+  padding-bottom: 28px;
   box-sizing: border-box;
   flex: 1 1 0;
   min-height: 0;
   overflow-y: auto;
   overflow-x: hidden;
+  scrollbar-width: none;
+}}
+.history-list:hover,
+.history-list.is-scrolling {{
+  scrollbar-width: thin;
 }}
 .history-list > li {{
   display: flex;
@@ -2610,6 +2631,7 @@ textarea,
   overflow: visible;
 }}
 .dashboard-side > .history-panel {{
+  position: relative;
   flex: 1 1 0;
   min-height: 0;
   width: 100%;
@@ -2619,6 +2641,21 @@ textarea,
   overflow: hidden;
   display: flex;
   flex-direction: column;
+}}
+.history-embedded {{
+  position: relative;
+}}
+.history-bottom-fade {{
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 28px;
+  pointer-events: none;
+  background-image: linear-gradient(180deg, rgba(0, 0, 0, 0) 0%, var(--hc-surface) 100%);
+}}
+[data-aeon-mode="light"] .history-bottom-fade {{
+  background-image: linear-gradient(180deg, rgba(255, 255, 255, 0) 0%, var(--hc-surface) 100%);
 }}
 /* Keep HandCash `.btn` / `.activity-row` spacing & palette authoritative over generic aeon-ui defaults */
 [data-aeon-scope="button"][data-aeon-part="root"].btn {{
@@ -2754,6 +2791,22 @@ textarea,
   text-align: right;
   flex-shrink: 0;
   gap: 2px;
+}}
+.history-row .history-title-row {{
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+}}
+.history-row .history-title-row > .history-title {{
+  flex: 1 1 0;
+  width: auto;
+  min-width: 0;
+}}
+.history-row .history-title-row > .dev-wallet-badge {{
+  flex-shrink: 0;
 }}
 .history-row .history-title,
 .history-row .history-body > .history-when {{

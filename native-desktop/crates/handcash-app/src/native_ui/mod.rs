@@ -382,16 +382,28 @@ pub fn project_text_overflow(
     root.children(|b, scope_id| {
         b.span(scope_id)
             .attr("data-aeon-part", "viewport")
-            .inline_style("display:block;min-width:0;width:100%;max-width:100%;overflow:hidden;")
+            .inline_style("display:flex;align-items:center;min-width:0;width:100%;max-width:100%;overflow:hidden;")
             .children(|b, vp| {
+                let item_style = if overflows {
+                    "display:inline-block;flex-shrink:0;white-space:nowrap;padding-right:24px;"
+                } else {
+                    "display:inline-block;flex-shrink:0;white-space:nowrap;"
+                };
                 b.span(vp)
                     .attr("data-aeon-part", "track")
-                    .inline_style("display:inline-flex;align-items:center;gap:24px;width:max-content;white-space:nowrap;")
+                    .inline_style("display:inline-flex;align-items:center;flex-shrink:0;gap:0;width:max-content;white-space:nowrap;")
                     .children(|b, track| {
                         b.span(track)
                             .attr("data-aeon-part", "item")
-                            .inline_style("display:inline-block;flex-shrink:0;white-space:nowrap;")
+                            .inline_style(item_style)
                             .text(text);
+                        if overflows {
+                            b.span(track)
+                                .attr("data-aeon-part", "item")
+                                .attr("aria-hidden", "true")
+                                .inline_style(item_style)
+                                .text(text);
+                        }
                     });
             });
     })

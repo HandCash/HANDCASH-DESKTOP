@@ -463,15 +463,34 @@ pub fn TextOverflowCarousel(
     label: String,
     #[props(default = "status-pill-label".to_string())] class: String,
     #[props(default = 6)] max_fit_chars: usize,
+    #[props(default = false)] animate_on_aeon: bool,
 ) -> Element {
     let overflows = label.chars().count() > max_fit_chars;
 
-    // On aeon-native, the marquee animation is disabled (0Hz). Render a minimal
-    // static clipping viewport (no signals, no hover listeners, no track/item
-    // marquee wrappers) to keep Activity DOM size and hover latency minimal.
+    // On aeon-native, keep Activity rows minimal and 0Hz by default, while
+    // opt-in callers (such as the titlebar status pill) emit the duplicated
+    // track/item markup driven natively by `@keyframes aeon-text-overflow-carousel`.
     #[cfg(feature = "aeon")]
     {
         let state_attr = if overflows { "carousel" } else { "fit" };
+        if animate_on_aeon {
+            return rsx! {
+                span {
+                    class: "{class}",
+                    "data-aeon-scope": "text-overflow",
+                    "data-aeon-mode": "carousel",
+                    "data-aeon-state": "{state_attr}",
+                    span { "data-aeon-part": "viewport",
+                        span { "data-aeon-part": "track",
+                            span { "data-aeon-part": "item", "{label}" }
+                            if overflows {
+                                span { "data-aeon-part": "item", aria_hidden: true, "{label}" }
+                            }
+                        }
+                    }
+                }
+            };
+        }
         return rsx! {
             span {
                 class: "{class}",

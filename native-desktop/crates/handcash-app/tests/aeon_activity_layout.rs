@@ -1155,5 +1155,155 @@ async fn real_handcash_app_theme_toggle_dark_light_dark_keeps_activity_intact() 
     });
 }
 
+#[test]
+fn activity_view_title_row_timestamps_fade_and_inactive_scrollbar() {
+    handcash_app::theme::register_bundled_fonts();
+    let dir = std::env::temp_dir().join(format!("hc-activity-fade-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let svc = handcash_app::state::AppServices::open_in(dir.clone(), false).unwrap();
+    let dom = VirtualDom::new_with_props(
+        ActivityLayoutHarness,
+        ActivityLayoutHarnessProps {
+            width: 1120,
+            height: 760,
+            start_empty: false,
+        },
+    );
+    dom.provide_root_context(Arc::clone(&svc));
+    let mut session = AeonNativeSession::from_virtual_dom(dom, 1120.0, 760.0);
+
+    // 1. Both main Activity feed and side Your activity card render bottom fade scrims
+    // and hide scrollbars while inactive.
+    let lists: Vec<NodeId> = session
+        .tree
+        .nodes
+        .iter()
+        .flatten()
+        .filter(|n| has_cls(n, "history-list"))
+        .map(|n| n.id)
+        .collect();
+    let mut checked_lists = 0usize;
+    let mut checked_side_timestamps = 0usize;
+    for list_id in lists {
+        let Some(lr) = session.layout.get(list_id) else { continue; };
+        if lr.abs_rect.width <= 0.0 || lr.abs_rect.height <= 0.0 {
+            continue;
+        }
+        checked_lists += 1;
+        assert!(
+            lr.style.scrollbar_hidden,
+            "history-list scrollbar should be hidden when inactive"
+        );
+
+        let parent_id = session.tree.get(list_id).and_then(|n| n.parent).unwrap();
+        let parent_cls = session
+            .tree
+            .get(parent_id)
+            .and_then(|p| p.attr("class"))
+            .unwrap_or("");
+        let fade_id = find_desc_class(&session, parent_id, "history-bottom-fade")
+            .expect("history-bottom-fade scrim missing");
+        let fade_rect = session.layout.get(fade_id).unwrap().abs_rect;
+        assert!(
+            fade_rect.width >= lr.abs_rect.width - 2.0 && fade_rect.height >= 24.0,
+            "history-bottom-fade collapsed: {fade_rect:?} (list={:?})",
+            lr.abs_rect
+        );
+
+        if parent_cls.contains("history-panel") {
+            let list_node = session.tree.get(list_id).unwrap();
+            for &li_id in &list_node.children {
+                if let Some(btn_id) = find_desc_class(&session, li_id, "history-row") {
+                    if let Some(amt_id) = find_desc_class(&session, btn_id, "history-amount-block") {
+                        let mut st = vec![amt_id];
+                        while let Some(nid) = st.pop() {
+                            if let Some(nd) = session.tree.get(nid) {
+                                if nd.attr("data-aeon-part") == Some("row-state") {
+                                    checked_side_timestamps += 1;
+                                }
+                                for &ch in &nd.children {
+                                    st.push(ch);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Hovering over the list reveals the normal scrollbar.
+        session.dispatch_pointer_move(lr.abs_rect.x + 24.0, lr.abs_rect.y + 24.0);
+        session.relayout();
+        let hovered_style = &session.layout.get(list_id).unwrap().style;
+        assert!(
+            !hovered_style.scrollbar_hidden,
+            "history-list scrollbar should be visible when hovered"
+        );
+    }
+    assert!(checked_lists >= 2, "expected main and side history-list, got {checked_lists}");
+    assert!(
+        checked_side_timestamps >= 4,
+        "expected timestamps on side Your activity rows, got {checked_side_timestamps}"
+    );
+
+    // 2. history-title-row wrapper keeps TextOverflowCarousel titles full width.
+    #[component]
+    fn TitleRowHarness() -> Element {
+        let ov = build_theme_override_css(&ResolvedTheme::dark_handcash());
+        let scoped = SCOPED_SHEETS.as_str();
+        rsx! {
+            style { "{scoped}" }
+            style { "{ov}" }
+            div {
+                class: "{ROOT_CLASSES}",
+                "data-hc": "",
+                "data-platform": PLATFORM,
+                "data-aeon-theme": "handcash",
+                "data-aeon-mode": "dark",
+                style: "width: 420px; height: 240px; display: flex; flex-direction: column;",
+                ul { class: "history-list",
+                    li {
+                        button {
+                            r#type: "button",
+                            class: "history-row history-row-btn",
+                            div { class: "history-icon-wrap" }
+                            div { class: "history-body history-progress-body",
+                                div { class: "history-title-row",
+                                    strong { class: "history-title",
+                                        handcash_app::ui::primitives::TextOverflowCarousel {
+                                            label: "Candy Cane".to_string(),
+                                            class: "history-title-text".to_string(),
+                                            max_fit_chars: 28,
+                                        }
+                                    }
+                                    span { class: "dev-wallet-badge dev-wallet-badge--inline", "Dev wallet" }
+                                }
+                            }
+                            div { class: "history-amount-block",
+                                span { class: "history-amount", "+1" }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let title_session = AeonNativeSession::new(TitleRowHarness, 420.0, 240.0);
+    let title_text_id = title_session
+        .tree
+        .nodes
+        .iter()
+        .flatten()
+        .find(|n| has_cls(n, "history-title-text"))
+        .map(|n| n.id)
+        .expect("history-title-text");
+    let tr = title_session.layout.get(title_text_id).unwrap().abs_rect;
+    assert!(
+        tr.width >= 50.0 && tr.height >= 12.0,
+        "history-title-row collapsed title width: {tr:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 
 
