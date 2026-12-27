@@ -16,6 +16,7 @@ mod loader {
     };
     const MAX_ENCODED: usize = 2 * 1024 * 1024;
     const CACHE_BYTES: usize = 64 * 1024 * 1024;
+    const MAX_PREWARMED_BYTES: usize = 16 * 1024 * 1024;
     /// Full SHA-256 content digest + max_dim (`HC-S48-02`).
     type CacheKey = ([u8; 32], u32);
     #[derive(Clone)]
@@ -32,9 +33,48 @@ mod loader {
         entries: HashMap<CacheKey, (u64, usize, DecodedArtwork)>,
         total_bytes: usize,
     }
+    struct PrewarmedState {
+        entries: HashMap<[u8; 32], (u64, Vec<u8>)>,
+        total_bytes: usize,
+    }
     static CACHE: OnceLock<Mutex<CacheState>> = OnceLock::new();
-    static PREWARMED_BYTES: OnceLock<Mutex<HashMap<[u8; 32], Vec<u8>>>> = OnceLock::new();
+    static PREWARMED_BYTES: OnceLock<Mutex<PrewarmedState>> = OnceLock::new();
     static TICK: AtomicU64 = AtomicU64::new(1);
+
+    fn prewarmed_store() -> &'static Mutex<PrewarmedState> {
+        PREWARMED_BYTES.get_or_init(|| {
+            Mutex::new(PrewarmedState {
+                entries: HashMap::new(),
+                total_bytes: 0,
+            })
+        })
+    }
+
+    fn insert_decoded_lru(state: &mut CacheState, key: CacheKey, decoded: DecodedArtwork) {
+        let px_size = decoded.pixels.width() as usize * decoded.pixels.height() as usize * 4;
+        if px_size > CACHE_BYTES {
+            return;
+        }
+        if let Some((_, old_size, _)) = state.entries.remove(&key) {
+            state.total_bytes = state.total_bytes.saturating_sub(old_size);
+        }
+        while state.total_bytes + px_size > CACHE_BYTES {
+            let Some(oldest_key) = state
+                .entries
+                .iter()
+                .min_by_key(|(_, (tick, _, _))| *tick)
+                .map(|(k, _)| *k)
+            else {
+                break;
+            };
+            if let Some((_, evicted_size, _)) = state.entries.remove(&oldest_key) {
+                state.total_bytes = state.total_bytes.saturating_sub(evicted_size);
+            }
+        }
+        let tick = TICK.fetch_add(1, Ordering::Relaxed);
+        state.entries.insert(key, (tick, px_size, decoded));
+        state.total_bytes += px_size;
+    }
 
     fn cache() -> &'static Mutex<CacheState> {
         CACHE.get_or_init(|| {
@@ -158,30 +198,44 @@ mod loader {
         let prewarmed = PREWARMED_BYTES
             .get()
             .and_then(|m| m.lock().ok())
-            .and_then(|m| m.get(&key.0).cloned())?;
+            .and_then(|mut m| {
+                let entry = m.entries.get_mut(&key.0)?;
+                entry.0 = TICK.fetch_add(1, Ordering::Relaxed);
+                Some(entry.1.clone())
+            })?;
         let decoded = decode_capped_meta(&prewarmed, max_dim)?;
         if let Ok(mut state) = cache().lock() {
-            let px_size = decoded.pixels.width() as usize * decoded.pixels.height() as usize * 4;
-            if px_size <= CACHE_BYTES {
-                if let Some((_, old_size, _)) = state.entries.remove(&key) {
-                    state.total_bytes = state.total_bytes.saturating_sub(old_size);
-                }
-                let tick = TICK.fetch_add(1, Ordering::Relaxed);
-                state.entries.insert(key, (tick, px_size, decoded.clone()));
-                state.total_bytes += px_size;
-            }
+            insert_decoded_lru(&mut state, key, decoded.clone());
         }
         Some(decoded)
     }
 
     pub fn prewarm_bytes(src: &str, bytes: &[u8], max_dims: &[u32]) {
         let base_key = cache_key(src, 0);
-        if let Ok(mut map) = PREWARMED_BYTES
-            .get_or_init(|| Mutex::new(HashMap::new()))
-            .lock()
-        {
-            map.entry(base_key.0)
-                .or_insert_with(|| bytes.to_vec());
+        if bytes.len() <= MAX_ENCODED && bytes.len() <= MAX_PREWARMED_BYTES {
+            if let Ok(mut store) = prewarmed_store().lock() {
+                if let Some(entry) = store.entries.get_mut(&base_key.0) {
+                    entry.0 = TICK.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    let add_len = bytes.len();
+                    while store.total_bytes + add_len > MAX_PREWARMED_BYTES {
+                        let Some(oldest_key) = store
+                            .entries
+                            .iter()
+                            .min_by_key(|(_, (tick, _))| *tick)
+                            .map(|(k, _)| *k)
+                        else {
+                            break;
+                        };
+                        if let Some((_, evicted)) = store.entries.remove(&oldest_key) {
+                            store.total_bytes = store.total_bytes.saturating_sub(evicted.len());
+                        }
+                    }
+                    let tick = TICK.fetch_add(1, Ordering::Relaxed);
+                    store.entries.insert(base_key.0, (tick, bytes.to_vec()));
+                    store.total_bytes += add_len;
+                }
+            }
         }
         for &raw_dim in max_dims {
             let max_dim = raw_dim.clamp(64, 512);
@@ -193,15 +247,7 @@ mod loader {
             };
             let key = cache_key(src, max_dim);
             if let Ok(mut state) = cache().lock() {
-                let px_size = decoded.pixels.width() as usize * decoded.pixels.height() as usize * 4;
-                if px_size <= CACHE_BYTES {
-                    if let Some((_, old_size, _)) = state.entries.remove(&key) {
-                        state.total_bytes = state.total_bytes.saturating_sub(old_size);
-                    }
-                    let tick = TICK.fetch_add(1, Ordering::Relaxed);
-                    state.entries.insert(key, (tick, px_size, decoded));
-                    state.total_bytes += px_size;
-                }
+                insert_decoded_lru(&mut state, key, decoded);
             }
         }
     }
@@ -404,28 +450,7 @@ mod loader {
             }
         };
         if let Ok(mut state) = cache().lock() {
-            let px_size = decoded.pixels.width() as usize * decoded.pixels.height() as usize * 4;
-            if px_size <= CACHE_BYTES {
-                if let Some((_, old_size, _)) = state.entries.remove(&key) {
-                    state.total_bytes = state.total_bytes.saturating_sub(old_size);
-                }
-                while state.total_bytes + px_size > CACHE_BYTES {
-                    let Some(oldest_key) = state
-                        .entries
-                        .iter()
-                        .min_by_key(|(_, (tick, _, _))| *tick)
-                        .map(|(k, _)| *k)
-                    else {
-                        break;
-                    };
-                    if let Some((_, evicted_size, _)) = state.entries.remove(&oldest_key) {
-                        state.total_bytes = state.total_bytes.saturating_sub(evicted_size);
-                    }
-                }
-                let tick = TICK.fetch_add(1, Ordering::Relaxed);
-                state.entries.insert(key, (tick, px_size, decoded.clone()));
-                state.total_bytes += px_size;
-            }
+            insert_decoded_lru(&mut state, key, decoded.clone());
         }
         Some(decoded)
     }

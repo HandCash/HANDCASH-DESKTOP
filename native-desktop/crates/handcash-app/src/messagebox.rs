@@ -950,8 +950,35 @@ enum MessageboxAuthMode {
 static MESSAGEBOX_PEER_MODES: OnceLock<Mutex<HashMap<String, MessageboxAuthMode>>> =
     OnceLock::new();
 
+const MAX_PEER_MODES_CACHE_ENTRIES: usize = 256;
+const MAX_PUSHED_BUNDLE_HASH_ENTRIES: usize = 64;
+
 fn peer_modes() -> &'static Mutex<HashMap<String, MessageboxAuthMode>> {
     MESSAGEBOX_PEER_MODES.get_or_init(Default::default)
+}
+
+fn insert_peer_mode(cache_key: String, mode: MessageboxAuthMode) {
+    if let Ok(mut g) = peer_modes().lock() {
+        if g.len() >= MAX_PEER_MODES_CACHE_ENTRIES && !g.contains_key(&cache_key) {
+            let now = now_ms();
+            g.retain(|_, v| match v {
+                MessageboxAuthMode::Brc104(_) => true,
+                MessageboxAuthMode::Interim { checked_at_ms } => {
+                    now.saturating_sub(*checked_at_ms) < BRC104_INTERIM_RECHECK_MS
+                }
+            });
+            if g.len() >= MAX_PEER_MODES_CACHE_ENTRIES {
+                if let Some(evict_key) = g
+                    .iter()
+                    .find_map(|(k, v)| matches!(v, MessageboxAuthMode::Interim { .. }).then(|| k.clone()))
+                    .or_else(|| g.keys().next().cloned())
+                {
+                    g.remove(&evict_key);
+                }
+            }
+        }
+        g.insert(cache_key, mode);
+    }
 }
 
 #[cfg(test)]
@@ -1262,10 +1289,12 @@ async fn resolve_messagebox_auth_mode(
             let mode = MessageboxAuthMode::Interim {
                 checked_at_ms: now_ms(),
             };
-            if let Ok(mut g) = peer_modes().lock() {
-                if !matches!(g.get(&cache_key), Some(MessageboxAuthMode::Brc104(_))) {
-                    g.insert(cache_key, mode.clone());
-                }
+            let already_brc104 = peer_modes()
+                .lock()
+                .ok()
+                .is_some_and(|g| matches!(g.get(&cache_key), Some(MessageboxAuthMode::Brc104(_))));
+            if !already_brc104 {
+                insert_peer_mode(cache_key, mode.clone());
             }
             return Ok(mode);
         }
@@ -1285,10 +1314,12 @@ async fn resolve_messagebox_auth_mode(
         let mode = MessageboxAuthMode::Interim {
             checked_at_ms: now_ms(),
         };
-        if let Ok(mut g) = peer_modes().lock() {
-            if !matches!(g.get(&cache_key), Some(MessageboxAuthMode::Brc104(_))) {
-                g.insert(cache_key, mode.clone());
-            }
+        let already_brc104 = peer_modes()
+            .lock()
+            .ok()
+            .is_some_and(|g| matches!(g.get(&cache_key), Some(MessageboxAuthMode::Brc104(_))));
+        if !already_brc104 {
+            insert_peer_mode(cache_key, mode.clone());
         }
         return Ok(mode);
     }
@@ -1301,9 +1332,7 @@ async fn resolve_messagebox_auth_mode(
     // Fail closed: a box that claims BRC-104 and fails verification is refused, never downgraded.
     let session = verify_brc103_initial_response(root, &client_nonce, &init_resp)?;
     let mode = MessageboxAuthMode::Brc104(session);
-    if let Ok(mut g) = peer_modes().lock() {
-        g.insert(cache_key, mode.clone());
-    }
+    insert_peer_mode(cache_key, mode.clone());
     Ok(mode)
 }
 
@@ -1564,6 +1593,12 @@ fn should_send_card_request(services: &AppServices, sender_ik: &str, peer_ik: &s
         return false;
     }
     g.insert(key.clone(), now);
+    if g.len() > 256 {
+        let mut items: Vec<(String, i64)> = g.drain().collect();
+        items.sort_by(|a, b| b.1.cmp(&a.1));
+        items.truncate(256);
+        g.extend(items);
+    }
     persisted.insert(key, now);
     if persisted.len() > 256 {
         let mut items: Vec<(String, i64)> = persisted.into_iter().collect();
@@ -1927,9 +1962,15 @@ pub async fn sync_messagebox_identities(
                             {
                                 let map = LAST_PUSHED_BUNDLE_HASH
                                     .get_or_init(|| Mutex::new(HashMap::new()));
-                                map.lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .insert(cache_key, bundle_hash);
+                                let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+                                if guard.len() >= MAX_PUSHED_BUNDLE_HASH_ENTRIES
+                                    && !guard.contains_key(&cache_key)
+                                {
+                                    if let Some(evict) = guard.keys().next().cloned() {
+                                        guard.remove(&evict);
+                                    }
+                                }
+                                guard.insert(cache_key, bundle_hash);
                                 // Retire all previous snapshots from this device now that the new one landed.
                                 for (_, old_id) in own_msg_ids.drain(..) {
                                     stale_ids.push(old_id);

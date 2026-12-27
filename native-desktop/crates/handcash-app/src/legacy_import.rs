@@ -1554,10 +1554,30 @@ fn build_profile_http_client() -> Result<reqwest::blocking::Client, String> {
         .map_err(|e| e.to_string())
 }
 
+const MAX_BSVALIAS_TEMPLATE_CACHE_ENTRIES: usize = 64;
+
 fn bsvalias_profile_template_cache() -> &'static std::sync::Mutex<std::collections::HashMap<String, (String, std::time::Instant)>> {
     static CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, (String, std::time::Instant)>>> =
         std::sync::OnceLock::new();
     CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn insert_bsvalias_profile_template(origin: String, template: String) {
+    let mut cache = bsvalias_profile_template_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    cache.retain(|_, (_, fetched_at)| fetched_at.elapsed() < BSVALIAS_DISCOVERY_CACHE_TTL);
+    while cache.len() >= MAX_BSVALIAS_TEMPLATE_CACHE_ENTRIES && !cache.contains_key(&origin) {
+        let Some(oldest_key) = cache
+            .iter()
+            .min_by_key(|(_, (_, fetched_at))| *fetched_at)
+            .map(|(k, _)| k.clone())
+        else {
+            break;
+        };
+        cache.remove(&oldest_key);
+    }
+    cache.insert(origin, (template, std::time::Instant::now()));
 }
 
 fn expand_bsvalias_template(
@@ -1635,10 +1655,7 @@ fn resolve_bsvalias_public_profile_url(
             let Some(tpl) = discover_bsvalias_public_profile_template(origin_trimmed)? else {
                 return Ok(None);
             };
-            bsvalias_profile_template_cache()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(origin_trimmed.to_string(), (tpl.clone(), std::time::Instant::now()));
+            insert_bsvalias_profile_template(origin_trimmed.to_string(), tpl.clone());
             tpl
         }
     };

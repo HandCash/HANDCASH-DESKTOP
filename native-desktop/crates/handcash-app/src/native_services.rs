@@ -1316,8 +1316,13 @@ pub async fn merge_arrived_for_spend_with_base(
 // Read-Only Viewed Account Snapshot Overlay (BRC-249 display-only projection)
 // ---------------------------------------------------------------------------
 
-fn viewed_readonly_cache() -> &'static std::sync::Mutex<HashMap<String, crate::state::WalletSnapshot>> {
-    static CACHE: std::sync::OnceLock<std::sync::Mutex<HashMap<String, crate::state::WalletSnapshot>>> =
+const MAX_VIEWED_READONLY_CACHE_ENTRIES: usize = 16;
+
+static VIEWED_READONLY_TICK: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+
+fn viewed_readonly_cache() -> &'static std::sync::Mutex<HashMap<String, (u64, crate::state::WalletSnapshot)>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<HashMap<String, (u64, crate::state::WalletSnapshot)>>> =
         std::sync::OnceLock::new();
     CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
 }
@@ -1326,6 +1331,25 @@ fn viewed_readonly_inflight() -> &'static std::sync::Mutex<HashSet<String>> {
     static INFLIGHT: std::sync::OnceLock<std::sync::Mutex<HashSet<String>>> =
         std::sync::OnceLock::new();
     INFLIGHT.get_or_init(|| std::sync::Mutex::new(HashSet::new()))
+}
+
+struct ViewedReadonlyInflightGuard(String);
+
+impl Drop for ViewedReadonlyInflightGuard {
+    fn drop(&mut self) {
+        if let Ok(mut inflight) = viewed_readonly_inflight().lock() {
+            inflight.remove(&self.0);
+        }
+    }
+}
+
+pub fn clear_viewed_readonly_snapshot_cache() {
+    if let Ok(mut cache) = viewed_readonly_cache().lock() {
+        cache.clear();
+    }
+    if let Ok(mut inflight) = viewed_readonly_inflight().lock() {
+        inflight.clear();
+    }
 }
 
 pub fn invalidate_viewed_readonly_snapshot_cache(chain: &str, identity_key: &str) {
@@ -1501,8 +1525,9 @@ pub fn read_viewed_account_snapshot_with_overlay(
     base: &crate::state::WalletSnapshot,
 ) -> (crate::state::WalletSnapshot, bool) {
     let (mut snap, mut known) = services.read_viewed_account_snapshot(summary, base);
-    if let Ok(cache) = viewed_readonly_cache().lock() {
-        if let Some(ov) = cache.get(&summary.account_id) {
+    if let Ok(mut cache) = viewed_readonly_cache().lock() {
+        if let Some((tick, ov)) = cache.get_mut(&summary.account_id) {
+            *tick = VIEWED_READONLY_TICK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             snap.balance = ov.balance.clone();
             snap.items = ov.items.clone();
             snap.items_total = ov.items_total;
@@ -1574,8 +1599,10 @@ pub fn spawn_fetch_viewed_account_readonly_snapshot(
             return;
         }
     }
+    let inflight_guard = ViewedReadonlyInflightGuard(account_id.clone());
     let svc = std::sync::Arc::clone(services);
     services.engine.runtime_handle().spawn(async move {
+        let _inflight_guard = inflight_guard;
         let cloud_res: Result<(crate::state::WalletSnapshot, HashSet<String>, HashSet<(String, u32)>), String> = async {
             let bytes = download_brc39_cloud_for_key(&svc, &acc_key).await?;
             let root_hex = encode_hex(acc_key.as_bytes());
@@ -1661,9 +1688,7 @@ pub fn spawn_fetch_viewed_account_readonly_snapshot(
             &unspent_notices,
         );
 
-        if let Ok(mut inflight) = viewed_readonly_inflight().lock() {
-            inflight.remove(&account_id);
-        }
+        drop(_inflight_guard);
         if cloud_ok || overlay_sats > 0 {
             if !snap.items.is_empty() {
                 svc.prefetch_missing_item_art(&chain, &snap);
@@ -1672,7 +1697,21 @@ pub fn spawn_fetch_viewed_account_readonly_snapshot(
             }
             persist_viewed_readonly_snapshot(&svc, &account_id, &snap);
             if let Ok(mut cache) = viewed_readonly_cache().lock() {
-                cache.insert(account_id, snap);
+                while cache.len() >= MAX_VIEWED_READONLY_CACHE_ENTRIES
+                    && !cache.contains_key(&account_id)
+                {
+                    let Some(oldest_key) = cache
+                        .iter()
+                        .min_by_key(|(_, (t, _))| *t)
+                        .map(|(k, _)| k.clone())
+                    else {
+                        break;
+                    };
+                    cache.remove(&oldest_key);
+                }
+                let tick = VIEWED_READONLY_TICK
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                cache.insert(account_id, (tick, snap));
             }
             svc.notify_snapshot_changed();
         }
