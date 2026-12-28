@@ -2114,6 +2114,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "aeon")]
     fn ticker_side_panel_keeps_fixed_height_when_choosing_coin() {
         use aeon_native::{AeonNativeSession, NodeId};
         use dioxus::html::input_data::MouseButton;

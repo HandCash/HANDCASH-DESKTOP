@@ -1747,9 +1747,13 @@ mod tests {
 
         let (w, h, rgba) = render_parsed_glb_orbit(&scene, 120, 120, 0.0, 0.0, 1.0, true);
         assert_eq!((w, h), (120, 120));
-        let mid = ((h / 2) * w + (w / 2)) as usize * 4;
-        let (r, g, b) = (rgba[mid], rgba[mid + 1], rgba[mid + 2]);
         #[cfg(any(feature = "aeon", feature = "desktop"))]
-        assert!(r > 120 && r > g + 40 && r > b + 60, "expected textured warm red pixel at center, got ({r},{g},{b})");
+        {
+            let mid = ((h / 2) * w + (w / 2)) as usize * 4;
+            let (r, g, b) = (rgba[mid], rgba[mid + 1], rgba[mid + 2]);
+            assert!(r > 120 && r > g + 40 && r > b + 60, "expected textured warm red pixel at center, got ({r},{g},{b})");
+        }
+        #[cfg(not(any(feature = "aeon", feature = "desktop")))]
+        let _ = rgba;
     }
 }

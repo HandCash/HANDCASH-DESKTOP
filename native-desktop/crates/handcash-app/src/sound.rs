@@ -5,10 +5,15 @@
 //! WAV buffers (zero extra crate dependencies) and plays them asynchronously on a
 //! single dedicated background thread so UI clicks never block or pile up.
 
-use std::path::{Path, PathBuf};
+#[cfg(all(not(test), target_os = "linux"))]
+use std::path::Path;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
-use std::sync::{OnceLock};
+#[cfg(all(not(test), any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::mpsc::SyncSender;
+use std::sync::OnceLock;
+#[cfg(all(not(test), any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 use std::time::Duration;
 
 const SAMPLE_RATE: u32 = 44_100;
