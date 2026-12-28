@@ -1,5 +1,18 @@
 # Changelog
 
+## [2.2.6] - 2026-12-28
+
+### Added
+
+- **Device biometric & passcode unlock:** Added device fingerprint/passcode unlock support in vault and native UI, and projected desktop native UI on mobile via aeon-native 0.3.15 with safe-area insets.
+- **Notes & legacy SSSS import:** Added native Notes module and legacy HandCash SSSS import support.
+
+### Fixed
+
+- **Activity, UTXO & transaction lifecycle:** Fixed Activity row status regression, seen-status refresh, unconfirmed UTXO spending, NFT burn freeze and stuck UTXOs, and Collect stuck pending scan.
+- **Performance & memory:** Fixed handcash-aeon memory leaks, capped background BEEF blob reads, audited tx build performance, and fixed Dioxus panic and backup URL handling.
+- **Developer keys & native UI:** Updated Developer keys panel, action bar flows, and Activity layout.
+
 ## [2.2.5] - 2026-12-25
 
 ### Fixed
