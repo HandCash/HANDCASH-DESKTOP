@@ -1,5 +1,16 @@
 # Changelog
 
+## [2.2.7] - 2026-12-28
+
+### Changed
+
+- **Structural refactors:** Deduplicated `now_ms()` across `account_metadata`, `device_peer`, `legacy_import`, `messagebox`, `notes`, `scan_login`, `sound`, `vault_rotation`, `brc100_native`, and `handcash-demo` onto `state::now_ms()`. Shared `BRC104_AUTH_VERSION` between `dev_keys` and `messagebox`.
+- **Notes deletion & error surfacing:** Routed native Notes deletion through an inline confirmation state (`RequestDeleteNote` -> `ConfirmDeleteNote` / `CancelDeleteNote`) and surfaced parse, migration, and locked-session errors via `OpenedNotes.error`.
+
+### Fixed
+
+- **Memory & background polling leaks:** Bounded global caches (`app_identity_auth::remembered_app_names` at 256, `messagebox::LAST_CARD_REQUESTED` at 256, `LAST_PUSHED_BUNDLE_HASH` at 64, and `MESSAGEBOX_PEER_MODES` at 128), added a `Drop` shutdown flag to stop both `ensure_patch_watcher` background tasks on app close (and skipped the redundant immediate tick on unlock), and cached opened notes in `HandCashTreeApp` instead of re-reading and decrypting them on every frame.
+
 ## [2.2.6] - 2026-12-28
 
 ### Added

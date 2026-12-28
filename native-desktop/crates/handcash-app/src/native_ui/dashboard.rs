@@ -95,6 +95,8 @@ pub struct DashboardViewModel<'a> {
     pub dev_keys: &'a DevKeysState,
     pub settings_sub: &'a SettingsSubState,
     pub toast: &'a Option<ToastNotice>,
+    pub notes_cache: &'a Option<crate::notes::OpenedNotes>,
+    pub pending_delete_note_id: &'a Option<String>,
     pub logo: Option<ImageAttr>,
 }
 
@@ -1158,23 +1160,67 @@ fn project_child(
             }
             NavChild::Notes => {
                 b.h2(panel).inline_style("margin:0;font-size:16px;").text("Notes");
-                let notes = vm.services.open_notes().notes;
-                if notes.is_empty() {
+                let fallback;
+                let opened = match vm.notes_cache {
+                    Some(cached) => cached,
+                    None => {
+                        fallback = vm.services.open_notes();
+                        &fallback
+                    }
+                };
+                if let Some(ref err) = opened.error {
                     b.p(panel)
-                        .class("empty-state")
-                        .inline_style("opacity:0.75;font-size:13px;")
-                        .text("No notes saved yet.");
+                        .class("form-error")
+                        .inline_style("font-size:13px;")
+                        .text(err.clone());
+                }
+                if opened.unreadable > 0 {
+                    b.p(panel)
+                        .inline_style("opacity:0.75;font-size:12px;")
+                        .text(format!("{} note(s) could not be decrypted with this wallet.", opened.unreadable));
+                }
+                if opened.notes.is_empty() {
+                    if opened.error.is_none() {
+                        b.p(panel)
+                            .class("empty-state")
+                            .inline_style("opacity:0.75;font-size:13px;")
+                            .text("No notes saved yet.");
+                    }
                 } else {
-                    for note in notes {
+                    for note in &opened.notes {
                         let title = crate::state::note_title(&note.body);
                         b.p(panel).text(title);
-                        let del_btn = b
-                            .button(panel)
-                            .class("btn btn-ghost")
-                            .clickable()
-                            .text("Delete")
-                            .finish();
-                        actions.on_click(del_btn, TreeAction::DeleteNote(note.id));
+                        if vm.pending_delete_note_id.as_deref() == Some(note.id.as_str()) {
+                            b.div(panel)
+                                .attr("data-aeon-part", "note-delete-confirm")
+                                .children(|cb, row| {
+                                    cb.span(row)
+                                        .inline_style("font-size:12px;opacity:0.85;")
+                                        .text("Delete this note?");
+                                    let confirm_btn = cb
+                                        .button(row)
+                                        .class("btn btn-danger")
+                                        .clickable()
+                                        .text("Confirm delete")
+                                        .finish();
+                                    actions.on_click(confirm_btn, TreeAction::ConfirmDeleteNote(note.id.clone()));
+                                    let cancel_btn = cb
+                                        .button(row)
+                                        .class("btn btn-ghost")
+                                        .clickable()
+                                        .text("Cancel")
+                                        .finish();
+                                    actions.on_click(cancel_btn, TreeAction::CancelDeleteNote);
+                                });
+                        } else {
+                            let del_btn = b
+                                .button(panel)
+                                .class("btn btn-ghost")
+                                .clickable()
+                                .text("Delete")
+                                .finish();
+                            actions.on_click(del_btn, TreeAction::RequestDeleteNote(note.id.clone()));
+                        }
                     }
                 }
             }

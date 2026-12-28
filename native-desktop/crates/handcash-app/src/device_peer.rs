@@ -37,12 +37,7 @@ const MAX_CONCURRENT_PEER_PROBES: usize = 4;
 const AUTH_KEY_ID: &str = "request v1";
 const MAX_LAN_BUNDLE_BYTES: usize = 1_200_000;
 
-fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
-}
+use crate::state::now_ms;
 
 #[derive(Default)]
 pub struct DeviceAuthReplayCache {

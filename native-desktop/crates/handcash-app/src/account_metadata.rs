@@ -408,12 +408,7 @@ pub enum MetadataSyncOutcome {
     Unsupported(String),
 }
 
-fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
-}
+use crate::state::now_ms;
 
 pub fn account_scoped_key(base: &str, chain: &str, account_index: u32, identity_key: &str) -> String {
     let ik = identity_key.trim().to_ascii_lowercase();

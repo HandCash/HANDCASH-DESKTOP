@@ -32,6 +32,7 @@ pub const APP_SIGNATURE_HEADER: &str = "x-handcash-app-signature";
 
 const MAX_CERT_HEADER_CHARS: usize = 16_384;
 const MAX_CLOCK_SKEW_MS: i64 = 5 * 60 * 1000;
+const MAX_REMEMBERED_APP_NAMES: usize = 256;
 const CHALLENGE_TTL_MS: i64 = 2 * 60 * 1000;
 const SESSION_TTL_MS: i64 = 12 * 60 * 60 * 1000;
 const MAX_PENDING_CHALLENGES: usize = 256;
@@ -362,10 +363,15 @@ pub fn remember_app_name(principal_or_key: &str, name: &str, trusted_first_party
     let key = parse_app_principal_key(principal_or_key)
         .map(|k| format_app_principal_key(&k))
         .unwrap_or_else(|| principal_or_key.trim().to_ascii_lowercase());
-    remembered_app_names()
+    let mut map = remembered_app_names()
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(key, (trimmed.to_string(), trusted_first_party));
+        .unwrap_or_else(|e| e.into_inner());
+    if map.len() >= MAX_REMEMBERED_APP_NAMES && !map.contains_key(&key) {
+        if let Some(evict_key) = map.keys().next().cloned() {
+            map.remove(&evict_key);
+        }
+    }
+    map.insert(key, (trimmed.to_string(), trusted_first_party));
 }
 
 pub fn lookup_remembered_app_name(principal: &str) -> Option<(String, bool)> {

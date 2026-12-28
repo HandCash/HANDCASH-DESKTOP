@@ -28,12 +28,7 @@ pub const PAIRING_CODE_LENGTH: usize = 6;
 pub const PAIRING_MAX_ATTEMPTS: usize = 3;
 pub const PAIRING_CODE_TTL_MS: i64 = 2 * 60_000;
 
-fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
-}
+use crate::state::now_ms;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]

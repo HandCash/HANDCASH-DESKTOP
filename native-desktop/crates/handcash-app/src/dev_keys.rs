@@ -46,7 +46,8 @@ pub const DEV_SERVER_NULL_OUTPOINT: &str =
 const PAGE_SIZE: u64 = 1000;
 const ITEM_STORAGE_BASKET: &str = "1sat";
 const TOKEN_BASKET: &str = "bntft";
-const AUTH_VERSION: &str = "0.1";
+pub(crate) const BRC104_AUTH_VERSION: &str = "0.1";
+const AUTH_VERSION: &str = BRC104_AUTH_VERSION;
 
 /// SHA-256("HandCash developer server") as base64 BRC-52 certificate type id.
 pub fn dev_server_cert_type() -> String {

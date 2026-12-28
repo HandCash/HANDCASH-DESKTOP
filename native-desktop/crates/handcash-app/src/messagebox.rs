@@ -48,15 +48,14 @@ const PROTOCOL_CARD_V1: (u8, &str) = (2, "bap identity card");
 const PROTOCOL_CARD_V2: (u8, &str) = (2, "identity card");
 const CARD_KEY_ID: &str = "1";
 
+const LAST_CARD_REQUESTED_MAX: usize = 256;
+const LAST_PUSHED_BUNDLE_HASH_MAX: usize = 64;
+const MESSAGEBOX_PEER_MODES_MAX: usize = 128;
+
 static LAST_CARD_REQUESTED: OnceLock<Mutex<HashMap<String, i64>>> = OnceLock::new();
 static LAST_PUSHED_BUNDLE_HASH: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
 
-fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
-}
+use crate::state::now_ms;
 
 /// Format Unix epoch milliseconds as canonical ISO-8601 UTC (`YYYY-MM-DDTHH:MM:SS.mmmZ`),
 /// matching JS `new Date(ms).toISOString()`.
@@ -979,7 +978,7 @@ pub fn build_own_identity_card_v2(
     build_account_identity_card_v2(services, root, &summary.chain, summary.account_index)
 }
 
-const BRC104_AUTH_VERSION: &str = "0.1";
+use crate::dev_keys::BRC104_AUTH_VERSION;
 const BRC104_INTERIM_RECHECK_MS: i64 = 30 * 60 * 1000;
 
 #[derive(Clone, Debug)]
@@ -992,6 +991,29 @@ pub struct Brc104PeerSession {
 enum MessageboxAuthMode {
     Brc104(Brc104PeerSession),
     Interim { checked_at_ms: i64 },
+}
+
+fn insert_peer_mode(cache_key: String, mode: MessageboxAuthMode, overwrite_brc104: bool) {
+    if let Ok(mut g) = peer_modes().lock() {
+        if !overwrite_brc104 && matches!(g.get(&cache_key), Some(MessageboxAuthMode::Brc104(_))) {
+            return;
+        }
+        if g.len() >= MESSAGEBOX_PEER_MODES_MAX && !g.contains_key(&cache_key) {
+            let evict_key = g
+                .iter()
+                .filter_map(|(k, v)| match v {
+                    MessageboxAuthMode::Interim { checked_at_ms } => Some((k.clone(), *checked_at_ms)),
+                    MessageboxAuthMode::Brc104(_) => None,
+                })
+                .min_by_key(|(_, ts)| *ts)
+                .map(|(k, _)| k)
+                .or_else(|| g.keys().next().cloned());
+            if let Some(k) = evict_key {
+                g.remove(&k);
+            }
+        }
+        g.insert(cache_key, mode);
+    }
 }
 
 static MESSAGEBOX_PEER_MODES: OnceLock<Mutex<HashMap<String, MessageboxAuthMode>>> =
@@ -1309,11 +1331,7 @@ async fn resolve_messagebox_auth_mode(
             let mode = MessageboxAuthMode::Interim {
                 checked_at_ms: now_ms(),
             };
-            if let Ok(mut g) = peer_modes().lock() {
-                if !matches!(g.get(&cache_key), Some(MessageboxAuthMode::Brc104(_))) {
-                    g.insert(cache_key, mode.clone());
-                }
-            }
+            insert_peer_mode(cache_key, mode.clone(), false);
             return Ok(mode);
         }
     };
@@ -1332,11 +1350,7 @@ async fn resolve_messagebox_auth_mode(
         let mode = MessageboxAuthMode::Interim {
             checked_at_ms: now_ms(),
         };
-        if let Ok(mut g) = peer_modes().lock() {
-            if !matches!(g.get(&cache_key), Some(MessageboxAuthMode::Brc104(_))) {
-                g.insert(cache_key, mode.clone());
-            }
-        }
+        insert_peer_mode(cache_key, mode.clone(), false);
         return Ok(mode);
     }
     if !status_ok {
@@ -1348,9 +1362,7 @@ async fn resolve_messagebox_auth_mode(
     // Fail closed: a box that claims BRC-104 and fails verification is refused, never downgraded.
     let session = verify_brc103_initial_response(root, &client_nonce, &init_resp)?;
     let mode = MessageboxAuthMode::Brc104(session);
-    if let Ok(mut g) = peer_modes().lock() {
-        g.insert(cache_key, mode.clone());
-    }
+    insert_peer_mode(cache_key, mode.clone(), true);
     Ok(mode)
 }
 
@@ -1611,6 +1623,11 @@ fn should_send_card_request(services: &AppServices, sender_ik: &str, peer_ik: &s
         return false;
     }
     g.insert(key.clone(), now);
+    if g.len() > LAST_CARD_REQUESTED_MAX {
+        if let Some(oldest) = g.iter().min_by_key(|(_, ts)| **ts).map(|(k, _)| k.clone()) {
+            g.remove(&oldest);
+        }
+    }
     persisted.insert(key, now);
     if persisted.len() > 256 {
         let mut items: Vec<(String, i64)> = persisted.into_iter().collect();
@@ -1974,9 +1991,13 @@ pub async fn sync_messagebox_identities(
                             {
                                 let map = LAST_PUSHED_BUNDLE_HASH
                                     .get_or_init(|| Mutex::new(HashMap::new()));
-                                map.lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .insert(cache_key, bundle_hash);
+                                let mut g = map.lock().unwrap_or_else(|e| e.into_inner());
+                                if g.len() >= LAST_PUSHED_BUNDLE_HASH_MAX && !g.contains_key(&cache_key) {
+                                    if let Some(evict) = g.keys().next().cloned() {
+                                        g.remove(&evict);
+                                    }
+                                }
+                                g.insert(cache_key, bundle_hash);
                                 // Retire all previous snapshots from this device now that the new one landed.
                                 for (_, old_id) in own_msg_ids.drain(..) {
                                     stale_ids.push(old_id);

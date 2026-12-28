@@ -58,6 +58,7 @@ pub struct NotesEnvelope {
 pub struct OpenedNotes {
     pub notes: Vec<NoteEntry>,
     pub unreadable: usize,
+    pub error: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -89,12 +90,7 @@ impl ParsedRawNote {
     }
 }
 
-fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
-}
+use crate::state::now_ms;
 
 pub fn new_note_id() -> Result<String, String> {
     let mut bytes = [0u8; 16];
@@ -315,7 +311,7 @@ fn open_sealed_records(records: &[SealedNoteRecord], deriver: &KeyDeriver) -> Op
         }
     }
     notes.sort_by(|a, b| b.saved_at.cmp(&a.saved_at).then_with(|| a.id.cmp(&b.id)));
-    OpenedNotes { notes, unreadable }
+    OpenedNotes { notes, unreadable, error: None }
 }
 
 /// Open all notes for `key`, migrating any legacy bare-array or plaintext entries
@@ -329,17 +325,22 @@ pub fn open_notes_from_store(
     let Some(raw) = durable.get(key) else {
         return (OpenedNotes::default(), false);
     };
-    let Ok((entries, needs_migration)) = parse_stored_notes(&raw) else {
-        return (
-            OpenedNotes {
-                notes: Vec::new(),
-                unreadable: 1,
-            },
-            false,
-        );
+    let (entries, needs_migration) = match parse_stored_notes(&raw) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            return (
+                OpenedNotes {
+                    notes: Vec::new(),
+                    unreadable: 1,
+                    error: Some(format!("Could not parse stored notes: {err}")),
+                },
+                false,
+            );
+        }
     };
+    let mut migration_error: Option<String> = None;
     if needs_migration {
-        if let Ok(migrated_records) = durable.update_with(key, |current| {
+        match durable.update_with(key, |current| {
             let Some(cur_raw) = current else {
                 return Ok((None, Vec::new()));
             };
@@ -353,7 +354,12 @@ pub fn open_notes_from_store(
                 .map_err(|e| format!("serialize notes envelope: {e}"))?;
             Ok((Some(encoded), sealed_list))
         }) {
-            return (open_sealed_records(&migrated_records, deriver), true);
+            Ok(migrated_records) => {
+                return (open_sealed_records(&migrated_records, deriver), true);
+            }
+            Err(err) => {
+                migration_error = Some(format!("Could not migrate notes: {err}"));
+            }
         }
     }
     let mut notes = Vec::with_capacity(entries.len());
@@ -374,7 +380,7 @@ pub fn open_notes_from_store(
         }
     }
     notes.sort_by(|a, b| b.saved_at.cmp(&a.saved_at).then_with(|| a.id.cmp(&b.id)));
-    (OpenedNotes { notes, unreadable }, false)
+    (OpenedNotes { notes, unreadable, error: migration_error }, false)
 }
 
 /// Save (or delete when `body.trim().is_empty()` and `id.is_some()`) a note atomically
@@ -477,9 +483,29 @@ impl crate::state::AppServices {
     /// Open all private notes for the active account, transparently migrating any legacy
     /// bare-array or plaintext entries to the canonical sealed `{ v: 1, notes: [...] }` map.
     pub fn open_notes(&self) -> OpenedNotes {
-        let Some((key, _, _, _, deriver)) = self.active_notes_context() else {
-            return OpenedNotes::default();
+        let guard = match self.session.lock() {
+            Ok(g) => g,
+            Err(_) => {
+                return OpenedNotes {
+                    notes: Vec::new(),
+                    unreadable: 0,
+                    error: Some("Could not access wallet session to read notes.".to_string()),
+                };
+            }
         };
+        let Some(active) = guard.as_ref() else {
+            return OpenedNotes {
+                notes: Vec::new(),
+                unreadable: 0,
+                error: Some("Unlock your wallet to view notes.".to_string()),
+            };
+        };
+        let key = format!(
+            "{NOTES_STORAGE_KEY}:wallet:{}:{}:{}",
+            active.summary.chain, active.summary.account_index, active.summary.identity_key
+        );
+        let deriver = active.deriver.clone();
+        drop(guard);
         let (opened, migrated) = open_notes_from_store(&self.durable, &key, &deriver);
         if migrated {
             self.schedule_account_metadata_sync();

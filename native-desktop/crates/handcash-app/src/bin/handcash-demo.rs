@@ -34,7 +34,6 @@ use sha2::{Digest, Sha256};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 // ── Bundled Custom Generated Demo Artwork (avatars + collectibles) ──
 const AVATAR_NOVA_PNG: &[u8] = include_bytes!("../../assets/demo/avatar-nova.png");
@@ -65,12 +64,7 @@ const KEY_DEVON: &str = "03f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f9
 
 static DEMO_PROMPT_SEQ: AtomicU64 = AtomicU64::new(9001);
 
-fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as i64
-}
+use handcash_app::state::now_ms;
 
 fn png_b64(bytes: &[u8]) -> String {
     base64::engine::general_purpose::STANDARD.encode(bytes)

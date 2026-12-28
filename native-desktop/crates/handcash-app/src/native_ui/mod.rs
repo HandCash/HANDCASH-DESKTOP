@@ -197,7 +197,9 @@ pub enum TreeAction {
     UpdateInstall,
     UpdateSetMode(String),
     RemoveFriend(String),
-    DeleteNote(String),
+    RequestDeleteNote(String),
+    ConfirmDeleteNote(String),
+    CancelDeleteNote,
     CpfpTx(String),
     RebroadcastTx(String),
     ReviewSend,
@@ -548,9 +550,12 @@ pub struct HandCashTreeApp {
     permission_draft: PermissionDraft,
     pending_permission: Option<PendingPermissionModal>,
     toast: Option<ToastNotice>,
+    notes_cache: Option<crate::notes::OpenedNotes>,
+    pending_delete_note_id: Option<String>,
     actions: ActionRegistry,
     wake_handle: Option<aeon_native::AeonWakeHandle>,
     patch_wake_spawned: bool,
+    watcher_stop: Arc<std::sync::atomic::AtomicBool>,
     auto_lock: crate::state::AutoLockTracker,
     scan_phase: ScanLoginPhase,
     swap_async_tx: std::sync::mpsc::Sender<SwapAsyncEvent>,
@@ -666,9 +671,12 @@ impl HandCashTreeApp {
             permission_draft: PermissionDraft::default(),
             pending_permission: current_pending_permission(),
             toast: None,
+            notes_cache: None,
+            pending_delete_note_id: None,
             actions: ActionRegistry::default(),
             wake_handle: None,
             patch_wake_spawned: false,
+            watcher_stop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             auto_lock: crate::state::AutoLockTracker::new(crate::state::now_ms() as u64),
             scan_phase: ScanLoginPhase::Idle,
             swap_async_tx: {
@@ -1064,11 +1072,17 @@ impl HandCashTreeApp {
         let svc_refresh = Arc::clone(svc);
         let snap_tx = self.snap_async_tx.clone();
         let wake_for_snap = wake.clone();
+        let stop_snap = Arc::clone(&self.watcher_stop);
         svc.engine.runtime_handle().spawn(async move {
             let mut rx = svc_refresh.subscribe_patches();
             let mut ticker = tokio::time::interval(std::time::Duration::from_secs(15));
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            // Skip immediate first tick because the initial snapshot was already read on unlock.
+            ticker.tick().await;
             loop {
+                if stop_snap.load(std::sync::atomic::Ordering::Acquire) {
+                    break;
+                }
                 tokio::select! {
                     res = rx.changed() => {
                         if res.is_err() {
@@ -1077,25 +1091,36 @@ impl HandCashTreeApp {
                     }
                     _ = ticker.tick() => {}
                 }
+                if stop_snap.load(std::sync::atomic::Ordering::Acquire) {
+                    break;
+                }
                 tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                if stop_snap.load(std::sync::atomic::Ordering::Acquire) {
+                    break;
+                }
                 let _ = rx.borrow_and_update();
                 let svc_bg = Arc::clone(&svc_refresh);
                 // A failed blocking read keeps the last UI snapshot; it never falls back to a UI-thread read.
                 let Ok(next) = tokio::task::spawn_blocking(move || svc_bg.read_snapshot()).await else {
                     continue;
                 };
-                if snap_tx.send(next).is_err() {
+                if stop_snap.load(std::sync::atomic::Ordering::Acquire) || snap_tx.send(next).is_err() {
                     break;
                 }
                 wake_for_snap.wake();
             }
         });
         // Periodic wake for idle / background auto-lock evaluation (HC-S45-02).
+        let stop_lock = Arc::clone(&self.watcher_stop);
         svc.engine.runtime_handle().spawn(async move {
             let mut ticker = tokio::time::interval(std::time::Duration::from_secs(15));
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            ticker.tick().await;
             loop {
                 ticker.tick().await;
+                if stop_lock.load(std::sync::atomic::Ordering::Acquire) {
+                    break;
+                }
                 wake.wake();
             }
         });
@@ -2975,6 +3000,8 @@ impl HandCashTreeApp {
                 if self.nav_section != sec || self.nav_child.is_some() {
                     self.settings_sub.clear_reveal();
                     self.dev_keys.clear_ephemeral();
+                    self.notes_cache = None;
+                    self.pending_delete_note_id = None;
                     self.nav_section = sec;
                     self.nav_child = None;
                     true
@@ -3045,6 +3072,13 @@ impl HandCashTreeApp {
                 }
                 let load_offers = matches!(child, NavChild::SwapOffers);
                 let refresh_dev_keys = matches!(child, NavChild::DevKeys);
+                let load_notes = matches!(child, NavChild::Notes);
+                self.pending_delete_note_id = None;
+                if load_notes {
+                    self.notes_cache = self.services.as_ref().map(|svc| svc.open_notes());
+                } else {
+                    self.notes_cache = None;
+                }
                 self.nav_child = Some(child);
                 if load_offers {
                     self.spawn_load_swap_offers();
@@ -3058,6 +3092,8 @@ impl HandCashTreeApp {
                 if self.nav_child.is_some() {
                     self.settings_sub.clear_reveal();
                     self.dev_keys.clear_ephemeral();
+                    self.notes_cache = None;
+                    self.pending_delete_note_id = None;
                     self.nav_child = None;
                     true
                 } else {
@@ -3261,6 +3297,8 @@ impl HandCashTreeApp {
                 self.settings_sub.clear_reveal();
                 self.settings_sub.device_auth_password_draft.clear();
                 self.dev_keys.clear_ephemeral();
+                self.notes_cache = None;
+                self.pending_delete_note_id = None;
                 self.session = None;
                 self.nav_child = None;
                 self.selected_coin = MarketCoin::Bsv;
@@ -3297,9 +3335,29 @@ impl HandCashTreeApp {
                 }
                 false
             }
-            TreeAction::DeleteNote(id) => {
+            TreeAction::RequestDeleteNote(id) => {
+                self.pending_delete_note_id = Some(id);
+                true
+            }
+            TreeAction::CancelDeleteNote => {
+                self.pending_delete_note_id = None;
+                true
+            }
+            TreeAction::ConfirmDeleteNote(id) => {
+                self.pending_delete_note_id = None;
                 if let Some(ref svc) = self.services {
-                    let _ = svc.delete_private_note(&id);
+                    match svc.delete_private_note(&id) {
+                        Ok(_) => {
+                            self.notes_cache = Some(svc.open_notes());
+                        }
+                        Err(err) => {
+                            self.toast = Some(ToastNotice {
+                                title: "Delete note failed".into(),
+                                body: Some(err),
+                                tone: "error".into(),
+                            });
+                        }
+                    }
                     return true;
                 }
                 false
@@ -5471,6 +5529,13 @@ impl HandCashTreeApp {
     }
 }
 
+impl Drop for HandCashTreeApp {
+    fn drop(&mut self) {
+        self.watcher_stop
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
 impl AeonTreeApp for HandCashTreeApp {
     fn init(&mut self, ctx: &mut TreeAppContext<'_>) {
         self.wake_handle = Some(ctx.wake_handle());
@@ -5557,6 +5622,8 @@ impl AeonTreeApp for HandCashTreeApp {
                                     dev_keys: &self.dev_keys,
                                     settings_sub: &self.settings_sub,
                                     toast: &self.toast,
+                                    notes_cache: &self.notes_cache,
+                                    pending_delete_note_id: &self.pending_delete_note_id,
                                     logo,
                                 },
                                 &mut self.actions,

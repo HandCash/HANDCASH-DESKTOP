@@ -348,12 +348,7 @@ fn write_lock() -> &'static Mutex<()> {
     STORE_WRITE_LOCK.get_or_init(|| Mutex::new(()))
 }
 
-fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
-}
+use crate::state::now_ms;
 
 #[derive(Serialize, Deserialize)]
 struct PersistedKey {
