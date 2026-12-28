@@ -99,6 +99,29 @@ fn settle_change_against_dust(
 
 pub const MAX_SPEND_BEEF_BYTES: usize = 16 * 1024 * 1024;
 
+fn annotate_insufficient_with_reserved(store: &AccountStore, err: EngineError) -> EngineError {
+    match err {
+        EngineError::InvalidParam(msg) if msg.starts_with("Insufficient funds:") => {
+            let reserved_sats = store
+                .balance_summary()
+                .map(|b| {
+                    b.displayed_sats
+                        .saturating_sub(b.spendable_sats)
+                        .saturating_sub(b.pending_change_sats)
+                })
+                .unwrap_or(0);
+            if reserved_sats > 0 {
+                EngineError::InvalidParam(format!(
+                    "{msg} ({reserved_sats} sats currently reserved by an in-flight transaction; retry shortly.)"
+                ))
+            } else {
+                EngineError::InvalidParam(msg)
+            }
+        }
+        other => other,
+    }
+}
+
 pub(crate) fn tx_is_locally_valid_in_store(store: &AccountStore, txid: &str) -> bool {
     let needle = txid.trim().to_ascii_lowercase();
     let Ok(Some((kind, bytes))) = store.get_tx_source_bytes_capped(&needle, MAX_SPEND_BEEF_BYTES) else {
@@ -1458,7 +1481,8 @@ impl WalletEngine {
             identity_hex.as_deref(),
             outputs,
             sat_per_kb,
-        )?;
+        )
+        .map_err(|e| annotate_insufficient_with_reserved(&store, e))?;
         let outpoints: Vec<String> = selection
             .selected
             .iter()
@@ -1685,7 +1709,7 @@ impl WalletEngine {
                                 if let Some(missing_err) = last_missing_err {
                                     return Err(map_spend_err(missing_err));
                                 }
-                                return Err(sel_err);
+                                return Err(annotate_insufficient_with_reserved(&store, sel_err));
                             }
                         };
                         let outpoints: Vec<String> = selection
