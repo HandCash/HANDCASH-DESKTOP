@@ -7644,27 +7644,91 @@ pub(crate) fn sync_held_handle_certificate(
     pinned_certifier: &str,
     deriver: Option<&KeyDeriver>,
 ) -> bool {
+    sync_held_handle_certificate_with_server_cert(
+        services,
+        identity_key,
+        wallet_cert,
+        pinned_certifier,
+        None,
+        deriver,
+    )
+}
+
+pub(crate) fn sync_held_handle_certificate_with_server_cert(
+    services: &AppServices,
+    identity_key: &str,
+    wallet_cert: Option<&Value>,
+    pinned_certifier: &str,
+    server_certificate: Option<&Value>,
+    deriver: Option<&KeyDeriver>,
+) -> bool {
     let mut certs = load_certificates(services, identity_key);
     let pinned_lower = pinned_certifier.to_ascii_lowercase();
     if let Some(raw) = wallet_cert {
-        let valid_cert = (|| -> Option<Value> {
-            let obj = raw.as_object()?;
-            let cert_type = obj.get("type")?.as_str()?;
-            let serial = obj.get("serialNumber")?.as_str().filter(|s| !s.is_empty())?;
-            let subject = obj.get("subject")?.as_str()?.to_ascii_lowercase();
-            let certifier = obj.get("certifier")?.as_str()?.to_ascii_lowercase();
-            let rev = obj.get("revocationOutpoint")?.as_str().filter(|s| !s.is_empty())?;
-            let sig = obj.get("signature")?.as_str().filter(|s| !s.is_empty())?;
-            let fields = obj.get("fields")?.as_object()?;
-            let keyring = obj.get("keyringForSubject")?.as_object()?;
+        let valid_cert = (|| -> Result<Value, String> {
+            let obj = raw
+                .as_object()
+                .ok_or_else(|| "walletCertificate is not a JSON object".to_string())?;
+            let cert_type = obj
+                .get("type")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "walletCertificate missing type".to_string())?;
+            let serial = obj
+                .get("serialNumber")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "walletCertificate missing serialNumber".to_string())?;
+            let subject = obj
+                .get("subject")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "walletCertificate missing subject".to_string())?
+                .to_ascii_lowercase();
+            let certifier = obj
+                .get("certifier")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "walletCertificate missing certifier".to_string())?
+                .to_ascii_lowercase();
+            let rev = obj
+                .get("revocationOutpoint")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "walletCertificate missing revocationOutpoint".to_string())?;
+            let sig = obj
+                .get("signature")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "walletCertificate missing signature".to_string())?;
+            let fields = obj
+                .get("fields")
+                .and_then(Value::as_object)
+                .ok_or_else(|| "walletCertificate missing fields".to_string())?;
+            let keyring = obj
+                .get("keyringForSubject")
+                .and_then(Value::as_object)
+                .ok_or_else(|| "walletCertificate missing keyringForSubject".to_string())?;
             if !fields.values().all(Value::is_string) || !keyring.values().all(Value::is_string) {
-                return None;
+                return Err("walletCertificate fields or keyringForSubject contain non-string values".to_string());
             }
-            if cert_type != BRC169_HANDLE_CERT_TYPE
-                || certifier != pinned_lower
-                || subject != identity_key.to_ascii_lowercase()
-            {
-                return None;
+            if cert_type != BRC169_HANDLE_CERT_TYPE {
+                return Err(format!("walletCertificate wrong type: {cert_type}"));
+            }
+            if subject != identity_key.to_ascii_lowercase() {
+                return Err(format!("walletCertificate subject {subject} != {identity_key}"));
+            }
+            if certifier != pinned_lower {
+                let delegated_cert = server_certificate.or_else(|| obj.get("serverCertificate"));
+                let delegated_ok = delegated_cert.is_some_and(|sc| {
+                    handcash_bitcoin::issuer::verify_server_certificate_delegation(
+                        sc,
+                        &certifier,
+                        &pinned_lower,
+                    )
+                });
+                if !delegated_ok {
+                    return Err(format!(
+                        "walletCertificate certifier {certifier} does not match pinned {pinned_lower} and lacks valid serverCertificate delegation"
+                    ));
+                }
             }
             let candidate = json!({
                 "type": cert_type,
@@ -7679,12 +7743,17 @@ pub(crate) fn sync_held_handle_certificate(
                 "_origin": "wallet",
             });
             // HC-S14-01 / HC-S15-05 / HC-S16-01: Verify BRC-52 signature & subject keyring before storing.
-            verify_brc52_certificate_and_keyring(&candidate, identity_key, deriver, true).ok()?;
-            Some(candidate)
+            verify_brc52_certificate_and_keyring(&candidate, identity_key, deriver, true)
+                .map_err(|(code, msg)| format!("walletCertificate BRC-52 verification failed ({code}): {msg}"))?;
+            Ok(candidate)
         })();
-        let Some(cert) = valid_cert else {
-            // Refuse forged/invalid walletCertificate without clobbering any existing valid cert.
-            return false;
+        let cert = match valid_cert {
+            Ok(c) => c,
+            Err(reason) => {
+                log::warn!("[handle-cert] sync_held_handle_certificate rejected: {reason}");
+                // Refuse forged/invalid walletCertificate without clobbering any existing valid cert.
+                return false;
+            }
         };
         let wanted_serial = cert.get("serialNumber").and_then(Value::as_str);
         // Multi-handle support: keep all previously held BRC-169 handle certificates
@@ -8222,11 +8291,12 @@ pub fn get_claimed_cloud_handle_verified_with_base(
                 .lock()
                 .ok()
                 .and_then(|g| g.as_ref().map(|s| s.deriver.clone()));
-            let _ = sync_held_handle_certificate(
+            let _ = sync_held_handle_certificate_with_server_cert(
                 services,
                 &local.identity_key,
                 Some(wc),
                 pinned_certifier,
+                data.get("serverCertificate"),
                 active_deriver.as_ref(),
             );
         }
@@ -8425,11 +8495,12 @@ pub fn upgrade_claimed_handle_iptnft_with_base(
         record_claimed_handle_ipt_activity(services, summary, &next.handle, ipt_info, "handcash");
     }
     if let Some(wc) = data.get("walletCertificate").filter(|v| !v.is_null()) {
-        let _ = sync_held_handle_certificate(
+        let _ = sync_held_handle_certificate_with_server_cert(
             services,
             &local.identity_key,
             Some(wc),
             pinned_certifier,
+            data.get("serverCertificate"),
             Some(deriver),
         );
     }

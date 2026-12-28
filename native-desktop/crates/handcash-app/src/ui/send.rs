@@ -123,22 +123,35 @@ pub fn SendPanel(
     let services = use_context::<Arc<AppServices>>();
     let solana_enabled = true;
     let send_chart = use_aeon_machine::<SendMachine>();
+    let initial_rec = initial_recipient.unwrap_or_default();
+    let initial_dev_wallet = if !initial_rec.is_empty() {
+        crate::dev_keys::find_own_dev_wallet_by_recipient(&services, &initial_rec)
+    } else {
+        None
+    };
+    let is_initial_dev_wallet = initial_dev_wallet.is_some();
+    let initial_dev_pk = initial_dev_wallet.map(|d| d.public_key);
     let mut solana_asset = use_signal(move || {
-        if accepted_coins == AcceptedCoins::All && solana_enabled && initial_coin == MarketCoin::Sol {
+        if !is_initial_dev_wallet
+            && accepted_coins == AcceptedCoins::All
+            && solana_enabled
+            && initial_coin == MarketCoin::Sol
+        {
             Some("sol".to_string())
         } else {
             None
         }
     });
     let mut ui_draft = use_signal(move || {
-        let start_coin = if accepted_coins == AcceptedCoins::All && initial_coin != MarketCoin::Sol {
+        let start_coin = if is_initial_dev_wallet {
+            MarketCoin::Bsv
+        } else if accepted_coins == AcceptedCoins::All && initial_coin != MarketCoin::Sol {
             initial_coin
         } else {
             MarketCoin::Bsv
         };
         (start_coin, SendUnit::Fiat, 0u64, 0u64, dock_trigger.peek().seq, None::<u64>, false)
     });
-    let initial_rec = initial_recipient.unwrap_or_default();
     let initial_chain = services
         .current_session_summary()
         .map(|s| s.chain)
@@ -147,6 +160,7 @@ pub fn SendPanel(
         if !initial_rec.is_empty() {
             send_chart.send(SendEvent::Edit(SendEdit {
                 to: Some(initial_rec.clone()),
+                payee_identity_key: initial_dev_pk.map(Some),
                 ..Default::default()
             }));
             let initial_ok = match classify_recipient(&initial_rec) {
@@ -276,7 +290,15 @@ pub fn SendPanel(
         None => avail_coin,
     };
 
-    let recipient_label = if is_bsv {
+    let matched_dev_wallet = if is_bsv {
+        crate::dev_keys::find_own_dev_wallet_by_recipient(&services, &raw_recipient)
+    } else {
+        None
+    };
+
+    let recipient_label = if let Some(ref dev) = matched_dev_wallet {
+        dev.label.clone()
+    } else if is_bsv {
         parsed_bsv_recipient
             .as_ref()
             .map(RecipientKind::display_label)
@@ -590,6 +612,12 @@ pub fn SendPanel(
                     let svc = Arc::clone(&svc_review);
                     let to = ctx.to.clone();
                     let memo = ctx.friend_label.clone().unwrap_or_default();
+                    let dev_wallet_toast_label = if cur_coin == MarketCoin::Bsv {
+                        crate::dev_keys::find_own_dev_wallet_by_recipient(&svc, &to)
+                            .map(|d| d.label)
+                    } else {
+                        None
+                    };
                     if cur_coin == MarketCoin::Bsv {
                         spawn(async move {
                             let svc_bg = Arc::clone(&svc);
@@ -606,8 +634,12 @@ pub fn SendPanel(
                                     } else {
                                         txid
                                     };
+                                    let title = match dev_wallet_toast_label {
+                                        Some(label) => format!("Sent to {label}"),
+                                        None => "Sent BSV".into(),
+                                    };
                                     toast.set(Some(ToastNotice {
-                                        title: "Sent BSV".into(),
+                                        title,
                                         body: Some(format!("Transaction {short_txid}")),
                                         tone: "success",
                                     }));
@@ -755,9 +787,28 @@ pub fn SendPanel(
                                         }
                                     }
                                     if recipient_valid {
-                                        p { class: "send-resolved", aria_live: "polite",
-                                            "Sending to "
-                                            strong { "{recipient_label}" }
+                                        if let Some(ref dev) = matched_dev_wallet {
+                                            div { class: "send-resolved", aria_live: "polite",
+                                                span { class: "send-resolved-header",
+                                                    "Sending to "
+                                                    strong { "{dev.label}" }
+                                                    span {
+                                                        class: "dev-wallet-badge",
+                                                        "data-aeon-part": "dev-wallet-badge",
+                                                        "Dev wallet"
+                                                    }
+                                                }
+                                                span {
+                                                    class: "mono send-resolved-key",
+                                                    title: "{dev.public_key}",
+                                                    "{crate::state::truncate_mid(&dev.public_key, 10)}"
+                                                }
+                                            }
+                                        } else {
+                                            p { class: "send-resolved", aria_live: "polite",
+                                                "Sending to "
+                                                strong { "{recipient_label}" }
+                                            }
                                         }
                                     }
                                     if !matching_friends.is_empty() {
@@ -942,9 +993,28 @@ pub fn SendPanel(
                             }
 
                             div { class: "send-side",
-                                p { class: "send-resolved",
-                                    "Sending to "
-                                    strong { "{recipient_label}" }
+                                if let Some(ref dev) = matched_dev_wallet {
+                                    div { class: "send-resolved",
+                                        span { class: "send-resolved-header",
+                                            "Sending to "
+                                            strong { "{dev.label}" }
+                                            span {
+                                                class: "dev-wallet-badge",
+                                                "data-aeon-part": "dev-wallet-badge",
+                                                "Dev wallet"
+                                            }
+                                        }
+                                        span {
+                                            class: "mono send-resolved-key",
+                                            title: "{dev.public_key}",
+                                            "{crate::state::truncate_mid(&dev.public_key, 10)}"
+                                        }
+                                    }
+                                } else {
+                                    p { class: "send-resolved",
+                                        "Sending to "
+                                        strong { "{recipient_label}" }
+                                    }
                                 }
                                 p { class: "send-eta-row", "data-ready": "",
                                     span { class: "send-eta-label", "Arrival" }
@@ -997,14 +1067,25 @@ pub fn SendPanel(
                                 }
                                 div { class: "send-side",
                                     p { class: "send-confirm-to",
-                                        "to "
-                                        strong { "{recipient_label}" }
+                                        span { class: "send-resolved-header",
+                                            "to "
+                                            strong { "{recipient_label}" }
+                                            if matched_dev_wallet.is_some() {
+                                                span {
+                                                    class: "dev-wallet-badge",
+                                                    "data-aeon-part": "dev-wallet-badge",
+                                                    "Dev wallet"
+                                                }
+                                            }
+                                        }
                                     }
-                                    p { class: "mono send-confirm-address", "{target_raw}" }
+                                    p { class: "mono send-confirm-address", title: "{target_raw}", "{target_raw}" }
                                     p {
                                         class: "send-confirm-note",
                                         "data-aeon-state": "ready",
-                                        if is_bsv {
+                                        if matched_dev_wallet.as_ref().is_some_and(|d| d.has_wallet) {
+                                            "Ready to sign, broadcast via Arcade, and credit your dev wallet."
+                                        } else if is_bsv {
                                             "Ready to sign and broadcast via Arcade."
                                         } else {
                                             "Ready to sign and broadcast on the {coin.name()} network."

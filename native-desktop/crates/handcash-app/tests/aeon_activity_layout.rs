@@ -133,6 +133,18 @@ fn populated_activity_snapshot() -> WalletSnapshot {
             app_origin: None,
             sort_ts_ms: now - 300_000_000,
         },
+        ActivityRow {
+            activity_id: "tx:dev-send".into(),
+            txid: Some("77".repeat(32)),
+            kind: "send".into(),
+            direction: "out".into(),
+            satoshis: -12_500,
+            status: "confirmed".into(),
+            title: "Send to Dev Wallet 1".into(),
+            counterparty: None,
+            app_origin: None,
+            sort_ts_ms: now - 350_000_000,
+        },
     ];
     for i in 0..18u64 {
         rows.push(ActivityRow {
@@ -191,6 +203,13 @@ fn populated_activity_snapshot() -> WalletSnapshot {
             is_token: true,
             token_symbol: Some("REF".into()),
             token_amount_display: Some("1,000 REF".into()),
+            ..Default::default()
+        },
+    );
+    meta.insert(
+        "tx:dev-send".into(),
+        ActivityDisplayMeta {
+            dev_wallet_label: Some("Dev Wallet 1".into()),
             ..Default::default()
         },
     );
@@ -359,8 +378,11 @@ fn assert_list_aligned(label: &str, session: &AeonNativeSession, min_lists: usiz
             assert!((br.width - lr.width).abs() <= 1.5, "{label} ({parent_cls}) row {r_idx} width mismatch: {} vs list {}", br.width, lr.width);
             assert!((ir.height - br.height).abs() <= 0.5, "{label} ({parent_cls}) row {r_idx} li height {} != btn height {}", ir.height, br.height);
             assert!((icon_r.width - 36.0).abs() <= 0.5 && (icon_r.height - 36.0).abs() <= 0.5, "{label} row {r_idx} icon size drifted: {icon_r:?}");
+            assert!(find_desc_class(session, btn_id, "history-title-row").is_none(), "{label} ({parent_cls}) row {r_idx} must not render history-title-row");
+            assert!(find_desc_class(session, btn_id, "dev-wallet-badge--inline").is_none(), "{label} ({parent_cls}) row {r_idx} must not render dev-wallet-badge--inline");
             let min_title_h = if is_side { 17.5 } else { 18.5 };
             assert!(title_r.height >= min_title_h, "{label} ({parent_cls}) row {r_idx} title vertically crushed: {:.1} < {min_title_h}", title_r.height);
+            assert!(title_r.width >= 30.0, "{label} ({parent_cls}) row {r_idx} title collapsed horizontally: {:.1}px < 30.0", title_r.width);
             assert!(body_r.width >= 50.0, "{label} ({parent_cls}) row {r_idx} history-body collapsed to {:.1}px (row={:.1}, icon={:.1}, amt={:.1})", body_r.width, br.width, icon_r.width, amt_r.width);
             assert!(amt_r.x + amt_r.width >= br.x + br.width - 16.0, "{label} ({parent_cls}) row {r_idx} amount drifted left: amt_right={:.1} vs row_right={:.1}", amt_r.x + amt_r.width, br.x + br.width);
             let btn_cy = br.y + br.height * 0.5;

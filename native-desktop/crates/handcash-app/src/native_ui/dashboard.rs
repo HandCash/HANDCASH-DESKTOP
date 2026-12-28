@@ -22,11 +22,14 @@ use crate::swap_service::{fill_offer, parse_swap_asset};
 use crate::theme::AppearancePreference;
 use aeon_native::{ImageAttr, NodeId, TreeBuilder};
 
-#[derive(Debug, Clone, Default)]
+#[derive(Default)]
 pub struct SendDraft {
+    pub machine: crate::native_ui::MachineHost<handcash_machines::send::SendMachine>,
     pub recipient: String,
     pub amount_sats: String,
     pub status: Option<String>,
+    pub pending_units: Option<u64>,
+    pub busy: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -601,49 +604,151 @@ fn project_child(
                     .text(format!("Identity: {}", vm.profile.identity_key));
             }
             NavChild::Send(_) => {
+                use handcash_machines::send::SendState;
                 let send_title = format!("Send {}", vm.selected_coin.code());
                 let rec_placeholder = if vm.selected_coin == MarketCoin::Bsv {
                     "Recipient $handle, peerpay: URI, or address"
                 } else {
                     coin_address_hint(vm.selected_coin)
                 };
-                b.h2(panel).inline_style("margin:0;font-size:16px;").text(send_title);
-                let rec_id = b
-                    .input(panel)
-                    .class("field-input")
-                    .inline_style("width:100%;min-width:0;max-width:100%;box-sizing:border-box;")
-                    .attr("type", "text")
-                    .attr("placeholder", rec_placeholder)
-                    .attr("aria-label", "Recipient")
-                    .input_value(vm.send_draft.recipient.clone())
-                    .listener("input")
-                    .finish();
-                actions.on_input(rec_id, InputField::SendRecipient);
+                let matched_dev_wallet = if vm.selected_coin == MarketCoin::Bsv {
+                    crate::dev_keys::find_own_dev_wallet_by_recipient(
+                        vm.services,
+                        &vm.send_draft.recipient,
+                    )
+                } else {
+                    None
+                };
+                let send_state = *vm.send_draft.machine.state();
+                b.h2(panel)
+                    .inline_style("margin:0;font-size:16px;")
+                    .text(send_title);
+                match send_state {
+                    SendState::Confirming | SendState::Handoff => {
+                        let to_trimmed = vm.send_draft.recipient.trim();
+                        let primary_label = matched_dev_wallet
+                            .as_ref()
+                            .map(|d| d.label.clone())
+                            .unwrap_or_else(|| {
+                                crate::machines::classify_recipient(to_trimmed)
+                                    .map(|k| k.display_label())
+                                    .unwrap_or_else(|| to_trimmed.to_string())
+                            });
+                        b.div(panel)
+                            .class("send-confirm-to")
+                            .inline_style("display:flex;align-items:center;flex-wrap:wrap;gap:6px;")
+                            .children(|b, row| {
+                                b.span(row).text(format!("To: {primary_label}"));
+                                if matched_dev_wallet.is_some() {
+                                    b.span(row)
+                                        .class("dev-wallet-badge")
+                                        .attr("data-aeon-part", "dev-wallet-badge")
+                                        .text("Dev wallet");
+                                }
+                            });
+                        let secondary_key = matched_dev_wallet
+                            .as_ref()
+                            .map(|d| d.public_key.as_str())
+                            .unwrap_or(to_trimmed);
+                        if !secondary_key.is_empty() {
+                            b.p(panel)
+                                .class("mono send-confirm-address")
+                                .inline_style("margin:0;font-size:12px;opacity:0.75;")
+                                .text(secondary_key.to_string());
+                        }
+                        if let Some(ref status) = vm.send_draft.status {
+                            b.p(panel)
+                                .inline_style("margin:0;font-size:13px;opacity:0.85;")
+                                .text(status.clone());
+                        }
+                        b.div(panel)
+                            .inline_style("display:flex;gap:8px;")
+                            .children(|b, row| {
+                                let back_btn = b
+                                    .button(row)
+                                    .class("btn btn-ghost")
+                                    .clickable()
+                                    .text("Back")
+                                    .finish();
+                                if !vm.send_draft.busy {
+                                    actions.on_click(back_btn, TreeAction::BackFromSend);
+                                }
+                                let confirm_btn = b
+                                    .button(row)
+                                    .class("btn btn-primary")
+                                    .clickable()
+                                    .text(if vm.send_draft.busy || matches!(send_state, SendState::Handoff) {
+                                        "Sending…"
+                                    } else {
+                                        "Confirm send"
+                                    })
+                                    .finish();
+                                if !vm.send_draft.busy && matches!(send_state, SendState::Confirming) {
+                                    actions.on_click(confirm_btn, TreeAction::ConfirmSend);
+                                }
+                            });
+                    }
+                    _ => {
+                        let rec_id = b
+                            .input(panel)
+                            .class("field-input")
+                            .inline_style("width:100%;min-width:0;max-width:100%;box-sizing:border-box;")
+                            .attr("type", "text")
+                            .attr("placeholder", rec_placeholder)
+                            .attr("aria-label", "Recipient")
+                            .input_value(vm.send_draft.recipient.clone())
+                            .listener("input")
+                            .finish();
+                        actions.on_input(rec_id, InputField::SendRecipient);
 
-                let amt_id = b
-                    .input(panel)
-                    .class("field-input")
-                    .inline_style("width:100%;min-width:0;max-width:100%;box-sizing:border-box;")
-                    .attr("type", "text")
-                    .attr("placeholder", format!("Amount ({})", vm.fiat_code.iso()))
-                    .attr("aria-label", format!("Amount in {}", vm.fiat_code.iso()))
-                    .input_value(vm.send_draft.amount_sats.clone())
-                    .listener("input")
-                    .finish();
-                actions.on_input(amt_id, InputField::SendAmount);
+                        if let Some(ref dev) = matched_dev_wallet {
+                            b.div(panel)
+                                .class("send-resolved")
+                                .inline_style("display:flex;flex-direction:column;gap:2px;")
+                                .children(|b, wrap| {
+                                    b.div(wrap)
+                                        .class("send-resolved-header")
+                                        .inline_style("display:flex;align-items:center;flex-wrap:wrap;gap:6px;")
+                                        .children(|b, hdr| {
+                                            b.span(hdr).text(format!("Sending to {}", dev.label));
+                                            b.span(hdr)
+                                                .class("dev-wallet-badge")
+                                                .attr("data-aeon-part", "dev-wallet-badge")
+                                                .text("Dev wallet");
+                                        });
+                                    b.span(wrap)
+                                        .class("mono send-resolved-key")
+                                        .inline_style("font-size:12px;opacity:0.75;")
+                                        .text(crate::state::truncate_mid(&dev.public_key, 10));
+                                });
+                        }
 
-                if let Some(ref status) = vm.send_draft.status {
-                    b.p(panel)
-                        .inline_style("margin:0;font-size:13px;opacity:0.85;")
-                        .text(status.clone());
+                        let amt_id = b
+                            .input(panel)
+                            .class("field-input")
+                            .inline_style("width:100%;min-width:0;max-width:100%;box-sizing:border-box;")
+                            .attr("type", "text")
+                            .attr("placeholder", format!("Amount ({})", vm.fiat_code.iso()))
+                            .attr("aria-label", format!("Amount in {}", vm.fiat_code.iso()))
+                            .input_value(vm.send_draft.amount_sats.clone())
+                            .listener("input")
+                            .finish();
+                        actions.on_input(amt_id, InputField::SendAmount);
+
+                        if let Some(ref status) = vm.send_draft.status {
+                            b.p(panel)
+                                .inline_style("margin:0;font-size:13px;opacity:0.85;")
+                                .text(status.clone());
+                        }
+                        let submit_id = b
+                            .button(panel)
+                            .class("btn btn-primary")
+                            .clickable()
+                            .text("Review send")
+                            .finish();
+                        actions.on_click(submit_id, TreeAction::ReviewSend);
+                    }
                 }
-                let submit_id = b
-                    .button(panel)
-                    .class("btn btn-primary")
-                    .clickable()
-                    .text("Review send")
-                    .finish();
-                actions.on_click(submit_id, TreeAction::ReviewSend);
             }
             NavChild::Swap => project_swap_panel(b, panel, vm, actions),
             NavChild::SwapOffers => {
@@ -816,9 +921,37 @@ fn project_child(
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                     {
-                        b.p(panel)
-                            .inline_style("font-size:12px;opacity:0.85;")
-                            .text(format!("Counterparty: {cp}"));
+                        let matched_dev = meta
+                            .and_then(|m| {
+                                m.dev_wallet_label
+                                    .as_ref()
+                                    .map(|lbl| (lbl.clone(), m.dev_wallet_pubkey.clone()))
+                            })
+                            .or_else(|| {
+                                crate::dev_keys::find_own_dev_wallet_by_counterparty(vm.services, cp)
+                                    .map(|d| (d.label, Some(d.public_key)))
+                            });
+                        if let Some((dev_label, dev_pk)) = matched_dev {
+                            b.div(panel)
+                                .inline_style("display:flex;align-items:center;flex-wrap:wrap;gap:6px;font-size:12px;")
+                                .children(|b, row| {
+                                    b.span(row).text(format!("Counterparty: {dev_label}"));
+                                    b.span(row)
+                                        .class("dev-wallet-badge")
+                                        .attr("data-aeon-part", "dev-wallet-badge")
+                                        .text("Dev wallet");
+                                    if let Some(pk) = dev_pk {
+                                        b.span(row)
+                                            .class("mono")
+                                            .inline_style("opacity:0.75;")
+                                            .text(crate::state::truncate_mid(&pk, 10));
+                                    }
+                                });
+                        } else {
+                            b.p(panel)
+                                .inline_style("font-size:12px;opacity:0.85;")
+                                .text(format!("Counterparty: {cp}"));
+                        }
                     }
                     if let Some(origin) = row
                         .app_origin
@@ -961,7 +1094,7 @@ fn project_child(
             }
             NavChild::Notes => {
                 b.h2(panel).inline_style("margin:0;font-size:16px;").text("Notes");
-                let notes = vm.services.list_notes();
+                let notes = vm.services.open_notes().notes;
                 if notes.is_empty() {
                     b.p(panel)
                         .class("empty-state")

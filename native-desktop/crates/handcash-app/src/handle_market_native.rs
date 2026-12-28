@@ -113,6 +113,198 @@ fn save_claimed_handle_record_with_ipt(
     brc100_native::upsert_claimed_cloud_handle(services, profile, &state);
 }
 
+/// Returns `true` when `wire_json` is a BRC-CLOUD `bnt` messagebox
+/// server-issued handle binding delivery (`v: 1, t: "handle-delivery"`).
+pub(crate) fn is_handle_delivery_wire(wire_json: &str) -> bool {
+    serde_json::from_str::<Value>(wire_json).is_ok_and(|wire| {
+        wire.get("v").and_then(Value::as_u64) == Some(1)
+            && wire.get("t").and_then(Value::as_str) == Some("handle-delivery")
+    })
+}
+
+/// Ingest a server-delivered BRC-169 / BRC-253 handle binding received via the `bnt`
+/// messagebox. Cryptographically verifies the handle certificate against the pinned
+/// domain certifier (with optional `serverCertificate` delegation), verifies and stores
+/// `walletCertificate` if present (also supporting `serverCertificate` delegation),
+/// verifies compact `iptnft` metadata, persists the handle record, and records activity.
+pub(crate) fn ingest_inbound_handle_delivery_wire(
+    services: &AppServices,
+    summary: &SessionSummary,
+    deriver: &handcash_primitives::keys::KeyDeriver,
+    sender_ik: &str,
+    wire_json: &str,
+) -> Result<bool, String> {
+    ingest_inbound_handle_delivery_wire_with_pinned(
+        services,
+        summary,
+        deriver,
+        sender_ik,
+        wire_json,
+        brc100_native::HOME_HANDLE_CERTIFIER_PUB,
+    )
+}
+
+fn ingest_inbound_handle_delivery_wire_with_pinned(
+    services: &AppServices,
+    summary: &SessionSummary,
+    deriver: &handcash_primitives::keys::KeyDeriver,
+    sender_ik: &str,
+    wire_json: &str,
+    pinned_certifier: &str,
+) -> Result<bool, String> {
+    let res = ingest_inbound_handle_delivery_wire_inner(
+        services,
+        summary,
+        deriver,
+        sender_ik,
+        wire_json,
+        pinned_certifier,
+    );
+    if let Err(ref err) = res {
+        log::warn!(
+            "[handle-delivery] ingest_inbound_handle_delivery_wire rejected (sender={}): {err}",
+            sender_ik.trim()
+        );
+        services.host_log.append(
+            "warn",
+            "handle-delivery",
+            &format!("rejected (sender={}): {err}", sender_ik.trim()),
+        );
+    }
+    res
+}
+
+fn ingest_inbound_handle_delivery_wire_inner(
+    services: &AppServices,
+    summary: &SessionSummary,
+    deriver: &handcash_primitives::keys::KeyDeriver,
+    sender_ik: &str,
+    wire_json: &str,
+    pinned_certifier: &str,
+) -> Result<bool, String> {
+    let wire: Value = serde_json::from_str(wire_json)
+        .map_err(|_| "INVALID: malformed handle-delivery JSON".to_string())?;
+    if wire.get("v").and_then(Value::as_u64) != Some(1)
+        || wire.get("t").and_then(Value::as_str) != Some("handle-delivery")
+    {
+        return Err("INVALID: unsupported handle-delivery message type".to_string());
+    }
+    let raw_handle = wire
+        .get("handle")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "INVALID: missing handle in handle-delivery".to_string())?;
+    let handle = brc100_native::normalize_handle_name(raw_handle);
+    if handle.is_empty() {
+        return Err("INVALID: empty handle in handle-delivery".to_string());
+    }
+    let identity_key = wire
+        .get("identityKey")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    let active_ik = summary.identity_key.trim().to_ascii_lowercase();
+    if identity_key.is_empty() || identity_key != active_ik {
+        return Err("INVALID: handle-delivery identityKey does not match active account".to_string());
+    }
+    let domain = wire
+        .get("domain")
+        .and_then(Value::as_str)
+        .unwrap_or(brc100_native::HOME_HANDLE_DOMAIN)
+        .trim()
+        .to_ascii_lowercase();
+    let display = wire
+        .get("display")
+        .and_then(Value::as_str)
+        .map(ToString::to_string)
+        .unwrap_or_else(|| format!("@{handle}@{domain}"));
+    let raw_certificate = wire
+        .get("certificate")
+        .cloned()
+        .filter(|v| !v.is_null())
+        .ok_or_else(|| "INVALID: handle-delivery missing certificate".to_string())?;
+    let is_home_domain =
+        domain == brc100_native::HOME_HANDLE_DOMAIN || domain == HOME_HANDLE_DOMAIN;
+    let pinned = is_home_domain.then_some(pinned_certifier);
+    let verified_cert = match brc100_native::verify_handle_certificate_with_server_cert(
+        &raw_certificate,
+        &handle,
+        &domain,
+        &identity_key,
+        pinned,
+        wire.get("serverCertificate"),
+    ) {
+        brc100_native::HandleCertificateVerdict::Verified(c) => c,
+        brc100_native::HandleCertificateVerdict::Refused(reason) => {
+            return Err(format!(
+                "INVALID: handle-delivery certificate verification failed ({reason})"
+            ));
+        }
+    };
+    let sender_norm = sender_ik.trim().to_ascii_lowercase();
+    let certifier_norm = verified_cert
+        .get("certifier")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let pinned_norm = pinned_certifier.trim().to_ascii_lowercase();
+    if sender_norm.is_empty() || (sender_norm != certifier_norm && sender_norm != pinned_norm) {
+        return Err("INVALID: handle-delivery sender is not the handle certifier".to_string());
+    }
+    if let Some(wc) = wire.get("walletCertificate").filter(|v| !v.is_null()) {
+        if !brc100_native::sync_held_handle_certificate_with_server_cert(
+            services,
+            &identity_key,
+            Some(wc),
+            pinned_certifier,
+            wire.get("serverCertificate"),
+            Some(deriver),
+        ) {
+            return Err("INVALID: handle-delivery walletCertificate failed verification".to_string());
+        }
+    }
+    let has_iptnft = wire.get("iptnft").is_some_and(Value::is_object);
+    let server_ipt = brc100_native::parse_claimed_handle_ipt(&wire, &handle, &identity_key);
+    if has_iptnft && server_ipt.is_none() {
+        return Err("INVALID: handle-delivery iptnft failed verification".to_string());
+    }
+    let existing = brc100_native::read_claimed_cloud_handles(services, summary)
+        .into_iter()
+        .find(|h| h.handle.eq_ignore_ascii_case(&handle));
+    let already_present = existing.as_ref().is_some_and(|e| {
+        let cert_matches = e.certificate.as_ref() == Some(&verified_cert);
+        let ipt_matches = match (&e.ipt, &server_ipt) {
+            (_, None) => true,
+            (Some(a), Some(b)) => a.outpoint == b.outpoint && a.asset_id == b.asset_id,
+            (None, Some(_)) => false,
+        };
+        cert_matches && ipt_matches
+    });
+    let issued = HandleIssueResult {
+        handle: handle.clone(),
+        domain,
+        display,
+        identity_key,
+        certificate: verified_cert,
+        ipt_asset_id: server_ipt.as_ref().map(|i| i.asset_id.clone()),
+        ipt_txid: server_ipt.as_ref().and_then(|i| i.txid.clone()),
+        ipt_outpoint: server_ipt.as_ref().map(|i| i.outpoint.clone()),
+    };
+    save_claimed_handle_record_with_ipt(services, summary, &issued, server_ipt.as_ref());
+    if !already_present {
+        if let Some(ref ipt_info) = server_ipt {
+            brc100_native::record_claimed_handle_ipt_activity(
+                services,
+                summary,
+                &issued.handle,
+                ipt_info,
+                WALLET_ORIGIN,
+            );
+        }
+    }
+    Ok(!already_present)
+}
+
 /// Account-scoped durable `HandlePurchaseStore` backed by `services.durable`.
 pub struct AppHandlePurchaseStore {
     services: Arc<AppServices>,
@@ -755,11 +947,12 @@ impl HandleMarketProvider for WalletHandleMarketProvider {
                     .lock()
                     .ok()
                     .and_then(|g| g.as_ref().map(|s| s.deriver.clone()));
-                if !brc100_native::sync_held_handle_certificate(
+                if !brc100_native::sync_held_handle_certificate_with_server_cert(
                     &self.services,
                     &returned_ik,
                     Some(wc),
                     &self.pinned_certifier,
+                    claim_data.get("serverCertificate"),
                     active_deriver.as_ref(),
                 ) {
                     return Err(HandleIssueError::new(
@@ -2171,6 +2364,254 @@ mod tests {
         let from_tx = crate::bnt_native::read_handle_card_from_deploy_script(&deploy_tx.outputs[0].locking_script)
             .expect("decode embedded GLB + image from deploy tx output 0");
         assert_eq!(from_tx, token);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn sign_test_brc169_wallet_cert(
+        certifier_sk: &SecretKeyBytes,
+        handle: &str,
+        domain: &str,
+        subject_ik: &str,
+    ) -> Value {
+        use base64::Engine as _;
+        use handcash_primitives::encoding::{decode_hex, encode_hex, sha256};
+        use handcash_primitives::keys::{sign_ecdsa_der, Counterparty, KeyDeriver};
+        let cert_type = brc100_native::BRC169_HANDLE_CERT_TYPE;
+        let serial_bytes = sha256(format!("wallet-serial:{handle}:{domain}:{subject_ik}").as_bytes());
+        let serial = base64::engine::general_purpose::STANDARD.encode(serial_bytes);
+        let certifier_pub = certifier_sk.public_key_hex().unwrap().to_ascii_lowercase();
+        let rev = format!("{}.0", "00".repeat(32));
+        let kd = KeyDeriver::new(certifier_sk.clone());
+        let subject_cp = Counterparty::PublicKeyHex(subject_ik.to_ascii_lowercase());
+        let mut fields_map = serde_json::Map::new();
+        let mut keyring_map = serde_json::Map::new();
+        let mut pre = Vec::new();
+        pre.extend_from_slice(&base64::engine::general_purpose::STANDARD.decode(cert_type).unwrap());
+        pre.extend_from_slice(&serial_bytes);
+        pre.extend_from_slice(&decode_hex(subject_ik).unwrap());
+        pre.extend_from_slice(&decode_hex(&certifier_pub).unwrap());
+        pre.extend_from_slice(&[0u8; 32]);
+        pre.push(0u8);
+        pre.push(2u8);
+        for (k, plain) in [("domain", domain), ("handle", handle)] {
+            let sym_key = sha256(format!("sym:{k}:{plain}").as_bytes());
+            let key_id = format!("{serial} {k}");
+            let enc_key = kd
+                .encrypt((2, "certificate field encryption"), &key_id, subject_cp.clone(), &sym_key)
+                .unwrap();
+            let enc_val_b64 = base64::engine::general_purpose::STANDARD.encode(plain.as_bytes());
+            let enc_key_b64 = base64::engine::general_purpose::STANDARD.encode(enc_key);
+            pre.push(k.len() as u8);
+            pre.extend_from_slice(k.as_bytes());
+            pre.push(enc_val_b64.len() as u8);
+            pre.extend_from_slice(enc_val_b64.as_bytes());
+            fields_map.insert(k.to_string(), Value::String(enc_val_b64));
+            keyring_map.insert(k.to_string(), Value::String(enc_key_b64));
+        }
+        let sig_key_id = format!("{cert_type} {serial}");
+        let derived = kd
+            .derive_private_key((2, "certificate signature"), &sig_key_id, Counterparty::Anyone)
+            .unwrap();
+        let sig = sign_ecdsa_der(&derived, &sha256(&pre)).unwrap();
+        json!({
+            "type": cert_type,
+            "serialNumber": serial,
+            "subject": subject_ik.to_ascii_lowercase(),
+            "certifier": certifier_pub,
+            "revocationOutpoint": rev,
+            "fields": Value::Object(fields_map),
+            "keyringForSubject": Value::Object(keyring_map),
+            "signature": encode_hex(&sig),
+        })
+    }
+
+    fn sign_test_server_delegation_cert(
+        root_sk: &SecretKeyBytes,
+        server_pub: &str,
+    ) -> Value {
+        use base64::Engine as _;
+        use handcash_primitives::encoding::{decode_hex, encode_hex, sha256};
+        use handcash_primitives::keys::{Counterparty, KeyDeriver};
+        use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM};
+        let cert_type = handcash_bitcoin::issuer::dev_server_cert_type();
+        let type_bytes = base64::engine::general_purpose::STANDARD.decode(&cert_type).unwrap();
+        let serial_bytes = sha256(format!("server-serial:{server_pub}").as_bytes());
+        let serial_b64 = base64::engine::general_purpose::STANDARD.encode(serial_bytes);
+        let root_pub = root_sk.public_key_hex().unwrap().to_ascii_lowercase();
+        let kd = KeyDeriver::new(root_sk.clone());
+        let mut fields_map = serde_json::Map::new();
+        let mut keyring_map = serde_json::Map::new();
+        let mut pre = Vec::new();
+        pre.extend_from_slice(&type_bytes);
+        pre.extend_from_slice(&serial_bytes);
+        pre.extend_from_slice(&decode_hex(server_pub).unwrap());
+        pre.extend_from_slice(&decode_hex(&root_pub).unwrap());
+        pre.extend_from_slice(&[0u8; 32]);
+        pre.push(0u8);
+        pre.push(1u8);
+        let fname = "role";
+        let sym_key = sha256(b"role-sym-key");
+        let nonce_bytes = [7u8; 12];
+        let mut in_out = b"server-wallet".to_vec();
+        let key = LessSafeKey::new(UnboundKey::new(&AES_256_GCM, &sym_key).unwrap());
+        key.seal_in_place_append_tag(Nonce::assume_unique_for_key(nonce_bytes), Aad::empty(), &mut in_out).unwrap();
+        let mut enc_field = Vec::with_capacity(12 + in_out.len());
+        enc_field.extend_from_slice(&nonce_bytes);
+        enc_field.extend_from_slice(&in_out);
+        let enc_field_b64 = base64::engine::general_purpose::STANDARD.encode(&enc_field);
+        let enc_key = kd
+            .encrypt(
+                (2, "certificate field encryption"),
+                &format!("{serial_b64} {fname}"),
+                Counterparty::Anyone,
+                &sym_key,
+            )
+            .unwrap();
+        let enc_key_b64 = base64::engine::general_purpose::STANDARD.encode(&enc_key);
+        pre.push(fname.len() as u8);
+        pre.extend_from_slice(fname.as_bytes());
+        pre.push(enc_field_b64.len() as u8);
+        pre.extend_from_slice(enc_field_b64.as_bytes());
+        fields_map.insert(fname.to_string(), Value::String(enc_field_b64));
+        keyring_map.insert(fname.to_string(), Value::String(enc_key_b64));
+        let sig_der = kd
+            .create_signature(
+                (2, "certificate signature"),
+                &format!("{cert_type} {serial_b64}"),
+                Counterparty::Anyone,
+                Some(&pre),
+                None,
+            )
+            .unwrap();
+        json!({
+            "type": cert_type,
+            "serialNumber": serial_b64,
+            "subject": server_pub.to_ascii_lowercase(),
+            "certifier": root_pub,
+            "revocationOutpoint": format!("{}.0", "00".repeat(32)),
+            "fields": Value::Object(fields_map),
+            "keyring": Value::Object(keyring_map),
+            "signature": encode_hex(&sig_der),
+        })
+    }
+
+    #[test]
+    fn handle_delivery_wire_verifies_delegated_cert_wallet_cert_and_ipt() {
+        let dir = temp_dir("handle-delivery-delegated");
+        let svc = AppServices::open_in(dir.clone(), false).unwrap();
+        let (profile, _) = svc
+            .create_vault("delivery_v", "passphrase123", "test")
+            .unwrap();
+        let deriver = {
+            let guard = svc.session.lock().unwrap();
+            guard.as_ref().unwrap().deriver.clone()
+        };
+        let root_sk = SecretKeyBytes::from_bytes([0x31u8; 32]).unwrap();
+        let root_pub = root_sk.public_key_hex().unwrap().to_ascii_lowercase();
+        let server_sk = SecretKeyBytes::from_bytes([0x32u8; 32]).unwrap();
+        let server_pub = server_sk.public_key_hex().unwrap().to_ascii_lowercase();
+        let server_cert = sign_test_server_delegation_cert(&root_sk, &server_pub);
+        let cert = sign_test_brc169_cert(
+            &server_sk,
+            "handcash",
+            brc100_native::HOME_HANDLE_DOMAIN,
+            &profile.identity_key,
+        );
+        let wallet_cert = sign_test_brc169_wallet_cert(
+            &server_sk,
+            "handcash",
+            brc100_native::HOME_HANDLE_DOMAIN,
+            &profile.identity_key,
+        );
+        let wire_obj = json!({
+            "v": 1,
+            "t": "handle-delivery",
+            "handle": "handcash",
+            "domain": brc100_native::HOME_HANDLE_DOMAIN,
+            "display": format!("@handcash@{}", brc100_native::HOME_HANDLE_DOMAIN),
+            "identityKey": profile.identity_key,
+            "certificate": cert,
+            "walletCertificate": wallet_cert,
+            "serverCertificate": server_cert,
+            "iptnft": {
+                "version": 1,
+                "profile": "iptnft",
+                "handle": "handcash",
+                "domain": brc100_native::HOME_HANDLE_DOMAIN,
+                "identityKey": profile.identity_key,
+                "assetId": "b7d2f8268d734b6f6a2a61484247cf07b10224c0",
+                "deployOutpoint": format!("{}_0", "a".repeat(64)),
+                "tipOutpoint": format!("{}_0", "b".repeat(64)),
+                "beaconOutpoint": format!("{}_0", "c".repeat(64)),
+                "issuerIdentityKey": server_pub,
+                "feeMode": "user-paid"
+            }
+        });
+        let wire = wire_obj.to_string();
+        assert!(is_handle_delivery_wire(&wire));
+
+        // Spoofed sender is rejected.
+        let attacker_pub = SecretKeyBytes::from_bytes([0x44u8; 32])
+            .unwrap()
+            .public_key_hex()
+            .unwrap()
+            .to_ascii_lowercase();
+        let err = ingest_inbound_handle_delivery_wire_with_pinned(
+            &svc,
+            &profile,
+            &deriver,
+            &attacker_pub,
+            &wire,
+            &root_pub,
+        )
+        .unwrap_err();
+        assert!(err.starts_with("INVALID:"), "expected INVALID, got {err}");
+
+        // Missing serverCertificate fails closed for delegated certifier.
+        let mut missing_sc = wire_obj.clone();
+        missing_sc.as_object_mut().unwrap().remove("serverCertificate");
+        let err_missing_sc = ingest_inbound_handle_delivery_wire_with_pinned(
+            &svc,
+            &profile,
+            &deriver,
+            &server_pub,
+            &missing_sc.to_string(),
+            &root_pub,
+        )
+        .unwrap_err();
+        assert!(err_missing_sc.starts_with("INVALID:"), "expected INVALID without serverCertificate, got {err_missing_sc}");
+
+        // Delegated server certifier with valid serverCertificate + walletCertificate + iptnft succeeds.
+        let added = ingest_inbound_handle_delivery_wire_with_pinned(
+            &svc,
+            &profile,
+            &deriver,
+            &server_pub,
+            &wire,
+            &root_pub,
+        )
+        .expect("delegated handle-delivery should ingest");
+        assert!(added);
+        let handles = brc100_native::read_claimed_cloud_handles(&svc, &profile);
+        assert_eq!(handles.len(), 1);
+        assert_eq!(handles[0].handle, "handcash");
+        assert_eq!(
+            handles[0].ipt.as_ref().map(|i| i.asset_id.as_str()),
+            Some("b7d2f8268d734b6f6a2a61484247cf07b10224c0")
+        );
+
+        // Idempotent re-delivery returns Ok(false).
+        let duplicate = ingest_inbound_handle_delivery_wire_with_pinned(
+            &svc,
+            &profile,
+            &deriver,
+            &server_pub,
+            &wire,
+            &root_pub,
+        )
+        .expect("idempotent re-delivery");
+        assert!(!duplicate);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

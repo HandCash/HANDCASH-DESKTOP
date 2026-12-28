@@ -178,6 +178,140 @@ impl AuthFormState {
 const NO_KEYSTORE_COPY: &str = "Needs a system keyring on this computer, or anyone who can read its files could open this wallet.";
 const AUTH_ENTRY_TAGLINE: &str = "Exchange directly with peers.";
 
+/// Native Vello payment-mesh + emerald ambient glow backdrop for Auth & Bootstrap screens.
+///
+/// `aeon-native`'s CSS parser accepts one `radial-gradient(...)` per element, so the three
+/// ambient glows are stacked as individual absolute layers behind an inline SVG payment mesh
+/// (lines, nodes, and glowing pulse dots) sized for portrait mobile or landscape desktop.
+pub(crate) fn project_auth_backdrop(b: &mut TreeBuilder<'_>, auth_shell: NodeId, dark_mode: bool) {
+    let (vw, vh, node_count, max_dist) = if cfg!(any(target_os = "android", target_os = "ios")) {
+        (420.0_f32, 840.0_f32, 28usize, 132.0_f32)
+    } else {
+        (1200.0_f32, 800.0_f32, 34usize, 185.0_f32)
+    };
+
+    let mut rng: u64 = 0x5A17_C0DE_9E37_79B9;
+    let mut next_f32 = || -> f32 {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        ((rng >> 40) as f32) / ((1u32 << 24) as f32)
+    };
+    let mut nodes: Vec<(f32, f32, f32)> = Vec::with_capacity(node_count);
+    for _ in 0..node_count {
+        let x = next_f32() * vw;
+        let y = next_f32() * vh;
+        let r = next_f32() * 1.4 + 1.1;
+        nodes.push((x, y, r));
+    }
+    let mut edges: Vec<(f32, f32, f32, f32, f32)> = Vec::with_capacity(96);
+    let mut pulses: Vec<(f32, f32)> = Vec::with_capacity(8);
+    let max_d2 = max_dist * max_dist;
+    let edge_alpha_mul = if dark_mode { 0.28_f32 } else { 0.22_f32 };
+    for i in 0..nodes.len() {
+        let (ax, ay, _) = nodes[i];
+        for j in (i + 1)..nodes.len() {
+            let (bx, by, _) = nodes[j];
+            let dx = ax - bx;
+            let dy = ay - by;
+            let d2 = dx * dx + dy * dy;
+            if d2 < max_d2 {
+                let alpha = (1.0 - d2.sqrt() / max_dist) * edge_alpha_mul;
+                if alpha > 0.025 {
+                    edges.push((ax, ay, bx, by, alpha));
+                    if pulses.len() < 7 && (i + j) % 7 == 0 {
+                        let t = 0.28 + ((i * 13 + j * 7) % 5) as f32 * 0.12;
+                        pulses.push((ax + (bx - ax) * t, ay + (by - ay) * t));
+                    }
+                }
+            }
+        }
+    }
+
+    let (edge_color, node_color, pulse_core) = if dark_mode {
+        ("rgb(100,255,160)", "rgb(100,255,160)", "rgba(255,255,255,0.92)")
+    } else {
+        ("rgb(16,120,70)", "rgb(56,203,123)", "rgba(10,18,14,0.85)")
+    };
+
+    b.div(auth_shell)
+        .class("auth-shell-mesh")
+        .attr("aria-hidden", "true")
+        .attr("data-aeon-part", "backdrop")
+        .inline_style("position:absolute;inset:0;pointer-events:none;z-index:0;overflow:hidden;")
+        .children(|b, mesh| {
+            // Single radial-gradient per layer so aeon-native parses and paints every glow.
+            b.div(mesh)
+                .attr("aria-hidden", "true")
+                .inline_style("position:absolute;inset:0;pointer-events:none;background:radial-gradient(at 18% 22%, rgba(56,251,148,0.20) 0%, rgba(56,251,148,0.05) 42%, transparent 72%);");
+            b.div(mesh)
+                .attr("aria-hidden", "true")
+                .inline_style("position:absolute;inset:0;pointer-events:none;background:radial-gradient(at 84% 78%, rgba(56,251,148,0.16) 0%, rgba(16,185,129,0.04) 44%, transparent 72%);");
+            b.div(mesh)
+                .attr("aria-hidden", "true")
+                .inline_style("position:absolute;inset:0;pointer-events:none;background:radial-gradient(at 52% 48%, rgba(56,251,148,0.07) 0%, transparent 66%);");
+            b.svg(mesh)
+                .class("auth-mesh-canvas")
+                .attr("aria-hidden", "true")
+                .attr("data-aeon-part", "mesh")
+                .attr("viewBox", format!("0 0 {vw:.0} {vh:.0}"))
+                .attr("fill", "none")
+                .inline_style("position:absolute;inset:0;width:100%;height:100%;pointer-events:none;")
+                .children(|b, svg| {
+                    b.el(svg, "g")
+                        .attr("stroke", edge_color)
+                        .attr("stroke-width", "1")
+                        .children(|b, g| {
+                            for (x1, y1, x2, y2, alpha) in &edges {
+                                b.el(g, "line")
+                                    .attr("x1", format!("{x1:.1}"))
+                                    .attr("y1", format!("{y1:.1}"))
+                                    .attr("x2", format!("{x2:.1}"))
+                                    .attr("y2", format!("{y2:.1}"))
+                                    .attr("stroke-opacity", format!("{alpha:.3}"));
+                            }
+                        });
+                    b.el(svg, "g").children(|b, g| {
+                        for (px, py) in &pulses {
+                            b.el(g, "circle")
+                                .attr("cx", format!("{px:.1}"))
+                                .attr("cy", format!("{py:.1}"))
+                                .attr("r", "13")
+                                .attr("fill", node_color)
+                                .attr("fill-opacity", "0.18");
+                            b.el(g, "circle")
+                                .attr("cx", format!("{px:.1}"))
+                                .attr("cy", format!("{py:.1}"))
+                                .attr("r", "6")
+                                .attr("fill", node_color)
+                                .attr("fill-opacity", "0.48");
+                            b.el(g, "circle")
+                                .attr("cx", format!("{px:.1}"))
+                                .attr("cy", format!("{py:.1}"))
+                                .attr("r", "2.5")
+                                .attr("fill", pulse_core);
+                        }
+                    });
+                    b.el(svg, "g")
+                        .attr("fill", node_color)
+                        .attr("fill-opacity", "0.46")
+                        .children(|b, g| {
+                            for (nx, ny, nr) in &nodes {
+                                b.el(g, "circle")
+                                    .attr("cx", format!("{nx:.1}"))
+                                    .attr("cy", format!("{ny:.1}"))
+                                    .attr("r", format!("{nr:.2}"));
+                            }
+                        });
+                });
+        });
+    b.div(auth_shell)
+        .class("auth-shell-scrim")
+        .attr("aria-hidden", "true")
+        .attr("data-aeon-part", "scrim")
+        .inline_style("position:absolute;inset:0;pointer-events:none;z-index:1;background:radial-gradient(at 50% 45%, rgba(8,12,10,0.18) 0%, rgba(8,12,10,0.52) 100%);");
+}
+
 pub fn project_auth(
     builder: &mut TreeBuilder<'_>,
     shell_parent: NodeId,
@@ -229,19 +363,10 @@ pub fn project_auth(
                     .state(state_attr)
                     .children(|b, auth_shell| {
                         // Payment-mesh backdrop & scrim matching `ui/auth.rs` / `AuthMeshBackground.tsx`
-                        b.div(auth_shell)
-                            .class("auth-shell-mesh")
-                            .attr("aria-hidden", "true")
-                            .attr("data-aeon-part", "backdrop")
-                            .inline_style("position:absolute;inset:0;pointer-events:none;z-index:0;background:radial-gradient(ellipse 68% 58% at 18% 24%, rgba(56,251,148,0.16) 0%, rgba(56,251,148,0.03) 48%, transparent 74%),radial-gradient(ellipse 62% 54% at 84% 76%, rgba(56,251,148,0.14) 0%, rgba(16,185,129,0.04) 46%, transparent 72%),radial-gradient(ellipse 46% 40% at 52% 48%, rgba(56,251,148,0.06) 0%, transparent 70%);");
-                        b.div(auth_shell)
-                            .class("auth-shell-scrim")
-                            .attr("aria-hidden", "true")
-                            .attr("data-aeon-part", "scrim")
-                            .inline_style("position:absolute;inset:0;pointer-events:none;z-index:1;");
+                        project_auth_backdrop(b, auth_shell, true);
                         b.div(auth_shell)
                             .class("auth-shell-content")
-                            .inline_style("display:flex;flex-direction:column;gap:14px;width:384px;max-width:100%;min-width:0;box-sizing:border-box;")
+                            .inline_style("position:relative;z-index:2;display:flex;flex-direction:column;gap:14px;width:384px;max-width:100%;min-width:0;box-sizing:border-box;")
                             .children(|b, content| {
                                 project_brand_header(b, content, logo);
                                 if let Some(ref err) = form.error {

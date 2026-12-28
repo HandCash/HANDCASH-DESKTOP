@@ -426,7 +426,13 @@ pub fn dev_key_wallet_note(status: &DevWalletStatus, host: &str) -> String {
             format!("Stored on {host}. Only your server spends it.")
         }
         DevWalletStatus::Unreachable { error, .. } => {
-            if error.to_ascii_lowercase().contains("internal error") {
+            let lower = error.to_ascii_lowercase();
+            if lower.contains("http 401")
+                || lower.contains("err_auth_failed")
+                || lower.contains("authentication failed")
+            {
+                format!("Authentication failed on {host}: {error}")
+            } else if lower.contains("internal error") {
                 format!("{host} error: {error}")
             } else {
                 format!("Can’t reach {host}: {error}")
@@ -1365,6 +1371,149 @@ pub fn list_dev_keys(services: &AppServices) -> Vec<DevKeyView> {
     views
 }
 
+/// Recognized own developer wallet / key for Send Money, confirm, and Activity views.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwnDevWalletMatch {
+    /// 1-based developer key index (`0` for preserved legacy stubs).
+    pub n: u32,
+    /// Human-readable label (e.g. `"Dev Wallet 1"` or the key's custom / BAP name).
+    pub label: String,
+    /// Lowercase 66-hex compressed public key / identity key.
+    pub public_key: String,
+    /// True when this key has an isolated server wallet backed by Toolbox storage.
+    pub has_wallet: bool,
+    /// Storage host (e.g. `"handcash.io"`), when `has_wallet` is true.
+    pub storage_host: Option<String>,
+}
+
+/// Human-readable label for a developer wallet / key when shown as a payment recipient.
+pub fn dev_wallet_display_label(key: &DevKeyView) -> String {
+    if let Some(ref stub) = key.legacy_stub {
+        let label = stub.label.trim();
+        if !label.is_empty() {
+            return label.to_string();
+        }
+    }
+    if let Some(name) = key
+        .sign
+        .as_ref()
+        .and_then(|s| s.name.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return name.to_string();
+    }
+    if key.n > 0 {
+        format!("Dev Wallet {}", key.n)
+    } else {
+        "Dev Wallet".to_string()
+    }
+}
+
+pub fn own_dev_wallet_from_view(view: &DevKeyView) -> Option<OwnDevWalletMatch> {
+    let pk = view
+        .public_key
+        .as_deref()
+        .and_then(handcash_bitcoin::issuer::normalize_issuer_identity_key)?;
+    Some(OwnDevWalletMatch {
+        n: view.n,
+        label: dev_wallet_display_label(view),
+        public_key: pk,
+        has_wallet: view.wallet.is_some() && view.legacy_stub.is_none(),
+        storage_host: view.wallet.as_ref().map(|w| w.storage_host.clone()),
+    })
+}
+
+/// All own developer wallets / keys for the active account that have a derived public key.
+pub fn list_own_dev_wallets(services: &AppServices) -> Vec<OwnDevWalletMatch> {
+    list_dev_keys(services)
+        .iter()
+        .filter_map(own_dev_wallet_from_view)
+        .collect()
+}
+
+/// Find an own numbered developer key/wallet by its 1-based index `n`.
+pub fn find_own_dev_wallet_by_n(services: &AppServices, n: u32) -> Option<OwnDevWalletMatch> {
+    if n == 0 {
+        return None;
+    }
+    list_dev_keys(services)
+        .iter()
+        .find(|v| v.n == n && v.legacy_stub.is_none())
+        .and_then(own_dev_wallet_from_view)
+}
+
+/// Match a Send Money recipient string (66-hex identity key or `peerpay:<key>`) against
+/// the active account's own developer wallets.
+pub fn find_own_dev_wallet_by_recipient(
+    services: &AppServices,
+    raw: &str,
+) -> Option<OwnDevWalletMatch> {
+    let target = match crate::machines::classify_recipient(raw) {
+        Some(crate::machines::RecipientKind::IdentityKey(pk))
+        | Some(crate::machines::RecipientKind::PeerPay { identity_key: pk }) => {
+            handcash_bitcoin::issuer::normalize_issuer_identity_key(&pk)?
+        }
+        _ => return None,
+    };
+    list_own_dev_wallets(services)
+        .into_iter()
+        .find(|w| w.public_key == target)
+}
+
+fn parse_dev_wallet_number_label(raw: &str) -> Option<u32> {
+    let low = raw.trim().to_ascii_lowercase();
+    for prefix in ["dev wallet #", "dev wallet ", "dev key #", "dev key ", "key #", "key "] {
+        if let Some(rest) = low.strip_prefix(prefix) {
+            let n = rest.trim().parse::<u32>().ok()?;
+            if n > 0 {
+                return Some(n);
+            }
+        }
+    }
+    None
+}
+
+/// Match a counterparty string (raw identity key, `peerpay:` URI, legacy `"Dev key N"`,
+/// `"Dev Wallet N"`, or custom key label) against a pre-fetched list of own dev wallets.
+pub fn match_own_dev_wallet_counterparty<'a>(
+    wallets: &'a [OwnDevWalletMatch],
+    counterparty: &str,
+) -> Option<&'a OwnDevWalletMatch> {
+    let trimmed = counterparty.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(pk) = match crate::machines::classify_recipient(trimmed) {
+        Some(crate::machines::RecipientKind::IdentityKey(pk))
+        | Some(crate::machines::RecipientKind::PeerPay { identity_key: pk }) => {
+            handcash_bitcoin::issuer::normalize_issuer_identity_key(&pk)
+        }
+        _ => None,
+    } {
+        if let Some(found) = wallets.iter().find(|w| w.public_key == pk) {
+            return Some(found);
+        }
+    }
+    if let Some(n) = parse_dev_wallet_number_label(trimmed) {
+        if let Some(found) = wallets.iter().find(|w| w.n == n) {
+            return Some(found);
+        }
+    }
+    wallets
+        .iter()
+        .find(|w| w.label.eq_ignore_ascii_case(trimmed))
+}
+
+/// Convenience lookup resolving an Activity counterparty against the active account's dev wallets.
+pub fn find_own_dev_wallet_by_counterparty(
+    services: &AppServices,
+    counterparty: &str,
+) -> Option<OwnDevWalletMatch> {
+    let wallets = list_own_dev_wallets(services);
+    match_own_dev_wallet_counterparty(&wallets, counterparty).cloned()
+}
+
 /// If `issuer_key` matches one of this wallet's derived, BAP, or legacy HandCash dev keys,
 /// return `(bap_id, friendly_label, owner_identity_key)`.
 pub fn match_own_dev_key_issuer(
@@ -1740,6 +1889,20 @@ fn auth_url_for_endpoint(origin: &str, pathname: &str) -> String {
     let base = origin.trim_end_matches('/');
     let prefix = pathname.trim_end_matches('/');
     format!("{base}{prefix}/.well-known/auth")
+}
+
+/// Compute the pathname signed in BRC-104 `serialize_brc104_request`.
+/// Proxied `/v1/wallet-storage` endpoints (such as `https://handcash.io/services/v1/wallet-storage`)
+/// strip the mount prefix before forwarding to `handcash-wallet-storage`, which verifies BRC-104
+/// signatures against its upstream root pathname (`/`).
+fn signed_pathname_for_endpoint(pathname: &str) -> String {
+    let prefix = pathname.trim_end_matches('/');
+    let lower = prefix.to_ascii_lowercase();
+    if lower == "/v1/wallet-storage" || lower.ends_with("/v1/wallet-storage") {
+        "/".to_string()
+    } else {
+        pathname.to_string()
+    }
 }
 
 /// Build exact BRC-104 `SimplifiedFetchTransport` general response payload for verification.
@@ -2218,7 +2381,7 @@ fn create_action_rpc_params(
 struct ToolboxStorageClient {
     http: reqwest::Client,
     endpoint_url: String,
-    pathname: String,
+    signed_pathname: String,
     search: String,
     deriver: KeyDeriver,
     identity_key: String,
@@ -2312,10 +2475,11 @@ impl ToolboxStorageClient {
             expected_identity_key,
         )?;
 
+        let signed_pathname = signed_pathname_for_endpoint(&pathname);
         let mut client = Self {
             http,
             endpoint_url: endpoint_url.trim().to_string(),
-            pathname,
+            signed_pathname,
             search,
             deriver,
             identity_key,
@@ -2373,7 +2537,7 @@ impl ToolboxStorageClient {
         let payload = serialize_brc104_request(
             &request_id,
             "POST",
-            &self.pathname,
+            &self.signed_pathname,
             &self.search,
             &[("content-type", "application/json")],
             &body_bytes,
@@ -2991,15 +3155,23 @@ pub async fn refresh_dev_wallet_async(
     result
 }
 
-/// Fund a server wallet with a BRC-29 payment from this wallet, then internalize into its storage.
-pub async fn fund_dev_wallet_async(
+/// Persist a BRC-29 funding output in `DevKeyWallet.pending_funds`, immediately attempt
+/// Toolbox storage internalization (`internalize_brc29`), and refresh the dev wallet cache.
+///
+/// Used by the normal Send Money flow (`AppServices::send_bsv_async`) whenever the recipient
+/// is one of the user's own managed developer wallets, preserving the exact durable retry
+/// and internalization mechanics so the server wallet reliably detects and receives funds.
+pub async fn record_and_internalize_dev_wallet_fund_async(
     services: &AppServices,
     n: u32,
+    txid: &str,
+    atomic_beef: &[u8],
+    output_index: u32,
     satoshis: u64,
-) -> Result<String, String> {
-    if satoshis == 0 {
-        return Err("Amount must be greater than 0 satoshis.".into());
-    }
+    derivation_prefix: &str,
+    derivation_suffix: &str,
+    sender_identity_key: &str,
+) -> Result<(), String> {
     let record = require_record(services, n)?;
     let wallet = record
         .wallet
@@ -3007,112 +3179,54 @@ pub async fn fund_dev_wallet_async(
         .ok_or_else(|| format!("Key {n} has no wallet"))?;
     let server_key = private_key_for_record(services, &record)?
         .ok_or_else(|| format!("Present the identity Key {n} signs as to use it."))?;
-    let server_pubkey = server_key.public_key_hex().map_err(|e| e.to_string())?;
+    let chain = services
+        .current_session_summary()
+        .map(|s| s.chain)
+        .unwrap_or_else(|| "main".to_string());
 
-    if let Some(viewed_idx) = services.persisted_viewed_account_index() {
-        services.take_viewed_account_for_spend(viewed_idx).await?;
-    }
-    let (summary, account_id, generation, deriver) = {
-        let guard = services.session.lock().unwrap_or_else(|e| e.into_inner());
-        let active = guard
-            .as_ref()
-            .ok_or_else(|| "Unlock your wallet first.".to_string())?;
-        (
-            active.summary.clone(),
-            active.summary.account_id.clone(),
-            active.summary.generation,
-            active.deriver.clone(),
-        )
-    };
-    crate::native_services::ensure_holding_fresh(services).await?;
-
-    let mut p_bytes = [0u8; 16];
-    let mut s_bytes = [0u8; 16];
-    rand::rngs::OsRng.fill_bytes(&mut p_bytes);
-    rand::rngs::OsRng.fill_bytes(&mut s_bytes);
-    let derivation_prefix = base64::engine::general_purpose::STANDARD.encode(p_bytes);
-    let derivation_suffix = base64::engine::general_purpose::STANDARD.encode(s_bytes);
-    let key_id = format!("{derivation_prefix} {derivation_suffix}");
-    let derived_pub = deriver
-        .derive_public_key(
-            BRC29_PROTOCOL,
-            &key_id,
-            Counterparty::PublicKeyHex(server_pubkey.clone()),
-            false,
-        )
-        .map_err(|e| format!("Could not derive BRC-29 funding key: {e}"))?;
-    let locking_script = p2pkh_locking_script_from_pubkey(&derived_pub);
-
-    let send_res = services
-        .engine
-        .send_bsv(
-            handcash_engine::SendBsvRequest {
-                account_id: account_id.clone(),
-                generation,
-                outputs: vec![handcash_engine::SendOutputSpec {
-                    locking_script: locking_script.clone(),
-                    satoshis,
-                }],
-                description: "Fund dev wallet".into(),
-                counterparty: Some(format!("Dev key {n}")),
-                app_origin: None,
-                sat_per_kb: DEFAULT_SAT_PER_KB,
-                broadcast: true,
-                extra_inputs: Vec::new(),
-                extra_new_outputs: Vec::new(),
-                tx_type: None,
-                mark_items_dirty: false,
-            },
-            &deriver,
-        )
-        .await
-        .map_err(|e| e.to_string())?;
-
-    let txid = send_res.txid.to_ascii_lowercase();
-    let output_index = find_output_index_by_script(&send_res.atomic_beef, &txid, &locking_script)
-        .ok_or_else(|| {
-            format!(
-                "Could not locate funding output in transaction {}",
-                &txid[..txid.len().min(12)]
-            )
-        })?;
+    let txid_low = txid.trim().to_ascii_lowercase();
     let fund = PendingDevFund {
-        txid: txid.clone(),
+        txid: txid_low.clone(),
         output_index,
         satoshis,
-        derivation_prefix: derivation_prefix.clone(),
-        derivation_suffix: derivation_suffix.clone(),
+        derivation_prefix: derivation_prefix.to_string(),
+        derivation_suffix: derivation_suffix.to_string(),
     };
     update_wallet(services, n, |w| {
-        w.pending_funds.push(fund.clone());
+        if !w
+            .pending_funds
+            .iter()
+            .any(|p| p.txid == fund.txid && p.output_index == fund.output_index)
+        {
+            w.pending_funds.push(fund.clone());
+        }
     })?;
 
     // Try immediate internalization into the server's Toolbox storage; if unreachable,
     // it stays in `pending_funds` and settles on the next refresh.
-    let resolved = resolved_dev_wallet_storage_endpoint(services, &wallet, &summary.chain);
+    let resolved = resolved_dev_wallet_storage_endpoint(services, &wallet, &chain);
     match ToolboxStorageClient::connect_resolved(server_key, &resolved).await {
         Ok(mut client) => match client
             .internalize_brc29(
-                &send_res.atomic_beef,
+                atomic_beef,
                 output_index,
-                &derivation_prefix,
-                &derivation_suffix,
-                &summary.identity_key,
+                derivation_prefix,
+                derivation_suffix,
+                sender_identity_key,
             )
             .await
         {
             Ok(()) => {
-                let txid_done = txid.clone();
                 let mut ledger = read_dev_key_ledger(services);
                 if let Some(k) = ledger.keys.iter_mut().find(|k| k.n == n) {
                     if let Some(ref mut w) = k.wallet {
                         w.pending_funds
-                            .retain(|p| !(p.txid == txid_done && p.output_index == output_index));
+                            .retain(|p| !(p.txid == txid_low && p.output_index == output_index));
                     }
                 }
                 ledger
                     .settled_funds
-                    .insert(normalize_fund_key(&txid_done, output_index), now_ms());
+                    .insert(normalize_fund_key(&txid_low, output_index), now_ms());
                 let _ = write_dev_key_ledger(services, &ledger);
             }
             Err(err) => {
@@ -3121,7 +3235,7 @@ pub async fn fund_dev_wallet_async(
                     "dev-wallet",
                     &format!(
                         "immediate internalize for dev key {n} tx {} vout {output_index} failed: {err}",
-                        &txid[..txid.len().min(12)]
+                        &txid_low[..txid_low.len().min(12)]
                     ),
                 );
             }
@@ -3132,13 +3246,34 @@ pub async fn fund_dev_wallet_async(
                 "dev-wallet",
                 &format!(
                     "storage connect for dev key {n} fund {} failed: {err}",
-                    &txid[..txid.len().min(12)]
+                    &txid_low[..txid_low.len().min(12)]
                 ),
             );
         }
     }
     let _ = refresh_dev_wallet_async(services, n).await;
-    Ok(txid)
+    Ok(())
+}
+
+/// Fund a server wallet with a BRC-29 payment from this wallet, then internalize into its storage.
+/// Delegates to the unified `AppServices::send_bsv_async` flow so Send Money and direct programmatic
+/// funding share the exact same broadcast, pending-fund tracking, internalization, and activity path.
+pub async fn fund_dev_wallet_async(
+    services: &AppServices,
+    n: u32,
+    satoshis: u64,
+) -> Result<String, String> {
+    if satoshis == 0 {
+        return Err("Amount must be greater than 0 satoshis.".into());
+    }
+    let record = require_record(services, n)?;
+    if record.wallet.is_none() {
+        return Err(format!("Key {n} has no wallet"));
+    }
+    let server_key = private_key_for_record(services, &record)?
+        .ok_or_else(|| format!("Present the identity Key {n} signs as to use it."))?;
+    let server_pubkey = server_key.public_key_hex().map_err(|e| e.to_string())?;
+    services.send_bsv_async(&server_pubkey, satoshis, "").await
 }
 
 /// Move a server wallet's BSV back into this wallet (money only; items/tokens stay).
@@ -4476,10 +4611,162 @@ mod tests {
         assert!(split_url_parts("https:///missing-host").is_err());
         let (origin, path, _) = split_url_parts("https://handcash.io/services/v1/wallet-storage").unwrap();
         assert_eq!(auth_url_for_endpoint(&origin, &path), "https://handcash.io/services/v1/wallet-storage/.well-known/auth");
+        assert_eq!(signed_pathname_for_endpoint(&path), "/");
+        let (_, proxied_slash_path, _) = split_url_parts("https://handcash.io/services/v1/wallet-storage/").unwrap();
+        assert_eq!(signed_pathname_for_endpoint(&proxied_slash_path), "/");
+        let (_, direct_v1_path, _) = split_url_parts("https://example.com/v1/wallet-storage").unwrap();
+        assert_eq!(signed_pathname_for_endpoint(&direct_v1_path), "/");
         let (origin_slash, path_slash, _) = split_url_parts("https://handcash.io/services/wallet-storage/").unwrap();
         assert_eq!(auth_url_for_endpoint(&origin_slash, &path_slash), "https://handcash.io/services/wallet-storage/.well-known/auth");
+        let (_, custom_rpc_path, _) = split_url_parts("http://127.0.0.1:8080/rpc").unwrap();
+        assert_eq!(signed_pathname_for_endpoint(&custom_rpc_path), "/rpc");
         let (root_origin, root_path, _) = split_url_parts("https://handcash-wallet-storage.bcryderman.workers.dev").unwrap();
         assert_eq!(auth_url_for_endpoint(&root_origin, &root_path), "https://handcash-wallet-storage.bcryderman.workers.dev/.well-known/auth");
+        assert_eq!(signed_pathname_for_endpoint(&root_path), "/");
+    }
+
+    #[tokio::test]
+    async fn proxied_wallet_storage_signs_upstream_root_pathname_for_brc104() {
+        let server_sk = SecretKeyBytes::from_hex(&"95".repeat(32)).unwrap();
+        let server_ik = server_sk.public_key_hex().unwrap().to_ascii_lowercase();
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let addr = server.server_addr().to_ip().unwrap();
+        let server_ik_thread = server_ik.clone();
+        let handle = std::thread::spawn(move || {
+            let server_deriver = KeyDeriver::new(server_sk);
+            let mut client_nonce = String::new();
+            let mut client_ik = String::new();
+            let server_nonce_bytes = [0x44u8; 32];
+            let server_nonce = base64::engine::general_purpose::STANDARD.encode(server_nonce_bytes);
+            // 1: handshake, 2: makeAvailable, 3: findOrInsertUser
+            for _ in 0..3 {
+                let Ok(Some(mut req)) = server.recv_timeout(std::time::Duration::from_secs(5)) else { break; };
+                let url_path = req.url().to_string();
+                let mut body = Vec::new();
+                let _ = req.as_reader().read_to_end(&mut body);
+                if url_path == "/services/v1/wallet-storage/.well-known/auth" {
+                    let val: Value = serde_json::from_slice(&body).unwrap();
+                    client_nonce = val["initialNonce"].as_str().unwrap().to_string();
+                    client_ik = val["identityKey"].as_str().unwrap().to_string();
+                    let c_bytes = base64::engine::general_purpose::STANDARD
+                        .decode(&client_nonce)
+                        .unwrap();
+                    let mut preimage = Vec::new();
+                    preimage.extend_from_slice(&c_bytes);
+                    preimage.extend_from_slice(&server_nonce_bytes);
+                    let sig = server_deriver
+                        .create_signature(
+                            (2, "auth message signature"),
+                            &format!("{client_nonce} {server_nonce}"),
+                            Counterparty::PublicKeyHex(client_ik.clone()),
+                            Some(&preimage),
+                            None,
+                        )
+                        .unwrap();
+                    let reply = json!({
+                        "version": AUTH_VERSION,
+                        "messageType": "initialResponse",
+                        "identityKey": server_ik_thread,
+                        "initialNonce": server_nonce,
+                        "yourNonce": client_nonce,
+                        "signature": sig.iter().map(|&b| b as u64).collect::<Vec<_>>(),
+                    })
+                    .to_string();
+                    let resp = tiny_http::Response::from_string(reply).with_header(
+                        tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..])
+                            .unwrap(),
+                    );
+                    let _ = req.respond(resp);
+                } else {
+                    assert_eq!(url_path, "/services/v1/wallet-storage");
+                    let hdr = |name: &'static str| -> String {
+                        req.headers()
+                            .iter()
+                            .find(|h| h.field.equiv(name))
+                            .unwrap()
+                            .value
+                            .as_str()
+                            .to_string()
+                    };
+                    let req_nonce = hdr("x-bsv-auth-nonce");
+                    let your_nonce = hdr("x-bsv-auth-your-nonce");
+                    let req_id_b64 = hdr("x-bsv-auth-request-id");
+                    let sig_hex = hdr("x-bsv-auth-signature");
+                    assert_eq!(your_nonce, server_nonce);
+                    let req_id: [u8; 32] = base64::engine::general_purpose::STANDARD
+                        .decode(&req_id_b64)
+                        .unwrap()
+                        .try_into()
+                        .unwrap();
+                    let sig_der = decode_hex(&sig_hex).unwrap();
+                    // Upstream handcash-wallet-storage verifies against stripped root pathname "/".
+                    let expected_payload = serialize_brc104_request(
+                        &req_id,
+                        "POST",
+                        "/",
+                        "",
+                        &[("content-type", "application/json")],
+                        &body,
+                    );
+                    let verified = server_deriver
+                        .verify_signature(
+                            (2, "auth message signature"),
+                            &format!("{req_nonce} {server_nonce}"),
+                            Counterparty::PublicKeyHex(client_ik.clone()),
+                            false,
+                            Some(&expected_payload),
+                            None,
+                            &sig_der,
+                        )
+                        .unwrap();
+                    if !verified {
+                        let err_resp = tiny_http::Response::from_string(
+                            r#"{"status":"error","code":"ERR_AUTH_FAILED","description":"Authentication failed."}"#
+                        )
+                        .with_status_code(401);
+                        let _ = req.respond(err_resp);
+                        continue;
+                    }
+                    let rpc_body = json!({
+                        "jsonrpc": "2.0",
+                        "result": { "ok": true, "storageIdentityKey": server_ik_thread },
+                        "id": 1,
+                    })
+                    .to_string();
+                    let msg_nonce = base64::engine::general_purpose::STANDARD.encode([0x55u8; 32]);
+                    let payload = serialize_brc104_response(&req_id, 200, &[], rpc_body.as_bytes());
+                    let sig = server_deriver
+                        .create_signature(
+                            (2, "auth message signature"),
+                            &format!("{msg_nonce} {client_nonce}"),
+                            Counterparty::PublicKeyHex(client_ik.clone()),
+                            Some(&payload),
+                            None,
+                        )
+                        .unwrap();
+                    let resp = tiny_http::Response::from_string(rpc_body)
+                        .with_header(tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap())
+                        .with_header(tiny_http::Header::from_bytes(&b"x-bsv-auth-version"[..], AUTH_VERSION.as_bytes()).unwrap())
+                        .with_header(tiny_http::Header::from_bytes(&b"x-bsv-auth-identity-key"[..], server_ik_thread.as_bytes()).unwrap())
+                        .with_header(tiny_http::Header::from_bytes(&b"x-bsv-auth-nonce"[..], msg_nonce.as_bytes()).unwrap())
+                        .with_header(tiny_http::Header::from_bytes(&b"x-bsv-auth-your-nonce"[..], client_nonce.as_bytes()).unwrap())
+                        .with_header(tiny_http::Header::from_bytes(&b"x-bsv-auth-request-id"[..], req_id_b64.as_bytes()).unwrap())
+                        .with_header(tiny_http::Header::from_bytes(&b"x-bsv-auth-signature"[..], encode_hex(&sig).as_bytes()).unwrap());
+                    let _ = req.respond(resp);
+                }
+            }
+        });
+        let client_sk = SecretKeyBytes::from_hex(&"96".repeat(32)).unwrap();
+        let res = ToolboxStorageClient::connect(
+            client_sk,
+            &format!("http://{addr}/services/v1/wallet-storage"),
+            Some(&server_ik),
+        )
+        .await;
+        let _ = handle.join();
+        if let Err(err) = res {
+            panic!("proxied /services/v1/wallet-storage must authenticate against upstream root pathname: {err}");
+        }
     }
 
     #[test]
@@ -4653,6 +4940,41 @@ mod tests {
             "storage.example",
         );
         assert!(note.starts_with("storage.example error:"), "{note}");
+
+        let auth_note = dev_key_wallet_note(
+            &DevWalletStatus::Unreachable {
+                summary: None,
+                error: r#"Storage RPC makeAvailable HTTP 401: {"status":"error","code":"ERR_AUTH_FAILED","description":"Authentication failed."}"#
+                    .into(),
+            },
+            "handcash.io",
+        );
+        assert!(
+            auth_note.starts_with("Authentication failed on handcash.io:"),
+            "{auth_note}"
+        );
+        assert!(!auth_note.contains("Can’t reach"), "{auth_note}");
+
+        let handshake_401 = dev_key_wallet_note(
+            &DevWalletStatus::Unreachable {
+                summary: None,
+                error: "Storage auth handshake returned HTTP 401".into(),
+            },
+            "handcash.io",
+        );
+        assert!(
+            handshake_401.starts_with("Authentication failed on handcash.io:"),
+            "{handshake_401}"
+        );
+
+        let net_note = dev_key_wallet_note(
+            &DevWalletStatus::Unreachable {
+                summary: None,
+                error: "Storage auth handshake failed: connection timed out".into(),
+            },
+            "handcash.io",
+        );
+        assert!(net_note.starts_with("Can’t reach handcash.io:"), "{net_note}");
     }
 
     #[test]
@@ -4914,5 +5236,295 @@ mod tests {
         let pending = client.spend_recover_to(&recipient_ik, 8_500).await.unwrap();
         assert_eq!(pending.satoshis, 8_500);
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn own_dev_wallet_recognition_matches_pubkey_peerpay_legacy_counterparty_and_activity() {
+        let dir = temp_dir("own_dev_wallet_match");
+        let svc = AppServices::open_in(dir.clone(), false).unwrap();
+        let (summary, _) = svc.create_vault("devmatch", "StrongPass123!", "main").unwrap();
+        let n = generate_dev_key(&svc).unwrap();
+        assert_eq!(n, 1);
+        let dev1 = find_own_dev_wallet_by_n(&svc, 1).expect("dev wallet 1");
+        assert_eq!(dev1.n, 1);
+        assert_eq!(dev1.label, "Dev Wallet 1");
+        assert!(dev1.has_wallet);
+
+        // Raw pubkey, uppercase pubkey, and peerpay: URI all match.
+        assert_eq!(find_own_dev_wallet_by_recipient(&svc, &dev1.public_key), Some(dev1.clone()));
+        assert_eq!(
+            find_own_dev_wallet_by_recipient(&svc, &dev1.public_key.to_ascii_uppercase()),
+            Some(dev1.clone())
+        );
+        assert_eq!(
+            find_own_dev_wallet_by_recipient(&svc, &format!("peerpay:{}", dev1.public_key)),
+            Some(dev1.clone())
+        );
+
+        // Unrelated pubkey does not match.
+        let other_pk = SecretKeyBytes::random().public_key_hex().unwrap();
+        assert_eq!(find_own_dev_wallet_by_recipient(&svc, &other_pk), None);
+
+        // Preserved legacy stub matches with its custom name.
+        let stub_pk = SecretKeyBytes::random().public_key_hex().unwrap();
+        let stub_key = svc.account_local_key(LEGACY_RUST_DEV_KEYS_KEY).unwrap();
+        let stub_json = serde_json::to_string(&vec![LegacyRustDevKeyRecord {
+            id: "stub-bot".into(),
+            public_key: stub_pk.clone(),
+            created_at: 1_700_000_000_000,
+            label: "Bot Wallet".into(),
+        }])
+        .unwrap();
+        svc.durable.set(&stub_key, &stub_json, false);
+        let matched_stub = find_own_dev_wallet_by_recipient(&svc, &stub_pk).expect("legacy stub");
+        assert_eq!(matched_stub.label, "Bot Wallet");
+        assert!(!matched_stub.has_wallet);
+
+        // Counterparty lookup matches raw pubkey, legacy "Dev key 1", and "Dev Wallet 1".
+        assert_eq!(find_own_dev_wallet_by_counterparty(&svc, &dev1.public_key), Some(dev1.clone()));
+        assert_eq!(find_own_dev_wallet_by_counterparty(&svc, "Dev key 1"), Some(dev1.clone()));
+        assert_eq!(find_own_dev_wallet_by_counterparty(&svc, "Dev Wallet 1"), Some(dev1.clone()));
+
+        // Snapshot activity enrichment populates dev_wallet_* metadata for both raw pubkey
+        // and legacy "Dev key 1" counterparties.
+        let tx_new = "aa".repeat(32);
+        let tx_legacy = "bb".repeat(32);
+        svc.record_app_activity(
+            &summary,
+            json!({
+                "id": format!("send:{tx_new}"),
+                "kind": "spent",
+                "method": "send",
+                "txid": tx_new,
+                "sats": 10_000,
+                "status": "complete",
+                "description": "Send 10000 sats to Dev Wallet 1",
+                "counterparty": dev1.public_key,
+                "at": 1_700_000_001_000i64,
+            }),
+        );
+        svc.record_app_activity(
+            &summary,
+            json!({
+                "id": format!("send:{tx_legacy}"),
+                "kind": "spent",
+                "method": "send",
+                "txid": tx_legacy,
+                "sats": 5_000,
+                "status": "complete",
+                "description": "Fund dev wallet",
+                "counterparty": "Dev key 1",
+                "at": 1_700_000_002_000i64,
+            }),
+        );
+        let snap = svc.read_snapshot();
+        for id in [format!("send:{tx_new}"), format!("send:{tx_legacy}")] {
+            let row = snap.activity.iter().find(|r| r.activity_id == id).expect("activity row");
+            let meta = snap.activity_meta.get(&id).expect("activity meta");
+            assert_eq!(meta.dev_wallet_n, Some(1));
+            assert_eq!(meta.dev_wallet_label.as_deref(), Some("Dev Wallet 1"));
+            assert_eq!(meta.dev_wallet_pubkey.as_deref(), Some(dev1.public_key.as_str()));
+            assert_eq!(crate::activity_display::activity_row_title(row, Some(meta)), "Sent to Dev Wallet 1");
+        }
+
+        svc.lock();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn record_and_internalize_dev_wallet_fund_delivers_brc29_and_keeps_pending_when_unreachable() {
+        let dir = temp_dir("dev_wallet_fund_internalize");
+        let svc = AppServices::open_in(dir.clone(), false).unwrap();
+        let (summary, _) = svc.create_vault("devfund", "StrongPass123!", "main").unwrap();
+        let n = generate_dev_key(&svc).unwrap();
+        let dev1 = find_own_dev_wallet_by_n(&svc, n).unwrap();
+        let dev1_pk = dev1.public_key.clone();
+
+        let server_sk = SecretKeyBytes::random();
+        let server_deriver = KeyDeriver::new(server_sk.clone());
+        let server_ik = server_sk.public_key_hex().unwrap();
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let addr = server.server_addr().to_ip().unwrap();
+
+        // Point Dev Wallet 1 to the local mock Toolbox storage server.
+        update_wallet(&svc, n, |w| {
+            w.storage_identity_key = Some(server_ik.clone());
+            w.storage_url = format!("http://{addr}/");
+        })
+        .unwrap();
+
+        let txid_ok = "cc".repeat(32);
+        let atomic_beef = vec![0x01, 0x00, 0xbe, 0xef];
+        let prefix = "cHJlZml4";
+        let suffix = "c3VmZml4";
+        let expected_sender = summary.identity_key.clone();
+        let server_ik_thread = server_ik.clone();
+        let expected_beef = atomic_beef.clone();
+
+        let handle = std::thread::spawn(move || {
+            let server_nonce_bytes = [0x81u8; 32];
+            let server_nonce =
+                base64::engine::general_purpose::STANDARD.encode(server_nonce_bytes);
+            let mut client_nonce = String::new();
+            let mut saw_internalize = false;
+            // 1 auth + makeAvailable + findOrInsertUser + internalizeAction (plus optional refresh calls)
+            for _ in 0..8 {
+                let Ok(Some(mut req)) = server.recv_timeout(std::time::Duration::from_secs(2)) else {
+                    break;
+                };
+                let path = req.url().to_string();
+                let mut body = String::new();
+                let _ = req.as_reader().read_to_string(&mut body);
+                if path == "/.well-known/auth" {
+                    let parsed: Value = serde_json::from_str(&body).unwrap();
+                    client_nonce = parsed["initialNonce"].as_str().unwrap().to_string();
+                    let c_bytes = base64::engine::general_purpose::STANDARD
+                        .decode(&client_nonce)
+                        .unwrap();
+                    let mut preimage = Vec::new();
+                    preimage.extend_from_slice(&c_bytes);
+                    preimage.extend_from_slice(&server_nonce_bytes);
+                    let sig = server_deriver
+                        .create_signature(
+                            (2, "auth message signature"),
+                            &format!("{client_nonce} {server_nonce}"),
+                            Counterparty::PublicKeyHex(dev1_pk.clone()),
+                            Some(&preimage),
+                            None,
+                        )
+                        .unwrap();
+                    let reply = json!({
+                        "version": AUTH_VERSION,
+                        "messageType": "initialResponse",
+                        "identityKey": server_ik_thread,
+                        "initialNonce": server_nonce,
+                        "yourNonce": client_nonce,
+                        "signature": sig.iter().map(|&b| b as u64).collect::<Vec<_>>(),
+                    })
+                    .to_string();
+                    let _ = req.respond(
+                        tiny_http::Response::from_string(reply).with_header(
+                            tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..])
+                                .unwrap(),
+                        ),
+                    );
+                    continue;
+                }
+                let parsed: Value = serde_json::from_str(&body).unwrap();
+                let method = parsed["method"].as_str().unwrap();
+                let req_id_b64 = req
+                    .headers()
+                    .iter()
+                    .find(|h| h.field.equiv("x-bsv-auth-request-id"))
+                    .unwrap()
+                    .value
+                    .as_str()
+                    .to_string();
+                let req_id: [u8; 32] = base64::engine::general_purpose::STANDARD
+                    .decode(&req_id_b64)
+                    .unwrap()
+                    .try_into()
+                    .unwrap();
+                let result = match method {
+                    "makeAvailable" => json!({ "storageIdentityKey": server_ik_thread }),
+                    "findOrInsertUser" => json!({ "user": {}, "isNew": false }),
+                    "internalizeAction" => {
+                        let dargs = &parsed["params"][1];
+                        let got_tx: Vec<u8> = dargs["tx"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .map(|v| v.as_u64().unwrap() as u8)
+                            .collect();
+                        assert_eq!(got_tx, expected_beef);
+                        let out0 = &dargs["outputs"][0];
+                        assert_eq!(out0["outputIndex"], json!(1));
+                        assert_eq!(out0["protocol"], json!("wallet payment"));
+                        assert_eq!(out0["paymentRemittance"]["derivationPrefix"], json!(prefix));
+                        assert_eq!(out0["paymentRemittance"]["derivationSuffix"], json!(suffix));
+                        assert_eq!(out0["paymentRemittance"]["senderIdentityKey"], json!(expected_sender));
+                        saw_internalize = true;
+                        json!({ "accepted": true, "isMerge": false, "txid": "cc".repeat(32), "satoshis": 10_000 })
+                    }
+                    "listOutputs" => json!({ "totalOutputs": 0, "outputs": [] }),
+                    other => panic!("unexpected RPC method {other}"),
+                };
+                let rpc_body = json!({
+                    "jsonrpc": "2.0",
+                    "result": result,
+                    "id": parsed["id"],
+                })
+                .to_string();
+                let msg_nonce = base64::engine::general_purpose::STANDARD.encode([0x82u8; 32]);
+                let payload = serialize_brc104_response(&req_id, 200, &[], rpc_body.as_bytes());
+                let sig = server_deriver
+                    .create_signature(
+                        (2, "auth message signature"),
+                        &format!("{msg_nonce} {client_nonce}"),
+                        Counterparty::PublicKeyHex(dev1_pk.clone()),
+                        Some(&payload),
+                        None,
+                    )
+                    .unwrap();
+                let resp = tiny_http::Response::from_string(rpc_body)
+                    .with_header(tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap())
+                    .with_header(tiny_http::Header::from_bytes(&b"x-bsv-auth-version"[..], AUTH_VERSION.as_bytes()).unwrap())
+                    .with_header(tiny_http::Header::from_bytes(&b"x-bsv-auth-identity-key"[..], server_ik_thread.as_bytes()).unwrap())
+                    .with_header(tiny_http::Header::from_bytes(&b"x-bsv-auth-nonce"[..], msg_nonce.as_bytes()).unwrap())
+                    .with_header(tiny_http::Header::from_bytes(&b"x-bsv-auth-your-nonce"[..], client_nonce.as_bytes()).unwrap())
+                    .with_header(tiny_http::Header::from_bytes(&b"x-bsv-auth-request-id"[..], req_id_b64.as_bytes()).unwrap())
+                    .with_header(tiny_http::Header::from_bytes(&b"x-bsv-auth-signature"[..], encode_hex(&sig).as_bytes()).unwrap());
+                let _ = req.respond(resp);
+            }
+            assert!(saw_internalize, "expected internalizeAction RPC call");
+        });
+
+        record_and_internalize_dev_wallet_fund_async(
+            &svc,
+            n,
+            &txid_ok,
+            &atomic_beef,
+            1,
+            10_000,
+            prefix,
+            suffix,
+            &summary.identity_key,
+        )
+        .await
+        .unwrap();
+        handle.join().unwrap();
+
+        let ledger_after = read_dev_key_ledger(&svc);
+        let wallet_after = ledger_after.keys.iter().find(|k| k.n == n).unwrap().wallet.as_ref().unwrap();
+        assert!(wallet_after.pending_funds.is_empty(), "settled fund must clear pending_funds");
+        assert!(ledger_after.settled_funds.contains_key(&format!("{txid_ok}:1")));
+
+        // When storage is unreachable, PendingDevFund stays queued for refresh retry.
+        update_wallet(&svc, n, |w| {
+            w.storage_url = "http://127.0.0.1:1/".into();
+        })
+        .unwrap();
+        let txid_pending = "dd".repeat(32);
+        record_and_internalize_dev_wallet_fund_async(
+            &svc,
+            n,
+            &txid_pending,
+            &atomic_beef,
+            0,
+            25_000,
+            prefix,
+            suffix,
+            &summary.identity_key,
+        )
+        .await
+        .unwrap();
+        let ledger_pending = read_dev_key_ledger(&svc);
+        let wallet_pending = ledger_pending.keys.iter().find(|k| k.n == n).unwrap().wallet.as_ref().unwrap();
+        assert_eq!(wallet_pending.pending_funds.len(), 1);
+        assert_eq!(wallet_pending.pending_funds[0].txid, txid_pending);
+        assert_eq!(wallet_pending.pending_funds[0].satoshis, 25_000);
+
+        svc.lock();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

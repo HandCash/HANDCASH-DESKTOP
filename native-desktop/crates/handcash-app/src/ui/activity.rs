@@ -270,6 +270,12 @@ pub fn activity_row_subtitle(row: &ActivityRow, meta: Option<&ActivityDisplayMet
     } else if is_item {
         meta.and_then(|m| m.item_app.clone())
             .filter(|s| !s.trim().is_empty())
+    } else if meta
+        .and_then(|m| m.dev_wallet_label.as_deref())
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty())
+    {
+        Some("Dev".to_string())
     } else {
         None
     };
@@ -711,6 +717,13 @@ fn is_raw_compressed_pubkey(s: &str) -> bool {
 }
 
 fn activity_recipient_label(row: &ActivityRow, meta: Option<&ActivityDisplayMeta>) -> Option<String> {
+    if let Some(dev_label) = meta
+        .and_then(|m| m.dev_wallet_label.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(dev_label.to_string());
+    }
     if let Some(cp) = row.counterparty.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         if !is_raw_compressed_pubkey(cp) {
             let cleaned = strip_trailing_long_paren(cp);
@@ -2688,17 +2701,59 @@ pub fn PaymentDetailsPanel(
 
                 if let Some(ref cp) = row.counterparty {
                     {
-                        let matched_friend = services_ctx.as_ref().and_then(|svc| {
-                            let low = cp.trim().to_ascii_lowercase();
-                            svc.list_friends().into_iter().find(|f| {
-                                f.label.eq_ignore_ascii_case(cp.trim())
-                                    || f.identity_key.eq_ignore_ascii_case(&low)
+                        let matched_dev_wallet = meta
+                            .as_ref()
+                            .and_then(|m| {
+                                m.dev_wallet_label.as_ref().map(|label| {
+                                    let pk = m
+                                        .dev_wallet_pubkey
+                                        .clone()
+                                        .or_else(|| {
+                                            is_raw_compressed_pubkey(cp)
+                                                .then(|| cp.trim().to_ascii_lowercase())
+                                        });
+                                    (label.clone(), pk)
+                                })
                             })
-                        });
+                            .or_else(|| {
+                                services_ctx
+                                    .as_ref()
+                                    .and_then(|svc| {
+                                        crate::dev_keys::find_own_dev_wallet_by_counterparty(svc, cp)
+                                    })
+                                    .map(|m| (m.label, Some(m.public_key)))
+                            });
+                        let matched_friend = if matched_dev_wallet.is_none() {
+                            services_ctx.as_ref().and_then(|svc| {
+                                let low = cp.trim().to_ascii_lowercase();
+                                svc.list_friends().into_iter().find(|f| {
+                                    f.label.eq_ignore_ascii_case(cp.trim())
+                                        || f.identity_key.eq_ignore_ascii_case(&low)
+                                })
+                            })
+                        } else {
+                            None
+                        };
                         rsx! {
                             dt { "Counterparty" }
                             dd {
-                                if let (Some(friend), Some(mut nav_sig)) = (matched_friend, nav_child) {
+                                if let Some((dev_label, dev_pk)) = matched_dev_wallet {
+                                    span { class: "payment-details-identity-inline",
+                                        strong { "{dev_label}" }
+                                        span {
+                                            class: "dev-wallet-badge",
+                                            "data-aeon-part": "dev-wallet-badge",
+                                            "Dev wallet"
+                                        }
+                                        if let Some(ref pk) = dev_pk {
+                                            span {
+                                                class: "mono connect-identity-key",
+                                                title: "{pk}",
+                                                "{truncate_mid(pk, 10)}"
+                                            }
+                                        }
+                                    }
+                                } else if let (Some(friend), Some(mut nav_sig)) = (matched_friend, nav_child) {
                                     span { class: "payment-details-identity-inline",
                                         button {
                                             r#type: "button",

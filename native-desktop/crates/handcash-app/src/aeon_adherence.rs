@@ -376,6 +376,11 @@ fn migrated_panels_bind_to_handcash_machines_and_aeon_dioxus() {
         native_panels.contains("MachineHost<AsyncActionMachine>"),
         "native_ui/panels.rs must host AsyncActionMachine"
     );
+    let native_dashboard = std::fs::read_to_string(native_dir.join("dashboard.rs")).expect("read native_ui/dashboard.rs");
+    assert!(
+        native_dashboard.contains("MachineHost<handcash_machines::send::SendMachine>"),
+        "native_ui/dashboard.rs must host SendMachine"
+    );
 }
 
 #[test]

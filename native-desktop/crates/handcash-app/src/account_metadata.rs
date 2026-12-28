@@ -683,14 +683,10 @@ fn merge_private_notes(a: Option<&Value>, b: Option<&Value>, deleted: &BTreeMap<
         return None;
     }
     let mut by_id: BTreeMap<String, Value> = BTreeMap::new();
-    let mut saw_bare_array = false;
-    let mut saw_wrapped_object = false;
     for src in [a, b].into_iter().flatten() {
         let arr = if let Some(arr) = src.as_array() {
-            saw_bare_array = true;
             arr
         } else if let Some(arr) = src.get("notes").and_then(Value::as_array) {
-            saw_wrapped_object = true;
             arr
         } else {
             continue;
@@ -737,11 +733,7 @@ fn merge_private_notes(a: Option<&Value>, b: Option<&Value>, deleted: &BTreeMap<
                 .cmp(y.get("id").and_then(Value::as_str).unwrap_or(""))
         })
     });
-    if saw_bare_array && !saw_wrapped_object {
-        Some(Value::Array(notes))
-    } else {
-        Some(json!({ "v": 1, "notes": notes }))
-    }
+    Some(json!({ "v": 1, "notes": notes }))
 }
 
 fn merge_sealed_imported_sources(
@@ -1558,6 +1550,11 @@ pub fn export_account_metadata(
     };
     let legacy_imports = read_json_value(durable, &format!("{KEY_LEGACY_IMPORTS}::{ik}::{ch}"))
         .or_else(|| read_json_value(durable, &k(KEY_LEGACY_IMPORTS)));
+    let private_notes = merge_private_notes(
+        read_json_value(durable, &k(KEY_PRIVATE_NOTES)).as_ref(),
+        None,
+        &tombstones.notes,
+    );
 
     AccountMetadataDocument {
         v: 1,
@@ -1567,7 +1564,7 @@ pub fn export_account_metadata(
         tombstones,
         dev_keys,
         legacy_dev_keys: read_json_vec(durable, &k(KEY_LEGACY_DEV_KEYS)),
-        private_notes: read_json_value(durable, &k(KEY_PRIVATE_NOTES)),
+        private_notes,
         friends: read_json_vec(durable, &k(KEY_FRIENDS)),
         blocked_senders: read_json_vec(durable, &k(KEY_BLOCKED_SENDERS)),
         activity: read_json_vec(durable, &k(KEY_ACTIVITY)),

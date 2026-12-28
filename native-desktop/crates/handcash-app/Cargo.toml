@@ -65,6 +65,7 @@ handcash-shell.workspace = true
 handcash-storage.workspace = true
 hex.workspace = true
 hkdf.workspace = true
+log.workspace = true
 # aeon-native paints predecoded pixels only; bundled brand PNGs are decoded here.
 image = { workspace = true, optional = true }
 png = { workspace = true, optional = true }

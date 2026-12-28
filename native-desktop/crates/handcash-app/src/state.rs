@@ -996,6 +996,10 @@ pub struct ActivityDisplayMeta {
     pub batch_count: u32,
     pub stack_images: Vec<String>,
     pub assets: Vec<ActivityAssetDetail>,
+    /// Populated when the counterparty is one of this account's own developer wallets.
+    pub dev_wallet_n: Option<u32>,
+    pub dev_wallet_label: Option<String>,
+    pub dev_wallet_pubkey: Option<String>,
 }
 
 /// Live or recently finished legacy wallet migration/import job shown as an Activity row
@@ -5595,6 +5599,10 @@ impl AppServices {
                 Arc::make_mut(&mut snap.activity_meta),
             );
         }
+        self.enrich_activity_with_dev_wallets(
+            snap.activity.as_slice(),
+            Arc::make_mut(&mut snap.activity_meta),
+        );
         snap.activity_total = snap.activity_total.max(snap.activity.len() as u64);
         if let Ok(jobs) = self.legacy_migration_jobs.lock() {
             let mut list: Vec<LegacyMigrationJob> = jobs
@@ -7496,6 +7504,23 @@ impl AppServices {
                 None
             };
 
+            let dev_wallet_n = entry
+                .get("devWalletN")
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok())
+                .filter(|&n| n > 0);
+            let dev_wallet_label = entry
+                .get("devWalletLabel")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let dev_wallet_pubkey = entry
+                .get("devWalletPubkey")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_ascii_lowercase());
             let meta = ActivityDisplayMeta {
                 method: method.clone(),
                 sender_name: sender_profile.as_ref().map(|p| p.name.clone()),
@@ -7516,6 +7541,9 @@ impl AppServices {
                 batch_count: if is_item && !is_token { 1 } else { 0 },
                 stack_images: Vec::new(),
                 assets: asset_detail.into_iter().collect(),
+                dev_wallet_n,
+                dev_wallet_label,
+                dev_wallet_pubkey,
                 ..Default::default()
             };
 
@@ -7650,6 +7678,9 @@ impl AppServices {
                             if prev.sender_avatar.is_none() { prev.sender_avatar = meta.sender_avatar; }
                             if prev.note.is_none() { prev.note = meta.note; }
                             if prev.failure_reason.is_none() { prev.failure_reason = meta.failure_reason; }
+                            if prev.dev_wallet_n.is_none() { prev.dev_wallet_n = meta.dev_wallet_n; }
+                            if prev.dev_wallet_label.is_none() { prev.dev_wallet_label = meta.dev_wallet_label; }
+                            if prev.dev_wallet_pubkey.is_none() { prev.dev_wallet_pubkey = meta.dev_wallet_pubkey; }
                             if !prev.is_item && meta.is_item {
                                 prev.is_item = true;
                                 prev.is_token = meta.is_token;
@@ -7709,6 +7740,45 @@ impl AppServices {
             }
         }
         rows.sort_by_key(|r| std::cmp::Reverse(r.sort_ts_ms));
+    }
+
+    /// Enrich Activity rows whose counterparty matches one of the active account's own
+    /// developer wallets (by raw identity key, `peerpay:` URI, legacy `"Dev key N"`, or label).
+    fn enrich_activity_with_dev_wallets(
+        &self,
+        rows: &[ActivityRow],
+        activity_meta: &mut HashMap<String, ActivityDisplayMeta>,
+    ) {
+        if rows.is_empty() {
+            return;
+        }
+        let wallets = crate::dev_keys::list_own_dev_wallets(self);
+        if wallets.is_empty() {
+            return;
+        }
+        for row in rows {
+            let Some(cp) = row
+                .counterparty
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let Some(matched) = crate::dev_keys::match_own_dev_wallet_counterparty(&wallets, cp) else {
+                continue;
+            };
+            let meta = activity_meta.entry(row.activity_id.clone()).or_default();
+            if meta.dev_wallet_n.is_none() && matched.n > 0 {
+                meta.dev_wallet_n = Some(matched.n);
+            }
+            if meta.dev_wallet_label.is_none() {
+                meta.dev_wallet_label = Some(matched.label.clone());
+            }
+            if meta.dev_wallet_pubkey.is_none() {
+                meta.dev_wallet_pubkey = Some(matched.public_key.clone());
+            }
+        }
     }
 
     /// Enrich Activity rows (including older history items from `activity_view`) with
@@ -9268,6 +9338,7 @@ impl AppServices {
             )
         };
         let _ = self.seed_engine_from_toolbox_if_empty(&summary).await;
+        let own_dev_wallet = crate::dev_keys::find_own_dev_wallet_by_recipient(self, recipient);
         let (locking_script, counterparty, self_output_spec, peer_brc29) = self
             .resolve_send_recipient_detailed_with_verified(
                 recipient,
@@ -9282,6 +9353,8 @@ impl AppServices {
         let description = if memo.trim().is_empty() {
             if is_self_send {
                 format!("Send {} sats to self", satoshis)
+            } else if let Some(ref dev) = own_dev_wallet {
+                format!("Send {} sats to {}", satoshis, dev.label)
             } else {
                 format!("Send {} sats", satoshis)
             }
@@ -9337,72 +9410,103 @@ impl AppServices {
                     })
                 })
                 .unwrap_or(0);
-            let notice = crate::messagebox::StoredPeerBrc29Notice {
-                txid: res.txid.clone(),
-                output_index,
-                satoshis,
-                recipient_identity_key: remit.recipient_identity_key,
-                derivation_prefix: remit.derivation_prefix,
-                derivation_suffix: remit.derivation_suffix,
-                messagebox: remit.messagebox,
-                memo: memo.trim().to_string(),
-                status: "pending".into(),
-                created_at_ms: send_ts,
-                delivered_at_ms: None,
-            };
-            crate::messagebox::save_brc29_payment_notice(
-                self,
-                &summary.chain,
-                &summary.identity_key,
-                notice.clone(),
-            );
-            // Journal owed BRC-29 payment notice for displaced-holder handover (`HC-S19-04`).
-            let atomic_beef_b64 = base64::engine::general_purpose::STANDARD.encode(&res.atomic_beef);
-            crate::native_services::journal_owed_notice(
-                self,
-                &summary.chain,
-                &summary.identity_key,
-                &notice.txid,
-                notice.output_index,
-                notice.satoshis,
-                &notice.recipient_identity_key,
-                &notice.derivation_prefix,
-                &notice.derivation_suffix,
-                Some(&atomic_beef_b64),
-            );
-            if crate::messagebox::deliver_brc29_payment_notice(
-                self,
-                deriver.root_key(),
-                &summary.chain,
-                &summary.identity_key,
-                &notice,
-                Some(&res.atomic_beef),
-            )
-            .await
-            {
-                crate::native_services::settle_journal_notice(
+            if let Some(dev) = own_dev_wallet.as_ref().filter(|d| d.has_wallet) {
+                if let Err(err) = crate::dev_keys::record_and_internalize_dev_wallet_fund_async(
+                    self,
+                    dev.n,
+                    &res.txid,
+                    &res.atomic_beef,
+                    output_index,
+                    satoshis,
+                    &remit.derivation_prefix,
+                    &remit.derivation_suffix,
+                    &summary.identity_key,
+                )
+                .await
+                {
+                    self.host_log.append(
+                        "warn",
+                        "dev-wallet",
+                        &format!(
+                            "failed to record/internalize dev wallet {} fund {}: {err}",
+                            dev.n,
+                            &res.txid[..res.txid.len().min(12)]
+                        ),
+                    );
+                }
+            } else {
+                let notice = crate::messagebox::StoredPeerBrc29Notice {
+                    txid: res.txid.clone(),
+                    output_index,
+                    satoshis,
+                    recipient_identity_key: remit.recipient_identity_key,
+                    derivation_prefix: remit.derivation_prefix,
+                    derivation_suffix: remit.derivation_suffix,
+                    messagebox: remit.messagebox,
+                    memo: memo.trim().to_string(),
+                    status: "pending".into(),
+                    created_at_ms: send_ts,
+                    delivered_at_ms: None,
+                };
+                crate::messagebox::save_brc29_payment_notice(
+                    self,
+                    &summary.chain,
+                    &summary.identity_key,
+                    notice.clone(),
+                );
+                // Journal owed BRC-29 payment notice for displaced-holder handover (`HC-S19-04`).
+                let atomic_beef_b64 = base64::engine::general_purpose::STANDARD.encode(&res.atomic_beef);
+                crate::native_services::journal_owed_notice(
                     self,
                     &summary.chain,
                     &summary.identity_key,
                     &notice.txid,
                     notice.output_index,
+                    notice.satoshis,
+                    &notice.recipient_identity_key,
+                    &notice.derivation_prefix,
+                    &notice.derivation_suffix,
+                    Some(&atomic_beef_b64),
                 );
+                if crate::messagebox::deliver_brc29_payment_notice(
+                    self,
+                    deriver.root_key(),
+                    &summary.chain,
+                    &summary.identity_key,
+                    &notice,
+                    Some(&res.atomic_beef),
+                )
+                .await
+                {
+                    crate::native_services::settle_journal_notice(
+                        self,
+                        &summary.chain,
+                        &summary.identity_key,
+                        &notice.txid,
+                        notice.output_index,
+                    );
+                }
             }
         }
-        self.record_app_activity(
-            &summary,
-            serde_json::json!({
-                "id": format!("send:{}", res.txid),
-                "kind": "spent",
-                "method": "send",
-                "txid": res.txid,
-                "sats": satoshis as i64,
-                "status": if rejected { "failed" } else { "complete" },
-                "description": description,
-                "counterparty": counterparty,
-                "at": send_ts,
-            }),
-        );
+        let mut activity_entry = serde_json::json!({
+            "id": format!("send:{}", res.txid),
+            "kind": "spent",
+            "method": "send",
+            "txid": res.txid,
+            "sats": satoshis as i64,
+            "status": if rejected { "failed" } else { "complete" },
+            "description": description,
+            "counterparty": counterparty,
+            "at": send_ts,
+        });
+        if let (Some(obj), Some(ref dev)) = (activity_entry.as_object_mut(), &own_dev_wallet) {
+            if dev.n > 0 {
+                obj.insert("devWalletN".into(), serde_json::json!(dev.n));
+            }
+            obj.insert("devWalletLabel".into(), serde_json::json!(dev.label));
+            obj.insert("devWalletPubkey".into(), serde_json::json!(dev.public_key));
+        }
+        self.record_app_activity(&summary, activity_entry);
         if is_self_send && !rejected {
             let recv_desc = if memo.trim().is_empty() {
                 format!("Received {} sats", satoshis)

@@ -198,6 +198,7 @@ pub const RUST_STORAGE_REGISTRY: &[RustStorageEntry] = &[
     entry("handcash.brc100.btcMarket", Device, BalanceView, DeviceOnly("Ephemeral BTC market stats cache")),
     entry("handcash.brc100.dogeMarket", Device, BalanceView, DeviceOnly("Ephemeral DOGE market stats cache")),
     entry("handcash.brc100.solMarket", Device, BalanceView, DeviceOnly("Ephemeral SOL market stats cache")),
+    entry("handcash.messagebox.bntQuarantine.v1", Account, LocalState, DeviceOnly("Local quarantine of rejected/undigestable inbound BNT/handle-delivery messagebox messages with error metadata")),
     entry("file:brc39-archive", Device, HistoryReplica, DeviceOnly("Write-once on-device BRC-39 snapshot safety archive under userData/brc39-archive")),
     entry("file:logs", Device, Health, DeviceOnly("Device-local rotating diagnostic host logs under userData/logs")),
     entry("file:tls-cert", Device, Runtime, DeviceOnly("Device-local self-signed TLS certificate for loopback BRC-100 bridge (127.0.0.1:2121)")),

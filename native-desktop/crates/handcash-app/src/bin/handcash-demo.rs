@@ -1023,7 +1023,7 @@ fn seed_demo_services(
         "Hardware & BRC-39 Backup Verification\n- Encrypted BRC-39 snapshot verified on BRC-Cloud\n- Offline mnemonic phrase stored in fireproof safe",
     ];
     for body in notes {
-        let _ = svc.save_note(None, body);
+        let _ = svc.save_private_note(None, body);
     }
 
     // 12. Seed 3 Linked Peer Devices.
@@ -1420,7 +1420,7 @@ fn main() {
         let friends = services.list_friends();
         let apps = services.list_connected_apps();
         let devices = services.list_peer_devices();
-        let notes = services.list_notes();
+        let notes = services.open_notes().notes;
         let dev_keys = services.list_dev_keys();
         let maya_msgs = services.list_chat_messages(KEY_MAYA);
         let max_batch = snap

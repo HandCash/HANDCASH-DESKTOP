@@ -7236,6 +7236,23 @@ pub fn ingest_inbound_bnt_transfer_wire(
     sender_ik: &str,
     wire_json: &str,
 ) -> Result<bool, String> {
+    let res = ingest_inbound_bnt_transfer_wire_inner(services, summary, deriver, sender_ik, wire_json);
+    if let Err(ref err) = res {
+        log::warn!(
+            "[bnt] ingest_inbound_bnt_transfer_wire rejected (sender={}): {err}",
+            sender_ik.trim()
+        );
+    }
+    res
+}
+
+fn ingest_inbound_bnt_transfer_wire_inner(
+    services: &AppServices,
+    summary: &SessionSummary,
+    deriver: &KeyDeriver,
+    sender_ik: &str,
+    wire_json: &str,
+) -> Result<bool, String> {
     let wire: Value = serde_json::from_str(wire_json)
         .map_err(|_| "INVALID: malformed BNT wire JSON".to_string())?;
     if wire.get("v").and_then(Value::as_u64) != Some(1)

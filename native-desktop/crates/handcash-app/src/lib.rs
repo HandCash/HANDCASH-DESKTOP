@@ -37,6 +37,7 @@ pub mod maker_track_record;
 pub mod swap_service;
 pub mod swap_settle;
 pub mod native_services;
+pub mod notes;
 pub mod p2p_chat_calls;
 #[cfg(test)]
 mod parity;

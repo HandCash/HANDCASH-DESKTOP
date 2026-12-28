@@ -324,12 +324,13 @@ pub fn brc78_decrypt_authenticated(
 }
 
 /// Open a BRC-169 §7 + BRC-78 peer envelope matching `openPeerMessage` in `messageEnvelope.ts`.
-/// Returns `Some((plaintext, sealed))`; returns `None` if an envelope fails signature/recipient/sender/decrypt verification.
-pub fn open_peer_message(
+/// Returns `Ok((plaintext, sealed))`; returns `Err(reason)` when an envelope fails
+/// signature, recipient, sender, or decryption verification.
+pub fn open_peer_message_detailed(
     recipient: &SecretKeyBytes,
     body: &str,
     expected_sender: Option<&str>,
-) -> Option<(String, bool)> {
+) -> Result<(String, bool), String> {
     let trimmed = body.trim();
     let parsed = if trimmed.starts_with('{') {
         serde_json::from_str::<Value>(trimmed).ok()
@@ -350,30 +351,53 @@ pub fn open_peer_message(
                 .is_some()
     });
     if !is_envelope {
-        return Some((body.to_string(), false));
+        return Ok((body.to_string(), false));
     }
-    let env = parsed?;
-    let recipient_ik = normalize_issuer_identity_key(
-        env.get("recipient")?.get("identityKey")?.as_str()?,
-    )?;
-    let sender_ik =
-        normalize_issuer_identity_key(env.get("sender")?.get("identityKey")?.as_str()?)?;
+    let env = parsed.ok_or_else(|| "envelope JSON missing after detection".to_string())?;
+    let recipient_ik = env
+        .get("recipient")
+        .and_then(|r| r.get("identityKey"))
+        .and_then(Value::as_str)
+        .and_then(normalize_issuer_identity_key)
+        .ok_or_else(|| "invalid recipient.identityKey in peer envelope".to_string())?;
+    let sender_ik = env
+        .get("sender")
+        .and_then(|s| s.get("identityKey"))
+        .and_then(Value::as_str)
+        .and_then(normalize_issuer_identity_key)
+        .ok_or_else(|| "invalid sender.identityKey in peer envelope".to_string())?;
     if let Some(exp) = expected_sender {
-        if normalize_issuer_identity_key(exp).as_deref() != Some(sender_ik.as_str()) {
-            return None;
+        let exp_norm = normalize_issuer_identity_key(exp);
+        if exp_norm.as_deref() != Some(sender_ik.as_str()) {
+            return Err(format!(
+                "envelope sender {sender_ik} does not match expected sender {exp}"
+            ));
         }
     }
-    let self_ik = recipient.public_key_hex().ok()?.to_ascii_lowercase();
+    let self_ik = recipient
+        .public_key_hex()
+        .map_err(|e| format!("failed to derive recipient pubkey: {e}"))?
+        .to_ascii_lowercase();
     if recipient_ik != self_ik {
-        return None;
+        return Err(format!(
+            "envelope recipient {recipient_ik} does not match active identity {self_ik}"
+        ));
     }
-    let created = env.get("created")?.as_str()?;
+    let created = env
+        .get("created")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "missing created timestamp in peer envelope".to_string())?;
     if !env.get("payment").is_some_and(Value::is_null) {
-        return None;
+        return Err("peer envelope payment field must be null".to_string());
     }
-    let sig_hex = env.get("signature")?.as_str()?;
-    let sig_der = decode_hex(sig_hex).ok()?;
-    let sender_pub_bytes = decode_hex(&sender_ik).ok()?;
+    let sig_hex = env
+        .get("signature")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "missing signature in peer envelope".to_string())?;
+    let sig_der = decode_hex(sig_hex)
+        .map_err(|_| "invalid hex signature in peer envelope".to_string())?;
+    let sender_pub_bytes = decode_hex(&sender_ik)
+        .map_err(|_| "invalid hex sender pubkey in peer envelope".to_string())?;
     let meta = json!({
         "metanetHandles": PEER_ENVELOPE_VERSION,
         "recipient": { "identityKey": recipient_ik },
@@ -383,19 +407,42 @@ pub fn open_peer_message(
     });
     let digest = sha256(canonicalize_json(&meta).as_bytes());
     if !verify_ecdsa_der(&sender_pub_bytes, &digest, &sig_der).unwrap_or(false) {
-        return None;
+        return Err("peer envelope ECDSA metadata signature verification failed".to_string());
     }
-    let content_b64 = env.get("content")?.as_str()?;
+    let content_b64 = env
+        .get("content")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "missing content in peer envelope".to_string())?;
     let ct = base64::engine::general_purpose::STANDARD
         .decode(content_b64)
-        .ok()?;
-    let (brc78_sender, pt) = brc78_decrypt_authenticated(&ct, recipient).ok()?;
+        .map_err(|_| "invalid base64 content in peer envelope".to_string())?;
+    let (brc78_sender, pt) = brc78_decrypt_authenticated(&ct, recipient)
+        .map_err(|e| format!("BRC-78 decryption failed: {e}"))?;
     // HC-S20-06: Cryptographically bind the BRC-78 ciphertext sender key to the signed envelope sender.
     if brc78_sender != sender_ik {
-        return None;
+        return Err(format!(
+            "BRC-78 ciphertext sender {brc78_sender} does not match signed envelope sender {sender_ik}"
+        ));
     }
-    let text = String::from_utf8(pt).ok()?;
-    Some((text, true))
+    let text = String::from_utf8(pt)
+        .map_err(|_| "decrypted peer envelope plaintext is not valid UTF-8".to_string())?;
+    Ok((text, true))
+}
+
+/// Open a BRC-169 §7 + BRC-78 peer envelope matching `openPeerMessage` in `messageEnvelope.ts`.
+/// Returns `Some((plaintext, sealed))`; logs with `log::warn!` and returns `None` if verification fails.
+pub fn open_peer_message(
+    recipient: &SecretKeyBytes,
+    body: &str,
+    expected_sender: Option<&str>,
+) -> Option<(String, bool)> {
+    match open_peer_message_detailed(recipient, body, expected_sender) {
+        Ok(opened) => Some(opened),
+        Err(reason) => {
+            log::warn!("[messagebox] open_peer_message rejected: {reason}");
+            None
+        }
+    }
 }
 
 fn card_statement_bytes(v: u64, identity_key: &str, target_key: &str, target_val: Value, issued_at: &str) -> Vec<u8> {
@@ -950,35 +997,8 @@ enum MessageboxAuthMode {
 static MESSAGEBOX_PEER_MODES: OnceLock<Mutex<HashMap<String, MessageboxAuthMode>>> =
     OnceLock::new();
 
-const MAX_PEER_MODES_CACHE_ENTRIES: usize = 256;
-const MAX_PUSHED_BUNDLE_HASH_ENTRIES: usize = 64;
-
 fn peer_modes() -> &'static Mutex<HashMap<String, MessageboxAuthMode>> {
     MESSAGEBOX_PEER_MODES.get_or_init(Default::default)
-}
-
-fn insert_peer_mode(cache_key: String, mode: MessageboxAuthMode) {
-    if let Ok(mut g) = peer_modes().lock() {
-        if g.len() >= MAX_PEER_MODES_CACHE_ENTRIES && !g.contains_key(&cache_key) {
-            let now = now_ms();
-            g.retain(|_, v| match v {
-                MessageboxAuthMode::Brc104(_) => true,
-                MessageboxAuthMode::Interim { checked_at_ms } => {
-                    now.saturating_sub(*checked_at_ms) < BRC104_INTERIM_RECHECK_MS
-                }
-            });
-            if g.len() >= MAX_PEER_MODES_CACHE_ENTRIES {
-                if let Some(evict_key) = g
-                    .iter()
-                    .find_map(|(k, v)| matches!(v, MessageboxAuthMode::Interim { .. }).then(|| k.clone()))
-                    .or_else(|| g.keys().next().cloned())
-                {
-                    g.remove(&evict_key);
-                }
-            }
-        }
-        g.insert(cache_key, mode);
-    }
 }
 
 #[cfg(test)]
@@ -1289,12 +1309,10 @@ async fn resolve_messagebox_auth_mode(
             let mode = MessageboxAuthMode::Interim {
                 checked_at_ms: now_ms(),
             };
-            let already_brc104 = peer_modes()
-                .lock()
-                .ok()
-                .is_some_and(|g| matches!(g.get(&cache_key), Some(MessageboxAuthMode::Brc104(_))));
-            if !already_brc104 {
-                insert_peer_mode(cache_key, mode.clone());
+            if let Ok(mut g) = peer_modes().lock() {
+                if !matches!(g.get(&cache_key), Some(MessageboxAuthMode::Brc104(_))) {
+                    g.insert(cache_key, mode.clone());
+                }
             }
             return Ok(mode);
         }
@@ -1314,12 +1332,10 @@ async fn resolve_messagebox_auth_mode(
         let mode = MessageboxAuthMode::Interim {
             checked_at_ms: now_ms(),
         };
-        let already_brc104 = peer_modes()
-            .lock()
-            .ok()
-            .is_some_and(|g| matches!(g.get(&cache_key), Some(MessageboxAuthMode::Brc104(_))));
-        if !already_brc104 {
-            insert_peer_mode(cache_key, mode.clone());
+        if let Ok(mut g) = peer_modes().lock() {
+            if !matches!(g.get(&cache_key), Some(MessageboxAuthMode::Brc104(_))) {
+                g.insert(cache_key, mode.clone());
+            }
         }
         return Ok(mode);
     }
@@ -1332,7 +1348,9 @@ async fn resolve_messagebox_auth_mode(
     // Fail closed: a box that claims BRC-104 and fails verification is refused, never downgraded.
     let session = verify_brc103_initial_response(root, &client_nonce, &init_resp)?;
     let mode = MessageboxAuthMode::Brc104(session);
-    insert_peer_mode(cache_key, mode.clone());
+    if let Ok(mut g) = peer_modes().lock() {
+        g.insert(cache_key, mode.clone());
+    }
     Ok(mode)
 }
 
@@ -1593,12 +1611,6 @@ fn should_send_card_request(services: &AppServices, sender_ik: &str, peer_ik: &s
         return false;
     }
     g.insert(key.clone(), now);
-    if g.len() > 256 {
-        let mut items: Vec<(String, i64)> = g.drain().collect();
-        items.sort_by(|a, b| b.1.cmp(&a.1));
-        items.truncate(256);
-        g.extend(items);
-    }
     persisted.insert(key, now);
     if persisted.len() > 256 {
         let mut items: Vec<(String, i64)> = persisted.into_iter().collect();
@@ -1962,15 +1974,9 @@ pub async fn sync_messagebox_identities(
                             {
                                 let map = LAST_PUSHED_BUNDLE_HASH
                                     .get_or_init(|| Mutex::new(HashMap::new()));
-                                let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
-                                if guard.len() >= MAX_PUSHED_BUNDLE_HASH_ENTRIES
-                                    && !guard.contains_key(&cache_key)
-                                {
-                                    if let Some(evict) = guard.keys().next().cloned() {
-                                        guard.remove(&evict);
-                                    }
-                                }
-                                guard.insert(cache_key, bundle_hash);
+                                map.lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .insert(cache_key, bundle_hash);
                                 // Retire all previous snapshots from this device now that the new one landed.
                                 for (_, old_id) in own_msg_ids.drain(..) {
                                     stale_ids.push(old_id);
@@ -4177,9 +4183,157 @@ async fn poll_active_account_brc29_inbox_inner(
     ingested
 }
 
+/// Account-scoped durable quarantine key for rejected/undigestable inbound `bnt` / `handle-delivery` messages.
+pub const BNT_QUARANTINE_STORAGE_KEY: &str = "handcash.messagebox.bntQuarantine.v1";
+const BNT_QUARANTINE_MAX_ENTRIES: usize = 100;
+const BNT_QUARANTINE_MAX_BODY_BYTES: usize = 64 * 1024;
+const BNT_QUARANTINE_PREVIEW_CHARS: usize = 240;
+
+/// Local quarantine record for a rejected or undigestable inbound `bnt` messagebox message.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuarantinedBntMessage {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<String>,
+    pub box_name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sender_ik: Option<String>,
+    pub kind: String,
+    pub error: String,
+    pub received_at_ms: i64,
+    pub last_seen_at_ms: i64,
+    pub attempts: u32,
+    pub body_sha256: String,
+    pub body_preview: String,
+    pub raw_body: String,
+    pub body_truncated: bool,
+}
+
+fn bnt_quarantine_storage_key(summary: &crate::state::SessionSummary) -> String {
+    let ik = summary.identity_key.trim().to_ascii_lowercase();
+    format!(
+        "{BNT_QUARANTINE_STORAGE_KEY}:wallet:{}:{}:{ik}",
+        summary.chain, summary.account_index
+    )
+}
+
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> (String, bool) {
+    if s.len() <= max_bytes {
+        return (s.to_string(), false);
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    (s[..end].to_string(), true)
+}
+
+/// Read locally quarantined inbound `bnt` / `handle-delivery` messages for an account.
+pub fn list_quarantined_bnt_messages(
+    services: &AppServices,
+    summary: &crate::state::SessionSummary,
+) -> Vec<QuarantinedBntMessage> {
+    let key = bnt_quarantine_storage_key(summary);
+    services
+        .durable
+        .get(&key)
+        .and_then(|raw| serde_json::from_str::<Vec<QuarantinedBntMessage>>(&raw).ok())
+        .unwrap_or_default()
+}
+
+pub(crate) fn quarantine_bnt_message(
+    services: &AppServices,
+    summary: &crate::state::SessionSummary,
+    message_id: Option<&str>,
+    sender_ik: Option<&str>,
+    kind: &str,
+    error: &str,
+    raw_body: &str,
+) {
+    let key = bnt_quarantine_storage_key(summary);
+    let now = now_ms();
+    let body_sha256 = encode_hex(&sha256(raw_body.as_bytes()));
+    let body_preview: String = raw_body.chars().take(BNT_QUARANTINE_PREVIEW_CHARS).collect();
+    let (stored_body, body_truncated) = truncate_utf8_bytes(raw_body, BNT_QUARANTINE_MAX_BODY_BYTES);
+    let msg_id_owned = message_id.map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string);
+    let sender_owned = sender_ik.map(str::trim).filter(|s| !s.is_empty()).map(str::to_ascii_lowercase);
+    let _ = services.durable.update(&key, |existing| {
+        let mut items: Vec<QuarantinedBntMessage> = existing
+            .as_deref()
+            .and_then(|raw| serde_json::from_str(raw).ok())
+            .unwrap_or_default();
+        if let Some(entry) = items.iter_mut().find(|item| {
+            if let (Some(a), Some(b)) = (item.message_id.as_deref(), msg_id_owned.as_deref()) {
+                a == b
+            } else {
+                item.body_sha256 == body_sha256
+                    && item.kind == kind
+                    && item.sender_ik == sender_owned
+            }
+        }) {
+            entry.error = error.to_string();
+            entry.last_seen_at_ms = now;
+            entry.attempts = entry.attempts.saturating_add(1);
+        } else {
+            items.push(QuarantinedBntMessage {
+                message_id: msg_id_owned,
+                box_name: BNT_BOX.to_string(),
+                sender_ik: sender_owned,
+                kind: kind.to_string(),
+                error: error.to_string(),
+                received_at_ms: now,
+                last_seen_at_ms: now,
+                attempts: 1,
+                body_sha256,
+                body_preview,
+                raw_body: stored_body,
+                body_truncated,
+            });
+            if items.len() > BNT_QUARANTINE_MAX_ENTRIES {
+                let excess = items.len() - BNT_QUARANTINE_MAX_ENTRIES;
+                items.drain(0..excess);
+            }
+        }
+        serde_json::to_string(&items)
+            .map(Some)
+            .map_err(|e| e.to_string())
+    });
+}
+
+pub(crate) fn remove_quarantined_bnt_message(
+    services: &AppServices,
+    summary: &crate::state::SessionSummary,
+    message_id: &str,
+) {
+    let trimmed = message_id.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let key = bnt_quarantine_storage_key(summary);
+    let _ = services.durable.update(&key, |existing| {
+        let Some(raw) = existing.as_deref() else {
+            return Ok(None);
+        };
+        let mut items: Vec<QuarantinedBntMessage> =
+            serde_json::from_str(raw).unwrap_or_default();
+        let before = items.len();
+        items.retain(|item| item.message_id.as_deref() != Some(trimmed));
+        if items.len() == before {
+            return Ok(Some(raw.to_string()));
+        }
+        if items.is_empty() {
+            return Ok(None);
+        }
+        serde_json::to_string(&items)
+            .map(Some)
+            .map_err(|e| e.to_string())
+    });
+}
+
 /// Poll `bnt` (BRC-255 §8 / BRC-253 §11) for the active locally held account and ingest
-/// any verified inbound BNT/IPT transfers. Never ACKs a transfer until it is filed,
-/// already present, or proven invalid.
+/// any verified inbound BNT/IPT transfers or server-issued `handle-delivery` bindings.
+/// Never ACKs a message until it is filed or already present; rejected/undigestable messages
+/// are logged with `log::warn!` and quarantined locally with metadata and error reason.
 pub async fn poll_active_account_bnt_inbox(services: &AppServices) -> usize {
     if services.is_network_disabled() {
         return 0;
@@ -4221,37 +4375,121 @@ pub async fn poll_active_account_bnt_inbox(services: &AppServices) -> usize {
                 .map(ToString::to_string)
                 .or_else(|| v.as_i64().map(|n| n.to_string()))
         });
+        let id_disp = msg_id.as_deref().unwrap_or("<none>");
         let Some(body) = m.get("body").and_then(Value::as_str) else {
+            let reason = "missing body field in bnt messagebox row";
+            log::warn!("[messagebox] bnt inbox quarantined malformed message (id={id_disp}): {reason}");
+            services.host_log.append(
+                "warn",
+                "messagebox",
+                &format!("bnt inbox quarantined malformed message (id={id_disp}): {reason}"),
+            );
+            quarantine_bnt_message(
+                services,
+                &summary,
+                msg_id.as_deref(),
+                listed_sender(&m).as_deref(),
+                "malformed",
+                reason,
+                &m.to_string(),
+            );
             continue;
         };
         let Some(sender) = listed_sender(&m) else {
+            let reason = "missing or invalid sender identityKey in bnt messagebox row";
+            log::warn!("[messagebox] bnt inbox quarantined malformed message (id={id_disp}): {reason}");
+            services.host_log.append(
+                "warn",
+                "messagebox",
+                &format!("bnt inbox quarantined malformed message (id={id_disp}): {reason}"),
+            );
+            quarantine_bnt_message(
+                services,
+                &summary,
+                msg_id.as_deref(),
+                None,
+                "malformed",
+                reason,
+                body,
+            );
             continue;
         };
-        let Some((inner, _sealed)) = open_peer_message(root, body, Some(&sender)) else {
-            continue;
+        let (inner, _sealed) = match open_peer_message_detailed(root, body, Some(&sender)) {
+            Ok(opened) => opened,
+            Err(reason) => {
+                log::warn!(
+                    "[messagebox] open_peer_message rejected bnt message (id={id_disp}, sender={sender}): {reason}"
+                );
+                services.host_log.append(
+                    "warn",
+                    "messagebox",
+                    &format!("open_peer_message rejected bnt message (id={id_disp}, sender={sender}): {reason}"),
+                );
+                quarantine_bnt_message(
+                    services,
+                    &summary,
+                    msg_id.as_deref(),
+                    Some(&sender),
+                    "open-envelope",
+                    &reason,
+                    body,
+                );
+                continue;
+            }
         };
-        match crate::bnt_native::ingest_inbound_bnt_transfer_wire(
-            services,
-            &summary,
-            &deriver,
-            &sender,
-            &inner,
-        ) {
+        let is_handle_delivery = crate::handle_market_native::is_handle_delivery_wire(&inner);
+        let kind = if is_handle_delivery {
+            "handle-delivery"
+        } else {
+            "bnt-transfer"
+        };
+        let ingest_res = if is_handle_delivery {
+            crate::handle_market_native::ingest_inbound_handle_delivery_wire(
+                services,
+                &summary,
+                &deriver,
+                &sender,
+                &inner,
+            )
+        } else {
+            crate::bnt_native::ingest_inbound_bnt_transfer_wire(
+                services,
+                &summary,
+                &deriver,
+                &sender,
+                &inner,
+            )
+        };
+        match ingest_res {
             Ok(newly_added) => {
                 if newly_added {
                     ingested += 1;
                 }
                 if let Some(id) = msg_id {
+                    remove_quarantined_bnt_message(services, &summary, &id);
                     ack_ids.push(id);
                 }
             }
-            Err(e) if e.starts_with("INVALID:") => {
-                if let Some(id) = msg_id {
-                    ack_ids.push(id);
-                }
-            }
-            Err(_) => {
-                // Keep un-ACKed so transient/missing-deploy deliveries retry on the next tick.
+            Err(e) => {
+                log::warn!(
+                    "[messagebox] bnt inbox quarantined rejected {kind} message (id={id_disp}, sender={sender}): {e}"
+                );
+                services.host_log.append(
+                    "warn",
+                    "messagebox",
+                    &format!("bnt inbox quarantined rejected {kind} message (id={id_disp}, sender={sender}): {e}"),
+                );
+                quarantine_bnt_message(
+                    services,
+                    &summary,
+                    msg_id.as_deref(),
+                    Some(&sender),
+                    kind,
+                    &e,
+                    &inner,
+                );
+                // Never silently ACK & delete rejected/undigestable inbound messages:
+                // retain them locally in quarantine and leave un-ACKed on the server.
             }
         }
     }
@@ -6068,5 +6306,66 @@ mod tests {
             parse_ls_messagebox_host(&json!({ "host": "http://insecure.example.com" })),
             None
         );
+    }
+
+    #[test]
+    fn open_peer_message_detailed_reports_reasons_and_bnt_quarantine_retains_rejected_messages() {
+        let sender_sk = SecretKeyBytes::from_hex(&"1a".repeat(32)).unwrap();
+        let sender_pk = sender_sk.public_key_hex().unwrap().to_ascii_lowercase();
+        let recip_sk = SecretKeyBytes::from_hex(&"2b".repeat(32)).unwrap();
+        let recip_pk = recip_sk.public_key_hex().unwrap().to_ascii_lowercase();
+        let other_sk = SecretKeyBytes::from_hex(&"3c".repeat(32)).unwrap();
+        let other_pk = other_sk.public_key_hex().unwrap().to_ascii_lowercase();
+
+        let sample_payload = json!({"v": 1, "t": "handle-delivery"}).to_string();
+        let sealed = seal_peer_message(&sender_sk, &recip_pk, &sample_payload, "2026-12-27T00:00:00Z")
+            .expect("seal peer message");
+
+        // Wrong expected sender produces a descriptive error.
+        let err_sender = open_peer_message_detailed(&recip_sk, &sealed, Some(&other_pk))
+            .expect_err("mismatched expected_sender should fail");
+        assert!(err_sender.contains("does not match expected sender"), "unexpected err: {err_sender}");
+
+        // Wrong recipient produces a descriptive error.
+        let err_recip = open_peer_message_detailed(&other_sk, &sealed, Some(&sender_pk))
+            .expect_err("wrong recipient should fail");
+        assert!(err_recip.contains("does not match active identity"), "unexpected err: {err_recip}");
+
+        // Quarantine retains rejected messages with metadata & error reason and deduplicates by message_id.
+        let dir = std::env::temp_dir().join(format!("hc-bnt-quarantine-{}", now_ms()));
+        let svc = AppServices::open_in(dir.clone(), false).unwrap();
+        let (profile, _) = svc
+            .create_vault("quarantine_v", "passphrase123", "test")
+            .unwrap();
+        quarantine_bnt_message(
+            &svc,
+            &profile,
+            Some("msg-123"),
+            Some(&sender_pk),
+            "handle-delivery",
+            "INVALID: handle-delivery walletCertificate failed verification",
+            &sample_payload,
+        );
+        quarantine_bnt_message(
+            &svc,
+            &profile,
+            Some("msg-123"),
+            Some(&sender_pk),
+            "handle-delivery",
+            "INVALID: handle-delivery walletCertificate failed verification",
+            &sample_payload,
+        );
+        let items = list_quarantined_bnt_messages(&svc, &profile);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].message_id.as_deref(), Some("msg-123"));
+        assert_eq!(items[0].sender_ik.as_deref(), Some(sender_pk.as_str()));
+        assert_eq!(items[0].kind, "handle-delivery");
+        assert_eq!(items[0].attempts, 2);
+        assert!(items[0].error.contains("walletCertificate"));
+
+        remove_quarantined_bnt_message(&svc, &profile, "msg-123");
+        assert!(list_quarantined_bnt_messages(&svc, &profile).is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

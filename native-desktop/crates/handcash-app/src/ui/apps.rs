@@ -1026,8 +1026,9 @@ pub fn AppDetailsPanel(
 pub fn NotesPanel(mut toast: Signal<Option<ToastNotice>>) -> Element {
     let services = use_context::<Arc<AppServices>>();
     let notes_chart = use_aeon_machine::<NotesMachine>();
-    let initial_notes: Vec<MachineNote> = services
-        .list_notes()
+    let opened_notes = services.open_notes();
+    let initial_notes: Vec<MachineNote> = opened_notes
+        .notes
         .into_iter()
         .map(|n| MachineNote {
             id: n.id,
@@ -1035,10 +1036,11 @@ pub fn NotesPanel(mut toast: Signal<Option<ToastNotice>>) -> Element {
             saved_at: n.saved_at.max(0) as u64,
         })
         .collect();
+    let initial_unreadable = opened_notes.unreadable as u32;
     use_hook(move || {
         notes_chart.send(NotesEvent::OpenDone {
             notes: initial_notes,
-            unreadable: 0,
+            unreadable: initial_unreadable,
         });
     });
 
@@ -1106,7 +1108,7 @@ pub fn NotesPanel(mut toast: Signal<Option<ToastNotice>>) -> Element {
             "delete-note" => {
                 notes_chart.send(NotesEvent::Delete);
                 if let Some(ref id_str) = id_for_delete {
-                    match svc_del.delete_note(id_str) {
+                    match svc_del.delete_private_note(id_str) {
                         Ok(_) => notes_chart.send(NotesEvent::DeleteDone),
                         Err(e) => notes_chart.send(NotesEvent::DeleteError { error: e }),
                     }
@@ -1116,16 +1118,25 @@ pub fn NotesPanel(mut toast: Signal<Option<ToastNotice>>) -> Element {
                 let body_val = notes_chart.context().draft.clone();
                 notes_chart.send(NotesEvent::Done);
                 if changed {
-                    match svc_save.save_note(id_for_save.as_deref(), &body_val) {
+                    match svc_save.save_private_note(id_for_save.as_deref(), &body_val) {
                         Ok(next_list) => {
-                            let saved = next_list.into_iter().next().map(|n| MachineNote {
-                                id: n.id,
-                                body: n.body,
-                                saved_at: n.saved_at.max(0) as u64,
-                            });
+                            let cleared = body_val.trim().is_empty();
+                            let saved = if cleared {
+                                None
+                            } else {
+                                next_list.into_iter().next().map(|n| MachineNote {
+                                    id: n.id,
+                                    body: n.body,
+                                    saved_at: n.saved_at.max(0) as u64,
+                                })
+                            };
                             notes_chart.send(NotesEvent::SaveDone { note: saved });
                             toast.set(Some(ToastNotice {
-                                title: "Note saved".into(),
+                                title: if cleared {
+                                    "Note deleted".into()
+                                } else {
+                                    "Note saved".into()
+                                },
                                 body: None,
                                 tone: "success",
                             }));
@@ -1267,7 +1278,6 @@ enum DevKeysPendingAction {
 
 #[derive(Clone, Debug, Default)]
 struct DevKeysUiDraft {
-    amount: String,
     pending_action: Option<DevKeysPendingAction>,
     copied_target: Option<String>,
     copied_gen: u64,
@@ -1461,9 +1471,12 @@ fn execute_dev_key_pending_action(
     }
 }
 
-/// 1:1 port of `src/components/DevKeysPanel.tsx`.
+/// Developer keys panel (`DevKeysPanelMachine` + `AsyncActionMachine`); Fund navigates to Send Money.
 #[component]
-pub fn DevKeysPanel(mut toast: Signal<Option<ToastNotice>>) -> Element {
+pub fn DevKeysPanel(
+    mut toast: Signal<Option<ToastNotice>>,
+    mut nav_child: Signal<Option<NavChild>>,
+) -> Element {
     let services = use_context::<Arc<AppServices>>();
     let dev_keys_chart = use_aeon_machine::<DevKeysPanelMachine>();
     let action_chart = use_aeon_machine::<AsyncActionMachine>();
@@ -1586,11 +1599,6 @@ pub fn DevKeysPanel(mut toast: Signal<Option<ToastNotice>>) -> Element {
     };
     let action_ctx = action_chart.context();
     let busy = matches!(action_chart.state(), AsyncActionState::Busy);
-    let fund_key = if dev_keys_chart.state() == DevKeysPanelState::Funding {
-        dev_keys_chart.context().fund_key
-    } else {
-        None
-    };
     let inspect_key = if dev_keys_chart.state() == DevKeysPanelState::Inspecting {
         dev_keys_chart.context().cert_key
     } else {
@@ -1686,7 +1694,7 @@ pub fn DevKeysPanel(mut toast: Signal<Option<ToastNotice>>) -> Element {
                     button::Root {
                         variant: button::ButtonVariant::Solid,
                         class: "btn btn-primary",
-                        disabled: busy || fund_key.is_some(),
+                        disabled: busy,
                         onclick: create_key_head,
                         KeyIcon { size: 16 }
                         button::Label { {if running("create") { "Creating…" } else { "New key" }} }
@@ -1747,7 +1755,6 @@ pub fn DevKeysPanel(mut toast: Signal<Option<ToastNotice>>) -> Element {
                                 format!("Key {}", key.n)
                             };
                             let n = key.n;
-                            let is_funding = fund_key == Some(n) && key.legacy_stub.is_none();
                             let is_inspecting_cert = inspect_key == Some(n) && key.legacy_stub.is_none();
                             let is_revealed = revealed_key == Some(n) && key.legacy_stub.is_none();
                             let is_active_sign = key.sign.as_ref().is_some_and(|s| s.active);
@@ -1787,9 +1794,6 @@ pub fn DevKeysPanel(mut toast: Signal<Option<ToastNotice>>) -> Element {
                                 crate::dev_keys::DevWalletStatus::Unreachable { .. } => ("Unreachable", "unreachable"),
                             });
                             let legacy_stub = key.legacy_stub.clone();
-                            let amount_val = draft.read().amount.clone();
-                            let fund_sats: u64 = amount_val.trim().parse().unwrap_or(0);
-                            let svc_fund = Arc::clone(&services);
                             let svc_ref = Arc::clone(&services);
                             let svc_priv = Arc::clone(&services);
                             let svc_env = Arc::clone(&services);
@@ -2088,80 +2092,7 @@ pub fn DevKeysPanel(mut toast: Signal<Option<ToastNotice>>) -> Element {
                                         }
                                     }
 
-                                    if is_funding {
-                                        div { class: "settings-form", "data-aeon-part": "fund", style: "display: flex; flex-direction: column; gap: 8px;",
-                                            input {
-                                                placeholder: "Amount (sats), e.g. 10000",
-                                                value: "{amount_val}",
-                                                oninput: move |e| {
-                                                    let digits: String = e.value().chars().filter(|c| c.is_ascii_digit()).collect();
-                                                    draft.write().amount = digits;
-                                                },
-                                            }
-                                            div { style: "display: flex; gap: 6px; flex-wrap: wrap;",
-                                                for sats in crate::dev_keys::DEV_KEY_FUND_PRESETS {
-                                                    button {
-                                                        r#type: "button",
-                                                        class: "permission-chip",
-                                                        "data-aeon-state": if fund_sats == sats { "selected" } else { "idle" },
-                                                        onclick: move |_| { crate::sound::click(); draft.write().amount = sats.to_string() },
-                                                        "{sats} sats"
-                                                    }
-                                                }
-                                            }
-                                            div { class: "actions", style: "display: flex; gap: 8px;",
-                                                button::Root {
-                                                    variant: button::ButtonVariant::Ghost,
-                                                    class: "btn btn-ghost",
-                                                    disabled: busy,
-                                                    onclick: move |_| { crate::sound::click();
-                                                        draft.write().amount.clear();
-                                                        dev_keys_chart.send(DevKeysPanelEvent::Cancel);
-                                                    },
-                                                    button::Label { "Cancel" }
-                                                }
-                                                button::Root {
-                                                    variant: button::ButtonVariant::Solid,
-                                                    class: "btn btn-primary",
-                                                    disabled: fund_sats == 0 || busy,
-                                                    onclick: move |_| { crate::sound::click();
-                                                        if fund_sats == 0 || busy {
-                                                            return;
-                                                        }
-                                                        action_chart.send(AsyncActionEvent::Start { action: "fund".into() });
-                                                        let svc_go = Arc::clone(&svc_fund);
-                                                        spawn(async move {
-                                                            match crate::dev_keys::fund_dev_wallet_async(&svc_go, n, fund_sats).await {
-                                                                Ok(_) => {
-                                                                    draft.write().amount.clear();
-                                                                    bump_dev_keys_rev(draft);
-                                                                    dev_keys_chart.send(DevKeysPanelEvent::Done);
-                                                                    action_chart.send(AsyncActionEvent::Succeed);
-                                                                    toast.set(Some(ToastNotice {
-                                                                        title: format!("Sent {fund_sats} sats to Key {n}"),
-                                                                        body: None,
-                                                                        tone: "success",
-                                                                    }));
-                                                                }
-                                                                Err(err) => {
-                                                                    action_chart.send(AsyncActionEvent::Fail { error: err.clone() });
-                                                                    toast.set(Some(ToastNotice {
-                                                                        title: "Developer key".into(),
-                                                                        body: Some(err),
-                                                                        tone: "error",
-                                                                    }));
-                                                                }
-                                                            }
-                                                        });
-                                                    },
-                                                    button::Label {
-                                                        {if running("fund") { "Sending…".to_string() } else if fund_sats > 0 { format!("Fund {fund_sats} sats") } else { "Fund".to_string() }}
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    } else {
-                                        div { "data-aeon-part": "key-actions",
+                                    div { "data-aeon-part": "key-actions",
                                             if let Some(ref stub) = legacy_stub {
                                                 {
                                                     let pk_copy = stub.public_key.clone();
@@ -2204,15 +2135,23 @@ pub fn DevKeysPanel(mut toast: Signal<Option<ToastNotice>>) -> Element {
                                                 }
                                             } else {
                                                 if wallet_opt.is_some() {
-                                                    button::Root {
-                                                        variant: button::ButtonVariant::Solid,
-                                                        class: "btn btn-primary",
-                                                        disabled: pk_opt.is_none() || busy,
-                                                        onclick: move |_| { crate::sound::click();
-                                                            draft.write().amount.clear();
-                                                            dev_keys_chart.send(DevKeysPanelEvent::Fund { n });
-                                                        },
-                                                        button::Label { "Fund" }
+                                                    {
+                                                        let fund_pk = pk_opt.clone();
+                                                        rsx! {
+                                                            button::Root {
+                                                                variant: button::ButtonVariant::Solid,
+                                                                class: "btn btn-primary",
+                                                                disabled: fund_pk.is_none() || busy,
+                                                                onclick: move |_| { crate::sound::click();
+                                                                    if let Some(ref pk) = fund_pk {
+                                                                        dev_keys_chart.send(DevKeysPanelEvent::HideReveal);
+                                                                        dev_keys_chart.send(DevKeysPanelEvent::CloseCert);
+                                                                        nav_child.set(Some(NavChild::Send(Some(pk.clone()))));
+                                                                    }
+                                                                },
+                                                                button::Label { "Fund" }
+                                                            }
+                                                        }
                                                     }
                                                 }
                                                 button::Root {
@@ -2346,7 +2285,6 @@ pub fn DevKeysPanel(mut toast: Signal<Option<ToastNotice>>) -> Element {
                                                     }
                                                 }
                                             }
-                                        }
                                     }
                                 }
                             }

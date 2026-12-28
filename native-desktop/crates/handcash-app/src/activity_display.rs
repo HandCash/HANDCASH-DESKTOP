@@ -361,6 +361,12 @@ pub fn activity_row_subtitle(row: &ActivityRow, meta: Option<&ActivityDisplayMet
     } else if is_item {
         meta.and_then(|m| m.item_app.clone())
             .filter(|s| !s.trim().is_empty())
+    } else if meta
+        .and_then(|m| m.dev_wallet_label.as_deref())
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty())
+    {
+        Some("Dev".to_string())
     } else {
         None
     };
@@ -536,6 +542,13 @@ fn is_raw_compressed_pubkey(s: &str) -> bool {
 }
 
 fn activity_recipient_label(row: &ActivityRow, meta: Option<&ActivityDisplayMeta>) -> Option<String> {
+    if let Some(dev_label) = meta
+        .and_then(|m| m.dev_wallet_label.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(dev_label.to_string());
+    }
     if let Some(cp) = row.counterparty.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         if !is_raw_compressed_pubkey(cp) {
             let cleaned = strip_trailing_long_paren(cp);

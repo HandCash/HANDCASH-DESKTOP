@@ -134,9 +134,10 @@ pub fn project_bootstrap(
                     .scope(scope)
                     .state(snap.value.as_attr())
                     .children(|b, auth_shell| {
+                        crate::native_ui::auth::project_auth_backdrop(b, auth_shell, true);
                         b.div(auth_shell)
                             .class("auth-shell-content")
-                            .inline_style("display:flex;flex-direction:column;align-items:center;gap:16px;text-align:center;")
+                            .inline_style("position:relative;z-index:2;display:flex;flex-direction:column;align-items:center;gap:16px;text-align:center;")
                             .children(|b, content| {
                                 project_brand_header(b, content, logo);
                                 match snap.value {
