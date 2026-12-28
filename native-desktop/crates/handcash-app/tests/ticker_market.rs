@@ -134,7 +134,8 @@ fn what_is_bsv_never_renders_hardcoded_demo_stats_when_uncached() {
     assert!(!html.contains("$48.20"), "hardcoded BSV demo price leaked: {html}");
     assert!(!html.contains("M 0,54 L 35,48"), "hardcoded demo SVG path leaked: {html}");
     assert!(html.contains("— · 24h"), "missing neutral unpriced change label: {html}");
-    assert!(html.contains("bsv-spark-empty"), "missing empty sparkline placeholder: {html}");
+    assert!(!html.contains("bsv-spark-empty"), "empty sparkline placeholder should not render: {html}");
+    assert!(!html.contains("bsv-spark"), "uncached ticker should not render sparkline: {html}");
     assert!(!html.contains("bsv-change is-up"), "unpriced change must not be styled is-up");
     assert!(!html.contains("bsv-change is-down"), "unpriced change must not be styled is-down");
 

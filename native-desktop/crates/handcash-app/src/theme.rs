@@ -5535,8 +5535,7 @@ button[role="switch"].settings-icon-toggle-btn[data-selected],
   flex: 1 1 0;
   min-height: 56px;
 }}
-.bsv-stage-chart .bsv-spark,
-.bsv-stage-chart .bsv-spark-empty {{
+.bsv-stage-chart .bsv-spark {{
   flex: 1 1 0;
   min-height: 28px;
   max-height: 72px;

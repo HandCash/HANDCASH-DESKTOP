@@ -568,8 +568,6 @@ pub fn WhatIsBsvPanel(
                                         stroke_linejoin: "round",
                                     }
                                 }
-                            } else {
-                                div { class: "bsv-spark bsv-spark-empty bsv-spark--compact", aria_hidden: true }
                             }
 
                             div { class: "bsv-compact-quote",
@@ -677,8 +675,6 @@ pub fn WhatIsBsvPanel(
                                                 stroke_linejoin: "round",
                                             }
                                         }
-                                    } else {
-                                        div { class: "bsv-spark bsv-spark-empty", aria_hidden: true }
                                     }
                                 }
                                 div { class: "bsv-stage-panel bsv-stage-about", aria_hidden: !is_about,

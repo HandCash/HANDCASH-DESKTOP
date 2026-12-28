@@ -1599,15 +1599,6 @@ pub fn ActivityFeed(
                 }
             }
         } else {
-            if snap.sync.syncing_activity {
-                div {
-                    class: "activity-updating-bar",
-                    "data-aeon-part": "activity-updating",
-                    "data-aeon-state": "syncing",
-                    style: "font-size:12px;opacity:0.65;padding:4px 2px 8px;",
-                    "Updating activity…"
-                }
-            }
             ul { class: "history-list",
                 for job in snap.migration_jobs.iter() {
                     {

@@ -1217,13 +1217,6 @@ fn project_section(
                         .text("No activity yet.");
                 }
             } else {
-                if vm.snap.sync.syncing_activity {
-                    b.p(panel)
-                        .attr("data-aeon-part", "activity-updating")
-                        .state("syncing")
-                        .inline_style("margin:0 0 6px;font-size:12px;opacity:0.65;")
-                        .text("Updating activity…");
-                }
                 let now = now_ms();
                 let grouped_rows = crate::activity_display::group_bnt_mint_rows(
                     vm.snap.activity.iter().collect(),
