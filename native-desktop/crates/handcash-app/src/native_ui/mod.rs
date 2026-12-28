@@ -625,13 +625,10 @@ enum SwapAsyncEvent {
     ResumeHandlePurchasesDone { issued: Vec<String>, errors: Vec<String> },
     HandleCardPreviewLoaded { gen: u64, handle: String, glb: Vec<u8> },
     LegacyImportScanDone(Result<String, String>),
-<<<<<<< HEAD
     DeviceUnlockDone(Result<SessionSummary, String>),
     OnboardProtectDone(Result<(), String>),
     SettingsDeviceAuthDone(Result<String, String>),
-=======
     LegacyCoinSweepDone(Result<String, String>),
->>>>>>> aa8166c9 (feat(native-ui): update onboarding and legacy import flow)
 }
 
 impl HandCashTreeApp {
@@ -1831,7 +1828,6 @@ impl HandCashTreeApp {
                         Err(err) => err,
                     });
                 }
-<<<<<<< HEAD
                 SwapAsyncEvent::DeviceUnlockDone(res) => match res {
                     Ok(summary) => {
                         crate::platform::release_unlock_window_dominance();
@@ -1891,7 +1887,20 @@ impl HandCashTreeApp {
                             self.settings_sub.device_auth_status = Some(msg.clone());
                             self.toast = Some(ToastNotice {
                                 title: "Device unlock".into(),
-=======
+                                body: Some(msg),
+                                tone: "success",
+                            });
+                        }
+                        Err(err) => {
+                            self.settings_sub.device_auth_status = Some(err.clone());
+                            self.toast = Some(ToastNotice {
+                                title: "Device unlock".into(),
+                                body: Some(err),
+                                tone: "error",
+                            });
+                        }
+                    }
+                }
                 SwapAsyncEvent::LegacyCoinSweepDone(res) => {
                     self.legacy_import.busy = false;
                     self.legacy_import.pending_coin_sweep_confirm = None;
@@ -1909,21 +1918,14 @@ impl HandCashTreeApp {
                             self.legacy_import.status = Some(msg.clone());
                             self.toast = Some(ToastNotice {
                                 title: "Coins imported".into(),
->>>>>>> aa8166c9 (feat(native-ui): update onboarding and legacy import flow)
                                 body: Some(msg),
                                 tone: "success",
                             });
                         }
                         Err(err) => {
-<<<<<<< HEAD
-                            self.settings_sub.device_auth_status = Some(err.clone());
-                            self.toast = Some(ToastNotice {
-                                title: "Device unlock".into(),
-=======
                             self.legacy_import.status = Some(err.clone());
                             self.toast = Some(ToastNotice {
                                 title: "Coin import failed".into(),
->>>>>>> aa8166c9 (feat(native-ui): update onboarding and legacy import flow)
                                 body: Some(err),
                                 tone: "error",
                             });
