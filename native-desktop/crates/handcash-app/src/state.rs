@@ -16250,7 +16250,7 @@ mod tests {
         );
         let mut merged_rows = act_page.rows.clone();
         let mut merged_meta = HashMap::new();
-        svc.merge_durable_app_activity(&summary, &mut merged_rows, &mut merged_meta, &[], &HashMap::new());
+        svc.merge_durable_app_activity(&summary, &mut merged_rows, &mut merged_meta, &[], &HashMap::new(), None, None);
         let merged_res2: Vec<_> = merged_rows
             .iter()
             .filter(|r| r.txid.as_deref() == Some(res2.txid.as_str()))
@@ -16296,7 +16296,7 @@ mod tests {
             sort_ts_ms: send_ts + 2,
         }];
         let mut ipt_meta = HashMap::new();
-        svc.merge_durable_app_activity(&summary, &mut ipt_rows, &mut ipt_meta, &[], &HashMap::new());
+        svc.merge_durable_app_activity(&summary, &mut ipt_rows, &mut ipt_meta, &[], &HashMap::new(), None, None);
         let ipt_tx_rows: Vec<_> = ipt_rows
             .iter()
             .filter(|r| r.txid.as_deref() == Some(ipt_tx.as_str()))

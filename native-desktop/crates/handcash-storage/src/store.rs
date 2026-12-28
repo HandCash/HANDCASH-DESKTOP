@@ -501,6 +501,50 @@ impl AccountStore {
         })
     }
 
+    /// Return the stored byte length of a cold blob without allocating its payload.
+    pub fn get_blob_len(&self, sha256_hex: &str) -> Result<Option<usize>, StorageError> {
+        self.with_reader(|conn| {
+            let len = conn
+                .query_row(
+                    "SELECT length(data) FROM blobs WHERE sha256 = ?1",
+                    [sha256_hex],
+                    |row| row.get::<_, i64>(0),
+                )
+                .optional()?;
+            Ok(len.and_then(|n| (n >= 0).then_some(n as usize)))
+        })
+    }
+
+    /// Read a cold blob by its SHA-256 hash only when its stored byte length is `<= max_bytes`.
+    /// Returns `Ok(None)` when the blob is missing or exceeds `max_bytes`.
+    pub fn get_blob_capped(
+        &self,
+        sha256_hex: &str,
+        max_bytes: usize,
+    ) -> Result<Option<Vec<u8>>, StorageError> {
+        self.with_reader(|conn| {
+            let within_cap = conn
+                .query_row(
+                    "SELECT length(data) FROM blobs WHERE sha256 = ?1",
+                    [sha256_hex],
+                    |row| row.get::<_, i64>(0),
+                )
+                .optional()?
+                .is_some_and(|len| len >= 0 && (len as usize) <= max_bytes);
+            if !within_cap {
+                return Ok(None);
+            }
+            let bytes = conn
+                .query_row(
+                    "SELECT data FROM blobs WHERE sha256 = ?1",
+                    [sha256_hex],
+                    |row| row.get::<_, Vec<u8>>(0),
+                )
+                .optional()?;
+            Ok(bytes)
+        })
+    }
+
     /// Look up the local BEEF or raw transaction bytes for a txid from cold storage.
     pub fn get_tx_source_bytes(&self, txid: &str) -> Result<Option<(String, Vec<u8>)>, StorageError> {
         self.get_tx_source_bytes_with_beef_cap(txid, None)
@@ -4224,8 +4268,33 @@ impl AccountStore {
         raw_only_interval_ms: i64,
         limit: usize,
     ) -> Result<Vec<String>, StorageError> {
+        self.list_due_unconfirmed_landing_txids_prioritized(
+            now_ms,
+            2 * 60_000,
+            0,
+            raw_only_interval_ms,
+            limit,
+        )
+    }
+
+    /// Like [`Self::list_due_unconfirmed_landing_txids`], but prioritizes fresh sends
+    /// (`created_at_ms > now_ms - fresh_window_ms`) ahead of older unconfirmed rows and
+    /// throttles older rows (`created_at_ms <= now_ms - fresh_window_ms`) to
+    /// `stale_interval_ms` so a fast landing poller checks fresh sends immediately
+    /// without hammering Arcade for older stuck rows.
+    pub fn list_due_unconfirmed_landing_txids_prioritized(
+        &self,
+        now_ms: i64,
+        fresh_window_ms: i64,
+        stale_interval_ms: i64,
+        raw_only_interval_ms: i64,
+        limit: usize,
+    ) -> Result<Vec<String>, StorageError> {
         let cap = limit.clamp(1, 50) as i64;
-        let stale_cutoff_ms = now_ms.saturating_sub(raw_only_interval_ms.max(0));
+        let raw_stale_cutoff_ms = now_ms.saturating_sub(raw_only_interval_ms.max(0));
+        let fresh_cutoff_ms = now_ms.saturating_sub(fresh_window_ms.max(0));
+        let stale_poll_cutoff_ms = now_ms.saturating_sub(stale_interval_ms.max(0));
+        let throttle_older = if stale_interval_ms > 0 { 1i64 } else { 0i64 };
         self.with_reader(|conn| {
             let mut stmt = conn.prepare(
                 "SELECT t.txid
@@ -4239,10 +4308,28 @@ impl AccountStore {
                        AND t.created_at_ms <= ?2
                        AND t.updated_at_ms > ?2
                    )
-                 ORDER BY t.updated_at_ms ASC, t.created_at_ms ASC LIMIT ?3",
+                   AND NOT (
+                       ?5 = 1
+                       AND t.created_at_ms <= ?3
+                       AND t.updated_at_ms > ?4
+                   )
+                 ORDER BY CASE WHEN t.created_at_ms > ?3 THEN 0 ELSE 1 END ASC,
+                          t.updated_at_ms ASC,
+                          t.created_at_ms ASC
+                 LIMIT ?6",
             )?;
             let mut out = Vec::new();
-            for r in stmt.query_map(params![now_ms, stale_cutoff_ms, cap], |r| r.get::<_, String>(0))? {
+            for r in stmt.query_map(
+                params![
+                    now_ms,
+                    raw_stale_cutoff_ms,
+                    fresh_cutoff_ms,
+                    stale_poll_cutoff_ms,
+                    throttle_older,
+                    cap
+                ],
+                |r| r.get::<_, String>(0),
+            )? {
                 out.push(r?);
             }
             Ok(out)
@@ -6582,6 +6669,75 @@ mod tests {
             Some((op.clone(), mined_winner.clone()))
         );
         assert_eq!(store.find_mined_input_conflict(&mined_winner, &[op]).unwrap(), None);
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+    }
+
+    #[test]
+    fn get_blob_capped_and_prioritized_landing_query_prefer_fresh_sends() {
+        let path = temp_db("landing-prioritized-cap");
+        let store = AccountStore::open(&path, 2).unwrap();
+        let now = 2_000_000_000_000i64;
+        let fresh_window = 2 * 60_000i64;
+        let stale_interval = 20_000i64;
+        let raw_interval = 30 * 60_000i64;
+
+        let small_hash = store.put_blob("beef", &[1u8; 64], now).unwrap();
+        let big_hash = store.put_blob("beef", &[2u8; 512], now).unwrap();
+        assert_eq!(store.get_blob_len(&small_hash).unwrap(), Some(64));
+        assert_eq!(store.get_blob_len(&big_hash).unwrap(), Some(512));
+        assert_eq!(store.get_blob_len("deadbeef").unwrap(), None);
+        assert_eq!(store.get_blob_capped(&small_hash, 128).unwrap().map(|v| v.len()), Some(64));
+        assert_eq!(store.get_blob_capped(&big_hash, 128).unwrap(), None);
+
+        let tx_old_due = "11".repeat(32);
+        let tx_old_throttled = "22".repeat(32);
+        let tx_fresh = "33".repeat(32);
+        store
+            .with_writer(|conn| {
+                for (txid, cr, up) in [
+                    (&tx_old_due, now - 600_000, now - 30_000),
+                    (&tx_old_throttled, now - 600_000, now - 5_000),
+                    (&tx_fresh, now - 10_000, now - 1_000),
+                ] {
+                    conn.execute(
+                        "INSERT INTO transactions (txid, status, is_outgoing, satoshis, fee_sats, description, beef_blob_hash, created_at_ms, updated_at_ms)
+                         VALUES (?1, 'accepted', 1, -100, 10, '', ?2, ?3, ?4)",
+                        params![txid, &small_hash, cr, up],
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+
+        let due = store
+            .list_due_unconfirmed_landing_txids_prioritized(
+                now,
+                fresh_window,
+                stale_interval,
+                raw_interval,
+                10,
+            )
+            .unwrap();
+        // Fresh send beats older stuck row even though older row has earlier updated_at_ms;
+        // recently-polled older row (<20s ago) is throttled out.
+        assert_eq!(due, vec![tx_fresh.clone(), tx_old_due.clone()]);
+
+        // After stale_interval passes, the throttled older row becomes due too.
+        let due_later = store
+            .list_due_unconfirmed_landing_txids_prioritized(
+                now + stale_interval,
+                fresh_window,
+                stale_interval,
+                raw_interval,
+                10,
+            )
+            .unwrap();
+        assert_eq!(due_later[0], tx_fresh);
+        assert!(due_later.contains(&tx_old_due));
+        assert!(due_later.contains(&tx_old_throttled));
 
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(format!("{}-wal", path.display()));

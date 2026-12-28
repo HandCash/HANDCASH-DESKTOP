@@ -37,6 +37,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::watch;
 
 const PROOF_POLL_SECS: u64 = 20;
+const LANDING_POLL_SECS: u64 = 3;
+const LANDING_FRESH_WINDOW_MS: i64 = 2 * 60_000;
+const LANDING_STALE_INTERVAL_MS: i64 = 20_000;
 const BRC150_IDLE_SECS: u64 = 30;
 const BRC150_BACKLOG_SECS: u64 = 4;
 const BRC150_ACTIVE_BACKLOG_MS: u64 = 1500;
@@ -191,6 +194,35 @@ pub fn spawn_background_runtime(
                     };
                     brc150_tick = tokio::time::interval(next_wait);
                     brc150_tick.reset();
+                }
+            }
+        }
+    });
+
+    let landing_ctx = ctx.clone();
+    let mut landing_cancel_rx = cancel_rx.clone();
+    let landing_broadcasts_accepted = Arc::clone(&broadcasts_accepted);
+    handle.spawn(async move {
+        // Run Arcade landing status checks on a dedicated 3 s task so fresh sends
+        // transition to `seen` promptly even while Lane 2 runs slower header/address/proof work.
+        let mut landing_tick = tokio::time::interval(Duration::from_secs(LANDING_POLL_SECS));
+        landing_tick.reset();
+        loop {
+            tokio::select! {
+                _ = landing_cancel_rx.changed() => {
+                    if *landing_cancel_rx.borrow() {
+                        break;
+                    }
+                }
+                _ = landing_tick.tick() => {
+                    if *landing_cancel_rx.borrow() || landing_ctx.scheduler.is_spend_active() {
+                        continue;
+                    }
+                    let summary = run_landing_status_pass(&landing_ctx).await;
+                    if summary.broadcasts_accepted > 0 {
+                        landing_broadcasts_accepted
+                            .fetch_add(summary.broadcasts_accepted, Ordering::AcqRel);
+                    }
                 }
             }
         }
@@ -804,6 +836,271 @@ pub fn bsv_receive_derivation_json(index: u32) -> String {
     .to_string()
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LandingPassSummary {
+    pub broadcasts_accepted: u64,
+    pub broadcasts_rejected: u64,
+    pub txs_seen: u64,
+    pub status_updated: u64,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum OutboxPayload {
+    Beef(Vec<u8>),
+    RawFallbackBeef(Vec<u8>),
+    Oversized(usize),
+    Missing,
+}
+
+fn load_outbox_payload_capped(
+    store: &AccountStore,
+    payload_blob_hash: &str,
+    txid: Option<&str>,
+    max_bytes: usize,
+) -> OutboxPayload {
+    let Ok(Some(blob_len)) = store.get_blob_len(payload_blob_hash) else {
+        return OutboxPayload::Missing;
+    };
+    if blob_len <= max_bytes {
+        return match store.get_blob_capped(payload_blob_hash, max_bytes) {
+            Ok(Some(bytes)) => OutboxPayload::Beef(bytes),
+            _ => OutboxPayload::Missing,
+        };
+    }
+    // Outbox BEEF exceeds cap: fall back to a minimal single-tx BEEF built from raw_blob_hash
+    // so fallback miners can broadcast the subject tx without allocating a huge ancestor chain.
+    if let Some(tid) = txid {
+        if let Ok(Some((kind, bytes))) = store.get_tx_source_bytes_capped(tid, max_bytes) {
+            if kind == "beef" {
+                return OutboxPayload::Beef(bytes);
+            }
+            if kind == "raw" && bytes.len() <= max_bytes {
+                let mut beef = Beef::default();
+                if let Ok(merged_txid) = beef.merge_raw_tx(&bytes) {
+                    if let Ok(atomic) = beef.to_atomic_bytes(&merged_txid) {
+                        return OutboxPayload::RawFallbackBeef(atomic);
+                    }
+                }
+            }
+        }
+    }
+    OutboxPayload::Oversized(blob_len)
+}
+
+/// Fast landing status pass: checks Arcade status for due unconfirmed transactions
+/// (prioritizing fresh sends <2 min ahead of older rows throttled to 20 s) and emits
+/// `DirtySlices { activity: true, sync: true, .. }` immediately on any transition.
+pub async fn run_landing_status_pass(ctx: &BackgroundContext) -> LandingPassSummary {
+    let mut out = LandingPassSummary::default();
+    if ctx.scheduler.is_spend_active() {
+        return out;
+    }
+    let now = now_ms();
+    let Ok(unconfirmed) = ctx.store.list_due_unconfirmed_landing_txids_prioritized(
+        now,
+        LANDING_FRESH_WINDOW_MS,
+        LANDING_STALE_INTERVAL_MS,
+        POLICY_RETRY_CAP_MS,
+        6,
+    ) else {
+        return out;
+    };
+    for txid in unconfirmed {
+        if ctx.scheduler.is_spend_active() {
+            break;
+        }
+        let ts = now_ms();
+        if ctx
+            .store
+            .find_seen_or_mined_descendant(&txid)
+            .ok()
+            .flatten()
+            .is_some()
+        {
+            let _ = ctx.store.mark_tx_seen_with_ancestors(
+                &txid,
+                Some("SEEN_ON_NETWORK"),
+                &[],
+                ts,
+            );
+            out.txs_seen += 1;
+            continue;
+        }
+        if let Some((conflict_op, conflict_txid)) =
+            find_local_mined_double_spend(&ctx.store, &txid)
+        {
+            let short = &conflict_txid[..conflict_txid.len().min(12)];
+            let reason = format!(
+                "DOUBLE_SPEND_ATTEMPTED: input {conflict_op} already spent by mined tx {short}"
+            );
+            let _ = ctx.store.mark_tx_rejected_with_conflicts(
+                &txid,
+                "invalidated",
+                &reason,
+                Some(&conflict_txid),
+                &[conflict_op],
+                ts,
+            );
+            out.broadcasts_rejected += 1;
+            continue;
+        }
+        let cached_beef = ctx
+            .store
+            .get_tx_source_bytes_capped(&txid, MAX_BG_BEEF_BYTES)
+            .ok()
+            .flatten()
+            .filter(|(kind, _)| kind == "beef")
+            .map(|(_, bytes)| bytes);
+        if let Some(ref bytes) = cached_beef {
+            if let Some((anc_txid, anc_reason)) =
+                find_permanently_rejected_ancestor(&ctx.store, bytes)
+            {
+                let _ = ctx.store.mark_tx_blocked_by_rejected_ancestor(
+                    &txid,
+                    &anc_txid,
+                    &anc_reason,
+                    ts,
+                );
+                out.broadcasts_rejected += 1;
+                continue;
+            }
+        }
+        match ctx.broadcaster.fetch_arcade_tx_status(&txid).await {
+            ArcadeTxQueryStatus::SeenOnNetwork { status } => {
+                let extra_ancestors = cached_beef
+                    .as_deref()
+                    .map(handcash_net::unproven_ancestor_txids)
+                    .unwrap_or_default();
+                let _ = ctx.store.mark_tx_seen_with_ancestors(
+                    &txid,
+                    Some(&status),
+                    &extra_ancestors,
+                    ts,
+                );
+                let _ = ctx.store.enqueue_proof_request(&txid, ts);
+                out.txs_seen += 1;
+            }
+            ArcadeTxQueryStatus::Sent { status } => {
+                let _ = ctx.store.update_tx_status_with_arc(&txid, "accepted", Some(&status), ts);
+                out.status_updated += 1;
+            }
+            ArcadeTxQueryStatus::PendingRetry { status, reason } => {
+                if is_missing_parent_reason(&reason) {
+                    if let Some(ref bytes) = cached_beef {
+                        if detect_and_void_double_spent_ancestors(&ctx, &txid, bytes, true, ts)
+                            .await
+                            .is_some()
+                        {
+                            out.broadcasts_rejected += 1;
+                            continue;
+                        }
+                    }
+                }
+                let mut landed_via_fallback = false;
+                let mut oversized_payload = false;
+                if let Ok(Some(entry)) = ctx.store.requeue_outbox_broadcast_now(&txid, ts) {
+                    match load_outbox_payload_capped(
+                        &ctx.store,
+                        &entry.payload_blob_hash,
+                        Some(&txid),
+                        MAX_BG_BEEF_BYTES,
+                    ) {
+                        OutboxPayload::Beef(bytes) | OutboxPayload::RawFallbackBeef(bytes) => {
+                            if let BroadcastVerdict::Accepted { .. } =
+                                ctx.broadcaster.post_beef_fallback(&bytes).await
+                            {
+                                let _ = ctx.store.mark_outbox_delivered(&entry.id, ts);
+                                let _ = ctx.store.mark_tx_broadcast_accepted(
+                                    &txid,
+                                    Some("ANNOUNCED_TO_NETWORK"),
+                                    ts,
+                                );
+                                out.broadcasts_accepted += 1;
+                                landed_via_fallback = true;
+                            }
+                        }
+                        OutboxPayload::Oversized(_) => {
+                            oversized_payload = true;
+                        }
+                        OutboxPayload::Missing => {}
+                    }
+                    if !landed_via_fallback {
+                        let _ = ctx.store.update_tx_status_with_arc(&txid, "queued", Some(&status), ts);
+                        let backoff_ms = if oversized_payload {
+                            POLICY_RETRY_CAP_MS
+                        } else {
+                            policy_rejection_backoff_ms(entry.attempts)
+                        };
+                        let _ = ctx.store.bump_outbox_retry_with_error(&entry.id, ts + backoff_ms, &reason, ts);
+                    }
+                } else {
+                    let _ = ctx.store.update_tx_status_with_arc(&txid, "queued", Some(&status), ts);
+                }
+            }
+            ArcadeTxQueryStatus::Rejected { reason, conflict_txid, conflict_outpoints, .. } => {
+                if should_mark_rejection_terminal(
+                    &ctx.store,
+                    &txid,
+                    &reason,
+                    conflict_txid.as_deref(),
+                    &conflict_outpoints,
+                    None,
+                ) {
+                    let _ = ctx.store.mark_tx_rejected_with_conflicts(
+                        &txid,
+                        "proven_rejected",
+                        &reason,
+                        conflict_txid.as_deref(),
+                        &conflict_outpoints,
+                        ts,
+                    );
+                    out.broadcasts_rejected += 1;
+                } else {
+                    if let Ok(Some(entry)) = ctx.store.requeue_outbox_broadcast_now(&txid, ts) {
+                        let backoff_ms = policy_rejection_backoff_ms(entry.attempts);
+                        let _ = ctx.store.bump_outbox_retry_with_error(
+                            &entry.id,
+                            ts + backoff_ms,
+                            &reason,
+                            ts,
+                        );
+                    }
+                    let _ = ctx.store.touch_tx_updated_at(&txid, ts);
+                }
+            }
+            ArcadeTxQueryStatus::Unknown => {
+                let _ = ctx.store.touch_tx_updated_at(&txid, ts);
+            }
+        }
+    }
+
+    if out.txs_seen > 0
+        || out.broadcasts_accepted > 0
+        || out.broadcasts_rejected > 0
+        || out.status_updated > 0
+    {
+        let bal = if out.broadcasts_rejected > 0 {
+            ctx.store.balance_summary().ok()
+        } else {
+            None
+        };
+        ctx.projector.mark_dirty(
+            &ctx.account_id,
+            ctx.generation,
+            DirtySlices {
+                balance: out.broadcasts_rejected > 0,
+                items: false,
+                activity: true,
+                sync: true,
+            },
+            bal,
+        );
+    }
+
+    out
+}
+
 /// One Lane 2 pass: sync tip header -> drain durable broadcast outbox -> SPV-verify due proof_requests.
 pub async fn run_lane2_sync_pass(ctx: &BackgroundContext) -> Lane2SyncSummary {
     let mut out = Lane2SyncSummary::default();
@@ -862,10 +1159,29 @@ pub async fn run_lane2_sync_pass(ctx: &BackgroundContext) -> Lane2SyncSummary {
             if ctx.scheduler.is_spend_active() {
                 break;
             }
-            let Ok(Some(bytes)) = ctx.store.get_blob(&entry.payload_blob_hash) else {
-                continue;
-            };
             let ts = now_ms();
+            let (bytes, raw_fallback_only) = match load_outbox_payload_capped(
+                &ctx.store,
+                &entry.payload_blob_hash,
+                entry.txid.as_deref(),
+                MAX_BG_BEEF_BYTES,
+            ) {
+                OutboxPayload::Beef(bytes) => (bytes, false),
+                OutboxPayload::RawFallbackBeef(bytes) => (bytes, true),
+                OutboxPayload::Oversized(blob_len) => {
+                    let reason = format!(
+                        "outbox BEEF ({blob_len} bytes) exceeds background cap ({MAX_BG_BEEF_BYTES} bytes)"
+                    );
+                    let _ = ctx.store.bump_outbox_retry_with_error(
+                        &entry.id,
+                        ts + POLICY_RETRY_CAP_MS,
+                        &reason,
+                        ts,
+                    );
+                    continue;
+                }
+                OutboxPayload::Missing => continue,
+            };
             if let Some(txid) = &entry.txid {
                 if ctx
                     .store
@@ -901,31 +1217,38 @@ pub async fn run_lane2_sync_pass(ctx: &BackgroundContext) -> Lane2SyncSummary {
                     out.broadcasts_rejected += 1;
                     continue;
                 }
-                if detect_and_void_double_spent_ancestors(&ctx, txid, &bytes, false, ts)
-                    .await
-                    .is_some()
+                if !raw_fallback_only
+                    && detect_and_void_double_spent_ancestors(&ctx, txid, &bytes, false, ts)
+                        .await
+                        .is_some()
                 {
                     out.broadcasts_rejected += 1;
                     continue;
                 }
             }
-            if let Some((anc_txid, anc_reason)) =
-                find_permanently_rejected_ancestor(&ctx.store, &bytes)
-            {
-                if let Some(txid) = &entry.txid {
-                    let _ = ctx.store.mark_tx_blocked_by_rejected_ancestor(
-                        txid,
-                        &anc_txid,
-                        &anc_reason,
-                        ts,
-                    );
-                } else {
-                    let _ = ctx.store.mark_outbox_delivered(&entry.id, ts);
+            if !raw_fallback_only {
+                if let Some((anc_txid, anc_reason)) =
+                    find_permanently_rejected_ancestor(&ctx.store, &bytes)
+                {
+                    if let Some(txid) = &entry.txid {
+                        let _ = ctx.store.mark_tx_blocked_by_rejected_ancestor(
+                            txid,
+                            &anc_txid,
+                            &anc_reason,
+                            ts,
+                        );
+                    } else {
+                        let _ = ctx.store.mark_outbox_delivered(&entry.id, ts);
+                    }
+                    out.broadcasts_rejected += 1;
+                    continue;
                 }
-                out.broadcasts_rejected += 1;
-                continue;
             }
-            let (verdict, rejected_anc) = ctx.broadcaster.post_beef_chain(&bytes).await;
+            let (verdict, rejected_anc) = if raw_fallback_only {
+                (ctx.broadcaster.post_beef_fallback(&bytes).await, None)
+            } else {
+                ctx.broadcaster.post_beef_chain(&bytes).await
+            };
             if let Some((anc_txid, BroadcastVerdict::ProvenRejected {
                 reason: anc_reason,
                 conflict_txid,
@@ -1037,6 +1360,7 @@ pub async fn run_lane2_sync_pass(ctx: &BackgroundContext) -> Lane2SyncSummary {
         }
     }
 
+<<<<<<< HEAD
     // 2b. Check Arcade landing status for unconfirmed transactions (seen / pending retry / rejected).
     //     Respects outbox backoff and throttles old raw-only legacy rows (no BEEF, no queued outbox)
     //     so un-broadcastable transactions never hammer Arcade/fallbacks or starve real sends.
@@ -1205,6 +1529,14 @@ pub async fn run_lane2_sync_pass(ctx: &BackgroundContext) -> Lane2SyncSummary {
             }
         }
     }
+=======
+    // 2b. Check Arcade landing status for due unconfirmed transactions (also runs on its own
+    //     3 s `landing_tick` task in `spawn_background_runtime` for low-latency Activity updates).
+    let landing = run_landing_status_pass(ctx).await;
+    out.broadcasts_accepted += landing.broadcasts_accepted;
+    out.broadcasts_rejected += landing.broadcasts_rejected;
+    out.txs_seen += landing.txs_seen;
+>>>>>>> 0844c290 (Fix Collect stuck pending scan)
 
     // 3. Poll due proof_requests and SPV-verify BUMPs against PoW-verified block headers.
     if let Ok(reqs) = ctx.store.list_due_proof_requests(now, 6) {
@@ -1984,9 +2316,23 @@ async fn run_brc150_pass_detailed(
         let shared_beef_est_bytes: usize = shared_beef
             .txs
             .values()
+<<<<<<< HEAD
             .map(|tx| {
                 tx.inputs.iter().map(|i| i.unlocking_script.len() + 48).sum::<usize>()
                     + tx.outputs.iter().map(|o| o.locking_script.len() + 16).sum::<usize>()
+=======
+            .map(|btx| {
+                btx.tx.as_ref().map_or(32, |tx| {
+                    tx.inputs
+                        .iter()
+                        .map(|i| i.unlocking_script.len() + 48)
+                        .sum::<usize>()
+                        + tx.outputs
+                            .iter()
+                            .map(|o| o.locking_script.len() + 16)
+                            .sum::<usize>()
+                })
+>>>>>>> 0844c290 (Fix Collect stuck pending scan)
             })
             .sum();
         if shared_beef.txs.len() > 256 || shared_beef_est_bytes > MAX_SHARED_BEEF_BYTES {
@@ -3925,6 +4271,164 @@ mod tests {
         assert_eq!(spendable.len(), 1);
         assert_eq!(spendable[0].outpoint, format!("{live_parent}.0"));
         assert_eq!(spendable[0].satoshis, 100_000);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn load_outbox_payload_capped_falls_back_to_raw_or_marks_oversized() {
+        let tmp = std::env::temp_dir().join(format!("hc-outbox-cap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let store = Arc::new(AccountStore::open(&tmp.join("acc.sqlite"), 2).unwrap());
+        let now = now_ms();
+
+        let tx = handcash_bitcoin::tx::Transaction {
+            version: 1,
+            inputs: vec![handcash_bitcoin::tx::TxInput {
+                prev_txid: "aa".repeat(32),
+                prev_vout: 0,
+                unlocking_script: vec![0x51],
+                sequence: 0xffff_ffff,
+            }],
+            outputs: vec![handcash_bitcoin::tx::TxOutput {
+                satoshis: 5_000,
+                locking_script: vec![0x51],
+            }],
+            lock_time: 0,
+        };
+        let txid = tx.txid_hex().unwrap();
+        let raw_bytes = tx.to_bytes().unwrap();
+        let raw_b64 =
+            base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &raw_bytes);
+        let big_beef = vec![0x42u8; 2048];
+        let big_beef_hash = store.put_blob("beef", &big_beef, now).unwrap();
+        let unknown_txid = "ee".repeat(32);
+
+        // 1. Under cap -> returns Beef directly.
+        assert_eq!(
+            load_outbox_payload_capped(&store, &big_beef_hash, Some(&txid), 4096),
+            OutboxPayload::Beef(big_beef.clone())
+        );
+
+        // 2. Over cap with no raw tx row -> returns Oversized(len).
+        assert_eq!(
+            load_outbox_payload_capped(&store, &big_beef_hash, Some(&unknown_txid), 512),
+            OutboxPayload::Oversized(2048)
+        );
+
+        // 3. Over cap with raw_blob_hash present -> returns RawFallbackBeef wrapping the subject tx.
+        let doc = serde_json::json!({
+            "brc": 38,
+            "schema": "brc-38",
+            "tables": {
+                "transactions": [
+                    { "transactionId": 1, "txid": txid, "status": "sending", "isOutgoing": true, "satoshis": -5000, "rawTx": raw_b64 }
+                ]
+            }
+        });
+        handcash_storage::import_brc38_json(&store, &doc.to_string(), now).unwrap();
+        match load_outbox_payload_capped(&store, &big_beef_hash, Some(&txid), 512) {
+            OutboxPayload::RawFallbackBeef(atomic) => {
+                let parsed = Beef::from_bytes(&atomic).unwrap();
+                assert!(parsed.find_tx(&txid).is_some());
+            }
+            other => panic!("expected RawFallbackBeef, got {other:?}"),
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn run_landing_status_pass_marks_activity_dirty_immediately_on_seen_descendant() {
+        let tmp = std::env::temp_dir().join(format!("hc-landing-dirty-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let store = Arc::new(AccountStore::open(&tmp.join("acc.sqlite"), 2).unwrap());
+        let now = now_ms();
+
+        let parent = handcash_bitcoin::tx::Transaction {
+            version: 1,
+            inputs: vec![handcash_bitcoin::tx::TxInput {
+                prev_txid: "ab".repeat(32),
+                prev_vout: 0,
+                unlocking_script: vec![0x51],
+                sequence: 0xffff_ffff,
+            }],
+            outputs: vec![handcash_bitcoin::tx::TxOutput {
+                satoshis: 1_000,
+                locking_script: vec![0x51],
+            }],
+            lock_time: 0,
+        };
+        let parent_txid = parent.txid_hex().unwrap();
+        let parent_b64 = base64::Engine::encode(
+            &base64::engine::general_purpose::STANDARD,
+            &parent.to_bytes().unwrap(),
+        );
+        let child = handcash_bitcoin::tx::Transaction {
+            version: 1,
+            inputs: vec![handcash_bitcoin::tx::TxInput {
+                prev_txid: parent_txid.clone(),
+                prev_vout: 0,
+                unlocking_script: vec![0x51],
+                sequence: 0xffff_ffff,
+            }],
+            outputs: vec![handcash_bitcoin::tx::TxOutput {
+                satoshis: 500,
+                locking_script: vec![0x51],
+            }],
+            lock_time: 0,
+        };
+        let child_txid = child.txid_hex().unwrap();
+        let child_b64 = base64::Engine::encode(
+            &base64::engine::general_purpose::STANDARD,
+            &child.to_bytes().unwrap(),
+        );
+
+        let doc = serde_json::json!({
+            "brc": 38,
+            "schema": "brc-38",
+            "tables": {
+                "outputBaskets": [{ "basketId": 1, "name": "default" }],
+                "transactions": [
+                    { "transactionId": 1, "txid": parent_txid, "status": "sending", "isOutgoing": true, "satoshis": -1000, "rawTx": parent_b64 },
+                    { "transactionId": 2, "txid": child_txid, "status": "unproven", "isOutgoing": true, "satoshis": -500, "rawTx": child_b64 }
+                ],
+                "outputs": [
+                    { "outputId": 1, "transactionId": 1, "vout": 0, "satoshis": 1000, "basketId": 1, "spendable": false, "spentBy": 2, "change": true }
+                ]
+            }
+        });
+        handcash_storage::import_brc38_json(&store, &doc.to_string(), now).unwrap();
+        store
+            .update_tx_status_with_arc(&parent_txid, "accepted", Some("STORED"), now)
+            .unwrap();
+        store
+            .update_tx_status_with_arc(&child_txid, "mined", None, now)
+            .unwrap();
+
+        let ctx = test_ctx(store.clone());
+        let patches = Arc::new(Mutex::new(Vec::new()));
+        let patches_clone = Arc::clone(&patches);
+        ctx.projector.set_push_handler(move |patch| {
+            patches_clone.lock().unwrap().push(patch);
+        });
+        ctx.projector.spawn_flusher(&tokio::runtime::Handle::current());
+
+        let summary = run_landing_status_pass(&ctx).await;
+        assert_eq!(summary.txs_seen, 1);
+
+        let statuses = store
+            .list_tx_statuses_and_reasons(&[parent_txid.clone()])
+            .unwrap();
+        assert_eq!(statuses[&parent_txid].0, "seen");
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let captured = patches.lock().unwrap();
+        assert!(!captured.is_empty(), "expected immediate DirtySlices push on landing transition");
+        assert!(captured[0].dirty.activity);
+        assert!(captured[0].dirty.sync);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
