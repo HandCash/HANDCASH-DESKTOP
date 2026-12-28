@@ -23,6 +23,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 const MAX_LOCAL_BEEF_UPGRADE_STEPS: usize = 128;
+const MAX_LOCAL_BEEF_UPGRADE_TXS: usize = 128;
+const MAX_LOCAL_BEEF_UPGRADE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_HYDRATE_BEEF_BYTES: usize = 16 * 1024 * 1024;
 const NETWORK_UPGRADE_BUDGET: Duration = Duration::from_millis(3_000);
 const FRESH_TX_SKIP_MS: i64 = 15_000;
 const BLOAT_UPGRADE_THRESHOLD_BYTES: usize = 32 * 1024;
@@ -40,6 +43,8 @@ pub fn upgrade_beef_from_local_store(
     beef.link_matching_bumps();
     let mut checked: HashSet<String> = HashSet::new();
     let mut any_upgraded = false;
+    let mut merged_missing_txs = 0usize;
+    let mut merged_missing_bytes = 0usize;
 
     for _ in 0..MAX_LOCAL_BEEF_UPGRADE_STEPS {
         let (unproven, missing) = beef.closure_unproven_and_missing(roots);
@@ -60,7 +65,9 @@ pub fn upgrade_beef_from_local_store(
                     }
                 }
             }
-            if let Ok(Some((kind, bytes))) = store.get_tx_source_bytes(&id) {
+            if let Ok(Some((kind, bytes))) =
+                store.get_tx_source_bytes_capped(&id, MAX_HYDRATE_BEEF_BYTES)
+            {
                 if kind == "beef" {
                     if let Ok(mut parsed) = Beef::from_bytes(&bytes) {
                         parsed.link_matching_bumps();
@@ -89,26 +96,55 @@ pub fn upgrade_beef_from_local_store(
         }
 
         for id in missing {
+            if beef.txs.len() >= MAX_LOCAL_BEEF_UPGRADE_TXS
+                || merged_missing_txs >= MAX_LOCAL_BEEF_UPGRADE_TXS
+                || merged_missing_bytes >= MAX_LOCAL_BEEF_UPGRADE_BYTES
+            {
+                break;
+            }
             if !checked.insert(id.clone()) {
                 continue;
             }
+            let remaining_bytes = MAX_LOCAL_BEEF_UPGRADE_BYTES.saturating_sub(merged_missing_bytes);
             let mut added = false;
-            if let Ok(Some((kind, bytes))) = store.get_tx_source_bytes(&id) {
+            if let Ok(Some((kind, bytes))) =
+                store.get_tx_source_bytes_capped(&id, remaining_bytes)
+            {
                 if kind == "beef" {
                     if let Ok(mut parsed) = Beef::from_bytes(&bytes) {
                         parsed.link_matching_bumps();
                         if parsed.find_tx(&id).is_some() {
-                            beef.merge_beef(parsed);
-                            added = true;
+                            let candidate = if parsed.has_matching_bump(&id) {
+                                parsed
+                                    .to_atomic_bytes(&id)
+                                    .ok()
+                                    .and_then(|compact| Beef::from_bytes(&compact).ok())
+                                    .unwrap_or(parsed)
+                            } else {
+                                parsed
+                            };
+                            if candidate.has_matching_bump(&id)
+                                || beef.txs.len().saturating_add(candidate.txs.len())
+                                    <= MAX_LOCAL_BEEF_UPGRADE_TXS
+                            {
+                                merged_missing_txs = merged_missing_txs.saturating_add(candidate.txs.len().max(1));
+                                merged_missing_bytes = merged_missing_bytes.saturating_add(bytes.len());
+                                beef.merge_beef(candidate);
+                                added = true;
+                            }
                         }
                     }
                 } else if beef.merge_raw_tx(&bytes).is_ok() {
+                    merged_missing_txs = merged_missing_txs.saturating_add(1);
+                    merged_missing_bytes = merged_missing_bytes.saturating_add(bytes.len());
                     added = true;
                 }
             }
             if !added {
                 if let Ok(Some(raw)) = store.get_tx_raw_bytes(&id) {
-                    if beef.merge_raw_tx(&raw).is_ok() {
+                    if raw.len() <= remaining_bytes && beef.merge_raw_tx(&raw).is_ok() {
+                        merged_missing_txs = merged_missing_txs.saturating_add(1);
+                        merged_missing_bytes = merged_missing_bytes.saturating_add(raw.len());
                         added = true;
                     }
                 }
@@ -182,12 +218,12 @@ pub async fn upgrade_unproven_beef_from_network(
     if initial_unproven.is_empty() {
         return false;
     }
-    let current_len = if roots.len() == 1 {
-        beef.to_atomic_bytes(&roots[0]).map(|b| b.len()).unwrap_or(0)
-    } else {
-        beef.to_bytes().map(|b| b.len()).unwrap_or(0)
-    };
-    let is_bloated = current_len > BLOAT_UPGRADE_THRESHOLD_BYTES || initial_unproven.len() > 2;
+    let is_bloated = initial_unproven.len() > 2
+        || if roots.len() == 1 {
+            beef.to_atomic_bytes(&roots[0]).map(|b| b.len()).unwrap_or(0)
+        } else {
+            beef.to_bytes().map(|b| b.len()).unwrap_or(0)
+        } > BLOAT_UPGRADE_THRESHOLD_BYTES;
     let meta_map = store
         .list_tx_funding_meta(&initial_unproven)
         .unwrap_or_default();
@@ -606,6 +642,7 @@ pub fn validate_beef_unproven_txs(
         let mut seen_inputs: HashSet<(String, u32)> = HashSet::with_capacity(tx.inputs.len());
         let mut all_parents_present = true;
         let mut total_in: u64 = 0;
+        let digest_cache = handcash_bitcoin::signer::Bip143DigestCache::new(tx).ok();
         for (vin, inp) in tx.inputs.iter().enumerate() {
             let prev_id = inp.prev_txid.trim().to_ascii_lowercase();
             if !seen_inputs.insert((prev_id.clone(), inp.prev_vout)) {
@@ -634,12 +671,23 @@ pub fn validate_beef_unproven_txs(
                     }
                 })?;
                 if is_standard_p2pkh_script(&prev_out.locking_script) {
-                    match handcash_bitcoin::signer::verify_p2pkh_input(
-                        tx,
-                        vin,
-                        &prev_out.locking_script,
-                        prev_out.satoshis,
-                    ) {
+                    let verify_res = if let Some(ref cache) = digest_cache {
+                        handcash_bitcoin::signer::verify_p2pkh_input_cached(
+                            tx,
+                            cache,
+                            vin,
+                            &prev_out.locking_script,
+                            prev_out.satoshis,
+                        )
+                    } else {
+                        handcash_bitcoin::signer::verify_p2pkh_input(
+                            tx,
+                            vin,
+                            &prev_out.locking_script,
+                            prev_out.satoshis,
+                        )
+                    };
+                    match verify_res {
                         Ok(true) => {}
                         Ok(false) => {
                             return Err(BeefValidationError::InvalidTransaction {
@@ -928,8 +976,9 @@ impl DraftPlan {
         now_ms: i64,
     ) -> Result<HydratedPlan, SpendPipelineError> {
         let required = self.required_source_txids();
-        let mut sources: HashMap<String, (TxSourceKind, Vec<u8>)> = HashMap::new();
+        let mut sources: HashMap<String, (TxSourceKind, Vec<u8>)> = HashMap::with_capacity(required.len());
         let mut missing = Vec::new();
+        let mut blobs_to_persist: Vec<(String, &str, Vec<u8>)> = Vec::new();
 
         let upgrade_raw_with_local_bump = |txid: &str, raw_bytes: Vec<u8>| -> (TxSourceKind, Vec<u8>) {
             if let Ok(Some(bump_bytes)) = self.lease.store.get_tx_bump_bytes(txid) {
@@ -950,7 +999,11 @@ impl DraftPlan {
         };
 
         for txid in &required {
-            if let Some((kind_str, bytes)) = self.lease.store.get_tx_source_bytes(txid)? {
+            if let Some((kind_str, bytes)) = self
+                .lease
+                .store
+                .get_tx_source_bytes_capped(txid, MAX_HYDRATE_BEEF_BYTES)?
+            {
                 if kind_str == "beef" {
                     let parsed_opt = Beef::from_bytes(&bytes)
                         .ok()
@@ -971,7 +1024,7 @@ impl DraftPlan {
                         }
                         let compact = beef.to_atomic_bytes(txid).unwrap_or_else(|_| bytes.clone());
                         if compact.len() < bytes.len() {
-                            let _ = self.lease.store.upsert_tx_blob(txid, "beef", &compact, now_ms);
+                            blobs_to_persist.push((txid.clone(), "beef", compact.clone()));
                         }
                         sources.insert(txid.clone(), (TxSourceKind::Beef, compact));
                     } else if let Some(raw_bytes) = self.lease.store.get_tx_raw_bytes(txid)? {
@@ -995,7 +1048,7 @@ impl DraftPlan {
                                 if beef.has_matching_bump(txid) || beef.txs.len() > 1 {
                                     if let Ok(compact) = beef.to_atomic_bytes(txid) {
                                         if beef.has_matching_bump(txid) {
-                                            let _ = self.lease.store.upsert_tx_blob(txid, "beef", &compact, now_ms);
+                                            blobs_to_persist.push((txid.clone(), "beef", compact.clone()));
                                         }
                                         sources.insert(txid.clone(), (TxSourceKind::Beef, compact));
                                         continue;
@@ -1028,7 +1081,7 @@ impl DraftPlan {
                             if beef.has_matching_bump(txid) || beef.txs.len() > 1 {
                                 if let Ok(compact) = beef.to_atomic_bytes(txid) {
                                     if beef.has_matching_bump(txid) {
-                                        let _ = self.lease.store.upsert_tx_blob(txid, "beef", &compact, now_ms);
+                                        blobs_to_persist.push((txid.clone(), "beef", compact.clone()));
                                     }
                                     sources.insert(txid.clone(), (TxSourceKind::Beef, compact));
                                     continue;
@@ -1061,14 +1114,18 @@ impl DraftPlan {
                         }
                         TxSourceKind::RawTx => ("raw_tx", src.bytes),
                     };
-                    let _ = self
-                        .lease
-                        .store
-                        .upsert_tx_blob(&txid, kind_label, &store_bytes, now_ms);
+                    blobs_to_persist.push((txid.clone(), kind_label, store_bytes.clone()));
                     sources.insert(txid, (src.kind, store_bytes));
                 }
                 missing = still_missing;
             }
+        }
+
+        if !blobs_to_persist.is_empty() {
+            let _ = self
+                .lease
+                .store
+                .upsert_tx_blobs_batch(&blobs_to_persist, now_ms);
         }
 
         if !missing.is_empty() {
@@ -1902,6 +1959,30 @@ mod tests {
         assert!(
             store.list_due_outbox(9_999_999, 32).unwrap().is_empty(),
             "HC-S11-01: noSend commit must never enqueue durable broadcast outbox"
+        );
+        let _ = std::fs::remove_file(store.path());
+    }
+
+    #[test]
+    fn upgrade_beef_from_local_store_respects_tx_and_byte_caps() {
+        let store = temp_store("local-upgrade-cap");
+        let mut prev_txid = "11".repeat(32);
+        let mut tip_raw = Vec::new();
+        let mut tip_txid = String::new();
+        for i in 0..(MAX_LOCAL_BEEF_UPGRADE_TXS + 30) {
+            let (txid, raw) = make_test_tx(&prev_txid, 0, 1_000 + i as u64);
+            store.upsert_tx_blob(&txid, "raw_tx", &raw, 1_000).unwrap();
+            prev_txid = txid.clone();
+            tip_txid = txid;
+            tip_raw = raw;
+        }
+        let mut beef = Beef::default();
+        beef.merge_raw_tx(&tip_raw).unwrap();
+        upgrade_beef_from_local_store(&store, &mut beef, std::slice::from_ref(&tip_txid));
+        assert!(
+            beef.txs.len() <= MAX_LOCAL_BEEF_UPGRADE_TXS,
+            "local BEEF upgrade must cap merged unproven ancestors (got {})",
+            beef.txs.len()
         );
         let _ = std::fs::remove_file(store.path());
     }

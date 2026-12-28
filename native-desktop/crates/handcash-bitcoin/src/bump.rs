@@ -145,9 +145,7 @@ impl Bump {
             return Ok(encode_hex(&reverse_32(txid_le)));
         }
 
-        let mut working_offset = start_leaf.offset;
-        let mut working_hash = txid_le;
-
+        let mut levels: Vec<HashMap<u64, &BumpLeaf>> = Vec::with_capacity(self.path.len());
         for (depth, level) in self.path.iter().enumerate() {
             let mut by_offset: HashMap<u64, &BumpLeaf> = HashMap::with_capacity(level.len());
             for leaf in level {
@@ -158,24 +156,42 @@ impl Bump {
                     )));
                 }
             }
+            levels.push(by_offset);
+        }
+
+        let mut memo: HashMap<(usize, u64), [u8; 32]> = HashMap::new();
+        let mut working_offset = start_leaf.offset;
+        let mut working_hash = txid_le;
+
+        for depth in 0..levels.len() {
             let sibling_offset = working_offset ^ 1;
-            let sibling = by_offset.get(&sibling_offset).ok_or_else(|| {
-                BitcoinError::SpvFailed(format!(
-                    "missing sibling at offset {sibling_offset} in BUMP"
-                ))
-            })?;
-            let sibling_hash = if sibling.duplicate {
-                // Only an odd (right-hand) sibling may duplicate its left neighbor in Bitcoin Merkle trees.
-                if (sibling_offset & 1) == 0 {
-                    return Err(BitcoinError::InvalidBump(format!(
-                        "duplicate flag on even sibling offset {sibling_offset} at level {depth}"
-                    )));
+            let sibling_hash = if let Some(sibling) = levels[depth].get(&sibling_offset) {
+                if sibling.duplicate {
+                    // Only an odd (right-hand) sibling may duplicate its left neighbor in Bitcoin Merkle trees.
+                    if (sibling_offset & 1) == 0 {
+                        return Err(BitcoinError::InvalidBump(format!(
+                            "duplicate flag on even sibling offset {sibling_offset} at level {depth}"
+                        )));
+                    }
+                    working_hash
+                } else {
+                    sibling.hash.ok_or_else(|| {
+                        BitcoinError::InvalidBump("non-duplicate leaf missing hash".into())
+                    })?
                 }
-                working_hash
-            } else {
-                sibling.hash.ok_or_else(|| {
-                    BitcoinError::InvalidBump("non-duplicate leaf missing hash".into())
+            } else if depth > 0 {
+                Self::resolve_node(&levels, depth, sibling_offset, &mut memo).map_err(|err| {
+                    match err {
+                        BitcoinError::SpvFailed(_) => BitcoinError::SpvFailed(format!(
+                            "missing sibling at offset {sibling_offset} in BUMP"
+                        )),
+                        other => other,
+                    }
                 })?
+            } else {
+                return Err(BitcoinError::SpvFailed(format!(
+                    "missing sibling at offset {sibling_offset} in BUMP"
+                )));
             };
             let mut pair = [0u8; 64];
             if (working_offset & 1) == 0 {
@@ -196,6 +212,66 @@ impl Bump {
         }
 
         Ok(encode_hex(&reverse_32(working_hash)))
+    }
+
+    /// Resolve an intermediate or leaf node in a BRC-74 compound BUMP, computing omitted
+    /// internal nodes recursively from their lower-level children.
+    fn resolve_node(
+        levels: &[HashMap<u64, &BumpLeaf>],
+        depth: usize,
+        offset: u64,
+        memo: &mut HashMap<(usize, u64), [u8; 32]>,
+    ) -> Result<[u8; 32], BitcoinError> {
+        if let Some(&cached) = memo.get(&(depth, offset)) {
+            return Ok(cached);
+        }
+        if memo.len() > 200_000 {
+            return Err(BitcoinError::InvalidBump(
+                "BUMP compound node expansion limit exceeded".into(),
+            ));
+        }
+        if let Some(leaf) = levels[depth].get(&offset) {
+            let hash = if leaf.duplicate {
+                if (offset & 1) == 0 {
+                    return Err(BitcoinError::InvalidBump(format!(
+                        "duplicate flag on even sibling offset {offset} at level {depth}"
+                    )));
+                }
+                Self::resolve_node(levels, depth, offset - 1, memo)?
+            } else {
+                leaf.hash.ok_or_else(|| {
+                    BitcoinError::InvalidBump("non-duplicate leaf missing hash".into())
+                })?
+            };
+            memo.insert((depth, offset), hash);
+            return Ok(hash);
+        }
+        if depth == 0 {
+            return Err(BitcoinError::SpvFailed(format!(
+                "missing sibling at offset {offset} in BUMP"
+            )));
+        }
+        let left_offset = offset
+            .checked_mul(2)
+            .ok_or_else(|| BitcoinError::InvalidBump("BUMP offset overflow".into()))?;
+        let right_offset = left_offset
+            .checked_add(1)
+            .ok_or_else(|| BitcoinError::InvalidBump("BUMP offset overflow".into()))?;
+        let left = Self::resolve_node(levels, depth - 1, left_offset, memo)?;
+        let right = if levels[depth - 1]
+            .get(&right_offset)
+            .is_some_and(|l| l.duplicate)
+        {
+            left
+        } else {
+            Self::resolve_node(levels, depth - 1, right_offset, memo)?
+        };
+        let mut pair = [0u8; 64];
+        pair[0..32].copy_from_slice(&left);
+        pair[32..64].copy_from_slice(&right);
+        let hash = double_sha256(&pair);
+        memo.insert((depth, offset), hash);
+        Ok(hash)
     }
 
     /// Cryptographically verify `txid_hex` against a self-proving `BlockHeader`.
@@ -326,5 +402,68 @@ mod tests {
         };
         let err = dup_offset_bump.compute_merkle_root(&tx0_hex).unwrap_err();
         assert!(err.to_string().contains("duplicate offset"), "unexpected: {err}");
+    }
+
+    #[test]
+    fn verifies_brc74_compound_bump_with_omitted_intermediate_nodes() {
+        let h = |a: &[u8; 32], b: &[u8; 32]| -> [u8; 32] {
+            let mut pair = [0u8; 64];
+            pair[0..32].copy_from_slice(a);
+            pair[32..64].copy_from_slice(b);
+            double_sha256(&pair)
+        };
+
+        // 4-tx block: tx0..tx3, compound BUMP proves tx0 and tx2 in one structure.
+        // Level 1 is completely empty because both (1,0) and (1,1) are computable from level 0.
+        let tx0 = [0x01u8; 32];
+        let tx1 = [0x02u8; 32];
+        let tx2 = [0x03u8; 32];
+        let tx3 = [0x04u8; 32];
+        let h01 = h(&tx0, &tx1);
+        let h23 = h(&tx2, &tx3);
+        let expected_root = encode_hex(&reverse_32(h(&h01, &h23)));
+
+        let compound = Bump {
+            block_height: 981_742,
+            path: vec![
+                vec![
+                    BumpLeaf { offset: 0, hash: Some(tx0), txid: true, duplicate: false },
+                    BumpLeaf { offset: 1, hash: Some(tx1), txid: false, duplicate: false },
+                    BumpLeaf { offset: 2, hash: Some(tx2), txid: true, duplicate: false },
+                    BumpLeaf { offset: 3, hash: Some(tx3), txid: false, duplicate: false },
+                ],
+                vec![], // Both offset 0 and offset 1 omitted per BRC-74 compound BUMP!
+            ],
+        };
+
+        let tx0_hex = encode_hex(&reverse_32(tx0));
+        let tx2_hex = encode_hex(&reverse_32(tx2));
+        assert_eq!(compound.compute_merkle_root(&tx0_hex).unwrap(), expected_root);
+        assert_eq!(compound.compute_merkle_root(&tx2_hex).unwrap(), expected_root);
+
+        // Also verify a 3-level compound BUMP where sibling offset 0 at level 2 is computed
+        // from level 0 + level 1, and a duplicate right-hand leaf appears in the computed subtree.
+        let tx4 = [0x05u8; 32];
+        let h44 = h(&tx4, &tx4);
+        let root3 = encode_hex(&reverse_32(h(&h(&h01, &h23), &h(&h44, &h44))));
+        let compound3 = Bump {
+            block_height: 981_742,
+            path: vec![
+                vec![
+                    BumpLeaf { offset: 0, hash: Some(tx0), txid: true, duplicate: false },
+                    BumpLeaf { offset: 1, hash: Some(tx1), txid: false, duplicate: false },
+                    BumpLeaf { offset: 4, hash: Some(tx4), txid: true, duplicate: false },
+                    BumpLeaf { offset: 5, hash: None, txid: false, duplicate: true },
+                ],
+                vec![
+                    BumpLeaf { offset: 1, hash: Some(h23), txid: false, duplicate: false },
+                    BumpLeaf { offset: 3, hash: None, txid: false, duplicate: true },
+                ],
+                vec![], // Both (2,0) and (2,1) omitted and computed recursively.
+            ],
+        };
+        let tx4_hex = encode_hex(&reverse_32(tx4));
+        assert_eq!(compound3.compute_merkle_root(&tx0_hex).unwrap(), root3);
+        assert_eq!(compound3.compute_merkle_root(&tx4_hex).unwrap(), root3);
     }
 }

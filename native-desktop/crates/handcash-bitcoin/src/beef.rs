@@ -164,6 +164,26 @@ impl Beef {
         })
     }
 
+    /// Insert an already-parsed transaction with its known lowercase 64-hex `txid`,
+    /// avoiding redundant serialize/parse/hash round-trips.
+    pub fn merge_tx(&mut self, tx: Transaction, txid: String) {
+        let key = txid.trim().to_ascii_lowercase();
+        self.txs
+            .entry(key.clone())
+            .and_modify(|e| {
+                if e.tx.is_none() {
+                    e.tx = Some(tx.clone());
+                    e.is_txid_only = false;
+                }
+            })
+            .or_insert(BeefTx {
+                txid: key,
+                tx: Some(tx),
+                bump_index: None,
+                is_txid_only: false,
+            });
+    }
+
     pub fn merge_raw_tx(&mut self, raw: &[u8]) -> Result<String, BitcoinError> {
         let tx = Transaction::from_bytes(raw)?;
         let txid = tx.txid_hex()?;
@@ -184,12 +204,23 @@ impl Beef {
         Ok(txid)
     }
 
-    pub fn merge_beef(&mut self, other: Beef) {
-        let offset = self.bumps.len();
-        self.bumps.extend(other.bumps);
+    /// Merge another `Beef` into `self` without running `link_matching_bumps()` yet.
+    /// Callers merging many BEEFs in a loop should call `merge_beef_deferred` for each
+    /// and invoke `link_matching_bumps()` once after the loop (`O(U)` instead of `O(U^2)`).
+    pub fn merge_beef_deferred(&mut self, other: Beef) {
+        let mut bump_remap: Vec<usize> = Vec::with_capacity(other.bumps.len());
+        for bump in other.bumps {
+            if let Some(existing_idx) = self.bumps.iter().position(|b| b == &bump) {
+                bump_remap.push(existing_idx);
+            } else {
+                let new_idx = self.bumps.len();
+                self.bumps.push(bump);
+                bump_remap.push(new_idx);
+            }
+        }
         for (txid, mut entry) in other.txs {
             if let Some(idx) = entry.bump_index {
-                entry.bump_index = Some(idx + offset);
+                entry.bump_index = bump_remap.get(idx).copied();
             }
             self.txs
                 .entry(txid)
@@ -204,6 +235,10 @@ impl Beef {
                 })
                 .or_insert(entry);
         }
+    }
+
+    pub fn merge_beef(&mut self, other: Beef) {
+        self.merge_beef_deferred(other);
         self.link_matching_bumps();
     }
 
@@ -274,7 +309,7 @@ impl Beef {
 
     /// BEEF v2 (BRC-96) bytes with transactions ordered parents-first.
     pub fn to_bytes(&self) -> Result<Vec<u8>, BitcoinError> {
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(64 + self.bumps.len() * 128 + self.txs.len() * 256);
         out.extend_from_slice(&BEEF_V2_MAGIC);
         crate::write_varint(&mut out, self.bumps.len() as u64);
         for b in &self.bumps {
@@ -1688,5 +1723,70 @@ mod tests {
         let mut with_trailing = atomic_bytes;
         with_trailing.push(0x00);
         assert!(matches!(Beef::from_bytes(&with_trailing), Err(BitcoinError::TrailingBytes(1))));
+    }
+
+    #[test]
+    fn merge_beef_deferred_and_merge_tx_match_standard_atomic_beef() {
+        let p1 = Transaction {
+            version: 1,
+            inputs: vec![TxInput {
+                prev_txid: "01".repeat(32),
+                prev_vout: 0,
+                unlocking_script: vec![0x51],
+                sequence: 0xffff_ffff,
+            }],
+            outputs: vec![TxOutput { satoshis: 1, locking_script: vec![0x51] }],
+            lock_time: 0,
+        };
+        let p2 = Transaction {
+            version: 1,
+            inputs: vec![TxInput {
+                prev_txid: "02".repeat(32),
+                prev_vout: 0,
+                unlocking_script: vec![0x52],
+                sequence: 0xffff_ffff,
+            }],
+            outputs: vec![TxOutput { satoshis: 1, locking_script: vec![0x52] }],
+            lock_time: 0,
+        };
+        let p1_id = p1.txid_hex().unwrap();
+        let p2_id = p2.txid_hex().unwrap();
+        let mut b1 = Beef::default();
+        b1.merge_raw_tx(&p1.to_bytes().unwrap()).unwrap();
+        b1.bumps.push(make_bump_for(&p1, 100));
+        b1.link_matching_bumps();
+        let mut b2 = Beef::default();
+        b2.merge_raw_tx(&p2.to_bytes().unwrap()).unwrap();
+        b2.bumps.push(make_bump_for(&p2, 101));
+        b2.link_matching_bumps();
+
+        let child = Transaction {
+            version: 1,
+            inputs: vec![
+                TxInput { prev_txid: p1_id, prev_vout: 0, unlocking_script: vec![0x53], sequence: 0xffff_ffff },
+                TxInput { prev_txid: p2_id, prev_vout: 0, unlocking_script: vec![0x54], sequence: 0xffff_ffff },
+            ],
+            outputs: vec![TxOutput { satoshis: 2, locking_script: vec![0x55] }],
+            lock_time: 0,
+        };
+        let child_raw = child.to_bytes().unwrap();
+        let child_id = child.txid_hex().unwrap();
+
+        let mut std_beef = Beef::default();
+        std_beef.merge_beef(b1.clone());
+        std_beef.merge_beef(b2.clone());
+        let std_id = std_beef.merge_raw_tx(&child_raw).unwrap();
+
+        let mut opt_beef = Beef::default();
+        opt_beef.merge_beef_deferred(b1);
+        opt_beef.merge_beef_deferred(b2);
+        opt_beef.link_matching_bumps();
+        opt_beef.merge_tx(child, child_id.clone());
+
+        assert_eq!(std_id, child_id);
+        assert_eq!(
+            opt_beef.to_atomic_bytes(&child_id).unwrap(),
+            std_beef.to_atomic_bytes(&std_id).unwrap()
+        );
     }
 }

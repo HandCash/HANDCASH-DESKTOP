@@ -146,7 +146,10 @@ impl Transaction {
 
     /// Serialize to canonical Bitcoin wire bytes.
     pub fn to_bytes(&self) -> Result<Vec<u8>, BitcoinError> {
-        let mut out = Vec::new();
+        let est_cap = 16
+            + self.inputs.iter().map(|i| 41 + i.unlocking_script.len()).sum::<usize>()
+            + self.outputs.iter().map(|o| 9 + o.locking_script.len()).sum::<usize>();
+        let mut out = Vec::with_capacity(est_cap);
         out.extend_from_slice(&self.version.to_le_bytes());
         write_varint(&mut out, self.inputs.len() as u64);
         for inp in &self.inputs {

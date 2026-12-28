@@ -85,9 +85,14 @@ pub fn activity_lifecycle_state(
     if arc_low == "DOUBLE_SPEND_ATTEMPTED" || meta.is_some_and(|m| m.conflict_txid.is_some()) {
         return "invalidated";
     }
+    let is_arc_mined = matches!(arc_low.as_str(), "MINED" | "IMMUTABLE");
+    let is_arc_seen = matches!(
+        arc_low.as_str(),
+        "SEEN_ON_NETWORK" | "SEEN_MULTIPLE_NODES" | "ACCEPTED_BY_NETWORK" | "STUMP_PROCESSING"
+    );
     if matches!(status_low.as_str(), "mined" | "confirmed" | "complete" | "completed")
         || matches!(row_low.as_str(), "mined" | "confirmed" | "complete" | "completed")
-        || arc_low == "MINED"
+        || is_arc_mined
         || meta.and_then(|m| m.block_height).is_some_and(|h| h > 0)
     {
         return "settled";
@@ -95,7 +100,16 @@ pub fn activity_lifecycle_state(
     let outbox_queued = meta
         .and_then(|m| m.outbox_status.as_deref())
         .is_some_and(|s| s.eq_ignore_ascii_case("queued"));
-    let retrying = outbox_queued || status_low == "queued" || row_low == "queued" || row_low.contains("retry");
+    let outbox_has_retry_signal = meta.is_some_and(|m| {
+        m.outbox_attempts > 0
+            || m.outbox_last_error
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+    });
+    let retrying = (outbox_queued && outbox_has_retry_signal)
+        || status_low == "queued"
+        || row_low == "queued"
+        || row_low.contains("retry");
     let has_failure_reason = meta
         .and_then(|m| m.failure_reason.as_deref())
         .is_some_and(|s| !s.trim().is_empty());
@@ -110,20 +124,24 @@ pub fn activity_lifecycle_state(
     if is_failed(row) {
         return "failed";
     }
-    if retrying && arc_low != "SEEN_ON_NETWORK" && status_low != "seen" {
+    if retrying && !is_arc_seen && status_low != "seen" {
         return "retrying";
     }
-    if status_low == "seen" || row_low == "seen" || arc_low == "SEEN_ON_NETWORK" {
+    if status_low == "seen" || row_low == "seen" || is_arc_seen {
         return "seen";
     }
-    if matches!(status_low.as_str(), "accepted" | "broadcast")
-        || matches!(row_low.as_str(), "accepted" | "broadcast")
-        || matches!(arc_low.as_str(), "STORED" | "ANNOUNCED_TO_NETWORK" | "SENT_TO_NETWORK")
+    if matches!(
+        status_low.as_str(),
+        "accepted" | "broadcast" | "broadcasting" | "sent" | "sending" | "signed"
+    ) || matches!(
+        row_low.as_str(),
+        "accepted" | "broadcast" | "broadcasting" | "sent" | "sending" | "signed"
+    ) || matches!(
+        arc_low.as_str(),
+        "STORED" | "ANNOUNCED_TO_NETWORK" | "SENT_TO_NETWORK"
+    ) || (is_pending(row) && row.txid.is_some())
     {
         return "sent";
-    }
-    if status_low == "signed" || row_low == "signed" || (is_pending(row) && row.txid.is_some()) {
-        return "signed";
     }
     "pending"
 }
@@ -161,7 +179,9 @@ fn is_incoming_or_mint(row: &ActivityRow, meta: Option<&ActivityDisplayMeta>) ->
     method.contains("mint") || method.contains("issue")
 }
 
-/// Human-readable status label matching TS `settlementCopy.ts` / `activityRowState.ts`.
+/// Human-readable status label for the canonical progression:
+/// Outgoing: `Sent` -> `Seen on chain` -> `Confirmed` (row shows timestamp).
+/// Incoming / mint: `Unconfirmed` -> `Seen on chain` -> `Confirmed` (row shows timestamp).
 pub fn activity_status_label(
     row: &ActivityRow,
     meta: Option<&ActivityDisplayMeta>,
@@ -184,19 +204,12 @@ pub fn activity_status_label(
                 "Retrying broadcast".into()
             }
         }
-        "seen" => "Seen on network".into(),
-        "sent" => {
+        "seen" => "Seen on chain".into(),
+        "sent" | "signed" => {
             if is_incoming_or_mint(row, meta) {
                 "Unconfirmed".into()
             } else {
                 "Sent".into()
-            }
-        }
-        "signed" => {
-            if is_incoming_or_mint(row, meta) {
-                "Unconfirmed".into()
-            } else {
-                "Signed".into()
             }
         }
         "settled" => {
@@ -870,7 +883,7 @@ pub fn activity_row_title(row: &ActivityRow, meta: Option<&ActivityDisplayMeta>)
             return row.title.trim().to_string();
         }
         return if row.txid.is_some() {
-            "Unconfirmed".into()
+            "Sent BSV".into()
         } else {
             "Sending…".into()
         };
@@ -881,7 +894,7 @@ pub fn activity_row_title(row: &ActivityRow, meta: Option<&ActivityDisplayMeta>)
             return format!("Receiving {n}…");
         }
         return if row.txid.is_some() {
-            "Unconfirmed".into()
+            "Received BSV".into()
         } else {
             "Receiving…".into()
         };
@@ -1410,5 +1423,98 @@ mod tests {
             activity_row_title(&mk_row("payment", "out", -5000, "confirmed", "Sent BSV", Some("$bob")), None),
             "Sent to $bob"
         );
+    }
+
+    #[test]
+    fn status_lifecycle_progresses_sent_seen_on_chain_confirmed() {
+        // Freshly signed tx with queued outbox (0 attempts, no error) is Sent, not Retrying/Unconfirmed.
+        let signed_row = mk_row("payment", "out", -5000, "signed", "Sent BSV", Some("$bob"));
+        let fresh_outbox = ActivityDisplayMeta {
+            tx_status: Some("signed".into()),
+            outbox_status: Some("queued".into()),
+            outbox_attempts: 0,
+            ..Default::default()
+        };
+        assert_eq!(activity_lifecycle_state(&signed_row, Some(&fresh_outbox)), "sent");
+        assert_eq!(activity_status_label(&signed_row, Some(&fresh_outbox)), "Sent");
+        assert_eq!(activity_row_state_label(&signed_row, Some(&fresh_outbox)).as_deref(), Some("Sent"));
+
+        // Broadcasting / sent / accepted / pending-with-txid all map to Sent (never Unconfirmed -> Sent).
+        for st in ["broadcasting", "sending", "sent", "broadcast", "accepted", "pending"] {
+            let r = mk_row("payment", "out", -5000, st, "Sent BSV", None);
+            assert_eq!(activity_lifecycle_state(&r, None), "sent", "status {st}");
+            assert_eq!(activity_status_label(&r, None), "Sent", "status {st}");
+        }
+
+        // Seen on chain
+        let seen_row = mk_row("payment", "out", -5000, "seen", "Sent BSV", None);
+        let seen_meta = ActivityDisplayMeta {
+            tx_status: Some("seen".into()),
+            arc_status: Some("SEEN_ON_NETWORK".into()),
+            ..Default::default()
+        };
+        assert_eq!(activity_lifecycle_state(&seen_row, Some(&seen_meta)), "seen");
+        assert_eq!(activity_status_label(&seen_row, Some(&seen_meta)), "Seen on chain");
+        assert_eq!(activity_row_state_label(&seen_row, Some(&seen_meta)).as_deref(), Some("Seen on chain"));
+
+        // Confirmed / mined returns row slot to timestamp (None) and details to Confirmed.
+        let mined_row = mk_row("payment", "out", -5000, "mined", "Sent BSV", None);
+        let mined_meta = ActivityDisplayMeta {
+            tx_status: Some("mined".into()),
+            block_height: Some(900_001),
+            ..Default::default()
+        };
+        assert_eq!(activity_lifecycle_state(&mined_row, Some(&mined_meta)), "settled");
+        assert_eq!(activity_status_label(&mined_row, Some(&mined_meta)), "Confirmed · block #900001");
+        assert_eq!(activity_row_state_label(&mined_row, Some(&mined_meta)), None);
+    }
+
+    #[test]
+    fn incoming_receive_and_mint_never_label_as_sent_and_progress_to_seen_and_timestamp() {
+        // Incoming receives (e.g. lilb.it casino payout with green down arrow) must never say "Sent".
+        for st in ["unconfirmed", "pending", "accepted", "signed", "broadcast"] {
+            let incoming = mk_row("earned", "in", 22_000, st, "lilb.it casino payout", None);
+            assert_eq!(activity_status_label(&incoming, None), "Unconfirmed", "incoming status {st}");
+            assert_eq!(
+                activity_row_state_label(&incoming, None).as_deref(),
+                Some("Unconfirmed"),
+                "incoming row slot {st}"
+            );
+        }
+        // Incoming receive advances to Seen on chain on any Arcade seen status.
+        for arc in ["SEEN_ON_NETWORK", "SEEN_MULTIPLE_NODES", "ACCEPTED_BY_NETWORK", "STUMP_PROCESSING"] {
+            let incoming = mk_row("earned", "in", 22_000, "accepted", "lilb.it casino payout", None);
+            let meta = ActivityDisplayMeta {
+                tx_status: Some("accepted".into()),
+                arc_status: Some(arc.into()),
+                ..Default::default()
+            };
+            assert_eq!(activity_lifecycle_state(&incoming, Some(&meta)), "seen", "arc {arc}");
+            assert_eq!(activity_status_label(&incoming, Some(&meta)), "Seen on chain", "arc {arc}");
+            assert_eq!(
+                activity_row_state_label(&incoming, Some(&meta)).as_deref(),
+                Some("Seen on chain"),
+                "arc {arc}"
+            );
+        }
+        // Incoming receive settles to timestamp (None in row slot) once mined or IMMUTABLE.
+        let incoming_imm = mk_row("earned", "in", 22_000, "seen", "lilb.it casino payout", None);
+        let imm_meta = ActivityDisplayMeta {
+            tx_status: Some("seen".into()),
+            arc_status: Some("IMMUTABLE".into()),
+            ..Default::default()
+        };
+        assert_eq!(activity_lifecycle_state(&incoming_imm, Some(&imm_meta)), "settled");
+        assert_eq!(activity_row_state_label(&incoming_imm, Some(&imm_meta)), None);
+
+        // Minting / issuing with negative fee sats must also not say "Sent".
+        let mint = mk_row("bnt-mint", "out", -120, "accepted", "Mint item", None);
+        let mint_meta = ActivityDisplayMeta {
+            method: Some("bnt-mint".into()),
+            tx_status: Some("accepted".into()),
+            arc_status: Some("STORED".into()),
+            ..Default::default()
+        };
+        assert_eq!(activity_status_label(&mint, Some(&mint_meta)), "Unconfirmed");
     }
 }

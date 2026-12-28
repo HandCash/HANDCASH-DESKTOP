@@ -382,9 +382,9 @@ pub fn activity_row_state_label(state: ActivityRowState) -> Option<&'static str>
         ActivityRowState::Receiving => Some("Receiving"),
         ActivityRowState::Settled => None,
         ActivityRowState::Failed => Some("Failed"),
-        ActivityRowState::Signed => Some("Signed"),
+        ActivityRowState::Signed => Some("Sent"),
         ActivityRowState::Sent => Some("Sent"),
-        ActivityRowState::Seen => Some("Seen on network"),
+        ActivityRowState::Seen => Some("Seen on chain"),
     }
 }
 
@@ -641,8 +641,9 @@ mod tests {
         );
         assert_eq!(activity_row_state_label(ActivityRowState::Receiving), Some("Receiving"));
         assert_eq!(activity_row_state_label(ActivityRowState::Settled), None);
+        assert_eq!(activity_row_state_label(ActivityRowState::Signed), Some("Sent"));
         assert_eq!(activity_row_state_label(ActivityRowState::Sent), Some("Sent"));
-        assert_eq!(activity_row_state_label(ActivityRowState::Seen), Some("Seen on network"));
+        assert_eq!(activity_row_state_label(ActivityRowState::Seen), Some("Seen on chain"));
 
         let durable = vec![mk_entry(ActivityStatus::Complete, ActivityKind::Spent, None, Some(&"ab".repeat(32)))];
         let approving = mk_live("action:1", LiveFace::Stage(ActionStage::Approving), None);

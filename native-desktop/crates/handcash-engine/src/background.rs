@@ -1914,6 +1914,11 @@ async fn settle_proof_request(ctx: &BackgroundContext, txid: &str) -> bool {
         return false;
     };
     if src.kind != TxSourceKind::Beef {
+        // The transaction is already visible on the network (raw tx returned by explorer/node)
+        // even though no BUMP is available yet; advance status to `seen` (Seen on chain).
+        let _ = ctx
+            .store
+            .mark_tx_seen_with_ancestors(txid, Some("SEEN_ON_NETWORK"), &[], now_ms());
         return false;
     }
     let Ok(mut beef) = Beef::from_bytes(&src.bytes) else {
@@ -1940,6 +1945,10 @@ async fn settle_proof_request(ctx: &BackgroundContext, txid: &str) -> bool {
     let (Some(mined_height), Some(merkle_root)) =
         (verified.mined_block_height, verified.mined_merkle_root)
     else {
+        // Unmined BEEF returned from the network: transaction is seen on chain while awaiting block.
+        let _ = ctx
+            .store
+            .mark_tx_seen_with_ancestors(txid, Some("SEEN_ON_NETWORK"), &[], now_ms());
         return false;
     };
     let Some(bump) = beef.find_bump(txid) else {

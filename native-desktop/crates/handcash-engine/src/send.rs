@@ -16,13 +16,18 @@ use crate::spend_pipeline::{
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
 use handcash_bitcoin::beef::Beef;
+use handcash_bitcoin::reverse_32;
 use handcash_bitcoin::signer::{
     estimate_p2pkh_fee, estimate_tx_fee_with_input_sizes, p2pkh_locking_script_from_pubkey,
-    sign_p2pkh_input, verify_p2pkh_input, DEFAULT_BSV_DUST_THRESHOLD_SATS, SIGHASH_ALL_FORKID,
+    sign_p2pkh_input, sign_p2pkh_input_cached, sign_p2pkh_input_cached_with_pubkey,
+    verify_p2pkh_input_cached, Bip143DigestCache, DEFAULT_BSV_DUST_THRESHOLD_SATS,
+    SIGHASH_ALL_FORKID,
 };
+#[cfg(test)]
+use handcash_bitcoin::signer::verify_p2pkh_input;
 use handcash_bitcoin::tx::{Transaction, TxInput, TxOutput};
 use handcash_net::{BroadcastVerdict, TxSourceKind};
-use handcash_primitives::encoding::{encode_hex, sha256};
+use handcash_primitives::encoding::{double_sha256, encode_hex, sha256};
 use handcash_primitives::keys::{
     BillRole, Counterparty, KeyDeriver, SecretKeyBytes, UnexposedBillRoot,
 };
@@ -97,9 +102,34 @@ fn settle_change_against_dust(
     }
 }
 
+pub const MAX_SPEND_BEEF_BYTES: usize = 16 * 1024 * 1024;
+
+fn annotate_insufficient_with_reserved(store: &AccountStore, err: EngineError) -> EngineError {
+    match err {
+        EngineError::InvalidParam(msg) if msg.starts_with("Insufficient funds:") => {
+            let reserved_sats = store
+                .balance_summary()
+                .map(|b| {
+                    b.displayed_sats
+                        .saturating_sub(b.spendable_sats)
+                        .saturating_sub(b.pending_change_sats)
+                })
+                .unwrap_or(0);
+            if reserved_sats > 0 {
+                EngineError::InvalidParam(format!(
+                    "{msg} ({reserved_sats} sats currently reserved by an in-flight transaction; retry shortly.)"
+                ))
+            } else {
+                EngineError::InvalidParam(msg)
+            }
+        }
+        other => other,
+    }
+}
+
 pub(crate) fn tx_is_locally_valid_in_store(store: &AccountStore, txid: &str) -> bool {
     let needle = txid.trim().to_ascii_lowercase();
-    let Ok(Some((kind, bytes))) = store.get_tx_source_bytes(&needle) else {
+    let Ok(Some((kind, bytes))) = store.get_tx_source_bytes_capped(&needle, MAX_SPEND_BEEF_BYTES) else {
         return true;
     };
     let mut beef = if kind == "beef" {
@@ -757,6 +787,7 @@ pub fn select_coins_brc265_with_tx_meta(
         utxos: Vec<UtxoRecord>,
         total_sats: u64,
         confirmed: bool,
+        queued: bool,
         estimated_beef_bytes: usize,
         seen_txids: HashSet<String>,
     }
@@ -767,14 +798,21 @@ pub fn select_coins_brc265_with_tx_meta(
         if u.satoshis <= 1 || u.basket != "default" {
             continue;
         }
+        let txid_low = u.txid.trim().to_ascii_lowercase();
+        let meta = tx_meta.get(&txid_low);
+        // Never fund a new spend from rejected/orphaned unconfirmed change or over-cap BEEF chains.
+        if meta.is_some_and(|m| {
+            !m.is_mined && (m.is_rejected || m.beef_byte_len > MAX_SPEND_BEEF_BYTES)
+        }) {
+            continue;
+        }
         let pkh_hex = script.as_deref().and_then(extract_p2pkh_hash).map(|h| encode_hex(&h));
         let key_rec = pkh_hex.as_deref().and_then(|k| key_records.get(k));
         let hyg = classify_utxo_hygiene(u, script.as_deref(), key_rec, identity_pubkey_hex);
         let gid = key_group_of(u, script.as_deref());
-        let txid_low = u.txid.trim().to_ascii_lowercase();
-        let meta = tx_meta.get(&txid_low);
         let utxo_confirmed = u.state == handcash_storage::UtxoState::Spendable
             && meta.is_none_or(|m| m.is_mined);
+        let utxo_queued = meta.is_some_and(|m| !m.is_mined && m.is_queued);
         let utxo_beef_bytes = meta.map_or(0, |m| if m.is_mined { 0 } else { m.beef_byte_len });
         let entry = groups_map.entry(gid.clone()).or_insert_with(|| KeyGroup {
             group_id: gid,
@@ -783,6 +821,7 @@ pub fn select_coins_brc265_with_tx_meta(
             utxos: Vec::new(),
             total_sats: 0,
             confirmed: true,
+            queued: false,
             estimated_beef_bytes: 0,
             seen_txids: HashSet::new(),
         });
@@ -790,6 +829,7 @@ pub fn select_coins_brc265_with_tx_meta(
             entry.tier = hyg.tier;
         }
         entry.confirmed &= utxo_confirmed;
+        entry.queued |= utxo_queued;
         if entry.seen_txids.insert(txid_low) {
             entry.estimated_beef_bytes = entry.estimated_beef_bytes.saturating_add(utxo_beef_bytes);
         }
@@ -954,29 +994,64 @@ pub fn select_coins_brc265_with_tx_meta(
         if let Some(sel) = try_tier0_pool(&confirmed_tier0) {
             return Ok(sel);
         }
-        let all_tier0: Vec<&KeyGroup> = tier0_groups.iter().collect();
-        if let Some(sel) = try_tier0_pool(&all_tier0) {
-            return Ok(sel);
+        let has_confirmed_tier1 = tier1_groups.iter().any(|kg| kg.confirmed);
+        if confirmed_tier0.is_empty() && !has_confirmed_tier1 {
+            let unconf_ready_tier0: Vec<&KeyGroup> = tier0_groups
+                .iter()
+                .filter(|kg| !kg.confirmed && !kg.queued)
+                .collect();
+            if let Some(sel) = try_tier0_pool(&unconf_ready_tier0) {
+                return Ok(sel);
+            }
+            let queued_tier0: Vec<&KeyGroup> = tier0_groups
+                .iter()
+                .filter(|kg| !kg.confirmed && kg.queued)
+                .collect();
+            if let Some(sel) = try_tier0_pool(&queued_tier0) {
+                return Ok(sel);
+            }
         }
     }
 
-    tier0_groups.sort_by(|a, b| {
+    let sort_tier0 = |a: &KeyGroup, b: &KeyGroup| {
         b.confirmed
             .cmp(&a.confirmed)
+            .then_with(|| a.queued.cmp(&b.queued))
             .then_with(|| a.estimated_beef_bytes.cmp(&b.estimated_beef_bytes))
             .then_with(|| b.total_sats.cmp(&a.total_sats))
             .then_with(|| a.group_id.cmp(&b.group_id))
-    });
-    tier1_groups.sort_by(|a, b| {
+    };
+    let sort_tier1 = |a: &KeyGroup, b: &KeyGroup| {
         b.confirmed
             .cmp(&a.confirmed)
+            .then_with(|| a.queued.cmp(&b.queued))
             .then_with(|| a.privacy_context.cmp(&b.privacy_context))
             .then_with(|| a.estimated_beef_bytes.cmp(&b.estimated_beef_bytes))
             .then_with(|| b.total_sats.cmp(&a.total_sats))
             .then_with(|| a.group_id.cmp(&b.group_id))
-    });
+    };
+    tier0_groups.sort_by(sort_tier0);
+    tier1_groups.sort_by(sort_tier1);
 
-    for kg in tier0_groups.into_iter().chain(tier1_groups) {
+    // Drain confirmed UTXOs (tier0 then tier1) before touching unconfirmed chains,
+    // and non-queued unconfirmed before queued unbroadcast change.
+    let (conf_t0, unconf_all_t0): (Vec<KeyGroup>, Vec<KeyGroup>) =
+        tier0_groups.into_iter().partition(|kg| kg.confirmed);
+    let (unconf_t0, queued_t0): (Vec<KeyGroup>, Vec<KeyGroup>) =
+        unconf_all_t0.into_iter().partition(|kg| !kg.queued);
+    let (conf_t1, unconf_all_t1): (Vec<KeyGroup>, Vec<KeyGroup>) =
+        tier1_groups.into_iter().partition(|kg| kg.confirmed);
+    let (unconf_t1, queued_t1): (Vec<KeyGroup>, Vec<KeyGroup>) =
+        unconf_all_t1.into_iter().partition(|kg| !kg.queued);
+
+    for kg in conf_t0
+        .into_iter()
+        .chain(conf_t1)
+        .chain(unconf_t0)
+        .chain(unconf_t1)
+        .chain(queued_t0)
+        .chain(queued_t1)
+    {
         for u in kg.utxos {
             if seen_outpoints.insert(u.outpoint.clone()) {
                 total_in = total_in.saturating_add(u.satoshis);
@@ -1298,6 +1373,8 @@ fn sign_and_verify_funding_inputs(
     vin_for_idx: impl Fn(usize) -> usize,
     label: &str,
 ) -> Result<(), EngineError> {
+    let digest_cache = Bip143DigestCache::new(tx)
+        .map_err(|e| EngineError::InvalidParam(format!("BIP-143 digest cache failed: {e}")))?;
     for (idx, utxo) in funding_utxos.iter().enumerate() {
         let vin = vin_for_idx(idx);
         let parent = beef.find_tx(&utxo.txid).ok_or_else(|| {
@@ -1307,8 +1384,9 @@ fn sign_and_verify_funding_inputs(
             EngineError::InvalidParam(format!("Parent output {}:{} out of range", utxo.txid, utxo.vout))
         })?;
         let privkey = derive_utxo_signing_key_with_bill_root(deriver, bill_root, utxo)?;
-        sign_p2pkh_input(
+        sign_p2pkh_input_cached(
             tx,
+            &digest_cache,
             vin,
             &privkey,
             &prev_out.locking_script,
@@ -1316,8 +1394,14 @@ fn sign_and_verify_funding_inputs(
             SIGHASH_ALL_FORKID,
         )
         .map_err(|e| EngineError::InvalidParam(format!("sign_p2pkh_input failed: {e}")))?;
-        let valid = verify_p2pkh_input(tx, vin, &prev_out.locking_script, prev_out.satoshis)
-            .map_err(|e| EngineError::InvalidParam(format!("verify_p2pkh_input failed: {e}")))?;
+        let valid = verify_p2pkh_input_cached(
+            tx,
+            &digest_cache,
+            vin,
+            &prev_out.locking_script,
+            prev_out.satoshis,
+        )
+        .map_err(|e| EngineError::InvalidParam(format!("verify_p2pkh_input failed: {e}")))?;
         if !valid {
             return Err(EngineError::InvalidParam(format!(
                 "Signed {label} {vin} failed verification"
@@ -1411,7 +1495,8 @@ impl WalletEngine {
             identity_hex.as_deref(),
             outputs,
             sat_per_kb,
-        )?;
+        )
+        .map_err(|e| annotate_insufficient_with_reserved(&store, e))?;
         let outpoints: Vec<String> = selection
             .selected
             .iter()
@@ -1543,6 +1628,14 @@ impl WalletEngine {
             .map(|r| (r.pub_key_hash.clone(), r))
             .collect();
         let identity_hex = deriver.root_key().public_key_hex().ok();
+        let extra_script_hashes: Vec<String> = req
+            .extra_inputs
+            .iter()
+            .filter_map(|u| u.script_blob_hash.clone())
+            .collect();
+        let extra_blobs = store
+            .get_blobs_batch(&extra_script_hashes)
+            .unwrap_or_default();
         let extra_with_scripts: Vec<(UtxoRecord, Option<Vec<u8>>)> = req
             .extra_inputs
             .iter()
@@ -1550,12 +1643,15 @@ impl WalletEngine {
                 let s = u
                     .script_blob_hash
                     .as_deref()
-                    .and_then(|h| store.get_blob(h).ok().flatten());
+                    .and_then(|h| extra_blobs.get(h).cloned());
                 (u.clone(), s)
             })
             .collect();
+        let is_standard_bsv_payment = req.extra_inputs.is_empty()
+            && req.extra_new_outputs.is_empty()
+            && req.tx_type.as_deref().is_none_or(|t| t == "send");
         let bill_policy = BillPolicy::default();
-        let tier0_inventory = {
+        let tier0_inventory = if is_standard_bsv_payment {
             let classified: Vec<(&UtxoRecord, crate::bills::UtxoHygiene)> = all_candidates_with_scripts
                 .iter()
                 .map(|(u, script, _)| {
@@ -1565,6 +1661,8 @@ impl WalletEngine {
                 })
                 .collect();
             DenominationInventory::from_utxos(classified.iter().map(|(u, h)| (*u, h)))
+        } else {
+            DenominationInventory::default()
         };
         let is_testnet = req.account_id.starts_with("test:") || self.broadcaster.is_testnet();
         let fetcher = self.fetcher.with_testnet(is_testnet);
@@ -1585,7 +1683,7 @@ impl WalletEngine {
         let mut last_key_mismatch_err: Option<EngineError> = None;
         const MAX_HYDRATE_RETRIES: usize = 8;
 
-        let (selection, ts, intent_id, verified, mut beef) = {
+        let (selection, ts, intent_id, verified, mut beef, derived_keys) = {
             let mut attempt = 0usize;
             let mut existing_res = existing_reservation;
             loop {
@@ -1638,7 +1736,7 @@ impl WalletEngine {
                                 if let Some(missing_err) = last_missing_err {
                                     return Err(map_spend_err(missing_err));
                                 }
-                                return Err(sel_err);
+                                return Err(annotate_insufficient_with_reserved(&store, sel_err));
                             }
                         };
                         let outpoints: Vec<String> = selection
@@ -1685,15 +1783,15 @@ impl WalletEngine {
                     hydrated.verify_holding(&freshness).map_err(map_spend_err)?
                 };
 
-                // 4. Merge hydrated parent sources into a BEEF bundle and verify every selected
-                //    input's derived signing key matches its parent locking script BEFORE signing.
+                // 4. Merge hydrated parent sources into a BEEF bundle (linking BUMPs once after all merges)
+                //    and verify every selected input's derived signing key matches its parent locking script BEFORE signing.
                 let mut beef = Beef::default();
                 for (kind, bytes) in verified.sources().values() {
                     match kind {
                         TxSourceKind::Beef => {
                             let parsed = Beef::from_bytes(bytes)
                                 .map_err(|e| EngineError::InvalidParam(format!("Invalid source BEEF: {e}")))?;
-                            beef.merge_beef(parsed);
+                            beef.merge_beef_deferred(parsed);
                         }
                         TxSourceKind::RawTx => {
                             beef.merge_raw_tx(bytes)
@@ -1701,44 +1799,59 @@ impl WalletEngine {
                         }
                     }
                 }
+                beef.link_matching_bumps();
 
                 // 4b. Validate every selected input's unproven ancestry (no rejected/invalidated
                 //     ancestors, valid unproven P2PKH signatures & value conservation) BEFORE signing.
-                let mut invalid_ancestor_funding: Vec<(String, String)> = Vec::new();
-                let mut invalid_ancestor_reason: Option<String> = None;
+                //     Fast path: validate all unique input txids in a single DAG pass; only on error,
+                //     fall back to per-UTXO checks to pinpoint/quarantine bad funding UTXOs.
+                let mut unique_root_txids: Vec<String> = Vec::with_capacity(selection.selected.len());
+                let mut seen_root_txids: HashSet<String> = HashSet::with_capacity(selection.selected.len());
                 for utxo in &selection.selected {
                     let tid_norm = utxo.txid.trim().to_ascii_lowercase();
-                    if let Err(verr) =
-                        validate_beef_unproven_txs(&store, &beef, std::slice::from_ref(&tid_norm))
-                    {
-                        let reason = format!("Input {} failed pre-sign ancestry validation: {verr}", utxo.outpoint);
-                        if extra_outpoints.contains(&utxo.outpoint) {
-                            return Err(EngineError::InvalidParam(reason));
-                        }
-                        invalid_ancestor_funding.push((tid_norm, reason.clone()));
-                        if invalid_ancestor_reason.is_none() {
-                            invalid_ancestor_reason = Some(reason);
-                        }
+                    if seen_root_txids.insert(tid_norm.clone()) {
+                        unique_root_txids.push(tid_norm);
                     }
                 }
-                if !invalid_ancestor_funding.is_empty() {
-                    for (bad_tid, bad_reason) in invalid_ancestor_funding {
-                        let _ = store.quarantine_invalid_cached_tx(&bad_tid, &bad_reason, ts);
-                        excluded_funding_txids.insert(bad_tid);
+                if validate_beef_unproven_txs(&store, &beef, &unique_root_txids).is_err() {
+                    let mut invalid_ancestor_funding: Vec<(String, String)> = Vec::new();
+                    let mut invalid_ancestor_reason: Option<String> = None;
+                    for utxo in &selection.selected {
+                        let tid_norm = utxo.txid.trim().to_ascii_lowercase();
+                        if let Err(verr) =
+                            validate_beef_unproven_txs(&store, &beef, std::slice::from_ref(&tid_norm))
+                        {
+                            let reason = format!("Input {} failed pre-sign ancestry validation: {verr}", utxo.outpoint);
+                            if extra_outpoints.contains(&utxo.outpoint) {
+                                return Err(EngineError::InvalidParam(reason));
+                            }
+                            invalid_ancestor_funding.push((tid_norm, reason.clone()));
+                            if invalid_ancestor_reason.is_none() {
+                                invalid_ancestor_reason = Some(reason);
+                            }
+                        }
                     }
-                    let err = EngineError::InvalidParam(
-                        invalid_ancestor_reason.unwrap_or_else(|| "Invalid unproven ancestor".into()),
-                    );
-                    if is_existing_res || attempt + 1 >= MAX_HYDRATE_RETRIES {
-                        return Err(err);
+                    if !invalid_ancestor_funding.is_empty() {
+                        for (bad_tid, bad_reason) in invalid_ancestor_funding {
+                            let _ = store.quarantine_invalid_cached_tx(&bad_tid, &bad_reason, ts);
+                            excluded_funding_txids.insert(bad_tid);
+                        }
+                        let err = EngineError::InvalidParam(
+                            invalid_ancestor_reason.unwrap_or_else(|| "Invalid unproven ancestor".into()),
+                        );
+                        if is_existing_res || attempt + 1 >= MAX_HYDRATE_RETRIES {
+                            return Err(err);
+                        }
+                        last_key_mismatch_err = Some(err);
+                        attempt += 1;
+                        continue;
                     }
-                    last_key_mismatch_err = Some(err);
-                    attempt += 1;
-                    continue;
                 }
 
                 let mut mismatched_funding: Vec<String> = Vec::new();
                 let mut mismatch_reason: Option<String> = None;
+                let mut derived_keys: Vec<(SecretKeyBytes, [u8; 33])> =
+                    Vec::with_capacity(selection.selected.len());
                 for utxo in &selection.selected {
                     let parent = beef.find_tx(&utxo.txid).ok_or_else(|| {
                         EngineError::InvalidParam(format!("Hydrated parent tx {} missing from BEEF", utxo.txid))
@@ -1781,6 +1894,8 @@ impl WalletEngine {
                         if mismatch_reason.is_none() {
                             mismatch_reason = Some(reason);
                         }
+                    } else {
+                        derived_keys.push((privkey, pubkey));
                     }
                 }
                 if !mismatched_funding.is_empty() {
@@ -1798,7 +1913,7 @@ impl WalletEngine {
                     continue;
                 }
 
-                break (selection, ts, intent_id, verified, beef);
+                break (selection, ts, intent_id, verified, beef, derived_keys);
             }
         };
 
@@ -1824,9 +1939,6 @@ impl WalletEngine {
             })
             .collect();
 
-        let is_standard_bsv_payment = req.extra_inputs.is_empty()
-            && req.extra_new_outputs.is_empty()
-            && req.tx_type.as_deref().is_none_or(|t| t == "send");
         let mut actual_fee_sats = selection.fee_sats;
         let mut actual_change_sats = selection.change_sats;
         if let Some(change_sats) = selection.change_sats {
@@ -1934,8 +2046,15 @@ impl WalletEngine {
             lock_time: 0,
         };
 
-        // 6. Derive each input's BRC-42/BRC-29 signing key and sign + self-verify with BIP-143.
-        for (idx, utxo) in selection.selected.iter().enumerate() {
+        // 6. Sign + self-verify each input with precomputed BIP-143 digests and already-derived keys.
+        let digest_cache = Bip143DigestCache::new(&tx)
+            .map_err(|e| EngineError::InvalidParam(format!("BIP-143 digest cache failed: {e}")))?;
+        for (idx, (utxo, (privkey, pubkey))) in selection
+            .selected
+            .iter()
+            .zip(derived_keys.iter())
+            .enumerate()
+        {
             let parent = beef.find_tx(&utxo.txid).ok_or_else(|| {
                 EngineError::InvalidParam(format!("Hydrated parent tx {} missing from BEEF", utxo.txid))
             })?;
@@ -1945,18 +2064,20 @@ impl WalletEngine {
                     utxo.txid, utxo.vout
                 ))
             })?;
-            let privkey = derive_utxo_signing_key_with_bill_root(deriver, bill_root, utxo)?;
-            sign_p2pkh_input(
+            sign_p2pkh_input_cached_with_pubkey(
                 &mut tx,
+                &digest_cache,
                 idx,
-                &privkey,
+                privkey,
+                pubkey,
                 &prev_out.locking_script,
                 prev_out.satoshis,
                 SIGHASH_ALL_FORKID,
             )
             .map_err(|e| EngineError::InvalidParam(format!("sign_p2pkh_input failed: {e}")))?;
-            let valid = verify_p2pkh_input(
+            let valid = verify_p2pkh_input_cached(
                 &tx,
+                &digest_cache,
                 idx,
                 &prev_out.locking_script,
                 prev_out.satoshis,
@@ -1968,14 +2089,14 @@ impl WalletEngine {
                 )));
             }
         }
+        drop(derived_keys);
 
-        // 7. Serialize raw tx + AtomicBEEF.
+        // 7. Serialize raw tx + AtomicBEEF (avoid re-parsing raw_tx and double-serializing txid).
         let raw_tx = tx
             .to_bytes()
             .map_err(|e| EngineError::InvalidParam(format!("tx serialization failed: {e}")))?;
-        let txid = beef
-            .merge_raw_tx(&raw_tx)
-            .map_err(|e| EngineError::InvalidParam(format!("BEEF merge failed: {e}")))?;
+        let txid = encode_hex(&reverse_32(double_sha256(&raw_tx)));
+        beef.merge_tx(tx, txid.clone());
         let atomic_beef = beef
             .to_atomic_bytes(&txid)
             .map_err(|e| EngineError::InvalidParam(format!("AtomicBEEF build failed: {e}")))?;
@@ -3387,7 +3508,9 @@ impl WalletEngine {
                 }
             }
             if base_beef.find_tx(&tid).is_none() {
-                if let Ok(Some((kind, bytes))) = store.get_tx_source_bytes(&tid) {
+                if let Ok(Some((kind, bytes))) =
+                    store.get_tx_source_bytes_capped(&tid, MAX_SPEND_BEEF_BYTES)
+                {
                     if kind == "beef" {
                         if let Ok(parsed) = Beef::from_bytes(&bytes) {
                             base_beef.merge_beef(parsed);
@@ -3989,6 +4112,9 @@ fn load_and_validate_collectable_tips(
             "Select at least one collectable first.".into(),
         ));
     }
+    // Release any expired reservations before validating collectable states so a crashed
+    // or timed-out prior burn/transfer does not leave items falsely reported as spent.
+    let _ = store.release_expired_reservations(now_ms());
     let rows = store.get_utxos_by_outpoints(&normalized)?;
     let by_op: HashMap<String, UtxoRecord> = rows
         .into_iter()
@@ -4001,6 +4127,11 @@ fn load_and_validate_collectable_tips(
                 "Collectable is no longer in this wallet: {op}"
             )));
         };
+        if rec.state == UtxoState::Reserved {
+            return Err(EngineError::InvalidParam(format!(
+                "Collectable is currently reserved by an in-progress transaction. Wait a moment and try again: {op}"
+            )));
+        }
         if rec.state != UtxoState::Spendable {
             return Err(EngineError::InvalidParam(format!(
                 "Collectable is no longer unspent: {op}"
@@ -4063,7 +4194,11 @@ pub fn compute_cpfp_child_sat_per_kb(
 }
 
 fn inspect_parent_size_and_fee(store: &AccountStore, parent_txid: &str) -> (u64, u64) {
-    let Some((kind, bytes)) = store.get_tx_source_bytes(parent_txid).ok().flatten() else {
+    let Some((kind, bytes)) = store
+        .get_tx_source_bytes_capped(parent_txid, MAX_SPEND_BEEF_BYTES)
+        .ok()
+        .flatten()
+    else {
         return (500, 0);
     };
     let (parent_tx, beef_opt) = if kind == "beef" {
@@ -4811,6 +4946,35 @@ mod tests {
             ))
             .unwrap_err();
         assert!(err.to_string().contains("no longer unspent"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_collectable_tips_releases_expired_and_reports_active_reservation() {
+        let dir = temp_dir("burn-reserved");
+        let engine = WalletEngine::open(&dir, true).unwrap();
+        let root = SecretKeyBytes::from_hex(&"45".repeat(32)).unwrap();
+        let deriver = KeyDeriver::new(root);
+        let account_id = format!("test:{}", deriver.identity_key_hex().unwrap());
+        let act = engine.activate_account(&account_id).unwrap();
+        let (ops, _, _) = seed_funding_and_1sat_items(&engine, &deriver, 1, true);
+        let store = engine.active_store_for(&account_id, act.generation).unwrap();
+
+        // Active (unexpired) reservation reports a clear in-progress message, not 'no longer unspent'.
+        let now = now_ms();
+        store.reserve_utxos("active-burn", &ops, now, 60_000).unwrap();
+        let err = load_and_validate_collectable_tips(&store, &ops).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("currently reserved"), "unexpected error: {msg}");
+        assert!(!msg.contains("no longer unspent"));
+        store.release_reservation("active-burn", now).unwrap();
+
+        // Expired reservation is automatically released and validation succeeds.
+        store.reserve_utxos("expired-burn", &ops, now - 120_000, 1_000).unwrap();
+        let tips = load_and_validate_collectable_tips(&store, &ops).unwrap();
+        assert_eq!(tips.len(), 1);
+        assert_eq!(tips[0].outpoint, ops[0]);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

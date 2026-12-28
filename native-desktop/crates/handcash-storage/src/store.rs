@@ -5,7 +5,7 @@ use crate::schema;
 use handcash_primitives::encoding::{encode_hex, sha256};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -242,13 +242,17 @@ pub struct OutboxEntry {
 
 /// Lightweight transaction confirmation & cached-BEEF size metadata for coin selection
 /// and hydration pruning.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TxFundingMeta {
     pub txid: String,
     pub is_mined: bool,
     pub beef_byte_len: usize,
     pub created_at_ms: i64,
+    #[serde(default)]
+    pub is_rejected: bool,
+    #[serde(default)]
+    pub is_queued: bool,
 }
 
 /// Joined transaction lifecycle + outbox retry metadata for Activity & Payment Details.
@@ -545,6 +549,39 @@ impl AccountStore {
         })
     }
 
+    /// Batch-read cold blobs by SHA-256 hash using the concurrent read pool (chunked for SQLite parameter limits).
+    pub fn get_blobs_batch(&self, hashes: &[String]) -> Result<HashMap<String, Vec<u8>>, StorageError> {
+        if hashes.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut unique: Vec<&str> = Vec::with_capacity(hashes.len());
+        let mut seen: HashSet<&str> = HashSet::with_capacity(hashes.len());
+        for h in hashes {
+            if !h.is_empty() && seen.insert(h.as_str()) {
+                unique.push(h.as_str());
+            }
+        }
+        if unique.is_empty() {
+            return Ok(HashMap::new());
+        }
+        self.with_reader(|conn| {
+            let mut out = HashMap::with_capacity(unique.len());
+            for chunk in unique.chunks(500) {
+                let placeholders = std::iter::repeat_n("?", chunk.len()).collect::<Vec<_>>().join(",");
+                let sql = format!("SELECT sha256, data FROM blobs WHERE sha256 IN ({placeholders})");
+                let mut stmt = conn.prepare(&sql)?;
+                let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter().copied()), |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
+                })?;
+                for row in rows {
+                    let (k, v) = row?;
+                    out.insert(k, v);
+                }
+            }
+            Ok(out)
+        })
+    }
+
     /// Look up the local BEEF or raw transaction bytes for a txid from cold storage.
     pub fn get_tx_source_bytes(&self, txid: &str) -> Result<Option<(String, Vec<u8>)>, StorageError> {
         self.get_tx_source_bytes_with_beef_cap(txid, None)
@@ -568,49 +605,29 @@ impl AccountStore {
         max_beef_bytes: Option<usize>,
     ) -> Result<Option<(String, Vec<u8>)>, StorageError> {
         let key = txid.trim().to_ascii_lowercase();
+        let cap_i64 = max_beef_bytes.map(|c| c as i64);
         self.with_reader(|conn| {
-            let hashes: Option<(Option<String>, Option<String>)> = conn
-                .query_row(
-                    "SELECT beef_blob_hash, raw_blob_hash FROM transactions WHERE txid = ?1",
-                    [&key],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
+            let mut stmt = conn.prepare_cached(
+                "SELECT
+                    CASE WHEN b_beef.data IS NOT NULL AND (?2 IS NULL OR COALESCE(b_beef.byte_len, length(b_beef.data)) <= ?2)
+                         THEN b_beef.data ELSE NULL END,
+                    b_raw.data
+                 FROM transactions t
+                 LEFT JOIN blobs b_beef ON b_beef.sha256 = t.beef_blob_hash
+                 LEFT JOIN blobs b_raw ON b_raw.sha256 = t.raw_blob_hash
+                 WHERE t.txid = ?1",
+            )?;
+            let row: Option<(Option<Vec<u8>>, Option<Vec<u8>>)> = stmt
+                .query_row(params![&key, cap_i64], |r| Ok((r.get(0)?, r.get(1)?)))
                 .optional()?;
-            let Some((beef_hash, raw_hash)) = hashes else {
+            let Some((beef_opt, raw_opt)) = row else {
                 return Ok(None);
             };
-            if let Some(h) = beef_hash {
-                let within_cap = match max_beef_bytes {
-                    Some(cap) => conn
-                        .query_row(
-                            "SELECT length(data) FROM blobs WHERE sha256 = ?1",
-                            [&h],
-                            |r| r.get::<_, i64>(0),
-                        )
-                        .optional()?
-                        .is_some_and(|len| len >= 0 && (len as usize) <= cap),
-                    None => true,
-                };
-                if within_cap {
-                    if let Some(bytes) = conn
-                        .query_row("SELECT data FROM blobs WHERE sha256 = ?1", [&h], |r| {
-                            r.get::<_, Vec<u8>>(0)
-                        })
-                        .optional()?
-                    {
-                        return Ok(Some(("beef".into(), bytes)));
-                    }
-                }
+            if let Some(bytes) = beef_opt {
+                return Ok(Some(("beef".into(), bytes)));
             }
-            if let Some(h) = raw_hash {
-                if let Some(bytes) = conn
-                    .query_row("SELECT data FROM blobs WHERE sha256 = ?1", [&h], |r| {
-                        r.get::<_, Vec<u8>>(0)
-                    })
-                    .optional()?
-                {
-                    return Ok(Some(("raw".into(), bytes)));
-                }
+            if let Some(bytes) = raw_opt {
+                return Ok(Some(("raw".into(), bytes)));
             }
             Ok(None)
         })
@@ -2174,13 +2191,19 @@ impl AccountStore {
                 lock_owner: Option<String>,
             }
             let mut reserved = Vec::with_capacity(outpoints.len());
-            for op in outpoints {
-                let row: Option<ReservableRow> = tx
-                    .query_row(
-                        "SELECT txid, vout, satoshis, basket, state, is_change, derivation_json, script_blob_hash, lock_owner
-                         FROM utxos WHERE outpoint = ?1",
-                        [op],
-                        |r| {
+            {
+                let mut sel_stmt = tx.prepare_cached(
+                    "SELECT txid, vout, satoshis, basket, state, is_change, derivation_json, script_blob_hash, lock_owner
+                     FROM utxos WHERE outpoint = ?1",
+                )?;
+                let mut upd_stmt = tx.prepare_cached(
+                    "UPDATE utxos
+                     SET state = 'reserved', lock_owner = ?1, lock_expires_at_ms = ?2, updated_at_ms = ?3
+                     WHERE outpoint = ?4",
+                )?;
+                for op in outpoints {
+                    let row: Option<ReservableRow> = sel_stmt
+                        .query_row([op], |r| {
                             Ok(ReservableRow {
                                 txid: r.get(0)?,
                                 vout: r.get(1)?,
@@ -2192,36 +2215,31 @@ impl AccountStore {
                                 script_blob_hash: r.get(7)?,
                                 lock_owner: r.get(8)?,
                             })
-                        },
-                    )
-                    .optional()?;
-                let Some(row) = row else {
-                    return Err(StorageError::Conflict(format!("utxo not found: {op}")));
-                };
-                if row.state != "spendable" && row.state != "unconfirmed_change" {
-                    return Err(StorageError::Conflict(format!(
-                        "utxo {op} is not reservable (state={}, owner={:?})",
-                        row.state, row.lock_owner
-                    )));
+                        })
+                        .optional()?;
+                    let Some(row) = row else {
+                        return Err(StorageError::Conflict(format!("utxo not found: {op}")));
+                    };
+                    if row.state != "spendable" && row.state != "unconfirmed_change" {
+                        return Err(StorageError::Conflict(format!(
+                            "utxo {op} is not reservable (state={}, owner={:?})",
+                            row.state, row.lock_owner
+                        )));
+                    }
+                    upd_stmt.execute(params![intent_id, expires_at, now_ms, op])?;
+                    reserved.push(UtxoRecord {
+                        outpoint: op.clone(),
+                        txid: row.txid,
+                        vout: row.vout,
+                        satoshis: row.satoshis.max(0) as u64,
+                        basket: row.basket,
+                        state: UtxoState::Reserved,
+                        is_change: row.is_change != 0,
+                        derivation_json: row.derivation_json,
+                        script_blob_hash: row.script_blob_hash,
+                        spent_by_txid: None,
+                    });
                 }
-                tx.execute(
-                    "UPDATE utxos
-                     SET state = 'reserved', lock_owner = ?1, lock_expires_at_ms = ?2, updated_at_ms = ?3
-                     WHERE outpoint = ?4",
-                    params![intent_id, expires_at, now_ms, op],
-                )?;
-                reserved.push(UtxoRecord {
-                    outpoint: op.clone(),
-                    txid: row.txid,
-                    vout: row.vout,
-                    satoshis: row.satoshis.max(0) as u64,
-                    basket: row.basket,
-                    state: UtxoState::Reserved,
-                    is_change: row.is_change != 0,
-                    derivation_json: row.derivation_json,
-                    script_blob_hash: row.script_blob_hash,
-                    spent_by_txid: None,
-                });
             }
             tx.commit()?;
             Ok(reserved)
@@ -2355,37 +2373,43 @@ impl AccountStore {
             // P2PKH pubKeyHash for BRC-264 durable retirement, and mark spent.
             let mut spent_pub_key_hashes: BTreeSet<String> = BTreeSet::new();
             let mut sealed_outpoints: BTreeSet<String> = BTreeSet::new();
-            for op in &commit.spent_outpoints {
-                let op_low = op.trim().to_ascii_lowercase();
-                sealed_outpoints.insert(op_low);
-                let script_opt: Option<Vec<u8>> = tx
-                    .query_row(
-                        "SELECT b.data FROM utxos u
-                         LEFT JOIN blobs b ON b.sha256 = u.script_blob_hash
-                         WHERE u.outpoint = ?1",
-                        [op],
-                        |r| r.get(0),
-                    )
-                    .optional()?
-                    .flatten();
-                if let Some(script) = script_opt.as_deref() {
-                    if let Some(pkh) = pub_key_hash_hex_from_p2pkh(script) {
-                        spent_pub_key_hashes.insert(pkh);
-                    }
-                }
-                let updated = tx.execute(
+            {
+                let mut sel_script = tx.prepare_cached(
+                    "SELECT b.data FROM utxos u
+                     LEFT JOIN blobs b ON b.sha256 = u.script_blob_hash
+                     WHERE u.outpoint = ?1",
+                )?;
+                let mut upd_spent = tx.prepare_cached(
                     "UPDATE utxos
                      SET state = 'spent', spent_by_txid = ?1, lock_owner = NULL,
                          lock_expires_at_ms = NULL, updated_at_ms = ?2
                      WHERE outpoint = ?3
                        AND (lock_owner = ?4 OR state IN ('spendable', 'unconfirmed_change'))",
-                    params![commit.txid, commit.now_ms, op, commit.intent_id],
                 )?;
-                if updated == 0 {
-                    return Err(StorageError::Conflict(format!(
-                        "cannot seal input {op}: not reserved by {}",
+                for op in &commit.spent_outpoints {
+                    let op_low = op.trim().to_ascii_lowercase();
+                    sealed_outpoints.insert(op_low);
+                    let script_opt: Option<Vec<u8>> = sel_script
+                        .query_row([op], |r| r.get(0))
+                        .optional()?
+                        .flatten();
+                    if let Some(script) = script_opt.as_deref() {
+                        if let Some(pkh) = pub_key_hash_hex_from_p2pkh(script) {
+                            spent_pub_key_hashes.insert(pkh);
+                        }
+                    }
+                    let updated = upd_spent.execute(params![
+                        commit.txid,
+                        commit.now_ms,
+                        op,
                         commit.intent_id
-                    )));
+                    ])?;
+                    if updated == 0 {
+                        return Err(StorageError::Conflict(format!(
+                            "cannot seal input {op}: not reserved by {}",
+                            commit.intent_id
+                        )));
+                    }
                 }
             }
 
@@ -2431,8 +2455,8 @@ impl AccountStore {
             }
 
             // BRC-264 §1.3 & §5.1: durably retire every spent input key BEFORE broadcast.
-            for pkh in &spent_pub_key_hashes {
-                tx.execute(
+            if !spent_pub_key_hashes.is_empty() {
+                let mut retire_stmt = tx.prepare_cached(
                     "INSERT INTO spending_keys (
                         pub_key_hash, lifecycle_state, hygiene_tier, provenance, role,
                         derivation_index, privacy_context, created_at_ms, updated_at_ms, retired_at_ms
@@ -2441,8 +2465,10 @@ impl AccountStore {
                         lifecycle_state = 'retired',
                         updated_at_ms = excluded.updated_at_ms,
                         retired_at_ms = COALESCE(spending_keys.retired_at_ms, excluded.retired_at_ms)",
-                    params![pkh, commit.now_ms],
                 )?;
+                for pkh in &spent_pub_key_hashes {
+                    retire_stmt.execute(params![pkh, commit.now_ms])?;
+                }
             }
 
             // Record transaction as 'signed' (or 'nosend' when broadcast is explicitly disabled).
@@ -3196,6 +3222,56 @@ impl AccountStore {
         })
     }
 
+    /// Batch-store fetched or compacted BEEF/raw transaction blobs in a single write transaction.
+    pub fn upsert_tx_blobs_batch(
+        &self,
+        entries: &[(String, &str, Vec<u8>)],
+        now_ms: i64,
+    ) -> Result<(), StorageError> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let hashed: Vec<(String, &str, String, &[u8])> = entries
+            .iter()
+            .map(|(txid, kind, bytes)| {
+                (txid.trim().to_ascii_lowercase(), *kind, encode_hex(&sha256(bytes)), bytes.as_slice())
+            })
+            .collect();
+        self.with_writer(|conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            {
+                let mut blob_stmt = tx.prepare_cached(
+                    "INSERT OR IGNORE INTO blobs (sha256, kind, byte_len, data, created_at_ms)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                )?;
+                let mut beef_stmt = tx.prepare_cached(
+                    "INSERT INTO transactions (txid, status, beef_blob_hash, created_at_ms, updated_at_ms)
+                     VALUES (?1, 'cached', ?2, ?3, ?3)
+                     ON CONFLICT(txid) DO UPDATE SET
+                        beef_blob_hash = COALESCE(excluded.beef_blob_hash, transactions.beef_blob_hash),
+                        updated_at_ms = excluded.updated_at_ms",
+                )?;
+                let mut raw_stmt = tx.prepare_cached(
+                    "INSERT INTO transactions (txid, status, raw_blob_hash, created_at_ms, updated_at_ms)
+                     VALUES (?1, 'cached', ?2, ?3, ?3)
+                     ON CONFLICT(txid) DO UPDATE SET
+                        raw_blob_hash = COALESCE(excluded.raw_blob_hash, transactions.raw_blob_hash),
+                        updated_at_ms = excluded.updated_at_ms",
+                )?;
+                for (key, kind, hash, bytes) in &hashed {
+                    blob_stmt.execute(params![hash, kind, bytes.len() as i64, *bytes, now_ms])?;
+                    if *kind == "beef" {
+                        beef_stmt.execute(params![key, hash, now_ms])?;
+                    } else {
+                        raw_stmt.execute(params![key, hash, now_ms])?;
+                    }
+                }
+            }
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
     /// Record an incoming on-chain receive transaction in `transactions` and `activity_view`
     /// if no incoming (`direction = 'in'`) activity row already exists for `txid`.
     /// Self-sends keep both their outgoing `tx:<txid>` row and an incoming `tx:<txid>:in` row
@@ -3411,21 +3487,45 @@ impl AccountStore {
             let _ = self.mark_tx_seen_with_ancestors(txid, arc_status, &[], now_ms)?;
             return Ok(());
         }
+        let is_pre_seen = !matches!(
+            normalized.to_ascii_lowercase().as_str(),
+            "mined" | "reorg_orphaned" | "invalidated" | "proven_rejected" | "abandoned"
+        );
         self.with_writer(|conn| {
-            conn.execute(
-                "UPDATE transactions
-                 SET status = CASE WHEN status = 'mined' THEN 'mined' ELSE ?1 END,
-                     arc_status = COALESCE(?2, arc_status),
-                     updated_at_ms = ?3
-                 WHERE txid = ?4",
-                params![normalized, arc_status, now_ms, txid],
-            )?;
-            conn.execute(
-                "UPDATE activity_view
-                 SET status = CASE WHEN status = 'mined' THEN 'mined' ELSE ?1 END
-                 WHERE txid = ?2",
-                params![normalized, txid],
-            )?;
+            if is_pre_seen {
+                conn.execute(
+                    "UPDATE transactions
+                     SET status = CASE WHEN status IN ('mined', 'seen') THEN status ELSE ?1 END,
+                         arc_status = CASE
+                             WHEN upper(COALESCE(arc_status, '')) IN ('MINED', 'IMMUTABLE', 'SEEN_ON_NETWORK', 'SEEN_MULTIPLE_NODES', 'ACCEPTED_BY_NETWORK', 'STUMP_PROCESSING') THEN arc_status
+                             ELSE COALESCE(?2, arc_status)
+                         END,
+                         updated_at_ms = ?3
+                     WHERE txid = ?4",
+                    params![normalized, arc_status, now_ms, txid],
+                )?;
+                conn.execute(
+                    "UPDATE activity_view
+                     SET status = CASE WHEN status IN ('mined', 'seen') THEN status ELSE ?1 END
+                     WHERE txid = ?2",
+                    params![normalized, txid],
+                )?;
+            } else {
+                conn.execute(
+                    "UPDATE transactions
+                     SET status = CASE WHEN status = 'mined' THEN 'mined' ELSE ?1 END,
+                         arc_status = COALESCE(?2, arc_status),
+                         updated_at_ms = ?3
+                     WHERE txid = ?4",
+                    params![normalized, arc_status, now_ms, txid],
+                )?;
+                conn.execute(
+                    "UPDATE activity_view
+                     SET status = CASE WHEN status = 'mined' THEN 'mined' ELSE ?1 END
+                     WHERE txid = ?2",
+                    params![normalized, txid],
+                )?;
+            }
             Ok(())
         })
     }
@@ -3706,16 +3806,19 @@ impl AccountStore {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             tx.execute(
                 "UPDATE transactions
-                 SET status = CASE WHEN status = 'mined' THEN 'mined' ELSE 'accepted' END,
-                     arc_status = COALESCE(?1, arc_status),
-                     failure_reason = CASE WHEN status = 'mined' THEN failure_reason ELSE NULL END,
+                 SET status = CASE WHEN status IN ('mined', 'seen') THEN status ELSE 'accepted' END,
+                     arc_status = CASE
+                         WHEN upper(COALESCE(arc_status, '')) IN ('MINED', 'IMMUTABLE', 'SEEN_ON_NETWORK', 'SEEN_MULTIPLE_NODES', 'ACCEPTED_BY_NETWORK', 'STUMP_PROCESSING') THEN arc_status
+                         ELSE COALESCE(?1, arc_status)
+                     END,
+                     failure_reason = CASE WHEN status IN ('mined', 'seen') THEN failure_reason ELSE NULL END,
                      updated_at_ms = ?2
                  WHERE lower(txid) = ?3",
                 params![arc_status, now_ms, needle],
             )?;
             tx.execute(
                 "UPDATE activity_view
-                 SET status = CASE WHEN status = 'mined' THEN 'mined' ELSE 'accepted' END
+                 SET status = CASE WHEN status IN ('mined', 'seen') THEN status ELSE 'accepted' END
                  WHERE lower(txid) = ?1",
                 [&needle],
             )?;
@@ -4150,7 +4253,10 @@ impl AccountStore {
                     "SELECT t.txid,
                             (t.status = 'mined' OR (t.bump_blob_hash IS NOT NULL AND t.bump_blob_hash != '')) AS is_mined,
                             COALESCE(b.byte_len, 0) AS beef_byte_len,
-                            t.created_at_ms
+                            t.created_at_ms,
+                            (t.status IN ('proven_rejected', 'abandoned', 'reorg_orphaned', 'failed', 'double_spent')
+                             OR upper(COALESCE(t.arc_status, '')) IN ('REJECTED', 'DOUBLE_SPEND_ATTEMPTED', 'INVALID')) AS is_rejected,
+                            (t.status = 'queued') AS is_queued
                      FROM transactions t
                      LEFT JOIN blobs b ON b.sha256 = t.beef_blob_hash
                      WHERE lower(t.txid) IN ({placeholders})"
@@ -4163,11 +4269,16 @@ impl AccountStore {
                     let is_mined: i64 = r.get(1)?;
                     let beef_len: i64 = r.get(2)?;
                     let created_at_ms: i64 = r.get(3)?;
+                    let is_rejected: i64 = r.get(4)?;
+                    let is_queued: i64 = r.get(5)?;
+                    let mined = is_mined != 0;
                     Ok(TxFundingMeta {
                         txid: txid.to_ascii_lowercase(),
-                        is_mined: is_mined != 0,
+                        is_mined: mined,
                         beef_byte_len: beef_len.max(0) as usize,
                         created_at_ms,
+                        is_rejected: !mined && is_rejected != 0,
+                        is_queued: !mined && is_queued != 0,
                     })
                 })? {
                     let meta = row?;
@@ -4300,7 +4411,7 @@ impl AccountStore {
                 "SELECT t.txid
                  FROM transactions t
                  LEFT JOIN outbox o ON o.id = 'broadcast:' || lower(t.txid)
-                 WHERE t.status IN ('signed', 'queued', 'accepted', 'broadcast', 'reorg_orphaned')
+                 WHERE t.status IN ('signed', 'queued', 'accepted', 'broadcast', 'unconfirmed', 'pending', 'reorg_orphaned')
                    AND NOT (COALESCE(o.status, '') = 'queued' AND COALESCE(o.next_retry_at_ms, 0) > ?1)
                    AND NOT (
                        (t.beef_blob_hash IS NULL OR t.beef_blob_hash = '')
@@ -4383,7 +4494,7 @@ impl AccountStore {
         self.with_reader(|conn| {
             let mut stmt = conn.prepare(
                 "SELECT txid FROM transactions
-                 WHERE status IN ('signed', 'queued', 'accepted', 'broadcast', 'reorg_orphaned')
+                 WHERE status IN ('signed', 'queued', 'accepted', 'broadcast', 'unconfirmed', 'pending', 'reorg_orphaned')
                  ORDER BY updated_at_ms ASC, created_at_ms ASC LIMIT ?1",
             )?;
             let mut out = Vec::new();
@@ -6662,7 +6773,29 @@ mod tests {
         assert!(due_later.contains(&tx_backed_off));
         assert!(due_later.contains(&tx_raw_old));
 
-        // 3. find_mined_input_conflict detects conflict for another tx, ignores the mined tx itself.
+        // 3. Incoming unconfirmed receive rows are also polled for Seen on chain landing.
+        let tx_incoming_unconf = "cc".repeat(32);
+        store
+            .record_received_activity_if_missing(
+                &tx_incoming_unconf,
+                22_000,
+                "lilb.it casino payout",
+                None,
+                false,
+                now,
+            )
+            .unwrap();
+        let due_with_incoming = store
+            .list_due_unconfirmed_landing_txids(now + interval + 1_000, interval, 20)
+            .unwrap();
+        assert!(due_with_incoming.contains(&tx_incoming_unconf));
+        store
+            .mark_tx_seen_with_ancestors(&tx_incoming_unconf, Some("SEEN_ON_NETWORK"), &[], now + interval + 2_000)
+            .unwrap();
+        let lc_map = store.list_tx_lifecycle_map(&[tx_incoming_unconf.clone()]).unwrap();
+        assert_eq!(lc_map.get(&tx_incoming_unconf).map(|m| m.status.as_str()), Some("seen"));
+
+        // 4. find_mined_input_conflict detects conflict for another tx, ignores the mined tx itself.
         let op = format!("{parent_tx}.0");
         assert_eq!(
             store.find_mined_input_conflict(&tx_raw_old, &[op.clone()]).unwrap(),
