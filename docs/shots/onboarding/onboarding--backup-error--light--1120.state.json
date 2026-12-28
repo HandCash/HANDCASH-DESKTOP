@@ -1,0 +1,32 @@
+{
+  "declared": {
+    "about": "Post-create 24-word recovery phrase backup error when confirming before saving",
+    "fixture": "onboarding/backup-error",
+    "height": 760,
+    "theme": "light",
+    "width": 1120
+  },
+  "layout": {
+    "alert_contrast": 3.59,
+    "bg_luma": 151.60000610351562,
+    "clipping": [],
+    "collapsed": [],
+    "component_issues": [],
+    "content_rect": {
+      "height": 626.0,
+      "width": 384.0,
+      "x": 368.0,
+      "y": 67.0
+    },
+    "misalignments": [],
+    "mount_ms": 146.9,
+    "overflows": [],
+    "overlaps": [],
+    "paint_ms": 0.0,
+    "total_nodes": 252,
+    "visual_issues": [
+      "light theme background too dark (luma=151.6)",
+      "alert contrast ratio 3.59:1 < 4.5:1 (WCAG AA)"
+    ]
+  }
+}

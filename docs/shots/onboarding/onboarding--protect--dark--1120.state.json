@@ -1,0 +1,29 @@
+{
+  "declared": {
+    "about": "Protect this device (None / Password / Touch ID / Password + Touch ID)",
+    "fixture": "onboarding/protect",
+    "height": 760,
+    "theme": "dark",
+    "width": 1120
+  },
+  "layout": {
+    "alert_contrast": null,
+    "bg_luma": 15.0,
+    "clipping": [],
+    "collapsed": [],
+    "component_issues": [],
+    "content_rect": {
+      "height": 503.0,
+      "width": 384.0,
+      "x": 368.0,
+      "y": 129.0
+    },
+    "misalignments": [],
+    "mount_ms": 79.06,
+    "overflows": [],
+    "overlaps": [],
+    "paint_ms": 0.0,
+    "total_nodes": 147,
+    "visual_issues": []
+  }
+}

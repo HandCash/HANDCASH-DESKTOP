@@ -1,0 +1,29 @@
+{
+  "declared": {
+    "about": "Unlock existing wallet with wrong password error",
+    "fixture": "onboarding/unlock-error",
+    "height": 760,
+    "theme": "dark",
+    "width": 1120
+  },
+  "layout": {
+    "alert_contrast": 8.08,
+    "bg_luma": 15.0,
+    "clipping": [],
+    "collapsed": [],
+    "component_issues": [],
+    "content_rect": {
+      "height": 301.0,
+      "width": 384.0,
+      "x": 368.0,
+      "y": 230.0
+    },
+    "misalignments": [],
+    "mount_ms": 694.26,
+    "overflows": [],
+    "overlaps": [],
+    "paint_ms": 0.0,
+    "total_nodes": 123,
+    "visual_issues": []
+  }
+}

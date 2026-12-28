@@ -1,0 +1,29 @@
+{
+  "declared": {
+    "about": "Post-create 24-word recovery phrase backup after copying",
+    "fixture": "onboarding/backup-copied",
+    "height": 760,
+    "theme": "dark",
+    "width": 420
+  },
+  "layout": {
+    "alert_contrast": null,
+    "bg_luma": 0.0,
+    "clipping": [],
+    "collapsed": [],
+    "component_issues": [],
+    "content_rect": {
+      "height": 612.0,
+      "width": 384.0,
+      "x": 18.0,
+      "y": 73.0
+    },
+    "misalignments": [],
+    "mount_ms": 146.29,
+    "overflows": [],
+    "overlaps": [],
+    "paint_ms": 0.0,
+    "total_nodes": 250,
+    "visual_issues": []
+  }
+}

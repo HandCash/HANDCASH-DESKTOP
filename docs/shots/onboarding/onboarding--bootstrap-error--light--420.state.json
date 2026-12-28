@@ -1,0 +1,31 @@
+{
+  "declared": {
+    "about": "Startup bootstrap failure state with Retry CTA",
+    "fixture": "onboarding/bootstrap-error",
+    "height": 760,
+    "theme": "light",
+    "width": 420
+  },
+  "layout": {
+    "alert_contrast": 4.29,
+    "bg_luma": 238.0,
+    "clipping": [],
+    "collapsed": [],
+    "component_issues": [],
+    "content_rect": {
+      "height": 206.0,
+      "width": 384.0,
+      "x": 18.0,
+      "y": 276.0
+    },
+    "misalignments": [],
+    "mount_ms": 63.34,
+    "overflows": [],
+    "overlaps": [],
+    "paint_ms": 0.0,
+    "total_nodes": 116,
+    "visual_issues": [
+      "alert contrast ratio 4.29:1 < 4.5:1 (WCAG AA)"
+    ]
+  }
+}

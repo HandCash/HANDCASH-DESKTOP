@@ -1,0 +1,29 @@
+{
+  "declared": {
+    "about": "Unlock existing wallet screen (password / device unlock)",
+    "fixture": "onboarding/unlock",
+    "height": 760,
+    "theme": "dark",
+    "width": 420
+  },
+  "layout": {
+    "alert_contrast": null,
+    "bg_luma": 0.0,
+    "clipping": [],
+    "collapsed": [],
+    "component_issues": [],
+    "content_rect": {
+      "height": 246.0,
+      "width": 384.0,
+      "x": 18.0,
+      "y": 256.0
+    },
+    "misalignments": [],
+    "mount_ms": 694.84,
+    "overflows": [],
+    "overlaps": [],
+    "paint_ms": 0.0,
+    "total_nodes": 121,
+    "visual_issues": []
+  }
+}

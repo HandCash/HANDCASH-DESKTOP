@@ -1,0 +1,30 @@
+{
+  "declared": {
+    "about": "Post-import dashboard banner prompting Scan & sweep for a newly imported handcash.io wallet",
+    "fixture": "onboarding/post-import-banner-unscanned",
+    "height": 760,
+    "theme": "dark",
+    "width": 1120
+  },
+  "layout": {
+    "alert_contrast": null,
+    "bg_luma": 15.199999809265137,
+    "clipping": [],
+    "collapsed": [
+      "button(btn btn-ghost) too small: 121.0x25.0"
+    ],
+    "component_issues": [],
+    "content_rect": null,
+    "misalignments": [],
+    "mount_ms": 722.33,
+    "overflows": [
+      "span. right=1189.0 > 1120",
+      "span. right=1189.0 > 1120",
+      "text. right=1165.0 > 1120"
+    ],
+    "overlaps": [],
+    "paint_ms": 0.0,
+    "total_nodes": 82,
+    "visual_issues": []
+  }
+}

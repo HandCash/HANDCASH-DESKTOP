@@ -1,0 +1,31 @@
+{
+  "declared": {
+    "about": "Post-restore history recovery (encrypted cloud backup found)",
+    "fixture": "onboarding/history-found",
+    "height": 760,
+    "theme": "light",
+    "width": 1120
+  },
+  "layout": {
+    "alert_contrast": null,
+    "bg_luma": 151.60000610351562,
+    "clipping": [],
+    "collapsed": [],
+    "component_issues": [],
+    "content_rect": {
+      "height": 303.0,
+      "width": 384.0,
+      "x": 368.0,
+      "y": 229.0
+    },
+    "misalignments": [],
+    "mount_ms": 74.54,
+    "overflows": [],
+    "overlaps": [],
+    "paint_ms": 0.0,
+    "total_nodes": 124,
+    "visual_issues": [
+      "light theme background too dark (luma=151.6)"
+    ]
+  }
+}

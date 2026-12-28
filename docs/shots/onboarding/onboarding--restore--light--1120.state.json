@@ -1,0 +1,31 @@
+{
+  "declared": {
+    "about": "Restore wallet (phrase method + restore role)",
+    "fixture": "onboarding/restore",
+    "height": 760,
+    "theme": "light",
+    "width": 1120
+  },
+  "layout": {
+    "alert_contrast": null,
+    "bg_luma": 151.60000610351562,
+    "clipping": [],
+    "collapsed": [],
+    "component_issues": [],
+    "content_rect": {
+      "height": 547.0,
+      "width": 384.0,
+      "x": 368.0,
+      "y": 107.0
+    },
+    "misalignments": [],
+    "mount_ms": 82.02,
+    "overflows": [],
+    "overlaps": [],
+    "paint_ms": 0.0,
+    "total_nodes": 146,
+    "visual_issues": [
+      "light theme background too dark (luma=151.6)"
+    ]
+  }
+}

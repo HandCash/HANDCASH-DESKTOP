@@ -1,0 +1,29 @@
+{
+  "declared": {
+    "about": "Restore wallet (root key method)",
+    "fixture": "onboarding/restore-key",
+    "height": 760,
+    "theme": "dark",
+    "width": 1120
+  },
+  "layout": {
+    "alert_contrast": null,
+    "bg_luma": 15.0,
+    "clipping": [],
+    "collapsed": [],
+    "component_issues": [],
+    "content_rect": {
+      "height": 529.0,
+      "width": 384.0,
+      "x": 368.0,
+      "y": 116.0
+    },
+    "misalignments": [],
+    "mount_ms": 80.61,
+    "overflows": [],
+    "overlaps": [],
+    "paint_ms": 0.0,
+    "total_nodes": 146,
+    "visual_issues": []
+  }
+}

@@ -1,0 +1,29 @@
+{
+  "declared": {
+    "about": "Create new wallet with validation error banner",
+    "fixture": "onboarding/create-error",
+    "height": 760,
+    "theme": "dark",
+    "width": 420
+  },
+  "layout": {
+    "alert_contrast": 8.96,
+    "bg_luma": 0.0,
+    "clipping": [],
+    "collapsed": [],
+    "component_issues": [],
+    "content_rect": {
+      "height": 440.0,
+      "width": 384.0,
+      "x": 18.0,
+      "y": 159.0
+    },
+    "misalignments": [],
+    "mount_ms": 74.54,
+    "overflows": [],
+    "overlaps": [],
+    "paint_ms": 0.0,
+    "total_nodes": 129,
+    "visual_issues": []
+  }
+}

@@ -1,0 +1,31 @@
+{
+  "declared": {
+    "about": "Unlock holding-blocked alert (Another device holds your wallets)",
+    "fixture": "onboarding/unlock-holding-blocked",
+    "height": 760,
+    "theme": "light",
+    "width": 420
+  },
+  "layout": {
+    "alert_contrast": 4.32,
+    "bg_luma": 238.0,
+    "clipping": [],
+    "collapsed": [],
+    "component_issues": [],
+    "content_rect": {
+      "height": 425.0,
+      "width": 384.0,
+      "x": 18.0,
+      "y": 167.0
+    },
+    "misalignments": [],
+    "mount_ms": 1078.45,
+    "overflows": [],
+    "overlaps": [],
+    "paint_ms": 0.0,
+    "total_nodes": 126,
+    "visual_issues": [
+      "alert contrast ratio 4.32:1 < 4.5:1 (WCAG AA)"
+    ]
+  }
+}

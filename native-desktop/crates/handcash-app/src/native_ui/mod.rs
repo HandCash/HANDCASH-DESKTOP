@@ -512,6 +512,8 @@ pub struct OnboardingRsiSeed {
     pub unlock_nudge: bool,
     pub recovery_only: bool,
     pub force_locked: bool,
+    pub open_legacy_import: bool,
+    pub pending_coin_sweep_confirm: Option<(String, String, u64)>,
 }
 
 /// Pure-Rust `AeonTreeApp` hosting HandCash Desktop directly on `aeon-native`
@@ -869,6 +871,11 @@ impl HandCashTreeApp {
             self.unlock_machine
                 .send(handcash_machines::unlock::UnlockEvent::Submit);
         }
+        if seed.open_legacy_import {
+            self.nav_section = NavSection::Settings;
+            self.nav_child = Some(NavChild::Setting(SettingSubpage::Import));
+        }
+        self.legacy_import.pending_coin_sweep_confirm = seed.pending_coin_sweep_confirm;
     }
 
     fn attach_services(&mut self, services: Arc<AppServices>) {
@@ -5517,6 +5524,7 @@ impl AeonTreeApp for HandCashTreeApp {
             .attr("data-aeon-theme", "handcash")
             .attr("data-aeon-mode", resolved.mode.as_str())
             .attr("data-aeon-platform", PLATFORM)
+            .inline_style("height:100vh;")
             .children(|b, hc_root| {
                 match bootstrap_snap.value {
                     BootstrapState::Loading | BootstrapState::Failed => {

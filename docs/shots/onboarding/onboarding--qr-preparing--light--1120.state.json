@@ -1,0 +1,31 @@
+{
+  "declared": {
+    "about": "Sign in with QR preparing session loading state",
+    "fixture": "onboarding/qr-preparing",
+    "height": 760,
+    "theme": "light",
+    "width": 1120
+  },
+  "layout": {
+    "alert_contrast": null,
+    "bg_luma": 151.60000610351562,
+    "clipping": [],
+    "collapsed": [],
+    "component_issues": [],
+    "content_rect": {
+      "height": 160.0,
+      "width": 384.0,
+      "x": 368.0,
+      "y": 300.0
+    },
+    "misalignments": [],
+    "mount_ms": 102.7,
+    "overflows": [],
+    "overlaps": [],
+    "paint_ms": 0.0,
+    "total_nodes": 116,
+    "visual_issues": [
+      "light theme background too dark (luma=151.6)"
+    ]
+  }
+}

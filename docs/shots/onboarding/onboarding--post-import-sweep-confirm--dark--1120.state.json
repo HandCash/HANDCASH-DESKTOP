@@ -1,0 +1,28 @@
+{
+  "declared": {
+    "about": "Post-import Settings -> Import legacy wallet panel with coin-sweep confirmation box open",
+    "fixture": "onboarding/post-import-sweep-confirm",
+    "height": 760,
+    "theme": "dark",
+    "width": 1120
+  },
+  "layout": {
+    "alert_contrast": null,
+    "bg_luma": 15.199999809265137,
+    "clipping": [],
+    "collapsed": [],
+    "component_issues": [],
+    "content_rect": null,
+    "misalignments": [],
+    "mount_ms": 724.91,
+    "overflows": [
+      "span. right=1189.0 > 1120",
+      "span. right=1189.0 > 1120",
+      "text. right=1165.0 > 1120"
+    ],
+    "overlaps": [],
+    "paint_ms": 0.0,
+    "total_nodes": 124,
+    "visual_issues": []
+  }
+}

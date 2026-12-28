@@ -3393,7 +3393,69 @@ fn eval_onboarding_shot(
         _ => {
             let svc = AppServices::open_in(temp_dir.clone(), false)?;
             svc.save_appearance(pref);
-            if spec.has_vault {
+            let is_post_import = spec.screen.starts_with("post-import-");
+            if is_post_import {
+                let (summary, _phrase) = svc.create_vault("alice", "CorrectHorse123", "main")?;
+                let key = format!(
+                    "handcash.brc100.claimedHandle:wallet:{}:{}:{}",
+                    summary.chain,
+                    summary.account_index,
+                    summary.identity_key.to_ascii_lowercase()
+                );
+                let payload = json!({
+                    "handle": "alice",
+                    "display": "$alice",
+                    "identityKey": summary.identity_key,
+                });
+                svc.durable.set(&key, &payload.to_string(), false);
+                let scope = handcash_app::legacy_import::AccountScope::from_summary(&summary);
+                let imp_sk = handcash_primitives::keys::SecretKeyBytes::from_bytes([0x55; 32])
+                    .map_err(|e| format!("seed legacy key failed: {e}"))?;
+                let imp_addr = imp_sk
+                    .p2pkh_address(false)
+                    .map_err(|e| format!("seed legacy address failed: {e}"))?;
+                let scanned = spec.screen != "post-import-banner-unscanned";
+                handcash_app::legacy_import::save_source_for_account(
+                    &svc,
+                    &scope,
+                    handcash_app::legacy_import::StoredLegacySource {
+                        id: "legacy-hc-1".into(),
+                        kind: handcash_app::ui_helpers::ImportSourceKind::HandCash,
+                        label: "Old HandCash".into(),
+                        handle: Some("alice".into()),
+                        testnet: false,
+                        created_at: 1_735_689_600_000,
+                        updated_at: 1_735_689_601_000,
+                        js_secret: None,
+                        keys: vec![handcash_app::legacy_import::DerivedLegacyKey {
+                            address: imp_addr.clone(),
+                            privkey: imp_sk,
+                            path: "m/0/0".into(),
+                        }],
+                        handcash_shares: None,
+                        cash_utxos: if scanned {
+                            vec![handcash_app::legacy_import::LegacyUtxo {
+                                txid: "aa".repeat(32),
+                                vout: 0,
+                                satoshis: 12_500,
+                                address: imp_addr,
+                                locking_script_hex: None,
+                            }]
+                        } else {
+                            Vec::new()
+                        },
+                        item_utxos: Vec::new(),
+                        cached_cash_sats: if scanned { 12_500 } else { 0 },
+                        cached_item_count: if scanned { 2 } else { 0 },
+                        has_scan: scanned,
+                        scan_complete: scanned,
+                        scan_error: None,
+                        last_sweep_txid: None,
+                        last_sweep_summary: None,
+                        checkpoint: Default::default(),
+                    },
+                )?;
+            } else if spec.has_vault {
                 let _ = svc.create_vault("alice", "CorrectHorse123", "main")?;
                 let _ = svc.lock();
             }
@@ -3649,6 +3711,25 @@ fn eval_onboarding_shot(
                     force_locked: true,
                     ..Default::default()
                 },
+                "post-import-banner-unscanned" | "post-import-banner-ready" => OnboardingRsiSeed {
+                    force_locked: false,
+                    ..Default::default()
+                },
+                "post-import-sweep-panel" => OnboardingRsiSeed {
+                    force_locked: false,
+                    open_legacy_import: true,
+                    ..Default::default()
+                },
+                "post-import-sweep-confirm" => OnboardingRsiSeed {
+                    force_locked: false,
+                    open_legacy_import: true,
+                    pending_coin_sweep_confirm: Some((
+                        "legacy-hc-1".into(),
+                        "Old HandCash".into(),
+                        12_500,
+                    )),
+                    ..Default::default()
+                },
                 other => return Err(format!("unknown onboarding fixture screen: {other}")),
             };
             a.seed_onboarding_rsi(seed);
@@ -3735,26 +3816,28 @@ fn eval_onboarding_shot(
         }
     }
 
-    // 2. Centering & edge padding check on .auth-shell-content
+    // 2. Centering & edge padding check on .auth-shell-content (auth-shell screens only)
     let content_rect = tree_find_all_class(session, "auth-shell-content")
         .into_iter()
         .next()
         .and_then(|id| tree_node_rect(session, id));
-    if let Some(cr) = content_rect {
-        let left_inset = cr.x;
-        let right_inset = width as f32 - cr.right();
-        if (left_inset - right_inset).abs() > 6.0 {
-            misalignments.push(format!(
-                ".auth-shell-content not centered horizontally: left={left_inset:.1}px right={right_inset:.1}px"
-            ));
+    if spec.expected_scope == "auth-shell" {
+        if let Some(cr) = content_rect {
+            let left_inset = cr.x;
+            let right_inset = width as f32 - cr.right();
+            if (left_inset - right_inset).abs() > 6.0 {
+                misalignments.push(format!(
+                    ".auth-shell-content not centered horizontally: left={left_inset:.1}px right={right_inset:.1}px"
+                ));
+            }
+            if left_inset < 12.0 || right_inset < 12.0 {
+                misalignments.push(format!(
+                    ".auth-shell-content cramped against viewport edge: left={left_inset:.1}px right={right_inset:.1}px"
+                ));
+            }
+        } else {
+            component_issues.push("missing .auth-shell-content container".into());
         }
-        if left_inset < 12.0 || right_inset < 12.0 {
-            misalignments.push(format!(
-                ".auth-shell-content cramped against viewport edge: left={left_inset:.1}px right={right_inset:.1}px"
-            ));
-        }
-    } else {
-        component_issues.push("missing .auth-shell-content container".into());
     }
 
     // 3. Interactive controls: touch target height & pairwise overlap

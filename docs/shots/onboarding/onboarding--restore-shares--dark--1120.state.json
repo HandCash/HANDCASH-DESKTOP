@@ -1,0 +1,29 @@
+{
+  "declared": {
+    "about": "Restore wallet (BRC-140 key slices method)",
+    "fixture": "onboarding/restore-shares",
+    "height": 760,
+    "theme": "dark",
+    "width": 1120
+  },
+  "layout": {
+    "alert_contrast": null,
+    "bg_luma": 15.0,
+    "clipping": [],
+    "collapsed": [],
+    "component_issues": [],
+    "content_rect": {
+      "height": 609.0,
+      "width": 384.0,
+      "x": 368.0,
+      "y": 76.0
+    },
+    "misalignments": [],
+    "mount_ms": 82.69,
+    "overflows": [],
+    "overlaps": [],
+    "paint_ms": 0.0,
+    "total_nodes": 148,
+    "visual_issues": []
+  }
+}

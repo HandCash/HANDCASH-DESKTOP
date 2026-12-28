@@ -1,0 +1,29 @@
+{
+  "declared": {
+    "about": "Post-restore history recovery (one-time legacy password prompt)",
+    "fixture": "onboarding/history-legacy",
+    "height": 760,
+    "theme": "dark",
+    "width": 420
+  },
+  "layout": {
+    "alert_contrast": null,
+    "bg_luma": 0.0,
+    "clipping": [],
+    "collapsed": [],
+    "component_issues": [],
+    "content_rect": {
+      "height": 420.0,
+      "width": 384.0,
+      "x": 18.0,
+      "y": 169.0
+    },
+    "misalignments": [],
+    "mount_ms": 77.73,
+    "overflows": [],
+    "overlaps": [],
+    "paint_ms": 0.0,
+    "total_nodes": 128,
+    "visual_issues": []
+  }
+}

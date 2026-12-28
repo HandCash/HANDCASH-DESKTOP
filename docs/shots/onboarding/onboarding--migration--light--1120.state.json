@@ -1,0 +1,31 @@
+{
+  "declared": {
+    "about": "BRC-100 secure migration / existing HandCash wallet sign-in screen",
+    "fixture": "onboarding/migration",
+    "height": 760,
+    "theme": "light",
+    "width": 1120
+  },
+  "layout": {
+    "alert_contrast": null,
+    "bg_luma": 151.60000610351562,
+    "clipping": [],
+    "collapsed": [],
+    "component_issues": [],
+    "content_rect": {
+      "height": 334.0,
+      "width": 384.0,
+      "x": 368.0,
+      "y": 213.0
+    },
+    "misalignments": [],
+    "mount_ms": 70.89,
+    "overflows": [],
+    "overlaps": [],
+    "paint_ms": 0.0,
+    "total_nodes": 125,
+    "visual_issues": [
+      "light theme background too dark (luma=151.6)"
+    ]
+  }
+}

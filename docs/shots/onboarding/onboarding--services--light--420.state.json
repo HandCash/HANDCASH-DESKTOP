@@ -1,0 +1,31 @@
+{
+  "declared": {
+    "about": "5 HandCash default services configured screen",
+    "fixture": "onboarding/services",
+    "height": 760,
+    "theme": "light",
+    "width": 420
+  },
+  "layout": {
+    "alert_contrast": null,
+    "bg_luma": 238.0,
+    "clipping": [],
+    "collapsed": [],
+    "component_issues": [
+      "services screen has 4 service rows, expected 5"
+    ],
+    "content_rect": {
+      "height": 513.0,
+      "width": 384.0,
+      "x": 18.0,
+      "y": 123.0
+    },
+    "misalignments": [],
+    "mount_ms": 81.7,
+    "overflows": [],
+    "overlaps": [],
+    "paint_ms": 0.0,
+    "total_nodes": 152,
+    "visual_issues": []
+  }
+}

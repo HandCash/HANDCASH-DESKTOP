@@ -1,0 +1,32 @@
+{
+  "declared": {
+    "about": "Sign in with QR error state",
+    "fixture": "onboarding/qr-error",
+    "height": 760,
+    "theme": "light",
+    "width": 1120
+  },
+  "layout": {
+    "alert_contrast": 4.26,
+    "bg_luma": 151.60000610351562,
+    "clipping": [],
+    "collapsed": [],
+    "component_issues": [],
+    "content_rect": {
+      "height": 249.0,
+      "width": 384.0,
+      "x": 368.0,
+      "y": 256.0
+    },
+    "misalignments": [],
+    "mount_ms": 71.73,
+    "overflows": [],
+    "overlaps": [],
+    "paint_ms": 0.0,
+    "total_nodes": 121,
+    "visual_issues": [
+      "light theme background too dark (luma=151.6)",
+      "alert contrast ratio 4.26:1 < 4.5:1 (WCAG AA)"
+    ]
+  }
+}

@@ -1,0 +1,29 @@
+{
+  "declared": {
+    "about": "Show balances in (25 government currencies selector)",
+    "fixture": "onboarding/fiat",
+    "height": 760,
+    "theme": "dark",
+    "width": 1120
+  },
+  "layout": {
+    "alert_contrast": null,
+    "bg_luma": 15.0,
+    "clipping": [],
+    "collapsed": [],
+    "component_issues": [],
+    "content_rect": {
+      "height": 429.0,
+      "width": 384.0,
+      "x": 368.0,
+      "y": 166.0
+    },
+    "misalignments": [],
+    "mount_ms": 81.0,
+    "overflows": [],
+    "overlaps": [],
+    "paint_ms": 0.0,
+    "total_nodes": 173,
+    "visual_issues": []
+  }
+}

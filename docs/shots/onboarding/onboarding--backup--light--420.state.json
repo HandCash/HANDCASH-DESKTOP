@@ -1,0 +1,32 @@
+{
+  "declared": {
+    "about": "Post-create 24-word recovery phrase backup screen (initial uncopied)",
+    "fixture": "onboarding/backup",
+    "height": 760,
+    "theme": "light",
+    "width": 420
+  },
+  "layout": {
+    "alert_contrast": null,
+    "bg_luma": 238.0,
+    "clipping": [],
+    "collapsed": [],
+    "component_issues": [
+      "backup phrase missing structured .recovery-phrase-grid word cells",
+      "recovery phrase has 0 words, expected 24"
+    ],
+    "content_rect": {
+      "height": 737.0,
+      "width": 384.0,
+      "x": 18.0,
+      "y": 11.0
+    },
+    "misalignments": [],
+    "mount_ms": 703.46,
+    "overflows": [],
+    "overlaps": [],
+    "paint_ms": 0.0,
+    "total_nodes": 164,
+    "visual_issues": []
+  }
+}

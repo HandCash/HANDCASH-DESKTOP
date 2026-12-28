@@ -1,0 +1,29 @@
+{
+  "declared": {
+    "about": "What do you want to accept? (Just Bitcoin SV vs All supported coins)",
+    "fixture": "onboarding/accept",
+    "height": 760,
+    "theme": "light",
+    "width": 420
+  },
+  "layout": {
+    "alert_contrast": null,
+    "bg_luma": 238.0,
+    "clipping": [],
+    "collapsed": [],
+    "component_issues": [],
+    "content_rect": {
+      "height": 446.0,
+      "width": 384.0,
+      "x": 18.0,
+      "y": 156.0
+    },
+    "misalignments": [],
+    "mount_ms": 78.64,
+    "overflows": [],
+    "overlaps": [],
+    "paint_ms": 0.0,
+    "total_nodes": 139,
+    "visual_issues": []
+  }
+}

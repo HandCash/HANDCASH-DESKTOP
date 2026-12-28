@@ -1,0 +1,29 @@
+{
+  "declared": {
+    "about": "History backup options screen (HandCash recommended selected)",
+    "fixture": "onboarding/backup-options",
+    "height": 760,
+    "theme": "light",
+    "width": 420
+  },
+  "layout": {
+    "alert_contrast": null,
+    "bg_luma": 238.0,
+    "clipping": [],
+    "collapsed": [],
+    "component_issues": [],
+    "content_rect": {
+      "height": 453.0,
+      "width": 384.0,
+      "x": 18.0,
+      "y": 153.0
+    },
+    "misalignments": [],
+    "mount_ms": 80.15,
+    "overflows": [],
+    "overlaps": [],
+    "paint_ms": 0.0,
+    "total_nodes": 137,
+    "visual_issues": []
+  }
+}

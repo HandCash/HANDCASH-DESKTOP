@@ -1,0 +1,29 @@
+{
+  "declared": {
+    "about": "Startup bootstrap loading state with progress indicator",
+    "fixture": "onboarding/bootstrap-loading",
+    "height": 760,
+    "theme": "dark",
+    "width": 1120
+  },
+  "layout": {
+    "alert_contrast": null,
+    "bg_luma": 15.0,
+    "clipping": [],
+    "collapsed": [],
+    "component_issues": [],
+    "content_rect": {
+      "height": 131.0,
+      "width": 384.0,
+      "x": 368.0,
+      "y": 315.0
+    },
+    "misalignments": [],
+    "mount_ms": 104.44,
+    "overflows": [],
+    "overlaps": [],
+    "paint_ms": 0.0,
+    "total_nodes": 116,
+    "visual_issues": []
+  }
+}

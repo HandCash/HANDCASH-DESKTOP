@@ -1,0 +1,29 @@
+{
+  "declared": {
+    "about": "Post-restore history recovery (6-stage progress bar active)",
+    "fixture": "onboarding/history-restoring",
+    "height": 760,
+    "theme": "dark",
+    "width": 1120
+  },
+  "layout": {
+    "alert_contrast": null,
+    "bg_luma": 15.0,
+    "clipping": [],
+    "collapsed": [],
+    "component_issues": [],
+    "content_rect": {
+      "height": 438.0,
+      "width": 384.0,
+      "x": 368.0,
+      "y": 161.0
+    },
+    "misalignments": [],
+    "mount_ms": 79.95,
+    "overflows": [],
+    "overlaps": [],
+    "paint_ms": 0.0,
+    "total_nodes": 148,
+    "visual_issues": []
+  }
+}

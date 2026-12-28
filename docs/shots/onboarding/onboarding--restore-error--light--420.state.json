@@ -1,0 +1,31 @@
+{
+  "declared": {
+    "about": "Restore wallet with invalid recovery phrase error",
+    "fixture": "onboarding/restore-error",
+    "height": 760,
+    "theme": "light",
+    "width": 420
+  },
+  "layout": {
+    "alert_contrast": 3.39,
+    "bg_luma": 238.0,
+    "clipping": [],
+    "collapsed": [],
+    "component_issues": [],
+    "content_rect": {
+      "height": 602.0,
+      "width": 384.0,
+      "x": 18.0,
+      "y": 78.0
+    },
+    "misalignments": [],
+    "mount_ms": 84.8,
+    "overflows": [],
+    "overlaps": [],
+    "paint_ms": 0.0,
+    "total_nodes": 148,
+    "visual_issues": [
+      "alert contrast ratio 3.39:1 < 4.5:1 (WCAG AA)"
+    ]
+  }
+}

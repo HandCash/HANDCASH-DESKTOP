@@ -1,0 +1,36 @@
+{
+  "declared": {
+    "about": "Post-import dashboard banner showing scanned legacy funds ready to sweep",
+    "fixture": "onboarding/post-import-banner-ready",
+    "height": 760,
+    "theme": "light",
+    "width": 420
+  },
+  "layout": {
+    "alert_contrast": null,
+    "bg_luma": 250.89999389648438,
+    "clipping": [],
+    "collapsed": [
+      "button(btn btn-ghost) too small: 116.0x25.0",
+      "button(wallet-nav-tab) missing layout rect",
+      "button(wallet-nav-tab) missing layout rect",
+      "button(wallet-nav-tab) missing layout rect",
+      "button(wallet-nav-tab) missing layout rect",
+      "button(wallet-nav-tab) missing layout rect",
+      "button(wallet-nav-tab) missing layout rect"
+    ],
+    "component_issues": [],
+    "content_rect": null,
+    "misalignments": [],
+    "mount_ms": 712.86,
+    "overflows": [
+      "span. right=489.0 > 420",
+      "span. right=489.0 > 420",
+      "text. right=465.0 > 420"
+    ],
+    "overlaps": [],
+    "paint_ms": 0.0,
+    "total_nodes": 82,
+    "visual_issues": []
+  }
+}

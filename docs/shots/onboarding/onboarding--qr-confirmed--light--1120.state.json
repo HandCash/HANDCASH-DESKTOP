@@ -1,0 +1,31 @@
+{
+  "declared": {
+    "about": "Sign in with QR code confirmed, transferring vault",
+    "fixture": "onboarding/qr-confirmed",
+    "height": 760,
+    "theme": "light",
+    "width": 1120
+  },
+  "layout": {
+    "alert_contrast": null,
+    "bg_luma": 151.60000610351562,
+    "clipping": [],
+    "collapsed": [],
+    "component_issues": [],
+    "content_rect": {
+      "height": 199.0,
+      "width": 384.0,
+      "x": 368.0,
+      "y": 281.0
+    },
+    "misalignments": [],
+    "mount_ms": 71.96,
+    "overflows": [],
+    "overlaps": [],
+    "paint_ms": 0.0,
+    "total_nodes": 118,
+    "visual_issues": [
+      "light theme background too dark (luma=151.6)"
+    ]
+  }
+}

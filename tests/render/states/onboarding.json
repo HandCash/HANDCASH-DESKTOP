@@ -299,6 +299,34 @@
       "expectedScope": "auth-shell",
       "expectedState": "scan",
       "expectAlert": true
+    },
+    {
+      "name": "onboarding/post-import-banner-unscanned",
+      "about": "Post-import dashboard banner prompting Scan & sweep for a newly imported handcash.io wallet",
+      "screen": "post-import-banner-unscanned",
+      "expectedScope": "wallet-nav",
+      "expectedState": "activity"
+    },
+    {
+      "name": "onboarding/post-import-banner-ready",
+      "about": "Post-import dashboard banner showing scanned legacy funds ready to sweep",
+      "screen": "post-import-banner-ready",
+      "expectedScope": "wallet-nav",
+      "expectedState": "activity"
+    },
+    {
+      "name": "onboarding/post-import-sweep-panel",
+      "about": "Post-import Settings -> Import legacy wallet panel with scanned source and Import coins CTA",
+      "screen": "post-import-sweep-panel",
+      "expectedScope": "wallet-nav",
+      "expectedState": "settings"
+    },
+    {
+      "name": "onboarding/post-import-sweep-confirm",
+      "about": "Post-import Settings -> Import legacy wallet panel with coin-sweep confirmation box open",
+      "screen": "post-import-sweep-confirm",
+      "expectedScope": "wallet-nav",
+      "expectedState": "settings"
     }
   ]
 }

@@ -1,0 +1,49 @@
+{
+  "declared": {
+    "about": "Post-import Settings -> Import legacy wallet panel with coin-sweep confirmation box open",
+    "fixture": "onboarding/post-import-sweep-confirm",
+    "height": 760,
+    "theme": "light",
+    "width": 420
+  },
+  "layout": {
+    "alert_contrast": null,
+    "bg_luma": 250.89999389648438,
+    "clipping": [
+      "div. bottom=865.0 > 760",
+      "span. bottom=775.0 > 760",
+      "text. bottom=775.0 > 760",
+      "div. bottom=865.0 > 760",
+      "button.btn btn-primary bottom=821.0 > 760",
+      "text. bottom=810.0 > 760",
+      "button.btn btn-ghost bottom=821.0 > 760",
+      "text. bottom=810.0 > 760",
+      "button.btn btn-ghost bottom=865.0 > 760",
+      "text. bottom=854.0 > 760",
+      "button.btn btn-ghost bottom=865.0 > 760",
+      "text. bottom=854.0 > 760"
+    ],
+    "collapsed": [
+      "button(wallet-nav-tab) missing layout rect",
+      "button(wallet-nav-tab) missing layout rect",
+      "button(wallet-nav-tab) missing layout rect",
+      "button(wallet-nav-tab) missing layout rect",
+      "button(wallet-nav-tab) missing layout rect",
+      "button(wallet-nav-tab) missing layout rect",
+      "button(wallet-nav-chrome-btn) missing layout rect"
+    ],
+    "component_issues": [],
+    "content_rect": null,
+    "misalignments": [],
+    "mount_ms": 717.87,
+    "overflows": [
+      "span. right=489.0 > 420",
+      "span. right=489.0 > 420",
+      "text. right=465.0 > 420"
+    ],
+    "overlaps": [],
+    "paint_ms": 0.0,
+    "total_nodes": 124,
+    "visual_issues": []
+  }
+}

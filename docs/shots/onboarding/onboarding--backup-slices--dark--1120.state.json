@@ -1,0 +1,29 @@
+{
+  "declared": {
+    "about": "Post-create BRC-140 2-of-3 key slices backup tab",
+    "fixture": "onboarding/backup-slices",
+    "height": 760,
+    "theme": "dark",
+    "width": 1120
+  },
+  "layout": {
+    "alert_contrast": null,
+    "bg_luma": 15.0,
+    "clipping": [],
+    "collapsed": [],
+    "component_issues": [],
+    "content_rect": {
+      "height": 737.0,
+      "width": 384.0,
+      "x": 368.0,
+      "y": 12.0
+    },
+    "misalignments": [],
+    "mount_ms": 112.25,
+    "overflows": [],
+    "overlaps": [],
+    "paint_ms": 0.0,
+    "total_nodes": 164,
+    "visual_issues": []
+  }
+}

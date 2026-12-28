@@ -1,0 +1,36 @@
+{
+  "declared": {
+    "about": "Post-import Settings -> Import legacy wallet panel with scanned source and Import coins CTA",
+    "fixture": "onboarding/post-import-sweep-panel",
+    "height": 760,
+    "theme": "dark",
+    "width": 420
+  },
+  "layout": {
+    "alert_contrast": null,
+    "bg_luma": 15.199999809265137,
+    "clipping": [],
+    "collapsed": [
+      "button(wallet-nav-tab) missing layout rect",
+      "button(wallet-nav-tab) missing layout rect",
+      "button(wallet-nav-tab) missing layout rect",
+      "button(wallet-nav-tab) missing layout rect",
+      "button(wallet-nav-tab) missing layout rect",
+      "button(wallet-nav-tab) missing layout rect",
+      "button(wallet-nav-chrome-btn) missing layout rect"
+    ],
+    "component_issues": [],
+    "content_rect": null,
+    "misalignments": [],
+    "mount_ms": 720.18,
+    "overflows": [
+      "span. right=489.0 > 420",
+      "span. right=489.0 > 420",
+      "text. right=465.0 > 420"
+    ],
+    "overlaps": [],
+    "paint_ms": 0.0,
+    "total_nodes": 114,
+    "visual_issues": []
+  }
+}

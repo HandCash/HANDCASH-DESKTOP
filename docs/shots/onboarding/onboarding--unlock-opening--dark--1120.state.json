@@ -1,0 +1,29 @@
+{
+  "declared": {
+    "about": "Unlocking / opening progress state (UnlockMachine::Opening)",
+    "fixture": "onboarding/unlock-opening",
+    "height": 760,
+    "theme": "dark",
+    "width": 1120
+  },
+  "layout": {
+    "alert_contrast": null,
+    "bg_luma": 15.0,
+    "clipping": [],
+    "collapsed": [],
+    "component_issues": [],
+    "content_rect": {
+      "height": 165.0,
+      "width": 384.0,
+      "x": 368.0,
+      "y": 298.0
+    },
+    "misalignments": [],
+    "mount_ms": 1065.25,
+    "overflows": [],
+    "overlaps": [],
+    "paint_ms": 0.0,
+    "total_nodes": 119,
+    "visual_issues": []
+  }
+}

@@ -1,0 +1,29 @@
+{
+  "declared": {
+    "about": "Sign in with QR 6-digit pairing code confirmation",
+    "fixture": "onboarding/qr-comparing",
+    "height": 760,
+    "theme": "dark",
+    "width": 420
+  },
+  "layout": {
+    "alert_contrast": null,
+    "bg_luma": 0.0,
+    "clipping": [],
+    "collapsed": [],
+    "component_issues": [],
+    "content_rect": {
+      "height": 281.0,
+      "width": 384.0,
+      "x": 18.0,
+      "y": 239.0
+    },
+    "misalignments": [],
+    "mount_ms": 75.01,
+    "overflows": [],
+    "overlaps": [],
+    "paint_ms": 0.0,
+    "total_nodes": 120,
+    "visual_issues": []
+  }
+}
