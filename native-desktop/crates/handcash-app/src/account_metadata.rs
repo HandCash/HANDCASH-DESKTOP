@@ -257,7 +257,7 @@ where
             if obj.is_empty() {
                 Ok(None)
             } else {
-                Ok(Some(obj.into_keys().collect()))
+                Ok(Some(obj.into_iter().map(|(k, _)| k).collect()))
             }
         }
         _ => Ok(None),
