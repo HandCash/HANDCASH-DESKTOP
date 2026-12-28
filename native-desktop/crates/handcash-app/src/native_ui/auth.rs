@@ -23,8 +23,7 @@ use handcash_machines::history_recovery::{
 };
 use handcash_machines::unlock::{UnlockContext, UnlockFailReason, UnlockState};
 use handcash_primitives::brc140::{
-    extract_brc140_shares, slice_set_label, Brc140IssuedSet, BRC140_DESTINATION_HINTS,
-    BRC140_MAX_RECOVERY_SHARES,
+    extract_brc140_shares, Brc140IssuedSet, BRC140_MAX_RECOVERY_SHARES,
 };
 use std::collections::BTreeSet;
 
@@ -812,7 +811,7 @@ fn project_keys_backup(
         .class("keys-backup")
         .scope("create-keys-backup")
         .state(if is_split { "split" } else { "phrase" })
-        .inline_style("display:flex;flex-direction:column;gap:12px;width:100%;min-width:0;")
+        .inline_style("display:flex;flex-direction:column;gap:8px;width:100%;min-width:0;")
         .children(|b, wrap| {
             b.h2(wrap)
                 .inline_style("margin:0;font-size:18px;")
@@ -852,8 +851,8 @@ fn project_keys_backup(
                     .children(|b, head| {
                         b.span(head)
                             .class("settings-row-desc")
-                            .inline_style("margin:0;")
-                            .text("Save any 2 of 3 slices in separate places. No single slice exposes your wallet.");
+                            .inline_style("margin:0;font-size:12px;")
+                            .text("Save 2 of 3 slices separately.");
                         b.span(head)
                             .class("onboard-recommended-badge")
                             .text("Recommended");
@@ -886,19 +885,26 @@ fn project_keys_backup(
                 let threshold = set.threshold.max(1);
                 let total = set.shares.len();
                 let pct = ((saved_count.min(threshold) * 100) / threshold).min(100);
-                let issued_label = slice_set_label(set.issued_at);
 
                 b.div(wrap)
                     .class("key-slice-progress-block")
                     .attr("data-aeon-part", "progress")
                     .children(|b, prog| {
-                        b.p(prog)
-                            .class("settings-row-desc")
-                            .inline_style("margin:0;")
-                            .text(if saved_count >= threshold {
-                                format!("Ready — {saved_count} of {total} slices confirmed saved")
-                            } else {
-                                format!("{saved_count} of {threshold} required slices confirmed saved")
+                        b.div(prog)
+                            .inline_style("display:flex;flex-direction:row;align-items:center;justify-content:space-between;gap:8px;width:100%;")
+                            .children(|b, meta| {
+                                b.span(meta)
+                                    .class("settings-row-desc")
+                                    .inline_style("margin:0;font-size:12px;")
+                                    .text(if saved_count >= threshold {
+                                        format!("Ready · {saved_count}/{total} saved")
+                                    } else {
+                                        format!("{saved_count}/{threshold} saved")
+                                    });
+                                b.span(meta)
+                                    .class("settings-row-desc")
+                                    .inline_style("margin:0;font-size:11px;opacity:0.72;white-space:nowrap;")
+                                    .text(format!("Integrity {}", set.integrity));
                             });
                         b.div(prog)
                             .class("key-slice-progress-track")
@@ -911,19 +917,17 @@ fn project_keys_backup(
                                     .class("key-slice-progress-fill")
                                     .inline_style(format!("width:{pct}%;"));
                             });
-                        b.p(prog)
-                            .class("settings-row-desc")
-                            .inline_style("margin:0;font-size:11px;")
-                            .text(format!("{issued_label} · Integrity {} · any {threshold} of {total} restore your wallet", set.integrity));
                     });
 
                 for (index, share) in set.shares.iter().enumerate() {
                     let saved = form.saved_slices.contains(&index);
                     let expanded = form.expanded_slice == Some(index);
-                    let destination = BRC140_DESTINATION_HINTS
-                        .get(index)
-                        .copied()
-                        .unwrap_or("Separate account or device");
+                    let destination = match index {
+                        0 => "Email",
+                        1 => "Password manager",
+                        2 => "USB or paper",
+                        _ => "Separate device",
+                    };
                     b.div(wrap)
                         .class("key-slice-card")
                         .attr("data-aeon-state", if saved { "saved" } else { "pending" })
@@ -939,7 +943,7 @@ fn project_keys_backup(
                                         .text(format!("Slice {} · {destination}", index + 1));
                                     b.span(btn)
                                         .class("onboard-service-badge")
-                                        .text(if saved { "Confirmed" } else { "Open" });
+                                        .text(if saved { "Saved" } else { "Open" });
                                 })
                                 .finish();
                             actions.on_click(header_btn, TreeAction::ToggleOnboardSliceExpand(index));
@@ -948,23 +952,23 @@ fn project_keys_backup(
                                 b.div(card).class("key-slice-code").text(share.clone());
                                 b.div(card)
                                     .class("actions")
-                                    .inline_style("display:flex;flex-direction:row;flex-wrap:wrap;gap:8px;width:100%;")
+                                    .inline_style("display:flex;flex-direction:row;flex-wrap:wrap;gap:6px;width:100%;")
                                     .children(|b, row| {
                                         let copy_id = b
                                             .button(row)
                                             .class("btn btn-secondary")
-                                            .inline_style("flex:1 1 auto;")
+                                            .inline_style("flex:1 1 auto;min-height:30px;padding:4px 10px;font-size:12px;")
                                             .clickable()
-                                            .text("Copy slice")
+                                            .text("Copy")
                                             .finish();
                                         actions.on_click(copy_id, TreeAction::CopyOnboardSlice(index));
 
                                         let confirm_slice = b
                                             .button(row)
                                             .class(if saved { "btn btn-ghost" } else { "btn btn-primary" })
-                                            .inline_style("flex:1 1 auto;")
+                                            .inline_style("flex:1 1 auto;min-height:30px;padding:4px 10px;font-size:12px;")
                                             .clickable()
-                                            .text(if saved { "Saved — confirmed" } else { "I saved this slice" })
+                                            .text(if saved { "Saved" } else { "Mark saved" })
                                             .finish();
                                         actions.on_click(confirm_slice, TreeAction::ConfirmOnboardSlice(index));
                                     });
@@ -975,7 +979,7 @@ fn project_keys_backup(
                 let rotate_id = b
                     .button(wrap)
                     .class("btn btn-ghost")
-                    .inline_style("width:100%;")
+                    .inline_style("align-self:flex-start;min-height:28px;padding:4px 8px;font-size:12px;")
                     .clickable()
                     .text("Replace slice set")
                     .finish();
@@ -984,7 +988,7 @@ fn project_keys_backup(
 
             b.div(wrap)
                 .class("actions")
-                .inline_style("display:flex;flex-direction:column;align-items:stretch;gap:8px;width:100%;")
+                .inline_style("display:flex;flex-direction:column;align-items:stretch;gap:6px;width:100%;")
                 .children(|b, col| {
                     if !is_split {
                         let copy_id = b

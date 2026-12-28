@@ -5390,13 +5390,13 @@ button[role="switch"].settings-icon-toggle-btn[data-selected],
 .key-slice-progress-block {{
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 4px;
   width: 100%;
   box-sizing: border-box;
 }}
 .key-slice-progress-track {{
   width: 100%;
-  height: 6px;
+  height: 4px;
   border-radius: 999px;
   background: rgba(128, 128, 128, 0.22);
   overflow: hidden;
@@ -5409,9 +5409,9 @@ button[role="switch"].settings-icon-toggle-btn[data-selected],
 .key-slice-card {{
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  padding: 10px 12px;
-  border-radius: 10px;
+  gap: 6px;
+  padding: 7px 10px;
+  border-radius: 8px;
   background: var(--hc-sunken-strong);
   border: 1px solid hsl(var(--border));
   width: 100%;
@@ -5422,9 +5422,9 @@ button[role="switch"].settings-icon-toggle-btn[data-selected],
   flex-direction: row;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 6px;
   width: 100%;
-  min-height: 32px;
+  min-height: 26px;
   padding: 0;
   border: 0;
   background: transparent;
@@ -5442,8 +5442,8 @@ button[role="switch"].settings-icon-toggle-btn[data-selected],
 .key-slice-code {{
   font-family: var(--hc-mono, monospace);
   font-size: 11px;
-  padding: 8px 10px;
-  border-radius: 8px;
+  padding: 6px 8px;
+  border-radius: 6px;
   background: var(--hc-surface);
   border: 1px solid hsl(var(--border));
   color: var(--hc-text);
