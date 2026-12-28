@@ -3381,7 +3381,7 @@ impl AccountStore {
                     "UPDATE transactions
                      SET status = CASE WHEN status IN ('mined', 'seen') THEN status ELSE ?1 END,
                          arc_status = CASE
-                             WHEN upper(COALESCE(arc_status, '')) IN ('MINED', 'SEEN_ON_NETWORK') THEN arc_status
+                             WHEN upper(COALESCE(arc_status, '')) IN ('MINED', 'IMMUTABLE', 'SEEN_ON_NETWORK', 'SEEN_MULTIPLE_NODES', 'ACCEPTED_BY_NETWORK', 'STUMP_PROCESSING') THEN arc_status
                              ELSE COALESCE(?2, arc_status)
                          END,
                          updated_at_ms = ?3
@@ -3692,7 +3692,7 @@ impl AccountStore {
                 "UPDATE transactions
                  SET status = CASE WHEN status IN ('mined', 'seen') THEN status ELSE 'accepted' END,
                      arc_status = CASE
-                         WHEN upper(COALESCE(arc_status, '')) IN ('MINED', 'SEEN_ON_NETWORK') THEN arc_status
+                         WHEN upper(COALESCE(arc_status, '')) IN ('MINED', 'IMMUTABLE', 'SEEN_ON_NETWORK', 'SEEN_MULTIPLE_NODES', 'ACCEPTED_BY_NETWORK', 'STUMP_PROCESSING') THEN arc_status
                          ELSE COALESCE(?1, arc_status)
                      END,
                      failure_reason = CASE WHEN status IN ('mined', 'seen') THEN failure_reason ELSE NULL END,
@@ -4270,7 +4270,7 @@ impl AccountStore {
                 "SELECT t.txid
                  FROM transactions t
                  LEFT JOIN outbox o ON o.id = 'broadcast:' || lower(t.txid)
-                 WHERE t.status IN ('signed', 'queued', 'accepted', 'broadcast', 'reorg_orphaned')
+                 WHERE t.status IN ('signed', 'queued', 'accepted', 'broadcast', 'unconfirmed', 'pending', 'reorg_orphaned')
                    AND NOT (COALESCE(o.status, '') = 'queued' AND COALESCE(o.next_retry_at_ms, 0) > ?1)
                    AND NOT (
                        (t.beef_blob_hash IS NULL OR t.beef_blob_hash = '')
@@ -4335,7 +4335,7 @@ impl AccountStore {
         self.with_reader(|conn| {
             let mut stmt = conn.prepare(
                 "SELECT txid FROM transactions
-                 WHERE status IN ('signed', 'queued', 'accepted', 'broadcast', 'reorg_orphaned')
+                 WHERE status IN ('signed', 'queued', 'accepted', 'broadcast', 'unconfirmed', 'pending', 'reorg_orphaned')
                  ORDER BY updated_at_ms ASC, created_at_ms ASC LIMIT ?1",
             )?;
             let mut out = Vec::new();
@@ -6614,7 +6614,29 @@ mod tests {
         assert!(due_later.contains(&tx_backed_off));
         assert!(due_later.contains(&tx_raw_old));
 
-        // 3. find_mined_input_conflict detects conflict for another tx, ignores the mined tx itself.
+        // 3. Incoming unconfirmed receive rows are also polled for Seen on chain landing.
+        let tx_incoming_unconf = "cc".repeat(32);
+        store
+            .record_received_activity_if_missing(
+                &tx_incoming_unconf,
+                22_000,
+                "lilb.it casino payout",
+                None,
+                false,
+                now,
+            )
+            .unwrap();
+        let due_with_incoming = store
+            .list_due_unconfirmed_landing_txids(now + interval + 1_000, interval, 20)
+            .unwrap();
+        assert!(due_with_incoming.contains(&tx_incoming_unconf));
+        store
+            .mark_tx_seen_with_ancestors(&tx_incoming_unconf, Some("SEEN_ON_NETWORK"), &[], now + interval + 2_000)
+            .unwrap();
+        let lc_map = store.list_tx_lifecycle_map(&[tx_incoming_unconf.clone()]).unwrap();
+        assert_eq!(lc_map.get(&tx_incoming_unconf).map(|m| m.status.as_str()), Some("seen"));
+
+        // 4. find_mined_input_conflict detects conflict for another tx, ignores the mined tx itself.
         let op = format!("{parent_tx}.0");
         assert_eq!(
             store.find_mined_input_conflict(&tx_raw_old, &[op.clone()]).unwrap(),

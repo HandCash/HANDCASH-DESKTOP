@@ -848,9 +848,13 @@ impl WalletEngine {
         // Pause briefly and poll GET /tx/{txid} once so immediate async rejections
         // (e.g. parent rejected / TX_INVALID) are surfaced truthfully instead of toasting
         // a false "Broadcast accepted".
+        let mut seen_arc_status: Option<String> = None;
         if matches!(&verdict, BroadcastVerdict::Accepted { provider, .. } if provider == "arcade") {
             tokio::time::sleep(std::time::Duration::from_millis(450)).await;
             match ctx.broadcaster.fetch_arcade_tx_status(&needle).await {
+                handcash_net::ArcadeTxQueryStatus::SeenOnNetwork { status } => {
+                    seen_arc_status = Some(status);
+                }
                 handcash_net::ArcadeTxQueryStatus::Rejected {
                     reason,
                     conflict_txid,
@@ -878,8 +882,13 @@ impl WalletEngine {
         let result = match verdict {
             BroadcastVerdict::Accepted { provider, .. } => {
                 let _ = ctx.store.mark_outbox_delivered(&entry.id, ts);
-                let arc_tag = if provider == "arcade" { "STORED" } else { "ANNOUNCED_TO_NETWORK" };
-                let _ = ctx.store.mark_tx_broadcast_accepted(&needle, Some(arc_tag), ts);
+                if let Some(ref seen_st) = seen_arc_status {
+                    let _ = ctx.store.mark_tx_seen_with_ancestors(&needle, Some(seen_st), &[], ts);
+                    let _ = ctx.store.enqueue_proof_request(&needle, ts);
+                } else {
+                    let arc_tag = if provider == "arcade" { "STORED" } else { "ANNOUNCED_TO_NETWORK" };
+                    let _ = ctx.store.mark_tx_broadcast_accepted(&needle, Some(arc_tag), ts);
+                }
                 RebroadcastResult::Accepted {
                     txid: needle.clone(),
                     provider,

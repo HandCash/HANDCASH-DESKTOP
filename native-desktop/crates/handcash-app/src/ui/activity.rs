@@ -4383,8 +4383,8 @@ mod activity_subcomponent_tests {
             arc_status: Some("SENT_TO_NETWORK".into()),
             ..Default::default()
         };
-        assert_eq!(activity_status_label(&incoming_item, Some(&incoming_item_meta)), "Sent");
-        assert_eq!(crate::activity_display::activity_status_label(&incoming_item, Some(&incoming_item_meta)), "Sent");
+        assert_eq!(activity_status_label(&incoming_item, Some(&incoming_item_meta)), "Unconfirmed");
+        assert_eq!(crate::activity_display::activity_status_label(&incoming_item, Some(&incoming_item_meta)), "Unconfirmed");
         let minted_item = row("bnt-mint", "out", -120, "broadcast", "Candy Cane", None, None);
         let minted_item_meta = ActivityDisplayMeta {
             is_item: true,
@@ -4394,8 +4394,8 @@ mod activity_subcomponent_tests {
             arc_status: Some("SENT_TO_NETWORK".into()),
             ..Default::default()
         };
-        assert_eq!(activity_status_label(&minted_item, Some(&minted_item_meta)), "Sent");
-        assert_eq!(crate::activity_display::activity_status_label(&minted_item, Some(&minted_item_meta)), "Sent");
+        assert_eq!(activity_status_label(&minted_item, Some(&minted_item_meta)), "Unconfirmed");
+        assert_eq!(crate::activity_display::activity_status_label(&minted_item, Some(&minted_item_meta)), "Unconfirmed");
         // Stale arc_status=REJECTED on an actively queued row with no failure_reason stays retrying.
         let queued_stale_rej = row("sweep", "out", -206, "queued", "Vault sweep", None, None);
         let queued_stale_meta = ActivityDisplayMeta {
