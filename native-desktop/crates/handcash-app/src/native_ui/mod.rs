@@ -140,6 +140,7 @@ pub enum InputField {
     RecoverTxId,
     WipeConfirm,
     DevKeyFundAmount,
+    SettingsDeviceAuthPassword,
     BuyHandle,
     SolanaRpcUrl,
     ServiceWalletStorage,
@@ -156,8 +157,12 @@ pub enum TreeAction {
     StartBrc100Migration,
     SetRestoreRole(RestoreRole),
     SubmitUnlock,
+    StartDeviceUnlock,
+    CancelDeviceUnlock,
     UnlockRetryHolding,
     UnlockUseNewWalletHere,
+    EnableDeviceUnlock,
+    DisableDeviceUnlock,
     SubmitCreate,
     SetOnboardBackupKind(KeysBackupKind),
     ToggleOnboardSliceExpand(usize),
@@ -607,6 +612,9 @@ enum SwapAsyncEvent {
     DevKeyRefreshed,
     DevKeyCopiedClear(u64),
     DevKeyFunded { n: u32, satoshis: u64 },
+    DeviceUnlockDone(Result<SessionSummary, String>),
+    OnboardProtectDone(Result<(), String>),
+    SettingsDeviceAuthDone(Result<String, String>),
     DevKeyRecovered { satoshis: u64 },
     DevKeyRemoved,
     DevKeyActionFailed(String),
@@ -893,12 +901,6 @@ impl HandCashTreeApp {
         let orphaned_toolbox = !has_vault && services.has_orphaned_wallet_data();
         self.auth_form = AuthFormState::new(has_vault);
         self.auth_form.recovery_only = orphaned_toolbox;
-        self.auth_form.protect_none_allowed = services.os_key_storage_available();
-        self.auth_form.protect_mode = if self.auth_form.protect_none_allowed {
-            OnboardProtectMode::None
-        } else {
-            OnboardProtectMode::Password
-        };
         self.auth_form.fiat_code = fiat_code;
         let unlocked_now = existing_session.is_some();
         self.session = existing_session;
@@ -907,10 +909,71 @@ impl HandCashTreeApp {
         self.fiat_code = fiat_code;
         self.appearance = appearance;
         self.services = Some(services);
+        self.refresh_auth_device_state(true);
         self.ensure_patch_watcher();
         if unlocked_now {
             self.start_unlocked_background_services();
+        } else if has_vault && self.auth_form.unlock_device_available {
+            self.start_device_unlock(true);
         }
+    }
+
+    fn refresh_auth_device_state(&mut self, reset_default_protect_mode: bool) {
+        let Some(ref svc) = self.services else {
+            return;
+        };
+        let dev = svc.device_auth_status();
+        let label = dev
+            .biometry_label
+            .clone()
+            .unwrap_or_else(|| "Device unlock".to_string());
+        self.auth_form.protect_none_allowed = svc.os_key_storage_available();
+        self.auth_form.protect_device_available = dev.available;
+        self.auth_form.protect_device_label = label.clone();
+        self.auth_form.unlock_device_available = svc.can_unlock_with_device();
+        self.auth_form.unlock_device_label = label;
+        self.auth_form.unlock_has_password = svc.vault_has_password_factor();
+        if reset_default_protect_mode {
+            self.auth_form.protect_mode = if handcash_platform::IS_MOBILE && dev.available {
+                OnboardProtectMode::Device
+            } else if self.auth_form.protect_none_allowed {
+                OnboardProtectMode::None
+            } else if dev.available {
+                OnboardProtectMode::Device
+            } else {
+                OnboardProtectMode::Password
+            };
+        }
+    }
+
+    fn start_device_unlock(&mut self, auto: bool) -> bool {
+        let Some(svc) = self.services.clone() else {
+            return false;
+        };
+        if !svc.can_unlock_with_device() {
+            return false;
+        }
+        if *self.unlock_machine.state() == handcash_machines::unlock::UnlockState::AwaitingDevice {
+            return false;
+        }
+        self.auth_form.error = None;
+        self.unlock_machine
+            .send(handcash_machines::unlock::UnlockEvent::Device {
+                auto,
+                visible: true,
+            });
+        let tx = self.swap_async_tx.clone();
+        let wake = self.wake_handle.clone();
+        let _ = std::thread::Builder::new()
+            .name("hc-device-unlock".into())
+            .spawn(move || {
+                let res = svc.unlock_with_device("Unlock HandCash");
+                let _ = tx.send(SwapAsyncEvent::DeviceUnlockDone(res));
+                if let Some(w) = wake {
+                    w.wake();
+                }
+            });
+        true
     }
 
     fn start_unlocked_background_services(&self) {
@@ -1071,10 +1134,13 @@ impl HandCashTreeApp {
             svc.lock();
         }
         self.settings_sub.clear_reveal();
+        self.settings_sub.device_auth_password_draft.clear();
         self.dev_keys.clear_ephemeral();
         self.session = None;
         self.nav_child = None;
+        self.unlock_machine = MachineHost::default();
         self.auth_form = AuthFormState::new(true);
+        self.refresh_auth_device_state(false);
         self.app_machine
             .send(handcash_machines::app::AppEvent::Lock);
         self.auto_lock.reset(now_ms);
@@ -1683,6 +1749,79 @@ impl HandCashTreeApp {
                         Err(err) => err,
                     });
                 }
+                SwapAsyncEvent::DeviceUnlockDone(res) => match res {
+                    Ok(summary) => {
+                        crate::platform::release_unlock_window_dominance();
+                        self.unlock_machine
+                            .send(handcash_machines::unlock::UnlockEvent::Success);
+                        self.unlock_machine = MachineHost::default();
+                        self.auth_form.password.clear();
+                        self.auth_form.error = None;
+                        self.auth_form.offer_restore_on_lock = false;
+                        if let Some(ref svc) = self.services {
+                            self.snap = svc.read_snapshot();
+                        }
+                        self.app_machine
+                            .send(handcash_machines::app::AppEvent::Unlocked {
+                                profile: session_to_wallet_profile(&summary),
+                                balance_sats: self.snap.balance.displayed_sats,
+                            });
+                        self.session = Some(summary);
+                        self.start_unlocked_background_services();
+                    }
+                    Err(err) => {
+                        let lower = err.to_ascii_lowercase();
+                        let cancelled = lower == "cancelled" || lower.contains("cancel");
+                        self.unlock_machine
+                            .send(handcash_machines::unlock::UnlockEvent::Fail {
+                                error: err.clone(),
+                                cancelled,
+                                blocked: false,
+                            });
+                        if cancelled {
+                            self.auth_form.error = None;
+                        } else {
+                            self.auth_form.offer_restore_on_lock = true;
+                            self.auth_form.error = Some(err);
+                        }
+                        self.refresh_auth_device_state(false);
+                    }
+                },
+                SwapAsyncEvent::OnboardProtectDone(res) => {
+                    self.auth_form.protect_busy = false;
+                    match res {
+                        Ok(()) => {
+                            self.refresh_auth_device_state(false);
+                            self.finish_onboarding_session();
+                        }
+                        Err(err) => {
+                            self.auth_form.error = Some(err);
+                        }
+                    }
+                }
+                SwapAsyncEvent::SettingsDeviceAuthDone(res) => {
+                    self.settings_sub.device_auth_busy = false;
+                    self.settings_sub.device_auth_password_draft.clear();
+                    self.refresh_auth_device_state(false);
+                    match res {
+                        Ok(msg) => {
+                            self.settings_sub.device_auth_status = Some(msg.clone());
+                            self.toast = Some(ToastNotice {
+                                title: "Device unlock".into(),
+                                body: Some(msg),
+                                tone: "success",
+                            });
+                        }
+                        Err(err) => {
+                            self.settings_sub.device_auth_status = Some(err.clone());
+                            self.toast = Some(ToastNotice {
+                                title: "Device unlock".into(),
+                                body: Some(err),
+                                tone: "error",
+                            });
+                        }
+                    }
+                }
             }
         }
         changed
@@ -2163,6 +2302,82 @@ impl HandCashTreeApp {
                     false
                 }
             }
+            TreeAction::StartDeviceUnlock => self.start_device_unlock(false),
+            TreeAction::CancelDeviceUnlock => {
+                self.unlock_machine
+                    .send(handcash_machines::unlock::UnlockEvent::Fail {
+                        error: String::new(),
+                        cancelled: true,
+                        blocked: false,
+                    });
+                self.auth_form.error = None;
+                self.refresh_auth_device_state(false);
+                true
+            }
+            TreeAction::EnableDeviceUnlock => {
+                if self.settings_sub.device_auth_busy {
+                    return false;
+                }
+                let Some(svc) = self.services.clone() else {
+                    return false;
+                };
+                let no_lock = svc.is_no_device_lock();
+                let pw = self.settings_sub.device_auth_password_draft.clone();
+                if !no_lock && pw.is_empty() {
+                    self.settings_sub.device_auth_status =
+                        Some("Enter your current wallet password first.".into());
+                    return true;
+                }
+                self.settings_sub.device_auth_busy = true;
+                self.settings_sub.device_auth_status = Some("Confirm on device…".into());
+                let tx = self.swap_async_tx.clone();
+                let wake = self.wake_handle.clone();
+                let _ = std::thread::Builder::new()
+                    .name("hc-settings-device-auth".into())
+                    .spawn(move || {
+                        let res = if no_lock {
+                            svc.enable_device_unlock_from_open("Enable device unlock")
+                                .map(|()| "Device unlock enabled.".to_string())
+                        } else {
+                            svc.enable_device_unlock(&pw, "Enable device unlock")
+                                .map(|()| "Device unlock enabled.".to_string())
+                        };
+                        let _ = tx.send(SwapAsyncEvent::SettingsDeviceAuthDone(res));
+                        if let Some(w) = wake {
+                            w.wake();
+                        }
+                    });
+                true
+            }
+            TreeAction::DisableDeviceUnlock => {
+                if self.settings_sub.device_auth_busy {
+                    return false;
+                }
+                let Some(ref svc) = self.services else {
+                    return false;
+                };
+                match svc.disable_device_unlock() {
+                    Ok(()) => {
+                        self.settings_sub.device_auth_status =
+                            Some("Device unlock disabled.".into());
+                        self.toast = Some(ToastNotice {
+                            title: "Device unlock".into(),
+                            body: Some("Device unlock disabled.".into()),
+                            tone: "success",
+                        });
+                        self.refresh_auth_device_state(false);
+                    }
+                    Err(err) => {
+                        self.settings_sub.device_auth_status = Some(err.clone());
+                        self.toast = Some(ToastNotice {
+                            title: "Device unlock".into(),
+                            body: Some(err),
+                            tone: "error",
+                        });
+                    }
+                }
+                true
+            }
             TreeAction::UnlockRetryHolding => {
                 self.unlock_machine
                     .send(handcash_machines::unlock::UnlockEvent::Retry);
@@ -2251,12 +2466,7 @@ impl HandCashTreeApp {
                         self.auth_form.backup_option = OnboardBackupMode::HandCash;
                         self.auth_form.accept_coins = AcceptedCoins::Bitcoin;
                         self.auth_form.fiat_code = self.fiat_code;
-                        self.auth_form.protect_none_allowed = svc.os_key_storage_available();
-                        self.auth_form.protect_mode = if self.auth_form.protect_none_allowed {
-                            OnboardProtectMode::None
-                        } else {
-                            OnboardProtectMode::Password
-                        };
+                        self.refresh_auth_device_state(true);
                         self.onboard_flow
                             .send(OnboardFlowEvent::StartCreate { has_mnemonic });
                         true
@@ -2412,17 +2622,22 @@ impl HandCashTreeApp {
                 true
             }
             TreeAction::SubmitOnboardProtect => {
+                if self.auth_form.protect_busy {
+                    return false;
+                }
                 let mode = self.auth_form.protect_mode;
                 if mode == OnboardProtectMode::None && !self.auth_form.protect_none_allowed {
                     self.auth_form.error = Some(
-                        "Needs a system keyring on this computer, or anyone who can read its files could open this wallet."
+                        "Needs OS credential storage on this device, or anyone who can read its files could open this wallet."
                             .into(),
                     );
                     return true;
                 }
                 if mode.needs_device() && !self.auth_form.protect_device_available {
-                    self.auth_form.error =
-                        Some("Touch ID is not available on this device.".into());
+                    self.auth_form.error = Some(format!(
+                        "{} is not available on this device.",
+                        self.auth_form.protect_device_label
+                    ));
                     return true;
                 }
                 if mode.needs_password()
@@ -2431,18 +2646,45 @@ impl HandCashTreeApp {
                     self.auth_form.error = Some("Passwords do not match".into());
                     return true;
                 }
-                if let Some(ref svc) = self.services {
+                if let Some(svc) = self.services.clone() {
                     if !self.auth_form.pending_wrap_password.is_empty() {
+                        let wrap_pw = self.auth_form.pending_wrap_password.clone();
                         let user_pw = if mode.needs_password() {
-                            Some(self.auth_form.protect_password.as_str())
+                            Some(self.auth_form.protect_password.clone())
                         } else {
                             None
                         };
-                        if let Err(err) = svc.apply_onboard_lock(
-                            &self.auth_form.pending_wrap_password,
-                            mode.as_str(),
-                            user_pw,
-                        ) {
+                        if mode.needs_device() {
+                            if let Some(ref pw) = user_pw {
+                                if let Some(err) =
+                                    handcash_primitives::vault::password_policy_error(pw)
+                                {
+                                    self.auth_form.error = Some(err);
+                                    return true;
+                                }
+                            }
+                            self.auth_form.protect_busy = true;
+                            self.auth_form.error = None;
+                            let tx = self.swap_async_tx.clone();
+                            let wake = self.wake_handle.clone();
+                            let _ = std::thread::Builder::new()
+                                .name("hc-onboard-device-auth".into())
+                                .spawn(move || {
+                                    let res = svc.apply_onboard_lock(
+                                        &wrap_pw,
+                                        mode.as_str(),
+                                        user_pw.as_deref(),
+                                    );
+                                    let _ = tx.send(SwapAsyncEvent::OnboardProtectDone(res));
+                                    if let Some(w) = wake {
+                                        w.wake();
+                                    }
+                                });
+                            return true;
+                        }
+                        if let Err(err) =
+                            svc.apply_onboard_lock(&wrap_pw, mode.as_str(), user_pw.as_deref())
+                        {
                             self.auth_form.error = Some(err);
                             return true;
                         }
@@ -2592,12 +2834,6 @@ impl HandCashTreeApp {
                         self.auth_form.pending_wrap_password = wrap_pw;
                         self.auth_form.pending_backup_phrase = None;
                         self.auth_form.backup_option = OnboardBackupMode::HandCash;
-                        self.auth_form.protect_none_allowed = svc.os_key_storage_available();
-                        self.auth_form.protect_mode = if self.auth_form.protect_none_allowed {
-                            OnboardProtectMode::None
-                        } else {
-                            OnboardProtectMode::Password
-                        };
                         self.history_recovery = MachineHost::default();
                         let local_snaps = svc.list_local_brc39_archive();
                         if let Some(first) = local_snaps.first() {
@@ -2609,6 +2845,7 @@ impl HandCashTreeApp {
                         }
                         self.onboard_flow.send(OnboardFlowEvent::StartRestore);
                         svc.spawn_identity_metadata_sync();
+                        self.refresh_auth_device_state(true);
                         true
                     }
                     Err(err) => {
@@ -2773,11 +3010,14 @@ impl HandCashTreeApp {
                     svc.lock();
                 }
                 self.settings_sub.clear_reveal();
+                self.settings_sub.device_auth_password_draft.clear();
                 self.dev_keys.clear_ephemeral();
                 self.session = None;
                 self.nav_child = None;
                 self.selected_coin = MarketCoin::Bsv;
+                self.unlock_machine = MachineHost::default();
                 self.auth_form = AuthFormState::new(true);
+                self.refresh_auth_device_state(false);
                 self.app_machine
                     .send(handcash_machines::app::AppEvent::Lock);
                 true
@@ -5272,6 +5512,10 @@ impl AeonTreeApp for HandCashTreeApp {
                         InputField::ServiceOverlay => {
                             self.settings_sub.service_overlay_draft = value;
                             self.settings_sub.service_status = None;
+                        }
+                        InputField::SettingsDeviceAuthPassword => {
+                            self.settings_sub.device_auth_password_draft = value;
+                            self.settings_sub.device_auth_status = None;
                         }
                     }
                 }

@@ -16,6 +16,7 @@ crate-type = ["rlib", "cdylib", "staticlib"]
 aeon-native.workspace = true
 aes-gcm.workspace = true
 base64.workspace = true
+dioxus.workspace = true
 handcash-app = { path = "../handcash-app", default-features = false, features = ["aeon", "mobile"] }
 handcash-platform.workspace = true
 handcash-shell.workspace = true

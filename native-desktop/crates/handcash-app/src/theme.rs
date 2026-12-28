@@ -5025,6 +5025,8 @@ button[role="switch"].settings-icon-toggle-btn[data-selected],
 }}
 /* Auth screen scrolling & footer link alignment */
 .auth-shell {{
+  position: relative;
+  background: var(--hc-bg);
   height: 100%;
   max-height: 100%;
   min-height: 0;
@@ -5033,6 +5035,12 @@ button[role="switch"].settings-icon-toggle-btn[data-selected],
   align-items: center;
   overflow-y: auto;
   overflow-x: hidden;
+}}
+[data-aeon-mode='dark'] .auth-shell-mesh {{
+  opacity: 1;
+}}
+[data-aeon-mode='dark'] .auth-shell-scrim {{
+  background: linear-gradient(90deg, color-mix(in srgb, hsl(var(--card)) 58%, transparent) 0%, color-mix(in srgb, hsl(var(--card)) 18%, transparent) 38%, transparent 72%);
 }}
 .auth-shell-content {{
   display: flex;

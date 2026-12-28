@@ -555,7 +555,10 @@ pub fn AuthFlow(
     let mut saved_slices = use_signal(BTreeSet::<usize>::new);
     let mut accept_choice = use_signal(|| AcceptedCoins::Bitcoin);
     let mut protect_mode = use_signal(|| {
-        if services.os_key_storage_available() {
+        let dev = services.device_auth_status();
+        if handcash_platform::IS_MOBILE && dev.available {
+            "device".to_string()
+        } else if services.os_key_storage_available() {
             "none".to_string()
         } else {
             "password".to_string()
@@ -564,6 +567,8 @@ pub fn AuthFlow(
     let mut protect_pw = use_signal(String::new);
     let mut protect_confirm = use_signal(String::new);
     let mut protect_error = use_signal(|| Option::<String>::None);
+    let mut protect_busy = use_signal(|| false);
+    let mut device_unlock_auto_fired = use_signal(|| false);
 
     use_effect(move || {
         let is_keys_backup = matches!(
@@ -1051,15 +1056,23 @@ pub fn AuthFlow(
             }
             OnboardStep::Protect => {
                 let none_allowed = services.os_key_storage_available();
+                let dev_status = services.device_auth_status();
+                let device_available = dev_status.available;
+                let device_label = dev_status
+                    .biometry_label
+                    .unwrap_or_else(|| "Fingerprint / device lock".to_string());
+                let both_label = format!("Password + {device_label}");
+                let device_unavail_text = format!("{device_label} is not available on this device");
                 let cur_mode = protect_mode.read().clone();
                 let needs_password = cur_mode == "password" || cur_mode == "both";
+                let busy = *protect_busy.read();
                 let svc_protect = Arc::clone(&services);
                 let p_protect = pending.clone();
                 let options: [(&str, &str, &str, bool); 4] = [
                     (
                         "none",
                         "None",
-                        "Open this wallet on this computer without a prompt.",
+                        "Open this wallet on this device without a prompt.",
                         false,
                     ),
                     (
@@ -1070,13 +1083,13 @@ pub fn AuthFlow(
                     ),
                     (
                         "device",
-                        "Touch ID",
+                        device_label.as_str(),
                         "Unlock with this device’s fingerprint or lock screen.",
                         true,
                     ),
                     (
                         "both",
-                        "Password + Touch ID",
+                        both_label.as_str(),
                         "Either your password or this device can unlock.",
                         true,
                     ),
@@ -1100,7 +1113,7 @@ pub fn AuthFlow(
                                 for (id, title, desc, needs_device) in options {
                                     {
                                         let no_keystore = id == "none" && !none_allowed;
-                                        let disabled = needs_device || no_keystore;
+                                        let disabled = (needs_device && !device_available) || no_keystore;
                                         let active = cur_mode == id;
                                         let cls = match (active, disabled) {
                                             (true, true) => "wallet-setup-option is-selected is-disabled",
@@ -1111,7 +1124,7 @@ pub fn AuthFlow(
                                         let sub = if no_keystore {
                                             NO_KEYSTORE_TEXT
                                         } else if disabled {
-                                            "Touch ID is not available on this device"
+                                            device_unavail_text.as_str()
                                         } else {
                                             desc
                                         };
@@ -1170,7 +1183,11 @@ pub fn AuthFlow(
                                 button::Root {
                                     variant: button::ButtonVariant::Solid,
                                     class: "btn btn-primary auth-submit",
+                                    disabled: busy,
                                     onclick: move |_| { crate::sound::click();
+                                        if *protect_busy.read() {
+                                            return;
+                                        }
                                         protect_error.set(None);
                                         let m = protect_mode.read().clone();
                                         let pw = protect_pw.read().clone();
@@ -1180,27 +1197,37 @@ pub fn AuthFlow(
                                             return;
                                         }
                                         let user_pw = if m == "password" || m == "both" {
-                                            Some(pw.as_str())
+                                            Some(pw)
                                         } else {
                                             None
                                         };
-                                        match svc_protect.apply_onboard_lock(
-                                            &p_protect.wrap_password,
-                                            &m,
-                                            user_pw,
-                                        ) {
-                                            Ok(()) => {
-                                                protect_pw.set(String::new());
-                                                protect_confirm.set(String::new());
-                                                app_machine.send(p_protect.completion_event());
-                                                pending_onboard.set(None);
+                                        protect_busy.set(true);
+                                        let svc = Arc::clone(&svc_protect);
+                                        let wrap_pw = p_protect.wrap_password.clone();
+                                        let completion = p_protect.completion_event();
+                                        spawn(async move {
+                                            let res = tokio::task::spawn_blocking(move || {
+                                                svc.apply_onboard_lock(&wrap_pw, &m, user_pw.as_deref())
+                                            })
+                                            .await;
+                                            protect_busy.set(false);
+                                            match res {
+                                                Ok(Ok(())) => {
+                                                    protect_pw.set(String::new());
+                                                    protect_confirm.set(String::new());
+                                                    app_machine.send(completion);
+                                                    pending_onboard.set(None);
+                                                }
+                                                Ok(Err(e)) => {
+                                                    protect_error.set(Some(e));
+                                                }
+                                                Err(e) => {
+                                                    protect_error.set(Some(format!("Lock setup failed: {e}")));
+                                                }
                                             }
-                                            Err(e) => {
-                                                protect_error.set(Some(e));
-                                            }
-                                        }
+                                        });
                                     },
-                                    button::Label { "Continue" }
+                                    button::Label { if busy { "Working…" } else { "Continue" } }
                                 }
                             }
                         }
@@ -1347,6 +1374,10 @@ pub fn AuthFlow(
                 && unlock_chart.state() != MachineUnlockState::Failed
             {
                 "Opening your wallet on this device."
+            } else if services.can_unlock_with_device() && services.has_memorable_password() {
+                "Unlock with this device or your HandCash password."
+            } else if services.can_unlock_with_device() {
+                "Unlock with this device’s fingerprint or lock screen."
             } else if services.has_memorable_password() {
                 "Enter your HandCash password to unlock."
             } else {
@@ -1355,22 +1386,106 @@ pub fn AuthFlow(
         }
     };
 
+    let can_device_unlock = is_locked && mode == AuthFormMode::Unlock && services.can_unlock_with_device();
+    let has_mem_pw = services.has_memorable_password();
+    let device_label = services
+        .device_auth_status()
+        .biometry_label
+        .unwrap_or_else(|| "Fingerprint / device lock".to_string());
+
+    let svc_auto_dev = Arc::clone(&services);
+    use_effect(move || {
+        let cur_mode = match (*auth_mode.read(), is_locked) {
+            (AuthFormMode::Unlock, false) => AuthFormMode::Entry,
+            (m, _) => m,
+        };
+        if !is_locked || cur_mode != AuthFormMode::Unlock {
+            device_unlock_auto_fired.set(false);
+            return;
+        }
+        if *device_unlock_auto_fired.read()
+            || !svc_auto_dev.can_unlock_with_device()
+            || unlock_chart.state() == MachineUnlockState::Opening
+        {
+            return;
+        }
+        device_unlock_auto_fired.set(true);
+        error_msg.set(None);
+        if unlock_chart.state() == MachineUnlockState::Failed {
+            unlock_chart.send(UnlockEvent::Retry);
+        }
+        unlock_chart.send(UnlockEvent::Start {
+            factor: UnlockSetupFactor::Approved,
+            progress: password_progress(),
+        });
+        let svc_run = Arc::clone(&svc_auto_dev);
+        let svc_post = Arc::clone(&svc_auto_dev);
+        spawn(async move {
+            let res = tokio::task::spawn_blocking(move || {
+                let sum = svc_run.unlock_with_device("Unlock HandCash")?;
+                let snap = svc_run.read_snapshot();
+                Ok::<(SessionSummary, WalletSnapshot), String>((sum, snap))
+            })
+            .await;
+            match res {
+                Ok(Ok((sum, snap))) => {
+                    crate::platform::release_unlock_window_dominance();
+                    password.set(String::new());
+                    unlock_chart.send(UnlockEvent::Success);
+                    let sats = snap.balance.displayed_sats;
+                    snapshot.set(snap);
+                    app_machine.send(AppEvent::Unlocked {
+                        profile: session_to_wallet_profile(&sum),
+                        balance_sats: sats,
+                    });
+                    svc_post.spawn_sync_identities_from_peers();
+                    svc_post.spawn_recompose_if_empty(false);
+                    svc_post.spawn_holding_service();
+                }
+                Ok(Err(err)) => {
+                    let cancelled = err.to_lowercase().contains("cancel");
+                    unlock_chart.send(UnlockEvent::Fail {
+                        error: err.clone(),
+                        cancelled,
+                        blocked: false,
+                    });
+                    offer_restore_on_lock.set(true);
+                    if !cancelled {
+                        error_msg.set(Some(err));
+                    }
+                }
+                Err(e) => {
+                    let err = format!("Device unlock failed: {e}");
+                    unlock_chart.send(UnlockEvent::Fail {
+                        error: err.clone(),
+                        cancelled: false,
+                        blocked: false,
+                    });
+                    error_msg.set(Some(err));
+                }
+            }
+        });
+    });
+
     let primary_label = if is_restore {
-        "Restore"
+        "Restore".to_string()
     } else if mode == AuthFormMode::Create {
-        "Create"
+        "Create".to_string()
+    } else if can_device_unlock && !has_mem_pw {
+        format!("Unlock with {device_label}")
     } else {
-        "Unlock"
+        "Unlock".to_string()
     };
 
     let submitting = unlock_chart.state() == MachineUnlockState::Opening;
     let unlock_state_attr = unlock_chart.state_attr();
     let submit_label = if submitting {
-        "Working…"
+        "Working…".to_string()
     } else {
         primary_label
     };
     let svc_submit = Arc::clone(&services);
+    let svc_dev_btn = Arc::clone(&services);
     let shares_found = extract_brc140_shares(&shares_input.read()).len();
 
     rsx! {
@@ -1408,6 +1523,56 @@ pub fn AuthFlow(
                     match mode {
                         AuthFormMode::Unlock | AuthFormMode::Entry | AuthFormMode::Signin | AuthFormMode::Migration => {
                             let pw = password.read().clone();
+                            if pw.is_empty() && svc_submit.can_unlock_with_device() {
+                                let svc_run = Arc::clone(&svc_submit);
+                                let svc_post = Arc::clone(&svc_submit);
+                                spawn(async move {
+                                    let res = tokio::task::spawn_blocking(move || {
+                                        let sum = svc_run.unlock_with_device("Unlock HandCash")?;
+                                        let snap = svc_run.read_snapshot();
+                                        Ok::<(SessionSummary, WalletSnapshot), String>((sum, snap))
+                                    })
+                                    .await;
+                                    match res {
+                                        Ok(Ok((sum, snap))) => {
+                                            crate::platform::release_unlock_window_dominance();
+                                            password.set(String::new());
+                                            unlock_chart.send(UnlockEvent::Success);
+                                            let sats = snap.balance.displayed_sats;
+                                            snapshot.set(snap);
+                                            app_machine.send(AppEvent::Unlocked {
+                                                profile: session_to_wallet_profile(&sum),
+                                                balance_sats: sats,
+                                            });
+                                            svc_post.spawn_sync_identities_from_peers();
+                                            svc_post.spawn_recompose_if_empty(false);
+                                            svc_post.spawn_holding_service();
+                                        }
+                                        Ok(Err(err)) => {
+                                            let cancelled = err.to_lowercase().contains("cancel");
+                                            unlock_chart.send(UnlockEvent::Fail {
+                                                error: err.clone(),
+                                                cancelled,
+                                                blocked: false,
+                                            });
+                                            offer_restore_on_lock.set(true);
+                                            if !cancelled {
+                                                error_msg.set(Some(err));
+                                            }
+                                        }
+                                        Err(e) => {
+                                            let err = format!("Device unlock failed: {e}");
+                                            unlock_chart.send(UnlockEvent::Fail {
+                                                error: err.clone(),
+                                                cancelled: false,
+                                                blocked: false,
+                                            });
+                                            error_msg.set(Some(err));
+                                        }
+                                    }
+                                });
+                                return;
+                            }
                             let unlock_res = if pw.is_empty() && svc_submit.is_no_device_lock() {
                                 svc_submit.try_auto_unlock().unwrap_or_else(|| {
                                     Err("This wallet has no unlock factor on this device. Restore from a backup.".into())
@@ -1780,6 +1945,75 @@ pub fn AuthFlow(
 
                 if let Some(ref err) = *error_msg.read() {
                     p { class: "error auth-error", role: "alert", "{err}" }
+                }
+
+                if can_device_unlock && has_mem_pw {
+                    button::Root {
+                        variant: button::ButtonVariant::Solid,
+                        button_type: "button",
+                        class: "btn btn-primary auth-submit",
+                        "data-aeon-part": "device-unlock-trigger",
+                        disabled: submitting,
+                        onclick: move |_| {
+                            crate::sound::click();
+                            error_msg.set(None);
+                            if unlock_chart.state() == MachineUnlockState::Failed {
+                                unlock_chart.send(UnlockEvent::Retry);
+                            }
+                            unlock_chart.send(UnlockEvent::Start {
+                                factor: UnlockSetupFactor::Approved,
+                                progress: password_progress(),
+                            });
+                            let svc_run = Arc::clone(&svc_dev_btn);
+                            let svc_post = Arc::clone(&svc_dev_btn);
+                            spawn(async move {
+                                let res = tokio::task::spawn_blocking(move || {
+                                    let sum = svc_run.unlock_with_device("Unlock HandCash")?;
+                                    let snap = svc_run.read_snapshot();
+                                    Ok::<(SessionSummary, WalletSnapshot), String>((sum, snap))
+                                })
+                                .await;
+                                match res {
+                                    Ok(Ok((sum, snap))) => {
+                                        crate::platform::release_unlock_window_dominance();
+                                        password.set(String::new());
+                                        unlock_chart.send(UnlockEvent::Success);
+                                        let sats = snap.balance.displayed_sats;
+                                        snapshot.set(snap);
+                                        app_machine.send(AppEvent::Unlocked {
+                                            profile: session_to_wallet_profile(&sum),
+                                            balance_sats: sats,
+                                        });
+                                        svc_post.spawn_sync_identities_from_peers();
+                                        svc_post.spawn_recompose_if_empty(false);
+                                        svc_post.spawn_holding_service();
+                                    }
+                                    Ok(Err(err)) => {
+                                        let cancelled = err.to_lowercase().contains("cancel");
+                                        unlock_chart.send(UnlockEvent::Fail {
+                                            error: err.clone(),
+                                            cancelled,
+                                            blocked: false,
+                                        });
+                                        offer_restore_on_lock.set(true);
+                                        if !cancelled {
+                                            error_msg.set(Some(err));
+                                        }
+                                    }
+                                    Err(e) => {
+                                        let err = format!("Device unlock failed: {e}");
+                                        unlock_chart.send(UnlockEvent::Fail {
+                                            error: err.clone(),
+                                            cancelled: false,
+                                            blocked: false,
+                                        });
+                                        error_msg.set(Some(err));
+                                    }
+                                }
+                            });
+                        },
+                        button::Label { "Unlock with {device_label}" }
+                    }
                 }
 
                 button::Root {

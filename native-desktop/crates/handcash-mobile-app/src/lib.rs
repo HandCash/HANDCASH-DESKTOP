@@ -1,6 +1,6 @@
 // Copyright HandCash. Licensed under the Apache License, Version 2.0.
-//! Pure-Rust native mobile entrypoint hosting the shared `HandCashTreeApp` (`handcash-app` +
-//! `aeon-native`) on Android (`GameActivity` `cdylib`) and iOS (`staticlib`, Phase 5).
+//! Pure-Rust native mobile entrypoint hosting the shared Desktop `HandCashBootstrapApp`
+//! (`handcash-app` VirtualDom + `aeon-native`) on Android (`GameActivity` `cdylib`) and iOS (`staticlib`, Phase 5).
 //!
 //! Storage invariant (upgrade-safe with `HANDCASH-MOBILE` Capacitor installs):
 //! - `user_data_dir` = Android `Context.getFilesDir()`
@@ -124,9 +124,11 @@ pub fn install_android_host(
     device_auth: Arc<AndroidDeviceAuth>,
 ) -> PlatformHost {
     sealer.register_with_shell_seal();
+    let device_auth_dyn: Arc<dyn DeviceAuth> = device_auth;
+    handcash_platform::register_device_auth(Arc::clone(&device_auth_dyn));
     let mut host = install_android_app_paths(paths);
     host.sealer = sealer as Arc<dyn KeychainSealer>;
-    host.device_auth = device_auth as Arc<dyn DeviceAuth>;
+    host.device_auth = device_auth_dyn;
     if let Ok(mut guard) = platform_host_slot().write() {
         *guard = Some(host.clone());
     }
@@ -141,7 +143,8 @@ pub fn installed_platform_host() -> Option<PlatformHost> {
 #[cfg(target_os = "android")]
 mod android_entry {
     use super::*;
-    use handcash_app::{AppServices, StartupPhase};
+    use dioxus::prelude::VirtualDom;
+    use handcash_app::{AppServices, HandCashBootstrapApp, StartupHandle, StartupPhase};
     use jni::objects::{JClass, JString};
     use jni::sys::jfloat;
     use jni::JNIEnv;
@@ -266,6 +269,7 @@ mod android_entry {
             android_adapters::jni_bridge::JniDeviceAuthBackend::new(auth_vm, auth_ref),
         )));
         sealer.register_with_shell_seal();
+        handcash_platform::register_device_auth(device_auth.clone() as Arc<dyn DeviceAuth>);
 
         if let Some(paths) = injected_android_paths() {
             let _ = install_android_host(paths, sealer, device_auth);
@@ -347,14 +351,13 @@ mod android_entry {
             icon: None,
             width: 390.0,
             height: 844.0,
+            background: Some(aeon_native::Color::BLACK),
             ..Default::default()
         };
 
-        aeon_native::run_tree_app_android(
-            handcash_app::native_ui::HandCashTreeApp::from_startup_rx(rx),
-            config,
-            app,
-        );
+        let dom = VirtualDom::new(HandCashBootstrapApp);
+        dom.provide_root_context(StartupHandle { rx });
+        aeon_native::run_virtual_dom_android(dom, config, app);
     }
 }
 
