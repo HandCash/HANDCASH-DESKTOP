@@ -3367,21 +3367,45 @@ impl AccountStore {
             let _ = self.mark_tx_seen_with_ancestors(txid, arc_status, &[], now_ms)?;
             return Ok(());
         }
+        let is_pre_seen = !matches!(
+            normalized.to_ascii_lowercase().as_str(),
+            "mined" | "reorg_orphaned" | "invalidated" | "proven_rejected" | "abandoned"
+        );
         self.with_writer(|conn| {
-            conn.execute(
-                "UPDATE transactions
-                 SET status = CASE WHEN status = 'mined' THEN 'mined' ELSE ?1 END,
-                     arc_status = COALESCE(?2, arc_status),
-                     updated_at_ms = ?3
-                 WHERE txid = ?4",
-                params![normalized, arc_status, now_ms, txid],
-            )?;
-            conn.execute(
-                "UPDATE activity_view
-                 SET status = CASE WHEN status = 'mined' THEN 'mined' ELSE ?1 END
-                 WHERE txid = ?2",
-                params![normalized, txid],
-            )?;
+            if is_pre_seen {
+                conn.execute(
+                    "UPDATE transactions
+                     SET status = CASE WHEN status IN ('mined', 'seen') THEN status ELSE ?1 END,
+                         arc_status = CASE
+                             WHEN upper(COALESCE(arc_status, '')) IN ('MINED', 'SEEN_ON_NETWORK') THEN arc_status
+                             ELSE COALESCE(?2, arc_status)
+                         END,
+                         updated_at_ms = ?3
+                     WHERE txid = ?4",
+                    params![normalized, arc_status, now_ms, txid],
+                )?;
+                conn.execute(
+                    "UPDATE activity_view
+                     SET status = CASE WHEN status IN ('mined', 'seen') THEN status ELSE ?1 END
+                     WHERE txid = ?2",
+                    params![normalized, txid],
+                )?;
+            } else {
+                conn.execute(
+                    "UPDATE transactions
+                     SET status = CASE WHEN status = 'mined' THEN 'mined' ELSE ?1 END,
+                         arc_status = COALESCE(?2, arc_status),
+                         updated_at_ms = ?3
+                     WHERE txid = ?4",
+                    params![normalized, arc_status, now_ms, txid],
+                )?;
+                conn.execute(
+                    "UPDATE activity_view
+                     SET status = CASE WHEN status = 'mined' THEN 'mined' ELSE ?1 END
+                     WHERE txid = ?2",
+                    params![normalized, txid],
+                )?;
+            }
             Ok(())
         })
     }
@@ -3662,16 +3686,19 @@ impl AccountStore {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             tx.execute(
                 "UPDATE transactions
-                 SET status = CASE WHEN status = 'mined' THEN 'mined' ELSE 'accepted' END,
-                     arc_status = COALESCE(?1, arc_status),
-                     failure_reason = CASE WHEN status = 'mined' THEN failure_reason ELSE NULL END,
+                 SET status = CASE WHEN status IN ('mined', 'seen') THEN status ELSE 'accepted' END,
+                     arc_status = CASE
+                         WHEN upper(COALESCE(arc_status, '')) IN ('MINED', 'SEEN_ON_NETWORK') THEN arc_status
+                         ELSE COALESCE(?1, arc_status)
+                     END,
+                     failure_reason = CASE WHEN status IN ('mined', 'seen') THEN failure_reason ELSE NULL END,
                      updated_at_ms = ?2
                  WHERE lower(txid) = ?3",
                 params![arc_status, now_ms, needle],
             )?;
             tx.execute(
                 "UPDATE activity_view
-                 SET status = CASE WHEN status = 'mined' THEN 'mined' ELSE 'accepted' END
+                 SET status = CASE WHEN status IN ('mined', 'seen') THEN status ELSE 'accepted' END
                  WHERE lower(txid) = ?1",
                 [&needle],
             )?;

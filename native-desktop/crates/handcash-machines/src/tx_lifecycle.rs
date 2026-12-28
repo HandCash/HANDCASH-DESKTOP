@@ -229,13 +229,11 @@ impl TxLifecycleMachine {
     }
 
     const fn is_arc_seen(status: ArcStatus) -> bool {
-        matches!(
-            status,
-            ArcStatus::SeenOnNetwork
-                | ArcStatus::Stored
-                | ArcStatus::AnnouncedToNetwork
-                | ArcStatus::Mined
-        )
+        matches!(status, ArcStatus::SeenOnNetwork | ArcStatus::Mined)
+    }
+
+    const fn is_arc_sent(status: ArcStatus) -> bool {
+        matches!(status, ArcStatus::Stored | ArcStatus::AnnouncedToNetwork)
     }
 
     fn apply_fail(ctx: &mut TxLifecycleContext, code: TxDiagnosticCode, detail: Option<String>) {
@@ -337,6 +335,15 @@ impl Statechart for TxLifecycleMachine {
                 TxLifecycleState::Failed
             }
             (TxLifecycleState::Broadcasting, TxLifecycleEvent::Arc { status })
+                if Self::is_arc_sent(status) =>
+            {
+                ctx.arc_status = Some(status);
+                ctx.status = TxStatus::Broadcasting;
+                ctx.diagnostic = None;
+                ctx.error = None;
+                TxLifecycleState::Broadcasting
+            }
+            (TxLifecycleState::Broadcasting, TxLifecycleEvent::Arc { status })
                 if Self::is_arc_seen(status) =>
             {
                 ctx.arc_status = Some(status);
@@ -364,6 +371,15 @@ impl Statechart for TxLifecycleMachine {
             (TxLifecycleState::QueuedForRetry, TxLifecycleEvent::Mempool) => {
                 Self::apply_mempool(&mut ctx);
                 TxLifecycleState::SeenInMempool
+            }
+            (TxLifecycleState::QueuedForRetry, TxLifecycleEvent::Arc { status })
+                if Self::is_arc_sent(status) =>
+            {
+                ctx.arc_status = Some(status);
+                ctx.status = TxStatus::Broadcasting;
+                ctx.diagnostic = None;
+                ctx.error = None;
+                TxLifecycleState::Broadcasting
             }
             (TxLifecycleState::QueuedForRetry, TxLifecycleEvent::Arc { status })
                 if Self::is_arc_seen(status) =>
@@ -490,6 +506,11 @@ mod tests {
         actor.send(TxLifecycleEvent::Validated);
         actor.send(TxLifecycleEvent::Dispatch);
         assert_eq!(*actor.state(), TxLifecycleState::Broadcasting);
+        actor.send(TxLifecycleEvent::Arc {
+            status: ArcStatus::Stored,
+        });
+        assert_eq!(*actor.state(), TxLifecycleState::Broadcasting);
+        assert_eq!(actor.context().arc_status, Some(ArcStatus::Stored));
         actor.send(TxLifecycleEvent::Arc {
             status: ArcStatus::SeenOnNetwork,
         });

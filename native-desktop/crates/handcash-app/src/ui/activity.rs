@@ -41,203 +41,10 @@ fn is_failed(row: &ActivityRow) -> bool {
         || s == "abandoned"
 }
 
-/// Canonical Aeon lifecycle state for an Activity row (mirrors TS `activityRowState.ts`).
-/// Returns one of: `orphaned`, `invalidated`, `failed`, `retrying`, `seen`, `sent`, `signed`, `settled`.
-pub fn activity_lifecycle_state(
-    row: &ActivityRow,
-    meta: Option<&ActivityDisplayMeta>,
-) -> &'static str {
-    let status_low = meta
-        .and_then(|m| m.tx_status.as_deref())
-        .unwrap_or(row.status.as_str())
-        .to_ascii_lowercase();
-    let row_low = row.status.to_ascii_lowercase();
-    let arc_low = meta
-        .and_then(|m| m.arc_status.as_deref())
-        .unwrap_or("")
-        .to_ascii_uppercase();
-    if status_low == "reorg_orphaned" || row_low == "reorg_orphaned" || row_low.contains("orphan") {
-        return "orphaned";
-    }
-    if arc_low == "DOUBLE_SPEND_ATTEMPTED" || meta.is_some_and(|m| m.conflict_txid.is_some()) {
-        return "invalidated";
-    }
-    if matches!(status_low.as_str(), "mined" | "confirmed" | "complete" | "completed")
-        || matches!(row_low.as_str(), "mined" | "confirmed" | "complete" | "completed")
-        || arc_low == "MINED"
-        || meta.and_then(|m| m.block_height).is_some_and(|h| h > 0)
-    {
-        return "settled";
-    }
-    let outbox_queued = meta
-        .and_then(|m| m.outbox_status.as_deref())
-        .is_some_and(|s| s.eq_ignore_ascii_case("queued"));
-    let retrying = outbox_queued || status_low == "queued" || row_low == "queued" || row_low.contains("retry");
-    let has_failure_reason = meta
-        .and_then(|m| m.failure_reason.as_deref())
-        .is_some_and(|s| !s.trim().is_empty());
-    if status_low == "invalidated"
-        || status_low == "proven_rejected"
-        || row_low == "invalidated"
-        || row_low == "proven_rejected"
-        || (arc_low == "REJECTED" && (!retrying || has_failure_reason))
-    {
-        return "invalidated";
-    }
-    if is_failed(row) {
-        return "failed";
-    }
-    if retrying && arc_low != "SEEN_ON_NETWORK" && status_low != "seen" {
-        return "retrying";
-    }
-    if status_low == "seen" || row_low == "seen" || arc_low == "SEEN_ON_NETWORK" {
-        return "seen";
-    }
-    if matches!(status_low.as_str(), "accepted" | "broadcast")
-        || matches!(row_low.as_str(), "accepted" | "broadcast")
-        || matches!(arc_low.as_str(), "STORED" | "ANNOUNCED_TO_NETWORK" | "SENT_TO_NETWORK")
-    {
-        return "sent";
-    }
-    if status_low == "signed" || row_low == "signed" || (is_pending(row) && row.txid.is_some()) {
-        return "signed";
-    }
-    // Fail closed: unknown or empty status defaults to unconfirmed/pending, never Confirmed (HC-S44-01).
-    "pending"
-}
-
-/// True when this transaction has a confirmed double-spend conflict (competing txid,
-/// flagged double-spent inputs, or ARC `DOUBLE_SPEND_ATTEMPTED`).
-pub fn activity_is_double_spent(
-    row: &ActivityRow,
-    meta: Option<&ActivityDisplayMeta>,
-) -> bool {
-    let arc = meta
-        .and_then(|m| m.arc_status.as_deref())
-        .unwrap_or("")
-        .to_ascii_uppercase();
-    let raw_reason = meta
-        .and_then(|m| m.failure_reason.as_deref())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    let _ = row;
-    meta.is_some_and(|m| m.conflict_txid.is_some() || !m.double_spent_outpoints.is_empty())
-        || arc == "DOUBLE_SPEND_ATTEMPTED"
-        || raw_reason.contains("double")
-        || raw_reason.contains("already spent")
-        || raw_reason.contains("utxo_spent")
-}
-
-fn is_incoming_or_mint(row: &ActivityRow, meta: Option<&ActivityDisplayMeta>) -> bool {
-    if !is_spent(row) {
-        return true;
-    }
-    let method = meta
-        .and_then(|m| m.method.as_deref())
-        .unwrap_or(row.kind.as_str())
-        .trim()
-        .to_ascii_lowercase();
-    method.contains("mint") || method.contains("issue")
-}
-
-/// Human-readable status label matching TS `settlementCopy.ts` / `activityRowState.ts`.
-pub fn activity_status_label(
-    row: &ActivityRow,
-    meta: Option<&ActivityDisplayMeta>,
-) -> String {
-    match activity_lifecycle_state(row, meta) {
-        "orphaned" => "Orphaned".into(),
-        "invalidated" => {
-            if activity_is_double_spent(row, meta) {
-                "Double-spent".into()
-            } else {
-                "Invalidated".into()
-            }
-        }
-        "failed" => "Failed".into(),
-        "retrying" => {
-            let attempts = meta.map(|m| m.outbox_attempts).unwrap_or(0);
-            if attempts > 0 {
-                format!("Retrying ({attempts})")
-            } else {
-                "Retrying broadcast".into()
-            }
-        }
-        "seen" => "Seen on network".into(),
-        "sent" => {
-            if is_incoming_or_mint(row, meta) {
-                "Unconfirmed".into()
-            } else {
-                "Sent".into()
-            }
-        }
-        "signed" => {
-            if is_incoming_or_mint(row, meta) {
-                "Unconfirmed".into()
-            } else {
-                "Signed".into()
-            }
-        }
-        "settled" => {
-            if let Some(h) = meta.and_then(|m| m.block_height) {
-                format!("Confirmed · block #{h}")
-            } else {
-                let row_low = row.status.to_ascii_lowercase();
-                if row_low == "complete" || row_low == "completed" {
-                    "Complete".into()
-                } else {
-                    "Confirmed".into()
-                }
-            }
-        }
-        _ => "Unconfirmed".into(),
-    }
-}
-
-/// Compact status text for the right-side state slot in the Activity list.
-/// Returns `None` for confirmed/settled rows so the row keeps its timestamp.
-pub fn activity_row_state_label(
-    row: &ActivityRow,
-    meta: Option<&ActivityDisplayMeta>,
-) -> Option<String> {
-    match activity_lifecycle_state(row, meta) {
-        "settled" => None,
-        _ => Some(activity_status_label(row, meta)),
-    }
-}
-
-/// Plain-language invalidation cause matching TS `humanInvalidationCause`.
-pub fn activity_invalidation_reason(
-    row: &ActivityRow,
-    meta: Option<&ActivityDisplayMeta>,
-) -> Option<String> {
-    if activity_lifecycle_state(row, meta) != "invalidated" {
-        return None;
-    }
-    let raw_reason = meta
-        .and_then(|m| m.failure_reason.as_deref())
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let low_reason = raw_reason.unwrap_or("").to_ascii_lowercase();
-    if activity_is_double_spent(row, meta) || low_reason.contains("conflict") {
-        return Some(
-            "Another transaction already spent one or more of these coins. This transaction was automatically voided and its conflicting input(s) are flagged as double-spent.".into(),
-        );
-    }
-    if raw_reason.is_some_and(handcash_net::is_transient_arcade_reason) {
-        return Some(
-            "A broadcast node was temporarily syncing and could not accept unmined transactions. Retry broadcast to submit via another node.".into(),
-        );
-    }
-    if low_reason.contains("missing inputs") || low_reason.contains("parent") {
-        return Some("This transaction spent change from an earlier transaction that was rejected.".into());
-    }
-    Some(
-        raw_reason
-            .unwrap_or("The network rejected this transaction.")
-            .to_string(),
-    )
-}
+pub use crate::activity_display::{
+    activity_invalidation_reason, activity_is_double_spent, activity_lifecycle_state,
+    activity_row_state_label, activity_status_label,
+};
 
 /// True when the transaction is confirmed/mined on chain (and not reorg-orphaned).
 pub fn activity_is_confirmed(
@@ -1251,7 +1058,7 @@ pub fn activity_row_title(row: &ActivityRow, meta: Option<&ActivityDisplayMeta>)
             return row.title.trim().to_string();
         }
         return if row.txid.is_some() {
-            "Unconfirmed".into()
+            "Sent BSV".into()
         } else {
             "Sending…".into()
         };
@@ -1262,7 +1069,7 @@ pub fn activity_row_title(row: &ActivityRow, meta: Option<&ActivityDisplayMeta>)
             return format!("Receiving {n}…");
         }
         return if row.txid.is_some() {
-            "Unconfirmed".into()
+            "Received BSV".into()
         } else {
             "Receiving…".into()
         };
@@ -4562,9 +4369,9 @@ mod activity_subcomponent_tests {
         assert_eq!(activity_lifecycle_state(&unrecognized_row, None), "pending");
         assert_eq!(activity_status_label(&unrecognized_row, None), "Unconfirmed");
         let pending_row = row("payment", "out", -5000, "pending", "Outgoing", None, None);
-        assert_eq!(activity_lifecycle_state(&pending_row, None), "signed");
-        assert_eq!(activity_status_label(&pending_row, None), "Signed");
-        // Incoming and minted items in broadcast/accepted state must not say Sent.
+        assert_eq!(activity_lifecycle_state(&pending_row, None), "sent");
+        assert_eq!(activity_status_label(&pending_row, None), "Sent");
+        // Canonical progression: Sent -> Seen on chain -> Confirmed.
         let outgoing_sent = row("payment", "out", -5000, "broadcast", "Outgoing", None, None);
         assert_eq!(activity_status_label(&outgoing_sent, None), "Sent");
         assert_eq!(crate::activity_display::activity_status_label(&outgoing_sent, None), "Sent");
@@ -4576,8 +4383,8 @@ mod activity_subcomponent_tests {
             arc_status: Some("SENT_TO_NETWORK".into()),
             ..Default::default()
         };
-        assert_eq!(activity_status_label(&incoming_item, Some(&incoming_item_meta)), "Unconfirmed");
-        assert_eq!(crate::activity_display::activity_status_label(&incoming_item, Some(&incoming_item_meta)), "Unconfirmed");
+        assert_eq!(activity_status_label(&incoming_item, Some(&incoming_item_meta)), "Sent");
+        assert_eq!(crate::activity_display::activity_status_label(&incoming_item, Some(&incoming_item_meta)), "Sent");
         let minted_item = row("bnt-mint", "out", -120, "broadcast", "Candy Cane", None, None);
         let minted_item_meta = ActivityDisplayMeta {
             is_item: true,
@@ -4587,8 +4394,8 @@ mod activity_subcomponent_tests {
             arc_status: Some("SENT_TO_NETWORK".into()),
             ..Default::default()
         };
-        assert_eq!(activity_status_label(&minted_item, Some(&minted_item_meta)), "Unconfirmed");
-        assert_eq!(crate::activity_display::activity_status_label(&minted_item, Some(&minted_item_meta)), "Unconfirmed");
+        assert_eq!(activity_status_label(&minted_item, Some(&minted_item_meta)), "Sent");
+        assert_eq!(crate::activity_display::activity_status_label(&minted_item, Some(&minted_item_meta)), "Sent");
         // Stale arc_status=REJECTED on an actively queued row with no failure_reason stays retrying.
         let queued_stale_rej = row("sweep", "out", -206, "queued", "Vault sweep", None, None);
         let queued_stale_meta = ActivityDisplayMeta {

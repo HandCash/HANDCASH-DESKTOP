@@ -7596,7 +7596,9 @@ impl AppServices {
                     | "queued"
                     | "accepted"
             );
-            if authoritative && (row_low != "mined" || lc_low == "reorg_orphaned") {
+            let downgrade_from_seen = row_low == "seen"
+                && matches!(lc_low.as_str(), "accepted" | "queued");
+            if authoritative && !downgrade_from_seen && (row_low != "mined" || lc_low == "reorg_orphaned") {
                 row.status = lc.status.clone();
             }
         }
