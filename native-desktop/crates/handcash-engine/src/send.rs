@@ -4062,6 +4062,9 @@ fn load_and_validate_collectable_tips(
             "Select at least one collectable first.".into(),
         ));
     }
+    // Release any expired reservations before validating collectable states so a crashed
+    // or timed-out prior burn/transfer does not leave items falsely reported as spent.
+    let _ = store.release_expired_reservations(now_ms());
     let rows = store.get_utxos_by_outpoints(&normalized)?;
     let by_op: HashMap<String, UtxoRecord> = rows
         .into_iter()
@@ -4074,6 +4077,11 @@ fn load_and_validate_collectable_tips(
                 "Collectable is no longer in this wallet: {op}"
             )));
         };
+        if rec.state == UtxoState::Reserved {
+            return Err(EngineError::InvalidParam(format!(
+                "Collectable is currently reserved by an in-progress transaction. Wait a moment and try again: {op}"
+            )));
+        }
         if rec.state != UtxoState::Spendable {
             return Err(EngineError::InvalidParam(format!(
                 "Collectable is no longer unspent: {op}"
@@ -4888,6 +4896,35 @@ mod tests {
             ))
             .unwrap_err();
         assert!(err.to_string().contains("no longer unspent"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_collectable_tips_releases_expired_and_reports_active_reservation() {
+        let dir = temp_dir("burn-reserved");
+        let engine = WalletEngine::open(&dir, true).unwrap();
+        let root = SecretKeyBytes::from_hex(&"45".repeat(32)).unwrap();
+        let deriver = KeyDeriver::new(root);
+        let account_id = format!("test:{}", deriver.identity_key_hex().unwrap());
+        let act = engine.activate_account(&account_id).unwrap();
+        let (ops, _, _) = seed_funding_and_1sat_items(&engine, &deriver, 1, true);
+        let store = engine.active_store_for(&account_id, act.generation).unwrap();
+
+        // Active (unexpired) reservation reports a clear in-progress message, not 'no longer unspent'.
+        let now = now_ms();
+        store.reserve_utxos("active-burn", &ops, now, 60_000).unwrap();
+        let err = load_and_validate_collectable_tips(&store, &ops).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("currently reserved"), "unexpected error: {msg}");
+        assert!(!msg.contains("no longer unspent"));
+        store.release_reservation("active-burn", now).unwrap();
+
+        // Expired reservation is automatically released and validation succeeds.
+        store.reserve_utxos("expired-burn", &ops, now - 120_000, 1_000).unwrap();
+        let tips = load_and_validate_collectable_tips(&store, &ops).unwrap();
+        assert_eq!(tips.len(), 1);
+        assert_eq!(tips[0].outpoint, ops[0]);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

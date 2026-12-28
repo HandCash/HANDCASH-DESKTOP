@@ -23,6 +23,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 const MAX_LOCAL_BEEF_UPGRADE_STEPS: usize = 128;
+const MAX_LOCAL_BEEF_UPGRADE_TXS: usize = 128;
+const MAX_LOCAL_BEEF_UPGRADE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_HYDRATE_BEEF_BYTES: usize = 16 * 1024 * 1024;
 const NETWORK_UPGRADE_BUDGET: Duration = Duration::from_millis(3_000);
 const FRESH_TX_SKIP_MS: i64 = 15_000;
@@ -41,6 +43,8 @@ pub fn upgrade_beef_from_local_store(
     beef.link_matching_bumps();
     let mut checked: HashSet<String> = HashSet::new();
     let mut any_upgraded = false;
+    let mut merged_missing_txs = 0usize;
+    let mut merged_missing_bytes = 0usize;
 
     for _ in 0..MAX_LOCAL_BEEF_UPGRADE_STEPS {
         let (unproven, missing) = beef.closure_unproven_and_missing(roots);
@@ -92,28 +96,55 @@ pub fn upgrade_beef_from_local_store(
         }
 
         for id in missing {
+            if beef.txs.len() >= MAX_LOCAL_BEEF_UPGRADE_TXS
+                || merged_missing_txs >= MAX_LOCAL_BEEF_UPGRADE_TXS
+                || merged_missing_bytes >= MAX_LOCAL_BEEF_UPGRADE_BYTES
+            {
+                break;
+            }
             if !checked.insert(id.clone()) {
                 continue;
             }
+            let remaining_bytes = MAX_LOCAL_BEEF_UPGRADE_BYTES.saturating_sub(merged_missing_bytes);
             let mut added = false;
             if let Ok(Some((kind, bytes))) =
-                store.get_tx_source_bytes_capped(&id, MAX_HYDRATE_BEEF_BYTES)
+                store.get_tx_source_bytes_capped(&id, remaining_bytes)
             {
                 if kind == "beef" {
                     if let Ok(mut parsed) = Beef::from_bytes(&bytes) {
                         parsed.link_matching_bumps();
                         if parsed.find_tx(&id).is_some() {
-                            beef.merge_beef(parsed);
-                            added = true;
+                            let candidate = if parsed.has_matching_bump(&id) {
+                                parsed
+                                    .to_atomic_bytes(&id)
+                                    .ok()
+                                    .and_then(|compact| Beef::from_bytes(&compact).ok())
+                                    .unwrap_or(parsed)
+                            } else {
+                                parsed
+                            };
+                            if candidate.has_matching_bump(&id)
+                                || beef.txs.len().saturating_add(candidate.txs.len())
+                                    <= MAX_LOCAL_BEEF_UPGRADE_TXS
+                            {
+                                merged_missing_txs = merged_missing_txs.saturating_add(candidate.txs.len().max(1));
+                                merged_missing_bytes = merged_missing_bytes.saturating_add(bytes.len());
+                                beef.merge_beef(candidate);
+                                added = true;
+                            }
                         }
                     }
                 } else if beef.merge_raw_tx(&bytes).is_ok() {
+                    merged_missing_txs = merged_missing_txs.saturating_add(1);
+                    merged_missing_bytes = merged_missing_bytes.saturating_add(bytes.len());
                     added = true;
                 }
             }
             if !added {
                 if let Ok(Some(raw)) = store.get_tx_raw_bytes(&id) {
-                    if beef.merge_raw_tx(&raw).is_ok() {
+                    if raw.len() <= remaining_bytes && beef.merge_raw_tx(&raw).is_ok() {
+                        merged_missing_txs = merged_missing_txs.saturating_add(1);
+                        merged_missing_bytes = merged_missing_bytes.saturating_add(raw.len());
                         added = true;
                     }
                 }
@@ -187,12 +218,12 @@ pub async fn upgrade_unproven_beef_from_network(
     if initial_unproven.is_empty() {
         return false;
     }
-    let current_len = if roots.len() == 1 {
-        beef.to_atomic_bytes(&roots[0]).map(|b| b.len()).unwrap_or(0)
-    } else {
-        beef.to_bytes().map(|b| b.len()).unwrap_or(0)
-    };
-    let is_bloated = current_len > BLOAT_UPGRADE_THRESHOLD_BYTES || initial_unproven.len() > 2;
+    let is_bloated = initial_unproven.len() > 2
+        || if roots.len() == 1 {
+            beef.to_atomic_bytes(&roots[0]).map(|b| b.len()).unwrap_or(0)
+        } else {
+            beef.to_bytes().map(|b| b.len()).unwrap_or(0)
+        } > BLOAT_UPGRADE_THRESHOLD_BYTES;
     let meta_map = store
         .list_tx_funding_meta(&initial_unproven)
         .unwrap_or_default();
@@ -1911,6 +1942,30 @@ mod tests {
         assert!(
             store.list_due_outbox(9_999_999, 32).unwrap().is_empty(),
             "HC-S11-01: noSend commit must never enqueue durable broadcast outbox"
+        );
+        let _ = std::fs::remove_file(store.path());
+    }
+
+    #[test]
+    fn upgrade_beef_from_local_store_respects_tx_and_byte_caps() {
+        let store = temp_store("local-upgrade-cap");
+        let mut prev_txid = "11".repeat(32);
+        let mut tip_raw = Vec::new();
+        let mut tip_txid = String::new();
+        for i in 0..(MAX_LOCAL_BEEF_UPGRADE_TXS + 30) {
+            let (txid, raw) = make_test_tx(&prev_txid, 0, 1_000 + i as u64);
+            store.upsert_tx_blob(&txid, "raw_tx", &raw, 1_000).unwrap();
+            prev_txid = txid.clone();
+            tip_txid = txid;
+            tip_raw = raw;
+        }
+        let mut beef = Beef::default();
+        beef.merge_raw_tx(&tip_raw).unwrap();
+        upgrade_beef_from_local_store(&store, &mut beef, std::slice::from_ref(&tip_txid));
+        assert!(
+            beef.txs.len() <= MAX_LOCAL_BEEF_UPGRADE_TXS,
+            "local BEEF upgrade must cap merged unproven ancestors (got {})",
+            beef.txs.len()
         );
         let _ = std::fs::remove_file(store.path());
     }
