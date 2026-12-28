@@ -23,6 +23,8 @@ public class HandCashActivity extends GameActivity {
 
     private static native void nativeSetAppPaths(String filesDir, String noBackupDir);
 
+    private static native void nativeOnResume();
+
     private static native void nativeSetViewportInsets(
             float safeTop,
             float safeRight,
@@ -61,5 +63,11 @@ public class HandCashActivity extends GameActivity {
             return windowInsets;
         });
         ViewCompat.requestApplyInsets(decor);
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        nativeOnResume();
     }
 }

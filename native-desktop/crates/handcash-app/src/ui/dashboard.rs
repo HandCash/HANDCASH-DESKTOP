@@ -236,7 +236,11 @@ pub fn Dashboard(
             open_menu.set(None);
         }
     }
-    let (display_snap, balance_known) = if is_viewing {
+    let active_held_here = !snap
+        .vault_accounts
+        .iter()
+        .any(|r| r.index == live_profile.account_index && !r.held_here);
+    let (display_snap, balance_known) = if is_viewing || !active_held_here {
         let (vs, known) = crate::native_services::read_viewed_account_snapshot_with_overlay(
             &services,
             &display_profile,
@@ -249,7 +253,7 @@ pub fn Dashboard(
         );
         (vs, known)
     } else {
-        (snap.clone(), true)
+        (snap.clone(), snap.sync.balance_known)
     };
     let pending_perm = permissions::use_pending_permission();
     let local_approval_req = local_approval.request.read().clone();
@@ -573,7 +577,17 @@ pub fn Dashboard(
                                                 ChainMark { coin: selected_coin.as_str(), size: 22, symbol_only: true }
                                             }
                                         }
-                                        if cur == DisplayCurrency::Bsv {
+                                        if display_snap.sync.syncing_balance
+                                            && !balance_known
+                                            && display_snap.balance.displayed_sats == 0
+                                        {
+                                            span {
+                                                class: "balance-loading-placeholder",
+                                                "data-aeon-state": "syncing",
+                                                style: "opacity:0.45;",
+                                                "--.--"
+                                            }
+                                        } else if cur == DisplayCurrency::Bsv {
                                             "{active_coin_amount}"
                                             if selected_coin != MarketCoin::Bsv {
                                                 span { class: "sr-only", " {selected_coin.code()}" }
@@ -583,6 +597,15 @@ pub fn Dashboard(
                                         }
                                     }
                                     span { class: "sr-only", ". {balance_toggle_title}" }
+                                }
+                                if display_snap.sync.syncing_balance && balance_known {
+                                    div {
+                                        class: "wallet-balance-sync-hairline",
+                                        "data-aeon-part": "balance-sync-hairline",
+                                        "data-aeon-state": "syncing",
+                                        aria_hidden: true,
+                                        style: "height:2px;width:48px;border-radius:1px;margin-top:4px;opacity:0.35;background:currentColor;",
+                                    }
                                 }
                                 if let Some(ref pending_lbl) = pending_ingestion_label {
                                     span {
@@ -1701,6 +1724,7 @@ pub fn Dashboard(
                                         "aria-hidden": if active_section != NavSection::Identity { Some("true") } else { None },
                                         panels::IdentityPanel {
                                             profile: display_profile.clone(),
+                                            snap: display_snap.clone(),
                                             toast,
                                         }
                                     }

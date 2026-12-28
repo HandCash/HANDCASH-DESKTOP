@@ -1022,6 +1022,51 @@ pub struct LegacyMigrationJob {
     pub updated_at_ms: i64,
 }
 
+/// Real in-flight background sync indicators projected onto `WalletSnapshot`.
+/// Driven strictly by atomic RAII guards in `AppServices` (never fake timers).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SyncIndicators {
+    pub syncing_balance: bool,
+    pub syncing_activity: bool,
+    pub syncing_profile: bool,
+    pub syncing_items: bool,
+    pub syncing_coins: bool,
+    pub balance_known: bool,
+}
+
+impl SyncIndicators {
+    pub fn any_syncing(&self) -> bool {
+        self.syncing_balance
+            || self.syncing_activity
+            || self.syncing_profile
+            || self.syncing_items
+            || self.syncing_coins
+    }
+}
+
+/// RAII guard for tracked background sync indicators; always decrements and notifies UI on drop.
+pub struct SyncScopeGuard {
+    balance: Option<Arc<std::sync::atomic::AtomicUsize>>,
+    activity: Option<Arc<std::sync::atomic::AtomicUsize>>,
+    profile: Option<Arc<std::sync::atomic::AtomicUsize>>,
+    items: Option<Arc<std::sync::atomic::AtomicUsize>>,
+    coins: Option<Arc<std::sync::atomic::AtomicUsize>>,
+    patch_tx: watch::Sender<u64>,
+}
+
+impl Drop for SyncScopeGuard {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering;
+        if let Some(ref c) = self.balance { c.fetch_sub(1, Ordering::AcqRel); }
+        if let Some(ref c) = self.activity { c.fetch_sub(1, Ordering::AcqRel); }
+        if let Some(ref c) = self.profile { c.fetch_sub(1, Ordering::AcqRel); }
+        if let Some(ref c) = self.items { c.fetch_sub(1, Ordering::AcqRel); }
+        if let Some(ref c) = self.coins { c.fetch_sub(1, Ordering::AcqRel); }
+        let next = self.patch_tx.borrow().wrapping_add(1);
+        let _ = self.patch_tx.send(next);
+    }
+}
+
 #[derive(Clone, Debug, Default, Eq)]
 pub struct WalletSnapshot {
     pub balance: BalanceSummary,
@@ -1043,6 +1088,7 @@ pub struct WalletSnapshot {
     pub bridge_https_url: String,
     pub engine_phase: u64,
     pub engine_generation: u64,
+    pub sync: SyncIndicators,
 }
 
 impl PartialEq for WalletSnapshot {
@@ -1058,6 +1104,7 @@ impl PartialEq for WalletSnapshot {
             && self.bridge_https_url == other.bridge_https_url
             && self.engine_phase == other.engine_phase
             && self.engine_generation == other.engine_generation
+            && self.sync == other.sync
             && (Arc::ptr_eq(&self.items, &other.items) || self.items == other.items)
             && (Arc::ptr_eq(&self.item_art, &other.item_art) || self.item_art == other.item_art)
             && (Arc::ptr_eq(&self.item_meta, &other.item_meta) || self.item_meta == other.item_meta)
@@ -2342,13 +2389,21 @@ pub struct AppServices {
     /// Per-coin dedup guard for in-flight `/coins/{id}/market_chart` fetches.
     market_chart_inflight: Mutex<HashSet<MarketCoin>>,
     /// Monotonic counter for debounced identity metadata syncs.
-    metadata_sync_seq: std::sync::atomic::AtomicU64,
+    metadata_sync_seq: Arc<std::sync::atomic::AtomicU64>,
     /// Monotonic counter for debounced automatic BRC-39 cloud uploads.
     history_upload_seq: std::sync::atomic::AtomicU64,
     /// Set after wallet mutations so the background service schedules a debounced cloud backup.
     history_backup_dirty: std::sync::atomic::AtomicBool,
     /// Optional base URL override for identity metadata sync (tests / local mock server).
     metadata_base_override: Mutex<Option<String>>,
+    /// In-flight atomic counters for per-area subtle loading indicators.
+    sync_balance_inflight: Arc<std::sync::atomic::AtomicUsize>,
+    sync_activity_inflight: Arc<std::sync::atomic::AtomicUsize>,
+    sync_profile_inflight: Arc<std::sync::atomic::AtomicUsize>,
+    sync_items_inflight: Arc<std::sync::atomic::AtomicUsize>,
+    sync_coins_inflight: Arc<std::sync::atomic::AtomicUsize>,
+    /// Throttle timestamp for foreground-resume catch-up sync (Android `onResume`).
+    last_resume_sync_ms: std::sync::atomic::AtomicI64,
     patch_tx: watch::Sender<u64>,
     theme_tx: watch::Sender<ResolvedTheme>,
     fx_tx: watch::Sender<FxRates>,
@@ -2487,10 +2542,16 @@ impl AppServices {
             market_rate_limited_until_ms: std::sync::atomic::AtomicI64::new(0),
             market_board_inflight: std::sync::atomic::AtomicBool::new(false),
             market_chart_inflight: Mutex::new(HashSet::new()),
-            metadata_sync_seq: std::sync::atomic::AtomicU64::new(0),
+            metadata_sync_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             history_upload_seq: std::sync::atomic::AtomicU64::new(0),
             history_backup_dirty: std::sync::atomic::AtomicBool::new(false),
             metadata_base_override: Mutex::new(None),
+            sync_balance_inflight: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            sync_activity_inflight: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            sync_profile_inflight: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            sync_items_inflight: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            sync_coins_inflight: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            last_resume_sync_ms: std::sync::atomic::AtomicI64::new(0),
             patch_tx,
             theme_tx,
             fx_tx,
@@ -3217,10 +3278,20 @@ impl AppServices {
 
     fn friends_storage_key(&self) -> String {
         if let Some(s) = self.current_session_summary() {
-            format!("{FRIENDS_STORAGE_KEY}:{}:{}", s.chain, s.identity_key)
+            crate::account_metadata::account_scoped_key(
+                FRIENDS_STORAGE_KEY,
+                &s.chain,
+                s.account_index,
+                &s.identity_key,
+            )
         } else {
             FRIENDS_STORAGE_KEY.to_string()
         }
+    }
+
+    fn friends_legacy_storage_key(&self) -> Option<String> {
+        self.current_session_summary()
+            .map(|s| format!("{FRIENDS_STORAGE_KEY}:{}:{}", s.chain, s.identity_key))
     }
 
     /// Read contacts from durable store (compatible 1:1 with `src/wallet/friends.ts`).
@@ -3229,6 +3300,7 @@ impl AppServices {
         let raw = self
             .durable
             .get(&scoped)
+            .or_else(|| self.friends_legacy_storage_key().and_then(|k| self.durable.get(&k)))
             .or_else(|| self.durable.get(FRIENDS_STORAGE_KEY));
         let mut list: Vec<FriendRecord> = raw
             .and_then(|s| serde_json::from_str::<Vec<FriendRecord>>(&s).ok())
@@ -3251,6 +3323,12 @@ impl AppServices {
             if ik.is_empty() {
                 continue;
             }
+            keys.push(crate::account_metadata::account_scoped_key(
+                FRIENDS_STORAGE_KEY,
+                chain,
+                acc.index,
+                ik,
+            ));
             keys.push(format!("{FRIENDS_STORAGE_KEY}:{chain}:{ik}"));
             let ik_lower = ik.to_ascii_lowercase();
             if ik_lower != ik {
@@ -3258,6 +3336,9 @@ impl AppServices {
             }
         }
         keys.push(self.friends_storage_key());
+        if let Some(leg) = self.friends_legacy_storage_key() {
+            keys.push(leg);
+        }
         keys.push(FRIENDS_STORAGE_KEY.to_string());
         for key in keys {
             let Some(raw) = self.durable.get(&key) else {
@@ -3310,9 +3391,19 @@ impl AppServices {
         };
 
         let scoped = self.friends_storage_key();
+        let legacy = self.friends_legacy_storage_key();
         let now = now_ms();
-        self.durable
-            .update_json::<Vec<FriendRecord>, _, _>(&scoped, Vec::new, |list| {
+        let res = self.durable
+            .update_json::<Vec<FriendRecord>, _, _>(
+                &scoped,
+                || {
+                    legacy
+                        .as_deref()
+                        .and_then(|k| self.durable.get(k))
+                        .and_then(|s| serde_json::from_str::<Vec<FriendRecord>>(&s).ok())
+                        .unwrap_or_default()
+                },
+                |list| {
                 if let Some(existing) = list.iter().find(|f| f.identity_key == identity_key) {
                     return Err(format!(
                         "Already in your friends list as {}.",
@@ -3329,7 +3420,11 @@ impl AppServices {
                 };
                 list.push(rec.clone());
                 Ok(rec)
-            })
+            });
+        if res.is_ok() {
+            self.schedule_account_metadata_sync();
+        }
+        res
     }
 
     /// Save (or backfill handle/messagebox metadata on) a cryptographically verified
@@ -3367,9 +3462,19 @@ impl AppServices {
             .filter(|s| handcash_shell::bridge_protocol::is_allowed_https_or_loopback_url(s))
             .map(ToString::to_string);
         let scoped = self.friends_storage_key();
+        let legacy = self.friends_legacy_storage_key();
         let now = now_ms();
-        self.durable
-            .update_json::<Vec<FriendRecord>, _, _>(&scoped, Vec::new, |list| {
+        let res = self.durable
+            .update_json::<Vec<FriendRecord>, _, _>(
+                &scoped,
+                || {
+                    legacy
+                        .as_deref()
+                        .and_then(|k| self.durable.get(k))
+                        .and_then(|s| serde_json::from_str::<Vec<FriendRecord>>(&s).ok())
+                        .unwrap_or_default()
+                },
+                |list| {
                 if let Some(existing) = list
                     .iter_mut()
                     .find(|f| f.identity_key.trim().eq_ignore_ascii_case(&norm_ik))
@@ -3401,7 +3506,11 @@ impl AppServices {
                 };
                 list.push(rec.clone());
                 Ok(rec)
-            })
+            });
+        if res.is_ok() {
+            self.schedule_account_metadata_sync();
+        }
+        res
     }
 
     pub fn update_friend_label(&self, id: &str, new_label: &str) -> Result<FriendRecord, String> {
@@ -3410,8 +3519,18 @@ impl AppServices {
             return Err("Contact name cannot be empty.".into());
         }
         let scoped = self.friends_storage_key();
-        self.durable
-            .update_json::<Vec<FriendRecord>, _, _>(&scoped, Vec::new, |list| {
+        let legacy = self.friends_legacy_storage_key();
+        let res = self.durable
+            .update_json::<Vec<FriendRecord>, _, _>(
+                &scoped,
+                || {
+                    legacy
+                        .as_deref()
+                        .and_then(|k| self.durable.get(k))
+                        .and_then(|s| serde_json::from_str::<Vec<FriendRecord>>(&s).ok())
+                        .unwrap_or_default()
+                },
+                |list| {
                 let Some(pos) = list.iter().position(|f| f.id == id) else {
                     return Err("Friend not found.".into());
                 };
@@ -3420,32 +3539,68 @@ impl AppServices {
                 }
                 list[pos].label = trimmed.to_string();
                 Ok(list[pos].clone())
-            })
+            });
+        if res.is_ok() {
+            self.schedule_account_metadata_sync();
+        }
+        res
     }
 
     pub fn remove_friend(&self, id: &str) -> Result<(), String> {
         let scoped = self.friends_storage_key();
-        self.durable
-            .update_json::<Vec<FriendRecord>, _, _>(&scoped, Vec::new, |list| {
-                let before = list.len();
-                list.retain(|f| f.id != id);
-                if list.len() == before {
+        let legacy = self.friends_legacy_storage_key();
+        let removed_ik = self.durable
+            .update_json::<Vec<FriendRecord>, _, _>(
+                &scoped,
+                || {
+                    legacy
+                        .as_deref()
+                        .and_then(|k| self.durable.get(k))
+                        .and_then(|s| serde_json::from_str::<Vec<FriendRecord>>(&s).ok())
+                        .unwrap_or_default()
+                },
+                |list| {
+                let Some(pos) = list.iter().position(|f| f.id == id) else {
                     return Err("Friend not found.".into());
-                }
-                Ok(())
-            })
+                };
+                let ik = list.remove(pos).identity_key;
+                Ok(ik)
+            })?;
+        if let Some(s) = self.current_session_summary() {
+            crate::account_metadata::record_account_tombstone(
+                &self.durable,
+                &s.chain,
+                s.account_index,
+                &s.identity_key,
+                "friends",
+                &removed_ik,
+            );
+        }
+        self.schedule_account_metadata_sync();
+        Ok(())
     }
 
     fn connected_apps_storage_key(&self) -> String {
         if let Some(s) = self.current_session_summary() {
+            crate::account_metadata::account_scoped_key(
+                CONNECTED_APPS_STORAGE_KEY,
+                &s.chain,
+                s.account_index,
+                &s.identity_key,
+            )
+        } else {
+            CONNECTED_APPS_STORAGE_KEY.to_string()
+        }
+    }
+
+    fn connected_apps_legacy_storage_key(&self) -> Option<String> {
+        self.current_session_summary().map(|s| {
             format!(
                 "{CONNECTED_APPS_STORAGE_KEY}:{}:{}",
                 s.chain,
                 s.identity_key.trim().to_ascii_lowercase()
             )
-        } else {
-            CONNECTED_APPS_STORAGE_KEY.to_string()
-        }
+        })
     }
 
     /// Read persisted BRC-73/116 monthly spendingAuthorization grant keyed by (canonical_origin, account).
@@ -3484,6 +3639,7 @@ impl AppServices {
                 Ok(())
             },
         );
+        self.schedule_account_metadata_sync();
     }
 
     /// Sum satoshis spent (settled + in-flight) by (canonical_origin, account) since since_ms.
@@ -3499,16 +3655,30 @@ impl AppServices {
 
     fn auto_pay_storage_key(&self) -> String {
         if let Some(s) = self.current_session_summary() {
-            format!("{AUTO_PAY_STORAGE_KEY}:{}:{}", s.chain, s.identity_key.trim().to_ascii_lowercase())
+            crate::account_metadata::account_scoped_key(
+                AUTO_PAY_STORAGE_KEY,
+                &s.chain,
+                s.account_index,
+                &s.identity_key,
+            )
         } else {
             AUTO_PAY_STORAGE_KEY.to_string()
         }
     }
 
+    fn auto_pay_legacy_storage_key(&self) -> Option<String> {
+        self.current_session_summary().map(|s| {
+            format!("{AUTO_PAY_STORAGE_KEY}:{}:{}", s.chain, s.identity_key.trim().to_ascii_lowercase())
+        })
+    }
+
     /// Read persisted BRC-100 auto-pay settings keyed by (canonical_origin, account).
     pub fn get_auto_pay_settings(&self, origin: &str) -> Option<AutoPayRecord> {
         let scoped = self.auto_pay_storage_key();
-        let raw = self.durable.get(&scoped)?;
+        let raw = self
+            .durable
+            .get(&scoped)
+            .or_else(|| self.auto_pay_legacy_storage_key().and_then(|k| self.durable.get(&k)))?;
         let map: std::collections::HashMap<String, AutoPayRecord> = serde_json::from_str(&raw).ok()?;
         let canon = crate::brc100_native::canonical_origin_grant_key(origin);
         map.get(&canon).cloned()
@@ -3532,13 +3702,20 @@ impl AppServices {
             }
         }
         let scoped = self.auto_pay_storage_key();
+        let legacy = self.auto_pay_legacy_storage_key();
         let canon = crate::brc100_native::canonical_origin_grant_key(origin);
         let safe_usd = if enabled { max_usd } else if max_usd.is_finite() && max_usd > 0.0 { max_usd } else { 0.0 };
         let safe_hours = if enabled { window_hours } else { window_hours.min(744) };
         self.durable
             .update_json::<std::collections::HashMap<String, AutoPayRecord>, _, _>(
                 &scoped,
-                std::collections::HashMap::new,
+                || {
+                    legacy
+                        .as_deref()
+                        .and_then(|k| self.durable.get(k))
+                        .and_then(|s| serde_json::from_str::<std::collections::HashMap<String, AutoPayRecord>>(&s).ok())
+                        .unwrap_or_default()
+                },
                 |map| {
                     map.insert(
                         canon,
@@ -3553,6 +3730,7 @@ impl AppServices {
                 },
             )
             .map_err(|_| "Failed to save auto-pay settings.".to_string())?;
+        self.schedule_account_metadata_sync();
         self.notify_snapshot_changed();
         Ok(())
     }
@@ -3566,7 +3744,10 @@ impl AppServices {
                 }
             }
         }
-        let raw = self.durable.get(&scoped);
+        let raw = self
+            .durable
+            .get(&scoped)
+            .or_else(|| self.connected_apps_legacy_storage_key().and_then(|k| self.durable.get(&k)));
         let mut list: Vec<ConnectedAppRecord> = raw
             .and_then(|s| serde_json::from_str::<Vec<ConnectedAppRecord>>(&s).ok())
             .unwrap_or_default();
@@ -3585,7 +3766,7 @@ impl AppServices {
         entries
     }
 
-    fn invalidate_connected_apps_cache(&self) {
+    pub(crate) fn invalidate_connected_apps_cache(&self) {
         if let Ok(mut cache) = self.connected_apps_cache.lock() {
             *cache = None;
         }
@@ -3617,24 +3798,45 @@ impl AppServices {
 
     pub fn save_connected_app(&self, record: ConnectedAppRecord) -> Result<(), String> {
         let scoped = self.connected_apps_storage_key();
+        let legacy = self.connected_apps_legacy_storage_key();
         let norm = crate::brc100_native::canonical_origin_grant_key(&record.origin);
         self.durable
-            .update_json::<Vec<ConnectedAppRecord>, _, _>(&scoped, Vec::new, |list| {
+            .update_json::<Vec<ConnectedAppRecord>, _, _>(
+                &scoped,
+                || {
+                    legacy
+                        .as_deref()
+                        .and_then(|k| self.durable.get(k))
+                        .and_then(|s| serde_json::from_str::<Vec<ConnectedAppRecord>>(&s).ok())
+                        .unwrap_or_default()
+                },
+                |list| {
                 list.retain(|a| crate::brc100_native::canonical_origin_grant_key(&a.origin) != norm);
                 list.insert(0, record);
                 Ok(())
             })
             .map_err(|_| "Failed to save connected apps.".to_string())?;
         self.invalidate_connected_apps_cache();
+        self.schedule_account_metadata_sync();
         self.notify_snapshot_changed();
         Ok(())
     }
 
     pub fn set_connected_app_accept_incoming(&self, origin: &str, enabled: bool) -> Result<(), String> {
         let scoped = self.connected_apps_storage_key();
+        let legacy = self.connected_apps_legacy_storage_key();
         let norm = crate::brc100_native::canonical_origin_grant_key(origin);
         self.durable
-            .update_json::<Vec<ConnectedAppRecord>, _, _>(&scoped, Vec::new, |list| {
+            .update_json::<Vec<ConnectedAppRecord>, _, _>(
+                &scoped,
+                || {
+                    legacy
+                        .as_deref()
+                        .and_then(|k| self.durable.get(k))
+                        .and_then(|s| serde_json::from_str::<Vec<ConnectedAppRecord>>(&s).ok())
+                        .unwrap_or_default()
+                },
+                |list| {
                 let mut updated = false;
                 for app in list.iter_mut() {
                     if crate::brc100_native::canonical_origin_grant_key(&app.origin) == norm {
@@ -3648,17 +3850,28 @@ impl AppServices {
                 Ok(())
             })?;
         self.invalidate_connected_apps_cache();
+        self.schedule_account_metadata_sync();
         self.notify_snapshot_changed();
         Ok(())
     }
 
     pub fn revoke_connected_app(&self, origin: &str) -> Result<(), String> {
         let scoped = self.connected_apps_storage_key();
+        let legacy = self.connected_apps_legacy_storage_key();
         let norm = crate::brc100_native::canonical_origin_grant_key(origin);
         crate::brc100_native::revoke_session_grant(origin);
         crate::brc100_native::purge_origin_spending_state(self, origin);
         self.durable
-            .update_json::<Vec<ConnectedAppRecord>, _, _>(&scoped, Vec::new, |list| {
+            .update_json::<Vec<ConnectedAppRecord>, _, _>(
+                &scoped,
+                || {
+                    legacy
+                        .as_deref()
+                        .and_then(|k| self.durable.get(k))
+                        .and_then(|s| serde_json::from_str::<Vec<ConnectedAppRecord>>(&s).ok())
+                        .unwrap_or_default()
+                },
+                |list| {
                 let before = list.len();
                 list.retain(|a| crate::brc100_native::canonical_origin_grant_key(&a.origin) != norm);
                 if list.len() == before {
@@ -3666,7 +3879,26 @@ impl AppServices {
                 }
                 Ok(())
             })?;
+        if let Some(s) = self.current_session_summary() {
+            crate::account_metadata::record_account_tombstone(
+                &self.durable,
+                &s.chain,
+                s.account_index,
+                &s.identity_key,
+                "connectedApps",
+                origin,
+            );
+            crate::account_metadata::record_account_tombstone(
+                &self.durable,
+                &s.chain,
+                s.account_index,
+                &s.identity_key,
+                "connectedApps",
+                &norm,
+            );
+        }
         self.invalidate_connected_apps_cache();
+        self.schedule_account_metadata_sync();
         if let Some(summary) = self.current_session_summary() {
             let name = norm.strip_prefix("www.").unwrap_or(&norm);
             self.record_wallet_event(
@@ -4137,6 +4369,82 @@ impl AppServices {
         });
     }
 
+    /// Begin a tracked background sync scope; clears automatically on drop so loading indicators
+    /// can never get stuck on error, cancellation, or panic.
+    pub fn begin_sync_scope(
+        &self,
+        balance: bool,
+        activity: bool,
+        profile: bool,
+        items: bool,
+        coins: bool,
+    ) -> SyncScopeGuard {
+        use std::sync::atomic::Ordering;
+        if balance { self.sync_balance_inflight.fetch_add(1, Ordering::AcqRel); }
+        if activity { self.sync_activity_inflight.fetch_add(1, Ordering::AcqRel); }
+        if profile { self.sync_profile_inflight.fetch_add(1, Ordering::AcqRel); }
+        if items { self.sync_items_inflight.fetch_add(1, Ordering::AcqRel); }
+        if coins { self.sync_coins_inflight.fetch_add(1, Ordering::AcqRel); }
+        self.notify_snapshot_changed();
+        SyncScopeGuard {
+            balance: balance.then(|| Arc::clone(&self.sync_balance_inflight)),
+            activity: activity.then(|| Arc::clone(&self.sync_activity_inflight)),
+            profile: profile.then(|| Arc::clone(&self.sync_profile_inflight)),
+            items: items.then(|| Arc::clone(&self.sync_items_inflight)),
+            coins: coins.then(|| Arc::clone(&self.sync_coins_inflight)),
+            patch_tx: self.patch_tx.clone(),
+        }
+    }
+
+    pub fn current_sync_indicators(&self, balance_known: bool) -> SyncIndicators {
+        use std::sync::atomic::Ordering;
+        SyncIndicators {
+            syncing_balance: self.sync_balance_inflight.load(Ordering::Acquire) > 0,
+            syncing_activity: self.sync_activity_inflight.load(Ordering::Acquire) > 0,
+            syncing_profile: self.sync_profile_inflight.load(Ordering::Acquire) > 0,
+            syncing_items: self.sync_items_inflight.load(Ordering::Acquire) > 0,
+            syncing_coins: self.sync_coins_inflight.load(Ordering::Acquire) > 0,
+            balance_known,
+        }
+    }
+
+    /// Triggered when the mobile (Android `onResume`) or desktop app returns to foreground.
+    /// Throttled to 2 s so initial launch `onCreate`->`onResume` does not double-fire.
+    pub fn on_app_resumed(self: &Arc<Self>) {
+        if self.is_network_disabled() || self.current_session_summary().is_none() {
+            return;
+        }
+        let now = now_ms();
+        let prev = self
+            .last_resume_sync_ms
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if now - prev < 2_000 {
+            return;
+        }
+        self.last_resume_sync_ms
+            .store(now, std::sync::atomic::Ordering::Relaxed);
+        let _ = self.engine.record_holding_serve_tick(now as u64);
+        let svc = Arc::clone(self);
+        self.engine.runtime_handle().spawn(async move {
+            if svc.is_network_disabled() || svc.current_session_summary().is_none() {
+                return;
+            }
+            let _guard = svc.begin_sync_scope(true, true, true, false, true);
+            let (_, _, _) = tokio::join!(
+                crate::native_services::reconcile_vault_holdings(&svc),
+                crate::native_services::sync_identity_metadata_now(&svc),
+                crate::coin_wallet::refresh_all_coin_wallets(&svc),
+            );
+            if svc.active_account_spend_refusal().is_none() {
+                let (_, _) = tokio::join!(
+                    crate::messagebox::poll_active_account_brc29_inbox(&svc),
+                    crate::messagebox::poll_active_account_bnt_inbox(&svc),
+                );
+                let _ = svc.sync_now_async().await;
+            }
+        });
+    }
+
     /// Start the BRC-249 background holding service (`startHoldingService` / `HOLDING_SERVE_MS` parity).
     /// Reconciles `holder.json` on unlock, then polls `account-holding` every 5 s for every locally
     /// held account so incoming `release-request`s from other devices are accepted and released
@@ -4160,6 +4468,11 @@ impl AppServices {
         let svc = Arc::clone(self);
         self.engine.runtime_handle().spawn(async move {
             if !svc.is_network_disabled() {
+                let svc_coins = Arc::clone(&svc);
+                svc.engine.runtime_handle().spawn(async move {
+                    let _coin_guard = svc_coins.begin_sync_scope(false, false, false, false, true);
+                    crate::coin_wallet::refresh_all_coin_wallets(&svc_coins).await;
+                });
                 crate::native_services::reconcile_vault_holdings(&svc).await;
             }
             let mut tick: u64 = 0;
@@ -4184,9 +4497,14 @@ impl AppServices {
                             crate::swap_settle::serve_swap_settle(&svc, false).await;
                         }
                     }
-                    // Refresh live non-BSV UTXO/Arc USDC balances and BRC-213 §7 coin-payment inbox every ~60 s.
+                    // Refresh live non-BSV UTXO/Arc USDC balances, metadata, and peer identities every ~60 s.
                     if tick % 12 == 0 {
-                        crate::coin_wallet::refresh_all_coin_wallets(&svc).await;
+                        if tick > 0 {
+                            let _coin_guard = svc.begin_sync_scope(false, false, false, false, true);
+                            crate::coin_wallet::refresh_all_coin_wallets(&svc).await;
+                            let _ = crate::native_services::sync_identity_metadata_now(&svc).await;
+                            let _ = crate::device_peer::sync_identities_from_connected_peers(&svc).await;
+                        }
                     }
                     tick = tick.wrapping_add(1);
                     // Re-check holder.json roughly every 5 minutes (60 * 5 s = HOLDING_WATCH_MS).
@@ -5655,6 +5973,8 @@ impl AppServices {
                 }
             }
         }
+        let balance_known = engine_has_state || loaded_from_toolbox || snap.balance.displayed_sats > 0;
+        snap.sync = self.current_sync_indicators(balance_known);
         if let Ok(mut cache) = self.snapshot_cache.lock() {
             if !cache.contains_key(&summary.account_id) && cache.len() >= 2 {
                 if let Some(evict_key) = cache.keys().find(|k| *k != &summary.account_id).cloned() {
@@ -5689,6 +6009,9 @@ impl AppServices {
                 snap.engine_phase = engine_phase;
                 snap.engine_generation = engine_generation;
                 snap.vault_accounts = vault_accounts;
+                snap.sync = self.current_sync_indicators(
+                    snap.sync.balance_known || snap.balance.displayed_sats > 0,
+                );
                 if let Ok(bal) = self
                     .engine
                     .read_balance_sync(&summary.account_id, summary.generation)
@@ -7162,17 +7485,27 @@ impl AppServices {
         res_cache: Option<&serde_json::Map<String, Value>>,
         art_cache: Option<&serde_json::Map<String, Value>>,
     ) {
-        let scoped = format!(
+        let scoped = crate::account_metadata::account_scoped_key(
+            APP_ACTIVITY_STORAGE_KEY,
+            &summary.chain,
+            summary.account_index,
+            &summary.identity_key,
+        );
+        let legacy = format!(
             "{APP_ACTIVITY_STORAGE_KEY}:{}:{}",
             summary.chain, summary.identity_key
         );
-        let raw = self.durable.get(&scoped).or_else(|| {
-            if summary.account_index == 0 {
-                self.durable.get(APP_ACTIVITY_STORAGE_KEY)
-            } else {
-                None
-            }
-        });
+        let raw = self
+            .durable
+            .get(&scoped)
+            .or_else(|| self.durable.get(&legacy))
+            .or_else(|| {
+                if summary.account_index == 0 {
+                    self.durable.get(APP_ACTIVITY_STORAGE_KEY)
+                } else {
+                    None
+                }
+            });
         let Some(raw) = raw else {
             rows.sort_by_key(|r| std::cmp::Reverse(r.sort_ts_ms));
             return;
@@ -8696,6 +9029,16 @@ impl AppServices {
 
     fn swap_records_storage_key(&self) -> Option<String> {
         let summary = self.current_session_summary()?;
+        Some(crate::account_metadata::account_scoped_key(
+            crate::swap_service::SWAP_RECORDS_KEY_BASE,
+            &summary.chain,
+            summary.account_index,
+            &summary.identity_key,
+        ))
+    }
+
+    fn swap_records_legacy_storage_key(&self) -> Option<String> {
+        let summary = self.current_session_summary()?;
         Some(format!(
             "{}:{}:{}:{}",
             crate::swap_service::SWAP_RECORDS_KEY_BASE,
@@ -8710,7 +9053,11 @@ impl AppServices {
         let Some(key) = self.swap_records_storage_key() else {
             return Vec::new();
         };
-        let Some(raw) = self.durable.get(&key) else {
+        let Some(raw) = self
+            .durable
+            .get(&key)
+            .or_else(|| self.swap_records_legacy_storage_key().and_then(|k| self.durable.get(&k)))
+        else {
             return Vec::new();
         };
         let mut list: Vec<crate::swap_service::SwapRecord> =
@@ -8724,9 +9071,16 @@ impl AppServices {
         let Some(key) = self.swap_records_storage_key() else {
             return;
         };
-        let _ = self.durable.update_json::<Vec<crate::swap_service::SwapRecord>, _, _>(
+        let legacy = self.swap_records_legacy_storage_key();
+        if self.durable.update_json::<Vec<crate::swap_service::SwapRecord>, _, _>(
             &key,
-            Vec::new,
+            || {
+                legacy
+                    .as_deref()
+                    .and_then(|k| self.durable.get(k))
+                    .and_then(|s| serde_json::from_str::<Vec<crate::swap_service::SwapRecord>>(&s).ok())
+                    .unwrap_or_default()
+            },
             |list| {
                 list.sort_by(|a, b| b.created_at.cmp(&a.created_at));
                 if let Some(pos) = list.iter().position(|r| r.id == record.id) {
@@ -8737,7 +9091,9 @@ impl AppServices {
                 list.truncate(50);
                 Ok(())
             },
-        );
+        ).is_ok() {
+            self.schedule_account_metadata_sync();
+        }
     }
 
     /// Validate a multi-coin send target and estimate its network fee in base units.
@@ -9122,16 +9478,25 @@ impl AppServices {
     }
 
     fn list_friends_for_account(&self, viewed_index: Option<u32>) -> Vec<FriendRecord> {
-        let scoped = if let Some(idx) = viewed_index {
+        let (scoped, legacy) = if let Some(idx) = viewed_index {
             self.view_account_summary(idx)
-                .map(|s| format!("{FRIENDS_STORAGE_KEY}:{}:{}", s.chain, s.identity_key))
-                .unwrap_or_else(|| self.friends_storage_key())
+                .map(|s| (
+                    crate::account_metadata::account_scoped_key(
+                        FRIENDS_STORAGE_KEY,
+                        &s.chain,
+                        s.account_index,
+                        &s.identity_key,
+                    ),
+                    Some(format!("{FRIENDS_STORAGE_KEY}:{}:{}", s.chain, s.identity_key)),
+                ))
+                .unwrap_or_else(|| (self.friends_storage_key(), self.friends_legacy_storage_key()))
         } else {
-            self.friends_storage_key()
+            (self.friends_storage_key(), self.friends_legacy_storage_key())
         };
         let raw = self
             .durable
             .get(&scoped)
+            .or_else(|| legacy.as_deref().and_then(|k| self.durable.get(k)))
             .or_else(|| self.durable.get(FRIENDS_STORAGE_KEY));
         let mut list: Vec<FriendRecord> = raw
             .and_then(|s| serde_json::from_str::<Vec<FriendRecord>>(&s).ok())
@@ -10440,12 +10805,16 @@ impl AppServices {
         let Some((chain, account_index, root_key, identity_key)) = ctx else {
             return;
         };
-        let _seq = self.metadata_sync_seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        let seq = self.metadata_sync_seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        let seq_ref = Arc::clone(&self.metadata_sync_seq);
         let durable = Arc::clone(&self.durable);
         let patch_tx = self.patch_tx.clone();
         let host_log = Arc::clone(&self.host_log);
         self.engine.runtime_handle().spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            if seq_ref.load(std::sync::atomic::Ordering::SeqCst) != seq {
+                return;
+            }
             match crate::account_metadata::sync_account_metadata_with_base(
                 &durable, &base, &chain, account_index, &root_key, &identity_key,
             )
@@ -10913,12 +11282,19 @@ impl AppServices {
 
     /// Read persisted durable appActivity entries for `summary`.
     pub fn read_app_activity_rows(&self, summary: &SessionSummary) -> Vec<Value> {
-        let scoped = format!(
+        let scoped = crate::account_metadata::account_scoped_key(
+            APP_ACTIVITY_STORAGE_KEY,
+            &summary.chain,
+            summary.account_index,
+            &summary.identity_key,
+        );
+        let legacy = format!(
             "{APP_ACTIVITY_STORAGE_KEY}:{}:{}",
             summary.chain, summary.identity_key
         );
         self.durable
             .get(&scoped)
+            .or_else(|| self.durable.get(&legacy))
             .and_then(|raw| serde_json::from_str::<Vec<Value>>(&raw).ok())
             .unwrap_or_default()
     }
@@ -10927,7 +11303,13 @@ impl AppServices {
     pub fn record_app_activity(&self, summary: &SessionSummary, mut entry: Value) {
         use std::sync::atomic::{AtomicU64, Ordering};
         static NEXT_ACT_SEQ: AtomicU64 = AtomicU64::new(1);
-        let scoped = format!(
+        let scoped = crate::account_metadata::account_scoped_key(
+            APP_ACTIVITY_STORAGE_KEY,
+            &summary.chain,
+            summary.account_index,
+            &summary.identity_key,
+        );
+        let legacy = format!(
             "{APP_ACTIVITY_STORAGE_KEY}:{}:{}",
             summary.chain, summary.identity_key
         );
@@ -10949,6 +11331,7 @@ impl AppServices {
         let mut list: Vec<Value> = self
             .durable
             .get(&scoped)
+            .or_else(|| self.durable.get(&legacy))
             .and_then(|raw| serde_json::from_str::<Vec<Value>>(&raw).ok())
             .unwrap_or_default();
         if !entry_id.is_empty() {
@@ -10961,6 +11344,7 @@ impl AppServices {
         if let Ok(serialized) = serde_json::to_string(&list) {
             let _ = self.durable.set(&scoped, &serialized, false);
         }
+        self.schedule_account_metadata_sync();
         self.notify_snapshot_changed();
     }
 
@@ -11208,6 +11592,35 @@ impl AppServices {
             // Always pull & merge identity-keyed Settings backups and saved imports even when
             // local chain state is already present and no backup URL was configured.
             self.spawn_identity_metadata_sync();
+            // Run an immediate fast catch-up pass (journals, BRC-29/BNT inboxes, chain sync)
+            // when held here so stale boots never wait 20 s for the first Lane 2 tick.
+            if !self.is_network_disabled() && self.active_account_spend_refusal().is_none() {
+                let svc_fast = Arc::clone(self);
+                self.engine.runtime_handle().spawn(async move {
+                    let _guard = svc_fast.begin_sync_scope(true, true, false, false, false);
+                    if let Some(history_base) = crate::native_services::resolved_history_base_url(&svc_fast) {
+                        let jctx = {
+                            let g = svc_fast.session.lock().unwrap_or_else(|e| e.into_inner());
+                            g.as_ref().map(|a| (
+                                a.summary.chain.clone(),
+                                a.deriver.root_key().clone(),
+                                a.summary.identity_key.clone(),
+                            ))
+                        };
+                        if let Some((chain, key, ik)) = jctx {
+                            let (_, _) = tokio::join!(
+                                crate::native_services::sync_custody_journal_with_base(&svc_fast, &history_base, &chain, &key, &ik),
+                                crate::native_services::sync_notice_journal_with_base(&svc_fast, &history_base, &chain, &key, &ik),
+                            );
+                        }
+                    }
+                    let (_, _) = tokio::join!(
+                        crate::messagebox::poll_active_account_brc29_inbox(&svc_fast),
+                        crate::messagebox::poll_active_account_bnt_inbox(&svc_fast),
+                    );
+                    let _ = svc_fast.sync_now_async().await;
+                });
+            }
             // Schedule a guarded automatic cloud history backup (skips if file-only or unchanged).
             self.schedule_history_backup_upload(60_000, false);
             return;
@@ -12683,7 +13096,15 @@ impl AppServices {
         }
 
         // 3. Re-surface previously owned/overwritten IPT handles from durable `handle-ipt:*` activity rows.
-        let mut act_keys = vec![format!("{APP_ACTIVITY_STORAGE_KEY}:{chain}:{identity_key}")];
+        let mut act_keys = vec![
+            crate::account_metadata::account_scoped_key(
+                APP_ACTIVITY_STORAGE_KEY,
+                chain,
+                account_index,
+                identity_key,
+            ),
+            format!("{APP_ACTIVITY_STORAGE_KEY}:{chain}:{identity_key}"),
+        ];
         let lower_act_key = format!("{APP_ACTIVITY_STORAGE_KEY}:{chain}:{ik_lower}");
         if lower_act_key != act_keys[0] {
             act_keys.push(lower_act_key);
@@ -13795,6 +14216,8 @@ impl AppServices {
             Ok(())
         });
 
+        self.schedule_account_metadata_sync();
+        self.notify_snapshot_changed();
         Ok(())
     }
 

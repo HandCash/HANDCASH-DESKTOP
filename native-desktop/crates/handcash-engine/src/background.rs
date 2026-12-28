@@ -229,12 +229,14 @@ pub fn spawn_background_runtime(
     });
 
     handle.spawn(async move {
-        let mut proof_tick = tokio::time::interval(Duration::from_secs(PROOF_POLL_SECS));
+        let mut proof_tick = tokio::time::interval_at(
+            tokio::time::Instant::now() + Duration::from_millis(400),
+            Duration::from_secs(PROOF_POLL_SECS),
+        );
         let mut sweep_tick = tokio::time::interval(Duration::from_secs(INBOX_SWEEP_IDLE_SECS));
         let mut seal_tick = tokio::time::interval(Duration::from_secs(DELTA_SEAL_SECS));
 
-        // Skip immediate burst on boot so unlock/paint gets full priority.
-        proof_tick.reset();
+        // Brief 400ms yield on boot lets unlock/first-paint finish while avoiding a 20s stall.
         sweep_tick.reset();
         seal_tick.reset();
         let _ = &suspension_gaps;

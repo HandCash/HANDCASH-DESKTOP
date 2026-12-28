@@ -1571,6 +1571,26 @@ pub fn ActivityFeed(
                         }
                     }),
                 }
+            } else if snap.sync.syncing_activity {
+                ul {
+                    class: "history-list history-list-loading",
+                    "data-aeon-part": "activity-skeleton",
+                    "data-aeon-state": "syncing",
+                    aria_busy: "true",
+                    for idx in 0..3usize {
+                        li {
+                            key: "sk-{idx}",
+                            class: "history-row history-row-skeleton",
+                            style: "display:flex;align-items:center;gap:12px;padding:12px 4px;opacity:0.35;",
+                            div { style: "width:36px;height:36px;border-radius:10px;background:currentColor;opacity:0.22;" }
+                            div { style: "flex:1;display:flex;flex-direction:column;gap:6px;",
+                                div { style: "height:12px;width:42%;border-radius:4px;background:currentColor;opacity:0.28;" }
+                                div { style: "height:10px;width:28%;border-radius:4px;background:currentColor;opacity:0.18;" }
+                            }
+                            div { style: "height:12px;width:54px;border-radius:4px;background:currentColor;opacity:0.24;" }
+                        }
+                    }
+                }
             } else {
                 EmptyState {
                     icon: Some(rsx! { ActivityIcon { size: 28 } }),
@@ -1579,6 +1599,15 @@ pub fn ActivityFeed(
                 }
             }
         } else {
+            if snap.sync.syncing_activity {
+                div {
+                    class: "activity-updating-bar",
+                    "data-aeon-part": "activity-updating",
+                    "data-aeon-state": "syncing",
+                    style: "font-size:12px;opacity:0.65;padding:4px 2px 8px;",
+                    "Updating activity…"
+                }
+            }
             ul { class: "history-list",
                 for job in snap.migration_jobs.iter() {
                     {

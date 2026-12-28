@@ -214,9 +214,16 @@ pub fn project_dashboard(
         (amt, fiat)
     };
     let fiat_label = active_fiat_label.clone();
-    let primary_balance = match vm.currency {
-        DisplayCurrency::Bsv => active_coin_label.clone(),
-        DisplayCurrency::Usd => active_fiat_label.clone(),
+    let primary_balance = if vm.snap.sync.syncing_balance
+        && !vm.snap.sync.balance_known
+        && vm.snap.balance.displayed_sats == 0
+    {
+        "--.--".to_string()
+    } else {
+        match vm.currency {
+            DisplayCurrency::Bsv => active_coin_label.clone(),
+            DisplayCurrency::Usd => active_fiat_label.clone(),
+        }
     };
     let pending_ingestion_label: Option<String> = if vm.selected_coin == MarketCoin::Bsv
         && vm.snap.balance.pending_ingestion_sats > 0
@@ -254,7 +261,9 @@ pub fn project_dashboard(
                         .class("titlebar-actions")
                         .inline_style("display:flex;align-items:center;gap:8px;")
                         .children(|b, bar| {
-                            let status_label = if vm.snap.bridge_online {
+                            let status_label = if vm.snap.sync.any_syncing() {
+                                "Syncing…"
+                            } else if vm.snap.bridge_online {
                                 "Bridge online"
                             } else {
                                 "Offline"
@@ -1135,11 +1144,31 @@ fn project_section(
             b.h2(panel).inline_style("margin:0;font-size:16px;").text("Your activity");
             let migration_jobs = &vm.snap.migration_jobs;
             if vm.snap.activity.is_empty() && migration_jobs.is_empty() {
-                b.p(panel)
-                    .class("empty-state")
-                    .inline_style("opacity:0.75;font-size:13px;")
-                    .text("No activity yet.");
+                if vm.snap.sync.syncing_activity {
+                    b.div(panel)
+                        .attr("data-aeon-part", "activity-skeleton")
+                        .state("syncing")
+                        .inline_style("display:flex;flex-direction:column;gap:8px;padding:8px 0;opacity:0.45;")
+                        .children(|b, sk| {
+                            for _ in 0..3 {
+                                b.div(sk)
+                                    .inline_style("height:40px;border-radius:10px;background:rgba(128,128,128,0.14);");
+                            }
+                        });
+                } else {
+                    b.p(panel)
+                        .class("empty-state")
+                        .inline_style("opacity:0.75;font-size:13px;")
+                        .text("No activity yet.");
+                }
             } else {
+                if vm.snap.sync.syncing_activity {
+                    b.p(panel)
+                        .attr("data-aeon-part", "activity-updating")
+                        .state("syncing")
+                        .inline_style("margin:0 0 6px;font-size:12px;opacity:0.65;")
+                        .text("Updating activity…");
+                }
                 let now = now_ms();
                 let grouped_rows = crate::activity_display::group_bnt_mint_rows(
                     vm.snap.activity.iter().collect(),

@@ -212,6 +212,8 @@ pub struct AccountMetadataDocument {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub public_identities: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub own_identity_profile: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claimed_handles: Option<Vec<Value>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claimed_handle: Option<Value>,
@@ -1218,6 +1220,42 @@ fn merge_lww_value(a: Option<&Value>, b: Option<&Value>, ts_field: &str) -> Opti
     }
 }
 
+fn merge_swap_exolix(a: Option<&Value>, b: Option<&Value>) -> Option<Value> {
+    match (a, b) {
+        (None, None) => None,
+        (Some(Value::Array(la)), Some(Value::Array(lb))) => {
+            merge_records_by_id(Some(la.as_slice()), Some(lb.as_slice()), &["id"], None).map(|mut rows| {
+                rows.sort_by(|x, y| {
+                    let cx = x.get("createdAt").and_then(Value::as_i64).unwrap_or(0);
+                    let cy = y.get("createdAt").and_then(Value::as_i64).unwrap_or(0);
+                    cy.cmp(&cx)
+                });
+                rows.truncate(50);
+                Value::Array(rows)
+            })
+        }
+        (Some(Value::Array(la)), None) | (None, Some(Value::Array(la))) => Some(Value::Array(la.clone())),
+        _ => merge_lww_value(a, b, "updatedAt"),
+    }
+}
+
+fn merge_own_identity_profile(a: Option<&Value>, b: Option<&Value>) -> Option<Value> {
+    match (a, b) {
+        (None, None) => None,
+        (Some(x), None) | (None, Some(x)) => Some(x.clone()),
+        (Some(va), Some(vb)) => {
+            let sa = va.get("issuedAt").and_then(Value::as_str).unwrap_or("");
+            let sb = vb.get("issuedAt").and_then(Value::as_str).unwrap_or("");
+            if !sa.is_empty() || !sb.is_empty() {
+                return Some(if sb > sa { vb.clone() } else { va.clone() });
+            }
+            let ta = va.get("issuedAt").and_then(Value::as_i64).unwrap_or(0);
+            let tb = vb.get("issuedAt").and_then(Value::as_i64).unwrap_or(0);
+            Some(if tb > ta { vb.clone() } else { va.clone() })
+        }
+    }
+}
+
 fn merge_string_vecs(a: Option<&[String]>, b: Option<&[String]>) -> Option<Vec<String>> {
     if a.is_none() && b.is_none() { return None; }
     let mut set: BTreeSet<String> = BTreeSet::new();
@@ -1286,6 +1324,7 @@ pub fn merge_account_metadata_documents(
         auto_pay: merge_auto_pay(local.auto_pay.as_ref(), remote.auto_pay.as_ref()),
         spending_authorization: merge_spending_auth(local.spending_authorization.as_ref(), remote.spending_authorization.as_ref(), &tombstones.spending_authorization),
         public_identities: merge_public_identities(local.public_identities.as_ref(), remote.public_identities.as_ref()),
+        own_identity_profile: merge_own_identity_profile(local.own_identity_profile.as_ref(), remote.own_identity_profile.as_ref()),
         claimed_handles,
         claimed_handle,
         cloud_handle: merge_lww_value(local.cloud_handle.as_ref(), remote.cloud_handle.as_ref(), "claimedAt"),
@@ -1300,7 +1339,7 @@ pub fn merge_account_metadata_documents(
         market_receipts: merge_records_by_id(local.market_receipts.as_deref(), remote.market_receipts.as_deref(), &["id", "txid", "outpoint"], None),
         direct_offers: merge_records_by_id(local.direct_offers.as_deref(), remote.direct_offers.as_deref(), &["id", "offerId", "outpoint"], None),
         swap_custody: merge_lww_value(local.swap_custody.as_ref(), remote.swap_custody.as_ref(), "updatedAt"),
-        swap_exolix: merge_lww_value(local.swap_exolix.as_ref(), remote.swap_exolix.as_ref(), "updatedAt"),
+        swap_exolix: merge_swap_exolix(local.swap_exolix.as_ref(), remote.swap_exolix.as_ref()),
         swap_settle: merge_lww_value(local.swap_settle.as_ref(), remote.swap_settle.as_ref(), "updatedAt"),
         arc_usdc_wrap: merge_lww_value(local.arc_usdc_wrap.as_ref(), remote.arc_usdc_wrap.as_ref(), "updatedAt"),
         wallet_config: merge_wallet_config(local.wallet_config.as_ref(), remote.wallet_config.as_ref()),
@@ -1555,6 +1594,29 @@ pub fn export_account_metadata(
         None,
         &tombstones.notes,
     );
+    let public_identities = read_json_value(durable, &pub_id_key);
+    let presented_ik = public_identities
+        .as_ref()
+        .and_then(|v| v.get("presented").and_then(Value::as_str))
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| ik.clone());
+    let own_identity_profile = read_json_value(durable, &format!("handcash.identityProfiles.v1:{ch}:{presented_ik}"))
+        .or_else(|| read_json_value(durable, &format!("handcash.identityProfiles.v1:{ch}:{ik}")))
+        .map(|mut prof| {
+            if let Some(obj) = prof.as_object_mut() {
+                obj.entry("targetIdentityKey".to_string()).or_insert_with(|| Value::String(presented_ik.clone()));
+            }
+            if serde_json::to_string(&prof).map(|s| s.len()).unwrap_or(0) > 256 * 1024 {
+                if let Some(obj) = prof.as_object_mut() {
+                    obj.remove("imageDataUrl");
+                    if let Some(rec) = obj.get_mut("record").and_then(Value::as_object_mut) {
+                        rec.remove("image");
+                    }
+                }
+            }
+            prof
+        });
 
     AccountMetadataDocument {
         v: 1,
@@ -1565,13 +1627,18 @@ pub fn export_account_metadata(
         dev_keys,
         legacy_dev_keys: read_json_vec(durable, &k(KEY_LEGACY_DEV_KEYS)),
         private_notes,
-        friends: read_json_vec(durable, &k(KEY_FRIENDS)),
+        friends: read_json_vec(durable, &k(KEY_FRIENDS))
+            .or_else(|| read_json_vec(durable, &format!("{KEY_FRIENDS}:{ch}:{ik}"))),
         blocked_senders: read_json_vec(durable, &k(KEY_BLOCKED_SENDERS)),
-        activity: read_json_vec(durable, &k(KEY_ACTIVITY)),
-        connected_apps: read_json_vec(durable, &k(KEY_CONNECTED_APPS)),
-        auto_pay: read_json_map(durable, &k(KEY_AUTO_PAY)),
+        activity: read_json_vec(durable, &k(KEY_ACTIVITY))
+            .or_else(|| read_json_vec(durable, &format!("{KEY_ACTIVITY}:{ch}:{ik}"))),
+        connected_apps: read_json_vec(durable, &k(KEY_CONNECTED_APPS))
+            .or_else(|| read_json_vec(durable, &format!("{KEY_CONNECTED_APPS}:{ch}:{ik}"))),
+        auto_pay: read_json_map(durable, &k(KEY_AUTO_PAY))
+            .or_else(|| read_json_map(durable, &format!("{KEY_AUTO_PAY}:{ch}:{ik}"))),
         spending_authorization: read_json_map(durable, &spending_key),
-        public_identities: read_json_value(durable, &pub_id_key),
+        public_identities,
+        own_identity_profile,
         claimed_handles,
         claimed_handle: claimed,
         cloud_handle: read_json_value(durable, &k(KEY_CLOUD_HANDLE)),
@@ -1586,7 +1653,8 @@ pub fn export_account_metadata(
         market_receipts: read_json_vec(durable, &k(KEY_MARKET_RECEIPTS)),
         direct_offers: read_json_vec(durable, &k(KEY_DIRECT_OFFERS)),
         swap_custody: read_json_value(durable, &k(KEY_SWAP_CUSTODY)),
-        swap_exolix: read_json_value(durable, &k(KEY_SWAP_EXOLIX)),
+        swap_exolix: read_json_value(durable, &k(KEY_SWAP_EXOLIX))
+            .or_else(|| read_json_value(durable, &format!("{KEY_SWAP_EXOLIX}:{ch}:{account_index}:{ik}"))),
         swap_settle: read_json_value(durable, &k(KEY_SWAP_SETTLE)),
         arc_usdc_wrap: read_json_value(durable, &k(KEY_ARC_USDC_WRAP)),
         wallet_config,
@@ -1643,6 +1711,35 @@ pub fn import_account_metadata(
     }
     if let Some(ref v) = merged.public_identities {
         write_val(&format!("{KEY_PUBLIC_IDENTITIES_PREFIX}{ch}:{account_index}:{ik}"), v);
+    }
+    if let Some(ref prof) = merged.own_identity_profile {
+        let target_ik = prof
+            .get("targetIdentityKey")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                merged
+                    .public_identities
+                    .as_ref()
+                    .and_then(|pi| pi.get("presented").and_then(Value::as_str))
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or_else(|| ik.clone());
+        write_val(&format!("handcash.identityProfiles.v1:{ch}:{target_ik}"), prof);
+        let idx_key = format!("handcash.identityProfiles.v1:{ch}");
+        let mut idx_val = read_json_value(durable, &idx_key)
+            .unwrap_or_else(|| json!({ "version": 1, "entries": [] }));
+        if let Some(entries) = idx_val.get_mut("entries").and_then(Value::as_array_mut) {
+            entries.retain(|e| e.get("identityKey").and_then(Value::as_str) != Some(target_ik.as_str()));
+            entries.push(json!({
+                "identityKey": target_ik,
+                "storedAt": now_ms(),
+                "pinned": true,
+            }));
+        }
+        write_val(&idx_key, &idx_val);
     }
     if let Some(ref v) = merged.claimed_handles { write_val(&k(KEY_CLAIMED_HANDLES), &Value::Array(v.clone())); }
     if let Some(ref v) = merged.claimed_handle { write_val(&k(KEY_CLAIMED_HANDLE), v); }
@@ -2491,7 +2588,7 @@ mod tests {
             private_notes: Some(json!({ "v": 1, "notes": [{ "id": "n1", "savedAt": 3000, "sealed": "bmV3" }, { "id": "n2", "savedAt": 1500, "sealed": "ZGVs" }] })),
             friends: None, blocked_senders: None, activity: None,
             connected_apps: Some(vec![json!({ "origin": "revoked.app", "connectedAt": 1000 }), json!({ "origin": "kept.app", "connectedAt": 1000 })]),
-            auto_pay: None, spending_authorization: None, public_identities: None, claimed_handles: None, claimed_handle: None,
+            auto_pay: None, spending_authorization: None, public_identities: None, own_identity_profile: None, claimed_handles: None, claimed_handle: None,
             cloud_handle: None, handle_purchases: None, messages: None, call_history: None,
             bsv_receive_addresses: Some(json!({ "nextIndex": 4, "issuedCount": 5 })),
             imported_sources: None, sealed_imported_sources: None, legacy_imports: None, market_listing_auths: None, market_receipts: None,
@@ -2520,7 +2617,7 @@ mod tests {
             private_notes: Some(json!({ "v": 1, "notes": [{ "id": "n1", "savedAt": 2000, "sealed": "b2xk" }] })),
             friends: None, blocked_senders: None, activity: None,
             connected_apps: Some(vec![json!({ "origin": "revoked.app", "connectedAt": 1000 })]),
-            auto_pay: None, spending_authorization: None, public_identities: None, claimed_handles: None, claimed_handle: None,
+            auto_pay: None, spending_authorization: None, public_identities: None, own_identity_profile: None, claimed_handles: None, claimed_handle: None,
             cloud_handle: None, handle_purchases: None, messages: None, call_history: None,
             bsv_receive_addresses: Some(json!({ "nextIndex": 9, "issuedCount": 10 })),
             imported_sources: None, sealed_imported_sources: None, legacy_imports: None, market_listing_auths: None, market_receipts: None,

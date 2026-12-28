@@ -362,6 +362,7 @@ pub async fn sync_identity_metadata_with_base(
     let Some((chain, acct_idx, root_k, ik, master_k, master_ik)) = meta_ctx else {
         return Err("Wallet is locked.".into());
     };
+    let _profile_guard = services.begin_sync_scope(false, false, true, false, false);
     let acc_res = crate::account_metadata::sync_account_metadata_with_base(
         &services.durable, &validated_base, &chain, acct_idx, &root_k, &ik,
     )
@@ -375,6 +376,7 @@ pub async fn sync_identity_metadata_with_base(
     let pulled = matches!(acc_out, crate::account_metadata::MetadataSyncOutcome::Synced { pulled: true, .. })
         || matches!(vault_out, crate::account_metadata::MetadataSyncOutcome::Synced { pulled: true, .. });
     if pulled {
+        services.invalidate_connected_apps_cache();
         services.notify_snapshot_changed();
     }
     Ok((acc_out, vault_out))
@@ -1828,6 +1830,7 @@ pub fn spawn_fetch_viewed_account_readonly_snapshot(
 /// History failure does not skip chain ingest. If cloud download fails while local SQLite is empty,
 /// falls back to the newest local BRC-39 archive snapshot for the active identity.
 pub async fn recompose_wallet(services: &AppServices) -> Result<String, String> {
+    let _sync_guard = services.begin_sync_scope(true, true, true, true, false);
     // When local SQLite is completely empty and a local BRC-39 archive exists on disk,
     // restore it first (~2 s) so the user's balance appears immediately while cloud merges on top.
     let mut archive_note: Option<String> = None;
@@ -1861,27 +1864,52 @@ pub async fn recompose_wallet(services: &AppServices) -> Result<String, String> 
             }
         }
     }
-    let cloud_note = match download_brc39_cloud(services).await {
-        Ok(bytes) => match require_brc39_ciphertext_bytes(&bytes) {
-            Ok(()) => match services.restore_brc39_backup_bytes_async(&bytes, None).await {
-                Ok(msg) => {
-                    services.notify_snapshot_changed();
-                    format!("cloud history ({msg})")
-                }
-                Err(e) => format!("cloud history error: {e}"),
-            },
-            Err(e) => format!("cloud history error: {e}"),
+    // Run identity/profile metadata sync in parallel with cloud BRC-39 download + restore
+    // so profile, handles, friends, and settings appear immediately without waiting for BRC-39.
+    let (cloud_note, _meta_res) = tokio::join!(
+        async {
+            match download_brc39_cloud(services).await {
+                Ok(bytes) => match require_brc39_ciphertext_bytes(&bytes) {
+                    Ok(()) => match services.restore_brc39_backup_bytes_async(&bytes, None).await {
+                        Ok(msg) => {
+                            services.notify_snapshot_changed();
+                            format!("cloud history ({msg})")
+                        }
+                        Err(e) => format!("cloud history error: {e}"),
+                    },
+                    Err(e) => format!("cloud history error: {e}"),
+                },
+                Err(cloud_err) => format!("local history ({cloud_err})"),
+            }
         },
-        Err(cloud_err) => format!("local history ({cloud_err})"),
-    };
+        sync_identity_metadata_now(services),
+    );
     let history_note = match archive_note {
         Some(a) => format!("{a}; {cloud_note}"),
         None => cloud_note,
     };
-    // Always sync identity-keyed Settings backups and saved imports (account-meta.json +
-    // vault-meta.json) regardless of whether a History backup URL was configured.
-    let _ = sync_identity_metadata_now(services).await;
-    let _ = crate::messagebox::poll_active_account_brc29_inbox(services).await;
+    // Pull custody & notice journals when a history backup host is configured.
+    if let Some(history_base) = resolved_history_base_url(services) {
+        let journal_ctx = {
+            let guard = services.session.lock().unwrap_or_else(|e| e.into_inner());
+            guard.as_ref().map(|a| (
+                a.summary.chain.clone(),
+                a.deriver.root_key().clone(),
+                a.summary.identity_key.clone(),
+            ))
+        };
+        if let Some((chain, key, ik)) = journal_ctx {
+            let (_, _) = tokio::join!(
+                sync_custody_journal_with_base(services, &history_base, &chain, &key, &ik),
+                sync_notice_journal_with_base(services, &history_base, &chain, &key, &ik),
+            );
+        }
+    }
+    let (_, _) = tokio::join!(
+        crate::messagebox::poll_active_account_brc29_inbox(services),
+        crate::messagebox::poll_active_account_bnt_inbox(services),
+    );
+    services.notify_snapshot_changed();
     let chain_note = services.sync_now_async().await?;
     services.notify_snapshot_changed();
     Ok(format!("Recomposed via {history_note}; {chain_note}"))

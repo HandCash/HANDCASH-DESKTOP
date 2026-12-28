@@ -243,6 +243,7 @@ pub fn HandCashApp() -> Element {
                     let prev = snapshot.peek();
                     let prev_online = prev.bridge_online;
                     let prev_sats = prev.balance.displayed_sats;
+                    let prev_syncing = prev.sync.any_syncing();
                     let changed = *prev != next;
                     drop(prev);
                     if !changed {
@@ -250,7 +251,20 @@ pub fn HandCashApp() -> Element {
                     }
                     let sats = next.balance.displayed_sats;
                     let online = next.bridge_online;
+                    let syncing = next.sync.any_syncing();
                     snapshot.set(next);
+                    if syncing != prev_syncing {
+                        wallet_status.send(WalletStatusEvent::SyncHealth {
+                            health: handcash_machines::wallet_status::SyncHealth {
+                                phase: if syncing {
+                                    handcash_machines::wallet_status::SyncHealthPhase::Syncing
+                                } else {
+                                    handcash_machines::wallet_status::SyncHealthPhase::Ok
+                                },
+                                ..Default::default()
+                            },
+                        });
+                    }
                     if app_machine.peek_snapshot().value == AppState::Ready
                         && svc.current_session_summary().is_none()
                     {

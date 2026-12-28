@@ -298,6 +298,23 @@ mod android_entry {
         aeon_native::set_viewport_insets(aeon_native::ViewportInsets::new(safe, keyboard));
     }
 
+    fn active_services_slot() -> &'static RwLock<Option<Arc<AppServices>>> {
+        static SLOT: OnceLock<RwLock<Option<Arc<AppServices>>>> = OnceLock::new();
+        SLOT.get_or_init(|| RwLock::new(None))
+    }
+
+    /// Called by `io.handcash.mobile.HandCashActivity.onResume()` when the Android app
+    /// returns to foreground so holding freshness and fast catch-up sync run immediately.
+    #[no_mangle]
+    pub extern "system" fn Java_io_handcash_mobile_HandCashActivity_nativeOnResume(
+        _env: JNIEnv,
+        _class: JClass,
+    ) {
+        if let Some(svc) = active_services_slot().read().ok().and_then(|g| g.clone()) {
+            svc.on_app_resumed();
+        }
+    }
+
     /// Android `GameActivity` native entrypoint launched by `android-activity`.
     #[no_mangle]
     pub fn android_main(app: aeon_native::AndroidApp) {
@@ -335,6 +352,9 @@ mod android_entry {
                 match res {
                     Ok(services) => {
                         eprintln!("[mobile-startup] ready ({}ms)", t0.elapsed().as_millis());
+                        if let Ok(mut guard) = active_services_slot().write() {
+                            *guard = Some(Arc::clone(&services));
+                        }
                         let _ = tx.send(StartupPhase::Ready(services));
                     }
                     Err(err) => {

@@ -1025,15 +1025,20 @@ fn ProfileImagePreview(src: String) -> Element {
 /// 1:1 port of `src/components/IdentityPanel.tsx`, `src/components/IdentityCards.tsx`,
 /// and `src/components/PublicIdentitiesPanel.tsx`.
 #[component]
-pub fn IdentityPanel(profile: SessionSummary, mut toast: Signal<Option<ToastNotice>>) -> Element {
+pub fn IdentityPanel(
+    profile: SessionSummary,
+    #[props(default)] snap: WalletSnapshot,
+    mut toast: Signal<Option<ToastNotice>>,
+) -> Element {
     let services = use_context::<Arc<AppServices>>();
     let mut rev = use_signal(|| 0u64);
     let resume_action = use_aeon_machine::<AsyncActionMachine>();
     let _ = *rev.read();
 
     let details = services.load_identity_details(&profile);
-    let current_prof = services
-        .account_profile_for(&profile.chain, profile.account_index, &profile.identity_key);
+    let current_prof = snap.own_profile.clone().or_else(|| {
+        services.account_profile_for(&profile.chain, profile.account_index, &profile.identity_key)
+    });
     let cards = services.build_identity_cards(&profile);
     let qr_src = crate::scan_login::render_qr_svg_data_uri(&profile.identity_key);
     let qr_pixels = crate::scan_login::render_qr_image_attr(&profile.identity_key, 112);
@@ -1083,6 +1088,16 @@ pub fn IdentityPanel(profile: SessionSummary, mut toast: Signal<Option<ToastNoti
                                         if !prof.description.trim().is_empty() {
                                             span { class: "identity-profile-bio", "{prof.description}" }
                                         }
+                                    }
+                                }
+                            } else if snap.sync.syncing_profile {
+                                div {
+                                    class: "identity-profile-row identity-profile-loading",
+                                    "data-aeon-part": "identity-profile-skeleton",
+                                    "data-aeon-state": "syncing",
+                                    style: "opacity:0.5;",
+                                    div { class: "identity-profile-text",
+                                        span { class: "identity-profile-bio", "Syncing profile…" }
                                     }
                                 }
                             }

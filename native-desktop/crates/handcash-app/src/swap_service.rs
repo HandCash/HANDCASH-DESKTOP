@@ -1492,24 +1492,44 @@ pub fn save_swap_record_atomic(
     let summary = services
         .current_session_summary()
         .ok_or_else(|| "Unlock your wallet first.".to_string())?;
-    let key = format!(
+    let key = crate::account_metadata::account_scoped_key(
+        SWAP_RECORDS_KEY_BASE,
+        &summary.chain,
+        summary.account_index,
+        &summary.identity_key,
+    );
+    let legacy_key = format!(
         "{SWAP_RECORDS_KEY_BASE}:{}:{}:{}",
         summary.chain,
         summary.account_index,
         summary.identity_key.trim().to_ascii_lowercase()
     );
-    services
+    let res = services
         .durable
-        .update_json::<Vec<SwapRecord>, _, _>(&key, Vec::new, |list| {
-            if let Some(pos) = list.iter().position(|r| r.id == record.id) {
-                list[pos] = record;
-            } else {
-                list.insert(0, record);
-            }
-            list.sort_by(|a, b| b.created_at.cmp(&a.created_at));
-            list.truncate(50);
-            Ok(())
-        })
+        .update_json::<Vec<SwapRecord>, _, _>(
+            &key,
+            || {
+                services
+                    .durable
+                    .get(&legacy_key)
+                    .and_then(|raw| serde_json::from_str::<Vec<SwapRecord>>(&raw).ok())
+                    .unwrap_or_default()
+            },
+            |list| {
+                if let Some(pos) = list.iter().position(|r| r.id == record.id) {
+                    list[pos] = record;
+                } else {
+                    list.insert(0, record);
+                }
+                list.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+                list.truncate(50);
+                Ok(())
+            },
+        );
+    if res.is_ok() {
+        services.schedule_account_metadata_sync();
+    }
+    res
 }
 
 pub async fn refresh_exolix_swap_records(services: &crate::state::AppServices) -> usize {

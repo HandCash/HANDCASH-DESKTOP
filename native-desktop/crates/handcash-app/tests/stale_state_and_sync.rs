@@ -355,3 +355,132 @@ fn failed_rejected_and_void_coin_payments_do_not_hide_spendable_ltc() {
     );
     assert_eq!(confirming, 0);
 }
+
+#[test]
+fn account_metadata_canonical_keys_and_own_profile_roundtrip() {
+    use handcash_app::account_metadata::{export_account_metadata, import_account_metadata};
+    use handcash_app::state::ConnectedAppRecord;
+
+    let dir_a = temp_dir("meta-rt-a");
+    let dir_b = temp_dir("meta-rt-b");
+    let svc_a = AppServices::open_in(dir_a.clone(), true).unwrap();
+    let (acct_a, _) = svc_a.create_vault("alice", "supersecret123", "test").unwrap();
+
+    // Mutate all previously mismatched domains + own profile on device A.
+    let friend_ik = "02".to_string() + &"aa".repeat(32);
+    svc_a.add_friend(&friend_ik, Some("Bob")).unwrap();
+    svc_a
+        .save_connected_app(ConnectedAppRecord {
+            origin: "https://demo.app".into(),
+            name: "Demo App".into(),
+            connected_at: 1_700_000_000_000,
+            expires_at: None,
+            accept_incoming_funds: Some(true),
+        })
+        .unwrap();
+    svc_a.set_auto_pay_settings("https://demo.app", true, 5.0, 24).unwrap();
+    svc_a.record_app_activity(&acct_a, json!({
+        "id": "act-sync-1",
+        "kind": "sent",
+        "sats": 500,
+        "title": "Synced Activity",
+        "at": 1_700_000_001_000i64
+    }));
+    svc_a
+        .save_public_identity_profile(&acct_a, &acct_a.identity_key, "Alice Sync", "Hello bio", None)
+        .unwrap();
+
+    // Export from device A and import into a fresh device B DurableStore.
+    let doc = export_account_metadata(
+        &svc_a.durable,
+        &acct_a.chain,
+        acct_a.account_index,
+        &acct_a.identity_key,
+    );
+    assert!(doc.friends.as_ref().is_some_and(|v| v.len() == 1));
+    assert!(doc.connected_apps.as_ref().is_some_and(|v| v.len() == 1));
+    assert!(doc.auto_pay.as_ref().is_some_and(|m| !m.is_empty()));
+    assert!(doc.activity.as_ref().is_some_and(|v| v.iter().any(|r| r["id"] == "act-sync-1")));
+    assert!(doc.own_identity_profile.is_some());
+
+    let svc_b = AppServices::open_in(dir_b.clone(), true).unwrap();
+    let (_merged, changed) = import_account_metadata(
+        &svc_b.durable,
+        &acct_a.chain,
+        acct_a.account_index,
+        &acct_a.identity_key,
+        &doc,
+    )
+    .unwrap();
+    assert!(changed);
+
+    // Device B reads own profile + app activity directly from canonical keys.
+    let prof_b = svc_b
+        .account_profile_for(&acct_a.chain, acct_a.account_index, &acct_a.identity_key)
+        .expect("own profile must hydrate on device B");
+    assert_eq!(prof_b.name, "Alice Sync");
+    assert_eq!(prof_b.description, "Hello bio");
+    let acts_b = svc_b.read_app_activity_rows(&acct_a);
+    assert!(acts_b.iter().any(|r| r["id"] == "act-sync-1"));
+
+    let _ = fs::remove_dir_all(&dir_a);
+    let _ = fs::remove_dir_all(&dir_b);
+}
+
+#[test]
+fn swap_exolix_array_merge_preserves_remote_records_against_empty_local() {
+    use handcash_app::account_metadata::{
+        export_account_metadata, merge_account_metadata_documents,
+    };
+
+    let dir = temp_dir("swap-merge");
+    let svc = AppServices::open_in(dir.clone(), true).unwrap();
+    let (acct, _) = svc.create_vault("swapper", "supersecret123", "test").unwrap();
+
+    let mut local = export_account_metadata(
+        &svc.durable,
+        &acct.chain,
+        acct.account_index,
+        &acct.identity_key,
+    );
+    let mut remote = local.clone();
+    local.swap_exolix = Some(json!([]));
+    remote.swap_exolix = Some(json!([{
+        "id": "ex-1",
+        "status": "complete",
+        "createdAt": 1_700_000_000_000i64
+    }]));
+
+    let merged = merge_account_metadata_documents(&local, &remote);
+    let arr = merged
+        .swap_exolix
+        .as_ref()
+        .and_then(|v| v.as_array())
+        .expect("merged swap_exolix must be an array");
+    assert_eq!(arr.len(), 1, "remote swap record must not be clobbered by empty local []");
+    assert_eq!(arr[0]["id"].as_str(), Some("ex-1"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn sync_scope_guard_updates_snapshot_indicators_and_clears_on_drop() {
+    let dir = temp_dir("sync-guard");
+    let svc = AppServices::open_in(dir.clone(), true).unwrap();
+    let (_acct, _) = svc.create_vault("dana", "supersecret123", "test").unwrap();
+
+    assert!(!svc.read_snapshot().sync.any_syncing());
+    {
+        let _guard = svc.begin_sync_scope(true, true, true, false, false);
+        let snap = svc.read_snapshot();
+        assert!(snap.sync.syncing_balance);
+        assert!(snap.sync.syncing_activity);
+        assert!(snap.sync.syncing_profile);
+        assert!(!snap.sync.syncing_items);
+        assert!(snap.sync.any_syncing());
+    }
+    let after = svc.read_snapshot();
+    assert!(!after.sync.any_syncing(), "SyncScopeGuard must clear all flags on drop");
+
+    let _ = fs::remove_dir_all(&dir);
+}
