@@ -438,6 +438,61 @@ pub fn project_dashboard(
                                         }
                                     });
 
+                                if !matches!(vm.nav_child, Some(NavChild::Setting(crate::machines::SettingSubpage::Import))) {
+                                    let sources = crate::legacy_import::list_sources_for_active(vm.services);
+                                    let first_unscanned = sources.iter().find(|s| !s.has_scan);
+                                    let first_incomplete = sources.iter().find(|s| s.has_scan && !s.scan_complete);
+                                    let total_sats: u64 = sources.iter().map(|s| s.cash_sats()).sum();
+                                    let total_items: usize = sources.iter().map(|s| s.item_count()).sum();
+                                    let banner: Option<(String, &str, TreeAction)> = if let Some(src) = first_unscanned {
+                                        Some((
+                                            "Legacy wallet imported — scan to find coins and items.".to_string(),
+                                            "Scan & sweep",
+                                            TreeAction::OpenLegacyImportAndScan(src.id.clone()),
+                                        ))
+                                    } else if total_sats > 0 || total_items > 0 {
+                                        let mut parts = Vec::new();
+                                        if total_sats > 0 {
+                                            parts.push(format!("{total_sats} sats"));
+                                        }
+                                        if total_items > 0 {
+                                            parts.push(format!("{total_items} item(s)"));
+                                        }
+                                        Some((
+                                            format!("Legacy wallet ready to sweep ({})", parts.join(" · ")),
+                                            "Sweep funds",
+                                            TreeAction::OpenChild(NavChild::Setting(crate::machines::SettingSubpage::Import)),
+                                        ))
+                                    } else if let Some(src) = first_incomplete {
+                                        Some((
+                                            "Legacy wallet scan incomplete — rescan to check remaining assets.".to_string(),
+                                            "Rescan & sweep",
+                                            TreeAction::OpenLegacyImportAndScan(src.id.clone()),
+                                        ))
+                                    } else {
+                                        None
+                                    };
+                                    if let Some((text, btn_label, action)) = banner {
+                                        b.div(col)
+                                            .class("legacy-import-banner")
+                                            .attr("data-aeon-part", "legacy-import-banner")
+                                            .inline_style("display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 12px;border-radius:10px;border:1px solid var(--hc-border,rgba(255,255,255,0.12));background:var(--hc-surface-2,rgba(255,255,255,0.04));")
+                                            .children(|b, bar| {
+                                                b.span(bar)
+                                                    .inline_style("font-size:12px;opacity:0.9;")
+                                                    .text(text);
+                                                let act_id = b
+                                                    .button(bar)
+                                                    .class("btn btn-ghost")
+                                                    .inline_style("padding:4px 10px;font-size:12px;flex-shrink:0;")
+                                                    .clickable()
+                                                    .text(btn_label)
+                                                    .finish();
+                                                actions.on_click(act_id, action);
+                                            });
+                                    }
+                                }
+
                                 b.section(col)
                                     .class("wallet-nav-shell panel")
                                     .scope("wallet-nav")

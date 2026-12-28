@@ -433,9 +433,15 @@ fn project_entry(
         actions.on_click(create_id, TreeAction::SetAuthMode(AuthFormMode::Create));
     }
 
+    b.p(content)
+        .class("auth-entry-section-label")
+        .inline_style("margin:6px 0 0;opacity:0.72;font-size:12px;text-align:center;")
+        .text("Sign in to an existing HandCash Desktop wallet");
+
     let qr_id = b
         .button(content)
         .class("btn btn-ghost")
+        .attr("data-aeon-part", "sign-in")
         .clickable()
         .text("Sign in with QR")
         .finish();
@@ -461,6 +467,23 @@ fn project_entry(
         }),
     );
 
+    if !form.recovery_only {
+        b.div(content)
+            .class("auth-entry-migrate")
+            .inline_style("display:flex;flex-direction:column;align-items:center;gap:6px;margin-top:4px;padding-top:10px;border-top:1px solid var(--hc-border,rgba(255,255,255,0.1));width:100%;")
+            .children(|b, mig| {
+                let migrate_id = b
+                    .button(mig)
+                    .class("btn btn-link")
+                    .attr("data-aeon-part", "migrate")
+                    .inline_style("background:transparent;border:none;box-shadow:none;padding:6px 8px;color:var(--hc-accent,#38cb7c);font-size:13px;font-weight:600;text-transform:none;letter-spacing:normal;width:auto;align-self:center;cursor:pointer;")
+                    .clickable()
+                    .text("Migrate from handcash.io")
+                    .finish();
+                actions.on_click(migrate_id, TreeAction::SetAuthMode(AuthFormMode::Migration));
+            });
+    }
+
     b.p(content)
         .class("auth-entry-tagline")
         .attr("data-aeon-part", "entry-tagline")
@@ -479,11 +502,11 @@ fn project_migration(
         .children(|b, box_id| {
             b.h2(box_id)
                 .inline_style("margin:0;font-size:18px;")
-                .text("Migrate your HandCash wallet");
+                .text("Migrate from handcash.io");
             b.p(box_id)
                 .class("auth-subtitle")
                 .inline_style("margin:0;opacity:0.85;font-size:13px;line-height:1.45;")
-                .text("Transfer your wallet using the BRC-100 secure migration flow from HandCash on the web or another HandCash app. Create a receiving wallet on this device first, then approve the encrypted import over BRC-100.");
+                .text("Moving from an old handcash.io account? Create a receiving HandCash Desktop wallet first, then sign in on handcash.io to import, scan, and sweep your funds.");
             b.div(box_id)
                 .class("actions")
                 .attr("data-aeon-part", "migration-actions")
@@ -497,24 +520,6 @@ fn project_migration(
                         .text("Start BRC-100 migration")
                         .finish();
                     actions.on_click(start_id, TreeAction::StartBrc100Migration);
-
-                    let qr_id = b
-                        .button(col)
-                        .class("btn btn-ghost")
-                        .inline_style("width:100%;")
-                        .clickable()
-                        .text("Sign in with QR")
-                        .finish();
-                    actions.on_click(qr_id, TreeAction::StartScanLogin);
-
-                    let slices_id = b
-                        .button(col)
-                        .class("btn btn-ghost")
-                        .inline_style("width:100%;")
-                        .clickable()
-                        .text("Use key slices (recommended)")
-                        .finish();
-                    actions.on_click(slices_id, TreeAction::SetAuthMode(AuthFormMode::Shares));
                 });
             b.div(box_id)
                 .class("actions")
@@ -529,14 +534,14 @@ fn project_migration(
                         .finish();
                     actions.on_click(back_id, TreeAction::SetAuthMode(AuthFormMode::Entry));
 
-                    let other_id = b
+                    let signin_id = b
                         .button(row)
                         .class("btn btn-ghost")
                         .inline_style("flex:1 1 auto;")
                         .clickable()
-                        .text("Use recovery phrase")
+                        .text("Sign in to HandCash Desktop instead")
                         .finish();
-                    actions.on_click(other_id, TreeAction::SetAuthMode(AuthFormMode::Phrase));
+                    actions.on_click(signin_id, TreeAction::StartScanLogin);
                 });
         });
 }
@@ -555,7 +560,7 @@ fn project_scan_login(
             b.p(content)
                 .class("auth-subtitle")
                 .inline_style("margin:0;opacity:0.8;font-size:13px;")
-                .text("Scan this QR code from a signed-in HandCash device to transfer your encrypted vault.");
+                .text("Scan this QR code from a signed-in HandCash Desktop or Mobile wallet to transfer your encrypted vault.");
             if let Some(qr_img) = render_qr_aeon_image_attr(qr_text, 220) {
                 b.div(content)
                     .class("scan-login-qr-frame")
@@ -722,8 +727,8 @@ fn project_create(
 ) {
     let (title, lede) = if form.migration_armed {
         (
-            "Migrate your HandCash wallet",
-            "Create a receiving wallet first. HandCash will open the encrypted legacy migration import next.",
+            "Migrate from handcash.io",
+            "Create a receiving wallet first. HandCash will open Import next so you can sign in on handcash.io, scan, and sweep your funds.",
         )
     } else {
         (
@@ -787,7 +792,7 @@ fn project_create(
             .class("btn btn-ghost auth-alt-btn")
             .attr("data-aeon-part", "existing-wallet")
             .clickable()
-            .text("Already have a wallet? Migrate via BRC-100")
+            .text("Moving from handcash.io? Migrate from handcash.io")
             .finish();
         actions.on_click(migrate_id, TreeAction::SetAuthMode(AuthFormMode::Migration));
     }

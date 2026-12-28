@@ -157,6 +157,7 @@ pub struct LegacyImportState {
     pub item_page: usize,
     pub selected_items: BTreeSet<String>,
     pub pending_fee_confirm: Option<(String, Vec<String>, u64)>,
+    pub pending_coin_sweep_confirm: Option<(String, String, u64)>,
     pub busy: bool,
 }
 
@@ -173,6 +174,7 @@ impl Default for LegacyImportState {
             item_page: 0,
             selected_items: BTreeSet::new(),
             pending_fee_confirm: None,
+            pending_coin_sweep_confirm: None,
             busy: false,
         }
     }
@@ -1979,19 +1981,80 @@ pub fn project_legacy_import_panel(
             .text(msg.clone());
     }
 
-    let submit_id = builder
-        .button(panel)
-        .class("btn btn-primary")
-        .clickable()
-        .text("Import source")
-        .finish();
-    actions.on_click(submit_id, TreeAction::SubmitLegacyImport);
+    builder
+        .div(panel)
+        .inline_style("display:flex;align-items:center;gap:8px;flex-wrap:wrap;")
+        .children(|b, row| {
+            let submit_id = b
+                .button(row)
+                .class("btn btn-primary")
+                .clickable()
+                .text("Import source")
+                .finish();
+            actions.on_click(submit_id, TreeAction::SubmitLegacyImport);
+
+            if crate::platform::IS_DESKTOP {
+                let login_id = b
+                    .button(row)
+                    .class("btn btn-ghost")
+                    .clickable()
+                    .text("Sign in to handcash.io")
+                    .finish();
+                actions.on_click(login_id, TreeAction::OpenLegacyMigrateLogin);
+            }
+        });
+
+    if let Some((ref _confirm_sid, ref confirm_label, confirm_sats)) = st.pending_coin_sweep_confirm {
+        builder
+            .div(panel)
+            .attr("data-aeon-part", "coin-sweep-confirm")
+            .inline_style("display:flex;flex-direction:column;gap:8px;padding:10px 12px;border-radius:10px;border:1px solid var(--hc-accent, #38cb7c);background:rgba(56,203,124,0.08);")
+            .children(|b, box_el| {
+                b.p(box_el)
+                    .inline_style("margin:0;font-size:13px;font-weight:600;")
+                    .text(format!("Import {confirm_sats} sats from '{confirm_label}'?"));
+                b.p(box_el)
+                    .inline_style("margin:0;font-size:12px;opacity:0.85;")
+                    .text("Sweeps all spendable BSV from this legacy wallet into your active HandCash Desktop wallet.");
+                b.div(box_el)
+                    .inline_style("display:flex;gap:8px;flex-wrap:wrap;")
+                    .children(|b, row| {
+                        let mut ok_btn = b
+                            .button(row)
+                            .class("btn btn-primary")
+                            .text(if st.busy { "Sweeping…" } else { "Confirm import" });
+                        if !st.busy {
+                            ok_btn = ok_btn.clickable();
+                        }
+                        let ok_id = ok_btn.finish();
+                        if !st.busy {
+                            actions.on_click(ok_id, TreeAction::ConfirmLegacyCoinSweep);
+                        }
+                        let cancel_id = b
+                            .button(row)
+                            .class("btn btn-ghost")
+                            .clickable()
+                            .text("Cancel")
+                            .finish();
+                        actions.on_click(cancel_id, TreeAction::CancelLegacyCoinSweep);
+                    });
+            });
+    }
 
     builder
         .h3(panel)
         .inline_style("margin:8px 0 0;font-size:14px;")
         .text(format!("Imported sources ({})", sources.len()));
     for src in sources {
+        let cash_sats = src.cash_sats();
+        let item_count = src.item_count();
+        let scan_label = if st.busy {
+            "Scanning..."
+        } else if src.has_scan {
+            "Rescan"
+        } else {
+            "Scan"
+        };
         builder
             .div(panel)
             .inline_style("display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;")
@@ -2000,34 +2063,50 @@ pub fn project_legacy_import_panel(
                     "{} ({}) · {} sats · {} items",
                     src.label,
                     src.kind.label(),
-                    src.cash_sats(),
-                    src.item_count()
+                    cash_sats,
+                    item_count
                 ));
                 b.div(row)
-                    .inline_style("display:flex;align-items:center;gap:6px;")
+                    .inline_style("display:flex;align-items:center;gap:6px;flex-wrap:wrap;")
                     .children(|b, btns| {
+                        if cash_sats > 0 {
+                            let mut sweep_btn = b
+                                .button(btns)
+                                .class("btn btn-primary")
+                                .text(if st.busy { "Sweeping…" } else { "Import coins" });
+                            if !st.busy {
+                                sweep_btn = sweep_btn.clickable();
+                            }
+                            let sweep_id = sweep_btn.finish();
+                            if !st.busy {
+                                actions.on_click(
+                                    sweep_id,
+                                    TreeAction::RequestLegacyCoinSweep(src.id.clone()),
+                                );
+                            }
+                        }
+                        if item_count > 0 {
+                            let browse_id = b
+                                .button(btns)
+                                .class(if cash_sats > 0 { "btn btn-ghost" } else { "btn btn-primary" })
+                                .clickable()
+                                .text(format!("Browse items ({item_count})"))
+                                .finish();
+                            actions.on_click(
+                                browse_id,
+                                TreeAction::OpenLegacyItemBrowser(src.id.clone()),
+                            );
+                        }
                         let mut scan_btn = b
                             .button(btns)
-                            .class("btn btn-ghost")
-                            .text(if st.busy { "Scanning..." } else { "Scan" });
+                            .class(if !src.has_scan { "btn btn-primary" } else { "btn btn-ghost" })
+                            .text(scan_label);
                         if !st.busy {
                             scan_btn = scan_btn.clickable();
                         }
                         let scan_id = scan_btn.finish();
                         if !st.busy {
                             actions.on_click(scan_id, TreeAction::ScanLegacySource(src.id.clone()));
-                        }
-                        if src.item_count() > 0 {
-                            let browse_id = b
-                                .button(btns)
-                                .class("btn btn-primary")
-                                .clickable()
-                                .text(format!("Browse items ({})", src.item_count()))
-                                .finish();
-                            actions.on_click(
-                                browse_id,
-                                TreeAction::OpenLegacyItemBrowser(src.id.clone()),
-                            );
                         }
                         let mut rm_btn = b.button(btns).class("btn btn-ghost").text("Remove");
                         if !st.busy {

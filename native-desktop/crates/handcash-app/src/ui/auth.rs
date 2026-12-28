@@ -1271,7 +1271,7 @@ pub fn AuthFlow(
                             error_msg.set(None);
                             auth_mode.set(AuthFormMode::Signin);
                         },
-                        button::Label { "Sign in" }
+                        button::Label { "Sign in to HandCash Desktop" }
                     }
                     if !recovery_only {
                         button::Root {
@@ -1298,7 +1298,7 @@ pub fn AuthFlow(
                                 Err(err) => error_msg.set(Some(err)),
                             }
                         },
-                        button::Label { "Recover an old HandCash wallet" }
+                        button::Label { "Migrate from handcash.io" }
                     }
                 }
                 p {
@@ -1350,7 +1350,7 @@ pub fn AuthFlow(
     let title = if is_restore {
         "Restore on this device"
     } else if migration_armed {
-        "Migrate your HandCash wallet"
+        "Migrate from handcash.io"
     } else if mode == AuthFormMode::Create {
         "Create wallet"
     } else {
@@ -1366,7 +1366,7 @@ pub fn AuthFlow(
         }
         AuthFormMode::Key => "Paste your emergency root key (64 hex chars).",
         AuthFormMode::Create if migration_armed => {
-            "Create a receiving wallet first. HandCash will open the encrypted legacy migration import next."
+            "Create a receiving wallet first. HandCash will open Import next so you can sign in on handcash.io, scan, and sweep your funds."
         }
         AuthFormMode::Create => "Your keys stay on this device.",
         AuthFormMode::Unlock | AuthFormMode::Entry | AuthFormMode::Signin | AuthFormMode::Migration => {
@@ -2098,7 +2098,7 @@ pub fn OnboardEntryPanel(
                     class: "btn btn-primary auth-entry-primary",
                     "data-aeon-part": "sign-in",
                     onclick: move |_| { crate::sound::click(); on_sign_in.call(()) },
-                    button::Label { "Sign in" }
+                    button::Label { "Sign in to HandCash Desktop" }
                 }
                 button::Root {
                     variant: button::ButtonVariant::Ghost,
@@ -2114,7 +2114,7 @@ pub fn OnboardEntryPanel(
                     class: "auth-alt-link",
                     "data-aeon-part": "migrate",
                     onclick: move |_| { crate::sound::click(); on_migrate.call(()) },
-                    button::Label { "Recover an old HandCash wallet" }
+                    button::Label { "Migrate from handcash.io" }
                 }
             }
             p {
@@ -2545,9 +2545,9 @@ fn DeviceSignInPanel(
             class: "auth-copy device-signin",
             "data-aeon-scope": "device-signin",
             "data-aeon-state": "migration",
-            h1 { class: "auth-title", "Migrate your HandCash wallet" }
+            h1 { class: "auth-title", "Sign in to HandCash Desktop" }
             p { class: "auth-lede",
-                "Transfer your wallet using the BRC-100 secure migration flow from HandCash on the web or another HandCash app. Create a receiving wallet on this device first, then approve the encrypted import over BRC-100."
+                "Sign in to an existing HandCash Desktop wallet with your key slices or recovery phrase, or start a BRC-100 migration from an old handcash.io account."
             }
             div { class: "actions", "data-aeon-part": "migration-actions",
                 button::Root {

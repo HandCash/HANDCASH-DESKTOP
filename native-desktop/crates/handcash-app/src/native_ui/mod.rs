@@ -22,7 +22,8 @@ use crate::brc100_native::{
 use crate::css_scope::{PLATFORM, ROOT_CLASSES, SCOPED_SHEETS};
 use crate::legacy_import::{
     estimate_main_wallet_fee_needed, get_source_for_account, parse_import_secret,
-    remove_source_for_account, save_source_for_account, scan_source_on_chain, AccountScope,
+    remove_source_for_account, save_source_for_account, scan_source_on_chain, sweep_source_coins,
+    AccountScope,
 };
 use crate::machines::{
     session_to_wallet_profile, AuthFormMode, DisplayCurrency, FiatCode, MarketCoin, NavChild,
@@ -252,8 +253,13 @@ pub enum TreeAction {
     // Legacy Import
     SetImportKind(ImportSourceKind),
     SubmitLegacyImport,
+    OpenLegacyMigrateLogin,
+    OpenLegacyImportAndScan(String),
     RemoveLegacySource(String),
     ScanLegacySource(String),
+    RequestLegacyCoinSweep(String),
+    ConfirmLegacyCoinSweep,
+    CancelLegacyCoinSweep,
     OpenLegacyItemBrowser(String),
     CloseLegacyItemBrowser,
     ToggleLegacyItem(String),
@@ -619,9 +625,13 @@ enum SwapAsyncEvent {
     ResumeHandlePurchasesDone { issued: Vec<String>, errors: Vec<String> },
     HandleCardPreviewLoaded { gen: u64, handle: String, glb: Vec<u8> },
     LegacyImportScanDone(Result<String, String>),
+<<<<<<< HEAD
     DeviceUnlockDone(Result<SessionSummary, String>),
     OnboardProtectDone(Result<(), String>),
     SettingsDeviceAuthDone(Result<String, String>),
+=======
+    LegacyCoinSweepDone(Result<String, String>),
+>>>>>>> aa8166c9 (feat(native-ui): update onboarding and legacy import flow)
 }
 
 impl HandCashTreeApp {
@@ -1018,6 +1028,7 @@ impl HandCashTreeApp {
         self.history_recovery = MachineHost::default();
         self.unlock_machine = MachineHost::default();
         if let Some(summary) = summary {
+            let open_migration_import = svc.consume_cloud_migration_intent();
             self.snap = svc.read_snapshot();
             self.app_machine
                 .send(handcash_machines::app::AppEvent::Created {
@@ -1025,6 +1036,11 @@ impl HandCashTreeApp {
                     balance_sats: self.snap.balance.displayed_sats,
                 });
             self.session = Some(summary);
+            if open_migration_import {
+                self.nav_section = NavSection::Settings;
+                self.nav_child = Some(NavChild::Setting(SettingSubpage::Import));
+                self.legacy_import.kind = ImportSourceKind::HandCash;
+            }
             self.start_unlocked_background_services();
         }
     }
@@ -1091,7 +1107,50 @@ impl HandCashTreeApp {
                 changed = true;
             }
         }
+        if self.session.is_some() && crate::legacy_import::consume_pending_import_navigation() {
+            self.nav_section = NavSection::Settings;
+            self.nav_child = Some(NavChild::Setting(SettingSubpage::Import));
+            if let Some(intent) = crate::legacy_import::take_pending_import_intent() {
+                if let Some(kind) = intent.kind {
+                    self.legacy_import.kind = kind;
+                }
+                if let Some(sid) = intent.source_id {
+                    let _ = self.start_legacy_source_scan(sid);
+                }
+            }
+            changed = true;
+        }
         changed
+    }
+
+    fn start_legacy_source_scan(&mut self, id: String) -> bool {
+        if self.legacy_import.busy {
+            return false;
+        }
+        let (Some(svc), Some(ref prof)) = (self.services.clone(), &self.session) else {
+            return false;
+        };
+        let scope = AccountScope::from_summary(prof);
+        self.legacy_import.busy = true;
+        self.legacy_import.status = Some("Scanning source on-chain...".to_string());
+        let tx = self.swap_async_tx.clone();
+        let wake = self.wake_handle.clone();
+        let rt = svc.engine.runtime_handle().clone();
+        rt.spawn_blocking(move || {
+            let res = scan_source_on_chain(&svc, &scope, &id).map(|src| {
+                format!(
+                    "Scanned '{}': {} sats · {} items.",
+                    src.label,
+                    src.cash_sats(),
+                    src.item_count()
+                )
+            });
+            let _ = tx.send(SwapAsyncEvent::LegacyImportScanDone(res));
+            if let Some(w) = wake {
+                w.wake();
+            }
+        });
+        true
     }
 
     /// Handle mobile lifecycle suspension (`NativeEvent::Suspended`): record suspend timestamp
@@ -1772,6 +1831,7 @@ impl HandCashTreeApp {
                         Err(err) => err,
                     });
                 }
+<<<<<<< HEAD
                 SwapAsyncEvent::DeviceUnlockDone(res) => match res {
                     Ok(summary) => {
                         crate::platform::release_unlock_window_dominance();
@@ -1831,14 +1891,39 @@ impl HandCashTreeApp {
                             self.settings_sub.device_auth_status = Some(msg.clone());
                             self.toast = Some(ToastNotice {
                                 title: "Device unlock".into(),
+=======
+                SwapAsyncEvent::LegacyCoinSweepDone(res) => {
+                    self.legacy_import.busy = false;
+                    self.legacy_import.pending_coin_sweep_confirm = None;
+                    match res {
+                        Ok(txid) => {
+                            if let Some(ref svc) = self.services {
+                                self.snap = svc.read_snapshot();
+                            }
+                            let short_txid = if txid.len() > 16 {
+                                format!("{}…{}", &txid[..8], &txid[txid.len() - 6..])
+                            } else {
+                                txid
+                            };
+                            let msg = format!("Swept legacy coins ({short_txid}).");
+                            self.legacy_import.status = Some(msg.clone());
+                            self.toast = Some(ToastNotice {
+                                title: "Coins imported".into(),
+>>>>>>> aa8166c9 (feat(native-ui): update onboarding and legacy import flow)
                                 body: Some(msg),
                                 tone: "success",
                             });
                         }
                         Err(err) => {
+<<<<<<< HEAD
                             self.settings_sub.device_auth_status = Some(err.clone());
                             self.toast = Some(ToastNotice {
                                 title: "Device unlock".into(),
+=======
+                            self.legacy_import.status = Some(err.clone());
+                            self.toast = Some(ToastNotice {
+                                title: "Coin import failed".into(),
+>>>>>>> aa8166c9 (feat(native-ui): update onboarding and legacy import flow)
                                 body: Some(err),
                                 tone: "error",
                             });
@@ -3875,14 +3960,17 @@ impl HandCashTreeApp {
                 match parse_import_secret(self.legacy_import.kind, &fields, testnet) {
                     Ok(src) => {
                         let scope = AccountScope::from_summary(prof);
+                        let src_id = src.id.clone();
                         let label = src.label.clone();
                         match save_source_for_account(svc, &scope, src) {
                             Ok(_) => {
                                 self.legacy_import.primary.clear();
                                 self.legacy_import.secondary.clear();
                                 self.legacy_import.label.clear();
-                                self.legacy_import.status =
-                                    Some(format!("Imported source '{label}'."));
+                                if !self.start_legacy_source_scan(src_id) {
+                                    self.legacy_import.status =
+                                        Some(format!("Imported source '{label}'."));
+                                }
                             }
                             Err(err) => {
                                 self.legacy_import.status = Some(err);
@@ -3893,6 +3981,26 @@ impl HandCashTreeApp {
                         self.legacy_import.status = Some(err);
                     }
                 }
+                true
+            }
+            TreeAction::OpenLegacyMigrateLogin => {
+                match crate::platform::open_external_url("https://migrate.handcash.io/login") {
+                    Ok(()) => {
+                        self.legacy_import.status = Some(
+                            "Continue in your browser to sign in to handcash.io and export your legacy wallet. Return here to scan and sweep.".to_string(),
+                        );
+                    }
+                    Err(err) => {
+                        self.legacy_import.status = Some(err);
+                    }
+                }
+                true
+            }
+            TreeAction::OpenLegacyImportAndScan(id) => {
+                self.nav_section = NavSection::Settings;
+                self.nav_child = Some(NavChild::Setting(SettingSubpage::Import));
+                self.legacy_import.browsing_source_id = None;
+                let _ = self.start_legacy_source_scan(id);
                 true
             }
             TreeAction::RemoveLegacySource(id) => {
@@ -3907,6 +4015,14 @@ impl HandCashTreeApp {
                             self.legacy_import.browsing_source_id = None;
                             self.legacy_import.selected_items.clear();
                         }
+                        if self
+                            .legacy_import
+                            .pending_coin_sweep_confirm
+                            .as_ref()
+                            .is_some_and(|(sid, _, _)| sid == &id)
+                        {
+                            self.legacy_import.pending_coin_sweep_confirm = None;
+                        }
                         self.legacy_import.status = Some("Removed imported source.".to_string());
                         self.snap = svc.read_snapshot();
                     }
@@ -3916,29 +4032,52 @@ impl HandCashTreeApp {
                 }
                 true
             }
-            TreeAction::ScanLegacySource(id) => {
+            TreeAction::ScanLegacySource(id) => self.start_legacy_source_scan(id),
+            TreeAction::RequestLegacyCoinSweep(id) => {
                 if self.legacy_import.busy {
                     return false;
                 }
+                let (Some(ref svc), Some(ref prof)) = (&self.services, &self.session) else {
+                    return false;
+                };
+                let scope = AccountScope::from_summary(prof);
+                let Some(src) = get_source_for_account(svc, &scope, &id) else {
+                    self.legacy_import.status = Some("Imported source not found.".to_string());
+                    return true;
+                };
+                let sats = src.cash_sats();
+                if sats == 0 {
+                    self.legacy_import.status = Some("No spendable coins found to import.".to_string());
+                    return true;
+                }
+                self.legacy_import.pending_coin_sweep_confirm = Some((id, src.label, sats));
+                self.legacy_import.status = None;
+                true
+            }
+            TreeAction::CancelLegacyCoinSweep => {
+                self.legacy_import.pending_coin_sweep_confirm = None;
+                true
+            }
+            TreeAction::ConfirmLegacyCoinSweep => {
+                if self.legacy_import.busy {
+                    return false;
+                }
+                let Some((id, _, _)) = self.legacy_import.pending_coin_sweep_confirm.take() else {
+                    return false;
+                };
                 let (Some(svc), Some(ref prof)) = (self.services.clone(), &self.session) else {
                     return false;
                 };
                 let scope = AccountScope::from_summary(prof);
+                let dest = prof.address.clone();
                 self.legacy_import.busy = true;
-                self.legacy_import.status = Some("Scanning source on-chain...".to_string());
+                self.legacy_import.status = Some("Sweeping legacy coins...".to_string());
                 let tx = self.swap_async_tx.clone();
                 let wake = self.wake_handle.clone();
                 let rt = svc.engine.runtime_handle().clone();
                 rt.spawn_blocking(move || {
-                    let res = scan_source_on_chain(&svc, &scope, &id).map(|src| {
-                        format!(
-                            "Scanned '{}': {} sats · {} items.",
-                            src.label,
-                            src.cash_sats(),
-                            src.item_count()
-                        )
-                    });
-                    let _ = tx.send(SwapAsyncEvent::LegacyImportScanDone(res));
+                    let res = sweep_source_coins(&svc, &scope, &id, &dest);
+                    let _ = tx.send(SwapAsyncEvent::LegacyCoinSweepDone(res));
                     if let Some(w) = wake {
                         w.wake();
                     }
@@ -7698,6 +7837,111 @@ mod tests {
         let expected_ltc = svc.derive_account_coin_address(MarketCoin::Ltc).unwrap();
         assert!(tree_contains_text(&host, "Receive LTC"));
         assert!(tree_contains_text(&host, &format!("Address: {expected_ltc}")));
+
+        svc.lock();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn onboarding_distinguishes_desktop_signin_from_handcash_io_migration_and_auto_opens_import() {
+        let _perm_lock = crate::brc100_native::lock_pending_permissions_for_test();
+        let _guard = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = temp_dir("onboard_migration_clarity");
+        let svc = AppServices::open_in(dir.clone(), false).unwrap();
+        let mut host = AeonTreeHost::new(HandCashTreeApp::with_services(svc.clone()), 1120.0, 760.0);
+
+        // Entry clearly distinguishes Desktop sign-in from handcash.io migration.
+        assert!(tree_contains_text(&host, "Sign in to an existing HandCash Desktop wallet"));
+        assert!(tree_contains_text(&host, "Sign in with QR"));
+        let migrate_btn = find_button_by_text(&host, "Migrate from handcash.io");
+        click_node(&mut host, migrate_btn);
+        assert!(tree_contains_text(&host, "Migrate from handcash.io"));
+        assert!(tree_contains_text(&host, "Start BRC-100 migration"));
+
+        // Starting migration arms the durable checkpoint and enters receiving-wallet creation.
+        let start_mig = find_button_by_text(&host, "Start BRC-100 migration");
+        click_node(&mut host, start_mig);
+        assert!(svc.peek_cloud_migration_intent());
+        assert!(tree_contains_text(&host, "Create a receiving wallet first"));
+
+        // Completing onboarding consumes the checkpoint and auto-opens Settings -> Import.
+        let _ = svc.create_vault("alice", "StrongPass1234!", "main").unwrap();
+        host.app.finish_onboarding_session();
+        host.rebuild_view();
+        assert!(!svc.peek_cloud_migration_intent());
+        assert_eq!(host.app.nav_section, NavSection::Settings);
+        assert_eq!(host.app.nav_child, Some(NavChild::Setting(SettingSubpage::Import)));
+        assert!(tree_contains_text(&host, "Import legacy wallet"));
+
+        svc.lock();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_import_banner_auto_open_and_import_coins_confirmation_flow() {
+        let _perm_lock = crate::brc100_native::lock_pending_permissions_for_test();
+        let _guard = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (dir, svc, mut host) = setup_unlocked_host("legacy_import_coins");
+        let summary = svc.current_session_summary().unwrap();
+        let scope = crate::legacy_import::AccountScope::from_summary(&summary);
+        let imp_sk = handcash_primitives::keys::SecretKeyBytes::from_bytes([0x55; 32]).unwrap();
+        let imp_addr = imp_sk.p2pkh_address(false).unwrap();
+        crate::legacy_import::save_source_for_account(&svc, &scope, crate::legacy_import::StoredLegacySource {
+            id: "legacy-hc-1".into(),
+            kind: crate::ui_helpers::ImportSourceKind::HandCash,
+            label: "Old HandCash".into(),
+            handle: Some("alice".into()),
+            testnet: false,
+            created_at: 1000,
+            updated_at: 2000,
+            js_secret: None,
+            keys: vec![crate::legacy_import::DerivedLegacyKey {
+                address: imp_addr.clone(),
+                privkey: imp_sk,
+                path: "m/0/0".into(),
+            }],
+            handcash_shares: None,
+            cash_utxos: vec![crate::legacy_import::LegacyUtxo {
+                txid: "aa".repeat(32),
+                vout: 0,
+                satoshis: 12_500,
+                address: imp_addr,
+                locking_script_hex: None,
+            }],
+            item_utxos: Vec::new(),
+            cached_cash_sats: 12_500,
+            cached_item_count: 0,
+            has_scan: true,
+            scan_complete: true,
+            scan_error: None,
+            last_sweep_txid: None,
+            last_sweep_summary: None,
+            checkpoint: Default::default(),
+        }).unwrap();
+        host.rebuild_view();
+
+        // Dashboard shows the subtle Scan & Sweep banner for the unswept legacy source.
+        assert!(tree_contains_text(&host, "Legacy wallet ready to sweep (12500 sats)"));
+        let sweep_banner_btn = find_button_by_text(&host, "Sweep funds");
+        click_node(&mut host, sweep_banner_btn);
+        assert_eq!(host.app.nav_child, Some(NavChild::Setting(SettingSubpage::Import)));
+
+        // Pure-Rust Import panel exposes "Import coins" with explicit confirmation preview.
+        let import_coins_btn = find_button_by_text(&host, "Import coins");
+        click_node(&mut host, import_coins_btn);
+        assert!(tree_contains_text(&host, "Import 12500 sats from 'Old HandCash'?"));
+        assert!(tree_contains_text(&host, "Confirm import"));
+        let cancel_btn = find_button_by_text(&host, "Cancel");
+        click_node(&mut host, cancel_btn);
+        assert!(!tree_contains_text(&host, "Confirm import"));
+
+        // Pending import navigation auto-opens Settings -> Import from dashboard.
+        host.app.nav_section = NavSection::Activity;
+        host.app.nav_child = None;
+        crate::legacy_import::request_import_kind(crate::ui_helpers::ImportSourceKind::HandCash);
+        assert!(host.app.drain_snapshot_reads());
+        assert_eq!(host.app.nav_section, NavSection::Settings);
+        assert_eq!(host.app.nav_child, Some(NavChild::Setting(SettingSubpage::Import)));
 
         svc.lock();
         let _ = std::fs::remove_dir_all(&dir);
