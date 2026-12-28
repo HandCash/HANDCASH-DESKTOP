@@ -23,6 +23,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 const MAX_LOCAL_BEEF_UPGRADE_STEPS: usize = 128;
+const MAX_HYDRATE_BEEF_BYTES: usize = 16 * 1024 * 1024;
 const NETWORK_UPGRADE_BUDGET: Duration = Duration::from_millis(3_000);
 const FRESH_TX_SKIP_MS: i64 = 15_000;
 const BLOAT_UPGRADE_THRESHOLD_BYTES: usize = 32 * 1024;
@@ -60,7 +61,9 @@ pub fn upgrade_beef_from_local_store(
                     }
                 }
             }
-            if let Ok(Some((kind, bytes))) = store.get_tx_source_bytes(&id) {
+            if let Ok(Some((kind, bytes))) =
+                store.get_tx_source_bytes_capped(&id, MAX_HYDRATE_BEEF_BYTES)
+            {
                 if kind == "beef" {
                     if let Ok(mut parsed) = Beef::from_bytes(&bytes) {
                         parsed.link_matching_bumps();
@@ -93,7 +96,9 @@ pub fn upgrade_beef_from_local_store(
                 continue;
             }
             let mut added = false;
-            if let Ok(Some((kind, bytes))) = store.get_tx_source_bytes(&id) {
+            if let Ok(Some((kind, bytes))) =
+                store.get_tx_source_bytes_capped(&id, MAX_HYDRATE_BEEF_BYTES)
+            {
                 if kind == "beef" {
                     if let Ok(mut parsed) = Beef::from_bytes(&bytes) {
                         parsed.link_matching_bumps();
@@ -950,7 +955,11 @@ impl DraftPlan {
         };
 
         for txid in &required {
-            if let Some((kind_str, bytes)) = self.lease.store.get_tx_source_bytes(txid)? {
+            if let Some((kind_str, bytes)) = self
+                .lease
+                .store
+                .get_tx_source_bytes_capped(txid, MAX_HYDRATE_BEEF_BYTES)?
+            {
                 if kind_str == "beef" {
                     let parsed_opt = Beef::from_bytes(&bytes)
                         .ok()

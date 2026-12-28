@@ -242,13 +242,17 @@ pub struct OutboxEntry {
 
 /// Lightweight transaction confirmation & cached-BEEF size metadata for coin selection
 /// and hydration pruning.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TxFundingMeta {
     pub txid: String,
     pub is_mined: bool,
     pub beef_byte_len: usize,
     pub created_at_ms: i64,
+    #[serde(default)]
+    pub is_rejected: bool,
+    #[serde(default)]
+    pub is_queued: bool,
 }
 
 /// Joined transaction lifecycle + outbox retry metadata for Activity & Payment Details.
@@ -4133,7 +4137,10 @@ impl AccountStore {
                     "SELECT t.txid,
                             (t.status = 'mined' OR (t.bump_blob_hash IS NOT NULL AND t.bump_blob_hash != '')) AS is_mined,
                             COALESCE(b.byte_len, 0) AS beef_byte_len,
-                            t.created_at_ms
+                            t.created_at_ms,
+                            (t.status IN ('proven_rejected', 'abandoned', 'reorg_orphaned', 'failed', 'double_spent')
+                             OR upper(COALESCE(t.arc_status, '')) IN ('REJECTED', 'DOUBLE_SPEND_ATTEMPTED', 'INVALID')) AS is_rejected,
+                            (t.status = 'queued') AS is_queued
                      FROM transactions t
                      LEFT JOIN blobs b ON b.sha256 = t.beef_blob_hash
                      WHERE lower(t.txid) IN ({placeholders})"
@@ -4146,11 +4153,16 @@ impl AccountStore {
                     let is_mined: i64 = r.get(1)?;
                     let beef_len: i64 = r.get(2)?;
                     let created_at_ms: i64 = r.get(3)?;
+                    let is_rejected: i64 = r.get(4)?;
+                    let is_queued: i64 = r.get(5)?;
+                    let mined = is_mined != 0;
                     Ok(TxFundingMeta {
                         txid: txid.to_ascii_lowercase(),
-                        is_mined: is_mined != 0,
+                        is_mined: mined,
                         beef_byte_len: beef_len.max(0) as usize,
                         created_at_ms,
+                        is_rejected: !mined && is_rejected != 0,
+                        is_queued: !mined && is_queued != 0,
                     })
                 })? {
                     let meta = row?;

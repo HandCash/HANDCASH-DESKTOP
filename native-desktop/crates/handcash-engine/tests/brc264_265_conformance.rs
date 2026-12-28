@@ -725,6 +725,7 @@ fn coin_selection_prefers_mined_bill_and_smaller_unconfirmed_beef() {
             is_mined: false,
             beef_byte_len: 120_000,
             created_at_ms: 1_000,
+            ..Default::default()
         },
     );
     tx_meta.insert(
@@ -734,6 +735,7 @@ fn coin_selection_prefers_mined_bill_and_smaller_unconfirmed_beef() {
             is_mined: true,
             beef_byte_len: 900,
             created_at_ms: 1_000,
+            ..Default::default()
         },
     );
     tx_meta.insert(
@@ -743,6 +745,7 @@ fn coin_selection_prefers_mined_bill_and_smaller_unconfirmed_beef() {
             is_mined: false,
             beef_byte_len: 1_200,
             created_at_ms: 1_000,
+            ..Default::default()
         },
     );
 
@@ -786,4 +789,135 @@ fn coin_selection_prefers_mined_bill_and_smaller_unconfirmed_beef() {
     .unwrap();
     assert_eq!(sel2.selected.len(), 1);
     assert_eq!(sel2.selected[0].txid, unconf_small_txid);
+}
+
+#[test]
+fn coin_selection_excludes_rejected_and_oversized_beef_and_prefers_confirmed_tier1_over_unconfirmed_tier0() {
+    use handcash_engine::send::{select_coins_brc265_with_tx_meta, MAX_SPEND_BEEF_BYTES};
+    use handcash_storage::TxFundingMeta;
+
+    let dest_script = p2pkh_locking_script(&[0x99u8; 20]);
+    let outputs = vec![SendOutputSpec {
+        locking_script: dest_script,
+        satoshis: 100_000,
+    }];
+
+    let rejected_txid = "aa".repeat(32);
+    let oversized_txid = "bb".repeat(32);
+    let unconf_t0_txid = "cc".repeat(32);
+    let mined_t1_txid = "dd".repeat(32);
+
+    let make_t0 = |txid: &str, sats: u64, idx: u32| UtxoRecord {
+        outpoint: format!("{txid}.0"),
+        txid: txid.into(),
+        vout: 0,
+        satoshis: sats,
+        basket: "default".into(),
+        state: UtxoState::UnconfirmedChange,
+        is_change: true,
+        derivation_json: Some(format!(
+            r#"{{"type":"brc265_bill","role":"change_bills","index":{idx}}}"#
+        )),
+        script_blob_hash: None,
+        spent_by_txid: None,
+    };
+
+    let rejected_u = make_t0(&rejected_txid, 300_000, 0);
+    let oversized_u = make_t0(&oversized_txid, 300_000, 1);
+    let unconf_t0_u = make_t0(&unconf_t0_txid, 300_000, 2);
+    let mined_t1_u = UtxoRecord {
+        outpoint: format!("{mined_t1_txid}.0"),
+        txid: mined_t1_txid.clone(),
+        vout: 0,
+        satoshis: 2_000_000,
+        basket: "default".into(),
+        state: UtxoState::Spendable,
+        is_change: false,
+        derivation_json: Some(
+            r#"{"derivationPrefix":"cHJlZml4","derivationSuffix":"c3VmZml4"}"#
+                .into(),
+        ),
+        script_blob_hash: None,
+        spent_by_txid: None,
+    };
+
+    let mut tx_meta = HashMap::new();
+    tx_meta.insert(
+        rejected_txid.clone(),
+        TxFundingMeta {
+            txid: rejected_txid.clone(),
+            is_mined: false,
+            beef_byte_len: 1_500,
+            created_at_ms: 1_000,
+            is_rejected: true,
+            is_queued: true,
+        },
+    );
+    tx_meta.insert(
+        oversized_txid.clone(),
+        TxFundingMeta {
+            txid: oversized_txid.clone(),
+            is_mined: false,
+            beef_byte_len: MAX_SPEND_BEEF_BYTES + 1,
+            created_at_ms: 1_000,
+            is_rejected: false,
+            is_queued: false,
+        },
+    );
+    tx_meta.insert(
+        unconf_t0_txid.clone(),
+        TxFundingMeta {
+            txid: unconf_t0_txid.clone(),
+            is_mined: false,
+            beef_byte_len: 2_000,
+            created_at_ms: 1_000,
+            is_rejected: false,
+            is_queued: false,
+        },
+    );
+    tx_meta.insert(
+        mined_t1_txid.clone(),
+        TxFundingMeta {
+            txid: mined_t1_txid.clone(),
+            is_mined: true,
+            beef_byte_len: 1_000,
+            created_at_ms: 1_000,
+            is_rejected: false,
+            is_queued: false,
+        },
+    );
+
+    // 1. Rejected and over-cap BEEF unconfirmed change must be excluded completely.
+    let toxic_only = vec![
+        (rejected_u, Some(p2pkh_locking_script(&[0x71u8; 20]))),
+        (oversized_u, Some(p2pkh_locking_script(&[0x72u8; 20]))),
+    ];
+    assert!(select_coins_brc265_with_tx_meta(
+        &[],
+        &toxic_only,
+        &HashMap::new(),
+        &tx_meta,
+        None,
+        &outputs,
+        DEFAULT_SAT_PER_KB,
+    )
+    .is_err());
+
+    // 2. Confirmed TIER_1 wins over unconfirmed TIER_0 change.
+    let mixed = vec![
+        (unconf_t0_u, Some(p2pkh_locking_script(&[0x73u8; 20]))),
+        (mined_t1_u, Some(p2pkh_locking_script(&[0x74u8; 20]))),
+    ];
+    let sel = select_coins_brc265_with_tx_meta(
+        &[],
+        &mixed,
+        &HashMap::new(),
+        &tx_meta,
+        None,
+        &outputs,
+        DEFAULT_SAT_PER_KB,
+    )
+    .unwrap();
+    assert_eq!(sel.selected.len(), 1);
+    assert_eq!(sel.selected[0].txid, mined_t1_txid);
 }

@@ -97,9 +97,11 @@ fn settle_change_against_dust(
     }
 }
 
+pub const MAX_SPEND_BEEF_BYTES: usize = 16 * 1024 * 1024;
+
 pub(crate) fn tx_is_locally_valid_in_store(store: &AccountStore, txid: &str) -> bool {
     let needle = txid.trim().to_ascii_lowercase();
-    let Ok(Some((kind, bytes))) = store.get_tx_source_bytes(&needle) else {
+    let Ok(Some((kind, bytes))) = store.get_tx_source_bytes_capped(&needle, MAX_SPEND_BEEF_BYTES) else {
         return true;
     };
     let mut beef = if kind == "beef" {
@@ -757,6 +759,7 @@ pub fn select_coins_brc265_with_tx_meta(
         utxos: Vec<UtxoRecord>,
         total_sats: u64,
         confirmed: bool,
+        queued: bool,
         estimated_beef_bytes: usize,
         seen_txids: HashSet<String>,
     }
@@ -767,14 +770,21 @@ pub fn select_coins_brc265_with_tx_meta(
         if u.satoshis <= 1 || u.basket != "default" {
             continue;
         }
+        let txid_low = u.txid.trim().to_ascii_lowercase();
+        let meta = tx_meta.get(&txid_low);
+        // Never fund a new spend from rejected/orphaned unconfirmed change or over-cap BEEF chains.
+        if meta.is_some_and(|m| {
+            !m.is_mined && (m.is_rejected || m.beef_byte_len > MAX_SPEND_BEEF_BYTES)
+        }) {
+            continue;
+        }
         let pkh_hex = script.as_deref().and_then(extract_p2pkh_hash).map(|h| encode_hex(&h));
         let key_rec = pkh_hex.as_deref().and_then(|k| key_records.get(k));
         let hyg = classify_utxo_hygiene(u, script.as_deref(), key_rec, identity_pubkey_hex);
         let gid = key_group_of(u, script.as_deref());
-        let txid_low = u.txid.trim().to_ascii_lowercase();
-        let meta = tx_meta.get(&txid_low);
         let utxo_confirmed = u.state == handcash_storage::UtxoState::Spendable
             && meta.is_none_or(|m| m.is_mined);
+        let utxo_queued = meta.is_some_and(|m| !m.is_mined && m.is_queued);
         let utxo_beef_bytes = meta.map_or(0, |m| if m.is_mined { 0 } else { m.beef_byte_len });
         let entry = groups_map.entry(gid.clone()).or_insert_with(|| KeyGroup {
             group_id: gid,
@@ -783,6 +793,7 @@ pub fn select_coins_brc265_with_tx_meta(
             utxos: Vec::new(),
             total_sats: 0,
             confirmed: true,
+            queued: false,
             estimated_beef_bytes: 0,
             seen_txids: HashSet::new(),
         });
@@ -790,6 +801,7 @@ pub fn select_coins_brc265_with_tx_meta(
             entry.tier = hyg.tier;
         }
         entry.confirmed &= utxo_confirmed;
+        entry.queued |= utxo_queued;
         if entry.seen_txids.insert(txid_low) {
             entry.estimated_beef_bytes = entry.estimated_beef_bytes.saturating_add(utxo_beef_bytes);
         }
@@ -954,29 +966,64 @@ pub fn select_coins_brc265_with_tx_meta(
         if let Some(sel) = try_tier0_pool(&confirmed_tier0) {
             return Ok(sel);
         }
-        let all_tier0: Vec<&KeyGroup> = tier0_groups.iter().collect();
-        if let Some(sel) = try_tier0_pool(&all_tier0) {
-            return Ok(sel);
+        let has_confirmed_tier1 = tier1_groups.iter().any(|kg| kg.confirmed);
+        if confirmed_tier0.is_empty() && !has_confirmed_tier1 {
+            let unconf_ready_tier0: Vec<&KeyGroup> = tier0_groups
+                .iter()
+                .filter(|kg| !kg.confirmed && !kg.queued)
+                .collect();
+            if let Some(sel) = try_tier0_pool(&unconf_ready_tier0) {
+                return Ok(sel);
+            }
+            let queued_tier0: Vec<&KeyGroup> = tier0_groups
+                .iter()
+                .filter(|kg| !kg.confirmed && kg.queued)
+                .collect();
+            if let Some(sel) = try_tier0_pool(&queued_tier0) {
+                return Ok(sel);
+            }
         }
     }
 
-    tier0_groups.sort_by(|a, b| {
+    let sort_tier0 = |a: &KeyGroup, b: &KeyGroup| {
         b.confirmed
             .cmp(&a.confirmed)
+            .then_with(|| a.queued.cmp(&b.queued))
             .then_with(|| a.estimated_beef_bytes.cmp(&b.estimated_beef_bytes))
             .then_with(|| b.total_sats.cmp(&a.total_sats))
             .then_with(|| a.group_id.cmp(&b.group_id))
-    });
-    tier1_groups.sort_by(|a, b| {
+    };
+    let sort_tier1 = |a: &KeyGroup, b: &KeyGroup| {
         b.confirmed
             .cmp(&a.confirmed)
+            .then_with(|| a.queued.cmp(&b.queued))
             .then_with(|| a.privacy_context.cmp(&b.privacy_context))
             .then_with(|| a.estimated_beef_bytes.cmp(&b.estimated_beef_bytes))
             .then_with(|| b.total_sats.cmp(&a.total_sats))
             .then_with(|| a.group_id.cmp(&b.group_id))
-    });
+    };
+    tier0_groups.sort_by(sort_tier0);
+    tier1_groups.sort_by(sort_tier1);
 
-    for kg in tier0_groups.into_iter().chain(tier1_groups) {
+    // Drain confirmed UTXOs (tier0 then tier1) before touching unconfirmed chains,
+    // and non-queued unconfirmed before queued unbroadcast change.
+    let (conf_t0, unconf_all_t0): (Vec<KeyGroup>, Vec<KeyGroup>) =
+        tier0_groups.into_iter().partition(|kg| kg.confirmed);
+    let (unconf_t0, queued_t0): (Vec<KeyGroup>, Vec<KeyGroup>) =
+        unconf_all_t0.into_iter().partition(|kg| !kg.queued);
+    let (conf_t1, unconf_all_t1): (Vec<KeyGroup>, Vec<KeyGroup>) =
+        tier1_groups.into_iter().partition(|kg| kg.confirmed);
+    let (unconf_t1, queued_t1): (Vec<KeyGroup>, Vec<KeyGroup>) =
+        unconf_all_t1.into_iter().partition(|kg| !kg.queued);
+
+    for kg in conf_t0
+        .into_iter()
+        .chain(conf_t1)
+        .chain(unconf_t0)
+        .chain(unconf_t1)
+        .chain(queued_t0)
+        .chain(queued_t1)
+    {
         for u in kg.utxos {
             if seen_outpoints.insert(u.outpoint.clone()) {
                 total_in = total_in.saturating_add(u.satoshis);
@@ -3387,7 +3434,9 @@ impl WalletEngine {
                 }
             }
             if base_beef.find_tx(&tid).is_none() {
-                if let Ok(Some((kind, bytes))) = store.get_tx_source_bytes(&tid) {
+                if let Ok(Some((kind, bytes))) =
+                    store.get_tx_source_bytes_capped(&tid, MAX_SPEND_BEEF_BYTES)
+                {
                     if kind == "beef" {
                         if let Ok(parsed) = Beef::from_bytes(&bytes) {
                             base_beef.merge_beef(parsed);
@@ -4063,7 +4112,11 @@ pub fn compute_cpfp_child_sat_per_kb(
 }
 
 fn inspect_parent_size_and_fee(store: &AccountStore, parent_txid: &str) -> (u64, u64) {
-    let Some((kind, bytes)) = store.get_tx_source_bytes(parent_txid).ok().flatten() else {
+    let Some((kind, bytes)) = store
+        .get_tx_source_bytes_capped(parent_txid, MAX_SPEND_BEEF_BYTES)
+        .ok()
+        .flatten()
+    else {
         return (500, 0);
     };
     let (parent_tx, beef_opt) = if kind == "beef" {
