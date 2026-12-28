@@ -5,7 +5,7 @@ use crate::schema;
 use handcash_primitives::encoding::{encode_hex, sha256};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -505,6 +505,39 @@ impl AccountStore {
         })
     }
 
+    /// Batch-read cold blobs by SHA-256 hash using the concurrent read pool (chunked for SQLite parameter limits).
+    pub fn get_blobs_batch(&self, hashes: &[String]) -> Result<HashMap<String, Vec<u8>>, StorageError> {
+        if hashes.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut unique: Vec<&str> = Vec::with_capacity(hashes.len());
+        let mut seen: HashSet<&str> = HashSet::with_capacity(hashes.len());
+        for h in hashes {
+            if !h.is_empty() && seen.insert(h.as_str()) {
+                unique.push(h.as_str());
+            }
+        }
+        if unique.is_empty() {
+            return Ok(HashMap::new());
+        }
+        self.with_reader(|conn| {
+            let mut out = HashMap::with_capacity(unique.len());
+            for chunk in unique.chunks(500) {
+                let placeholders = std::iter::repeat_n("?", chunk.len()).collect::<Vec<_>>().join(",");
+                let sql = format!("SELECT sha256, data FROM blobs WHERE sha256 IN ({placeholders})");
+                let mut stmt = conn.prepare(&sql)?;
+                let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter().copied()), |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
+                })?;
+                for row in rows {
+                    let (k, v) = row?;
+                    out.insert(k, v);
+                }
+            }
+            Ok(out)
+        })
+    }
+
     /// Look up the local BEEF or raw transaction bytes for a txid from cold storage.
     pub fn get_tx_source_bytes(&self, txid: &str) -> Result<Option<(String, Vec<u8>)>, StorageError> {
         self.get_tx_source_bytes_with_beef_cap(txid, None)
@@ -528,49 +561,29 @@ impl AccountStore {
         max_beef_bytes: Option<usize>,
     ) -> Result<Option<(String, Vec<u8>)>, StorageError> {
         let key = txid.trim().to_ascii_lowercase();
+        let cap_i64 = max_beef_bytes.map(|c| c as i64);
         self.with_reader(|conn| {
-            let hashes: Option<(Option<String>, Option<String>)> = conn
-                .query_row(
-                    "SELECT beef_blob_hash, raw_blob_hash FROM transactions WHERE txid = ?1",
-                    [&key],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
+            let mut stmt = conn.prepare_cached(
+                "SELECT
+                    CASE WHEN b_beef.data IS NOT NULL AND (?2 IS NULL OR COALESCE(b_beef.byte_len, length(b_beef.data)) <= ?2)
+                         THEN b_beef.data ELSE NULL END,
+                    b_raw.data
+                 FROM transactions t
+                 LEFT JOIN blobs b_beef ON b_beef.sha256 = t.beef_blob_hash
+                 LEFT JOIN blobs b_raw ON b_raw.sha256 = t.raw_blob_hash
+                 WHERE t.txid = ?1",
+            )?;
+            let row: Option<(Option<Vec<u8>>, Option<Vec<u8>>)> = stmt
+                .query_row(params![&key, cap_i64], |r| Ok((r.get(0)?, r.get(1)?)))
                 .optional()?;
-            let Some((beef_hash, raw_hash)) = hashes else {
+            let Some((beef_opt, raw_opt)) = row else {
                 return Ok(None);
             };
-            if let Some(h) = beef_hash {
-                let within_cap = match max_beef_bytes {
-                    Some(cap) => conn
-                        .query_row(
-                            "SELECT length(data) FROM blobs WHERE sha256 = ?1",
-                            [&h],
-                            |r| r.get::<_, i64>(0),
-                        )
-                        .optional()?
-                        .is_some_and(|len| len >= 0 && (len as usize) <= cap),
-                    None => true,
-                };
-                if within_cap {
-                    if let Some(bytes) = conn
-                        .query_row("SELECT data FROM blobs WHERE sha256 = ?1", [&h], |r| {
-                            r.get::<_, Vec<u8>>(0)
-                        })
-                        .optional()?
-                    {
-                        return Ok(Some(("beef".into(), bytes)));
-                    }
-                }
+            if let Some(bytes) = beef_opt {
+                return Ok(Some(("beef".into(), bytes)));
             }
-            if let Some(h) = raw_hash {
-                if let Some(bytes) = conn
-                    .query_row("SELECT data FROM blobs WHERE sha256 = ?1", [&h], |r| {
-                        r.get::<_, Vec<u8>>(0)
-                    })
-                    .optional()?
-                {
-                    return Ok(Some(("raw".into(), bytes)));
-                }
+            if let Some(bytes) = raw_opt {
+                return Ok(Some(("raw".into(), bytes)));
             }
             Ok(None)
         })
@@ -2134,13 +2147,19 @@ impl AccountStore {
                 lock_owner: Option<String>,
             }
             let mut reserved = Vec::with_capacity(outpoints.len());
-            for op in outpoints {
-                let row: Option<ReservableRow> = tx
-                    .query_row(
-                        "SELECT txid, vout, satoshis, basket, state, is_change, derivation_json, script_blob_hash, lock_owner
-                         FROM utxos WHERE outpoint = ?1",
-                        [op],
-                        |r| {
+            {
+                let mut sel_stmt = tx.prepare_cached(
+                    "SELECT txid, vout, satoshis, basket, state, is_change, derivation_json, script_blob_hash, lock_owner
+                     FROM utxos WHERE outpoint = ?1",
+                )?;
+                let mut upd_stmt = tx.prepare_cached(
+                    "UPDATE utxos
+                     SET state = 'reserved', lock_owner = ?1, lock_expires_at_ms = ?2, updated_at_ms = ?3
+                     WHERE outpoint = ?4",
+                )?;
+                for op in outpoints {
+                    let row: Option<ReservableRow> = sel_stmt
+                        .query_row([op], |r| {
                             Ok(ReservableRow {
                                 txid: r.get(0)?,
                                 vout: r.get(1)?,
@@ -2152,36 +2171,31 @@ impl AccountStore {
                                 script_blob_hash: r.get(7)?,
                                 lock_owner: r.get(8)?,
                             })
-                        },
-                    )
-                    .optional()?;
-                let Some(row) = row else {
-                    return Err(StorageError::Conflict(format!("utxo not found: {op}")));
-                };
-                if row.state != "spendable" && row.state != "unconfirmed_change" {
-                    return Err(StorageError::Conflict(format!(
-                        "utxo {op} is not reservable (state={}, owner={:?})",
-                        row.state, row.lock_owner
-                    )));
+                        })
+                        .optional()?;
+                    let Some(row) = row else {
+                        return Err(StorageError::Conflict(format!("utxo not found: {op}")));
+                    };
+                    if row.state != "spendable" && row.state != "unconfirmed_change" {
+                        return Err(StorageError::Conflict(format!(
+                            "utxo {op} is not reservable (state={}, owner={:?})",
+                            row.state, row.lock_owner
+                        )));
+                    }
+                    upd_stmt.execute(params![intent_id, expires_at, now_ms, op])?;
+                    reserved.push(UtxoRecord {
+                        outpoint: op.clone(),
+                        txid: row.txid,
+                        vout: row.vout,
+                        satoshis: row.satoshis.max(0) as u64,
+                        basket: row.basket,
+                        state: UtxoState::Reserved,
+                        is_change: row.is_change != 0,
+                        derivation_json: row.derivation_json,
+                        script_blob_hash: row.script_blob_hash,
+                        spent_by_txid: None,
+                    });
                 }
-                tx.execute(
-                    "UPDATE utxos
-                     SET state = 'reserved', lock_owner = ?1, lock_expires_at_ms = ?2, updated_at_ms = ?3
-                     WHERE outpoint = ?4",
-                    params![intent_id, expires_at, now_ms, op],
-                )?;
-                reserved.push(UtxoRecord {
-                    outpoint: op.clone(),
-                    txid: row.txid,
-                    vout: row.vout,
-                    satoshis: row.satoshis.max(0) as u64,
-                    basket: row.basket,
-                    state: UtxoState::Reserved,
-                    is_change: row.is_change != 0,
-                    derivation_json: row.derivation_json,
-                    script_blob_hash: row.script_blob_hash,
-                    spent_by_txid: None,
-                });
             }
             tx.commit()?;
             Ok(reserved)
@@ -2315,37 +2329,43 @@ impl AccountStore {
             // P2PKH pubKeyHash for BRC-264 durable retirement, and mark spent.
             let mut spent_pub_key_hashes: BTreeSet<String> = BTreeSet::new();
             let mut sealed_outpoints: BTreeSet<String> = BTreeSet::new();
-            for op in &commit.spent_outpoints {
-                let op_low = op.trim().to_ascii_lowercase();
-                sealed_outpoints.insert(op_low);
-                let script_opt: Option<Vec<u8>> = tx
-                    .query_row(
-                        "SELECT b.data FROM utxos u
-                         LEFT JOIN blobs b ON b.sha256 = u.script_blob_hash
-                         WHERE u.outpoint = ?1",
-                        [op],
-                        |r| r.get(0),
-                    )
-                    .optional()?
-                    .flatten();
-                if let Some(script) = script_opt.as_deref() {
-                    if let Some(pkh) = pub_key_hash_hex_from_p2pkh(script) {
-                        spent_pub_key_hashes.insert(pkh);
-                    }
-                }
-                let updated = tx.execute(
+            {
+                let mut sel_script = tx.prepare_cached(
+                    "SELECT b.data FROM utxos u
+                     LEFT JOIN blobs b ON b.sha256 = u.script_blob_hash
+                     WHERE u.outpoint = ?1",
+                )?;
+                let mut upd_spent = tx.prepare_cached(
                     "UPDATE utxos
                      SET state = 'spent', spent_by_txid = ?1, lock_owner = NULL,
                          lock_expires_at_ms = NULL, updated_at_ms = ?2
                      WHERE outpoint = ?3
                        AND (lock_owner = ?4 OR state IN ('spendable', 'unconfirmed_change'))",
-                    params![commit.txid, commit.now_ms, op, commit.intent_id],
                 )?;
-                if updated == 0 {
-                    return Err(StorageError::Conflict(format!(
-                        "cannot seal input {op}: not reserved by {}",
+                for op in &commit.spent_outpoints {
+                    let op_low = op.trim().to_ascii_lowercase();
+                    sealed_outpoints.insert(op_low);
+                    let script_opt: Option<Vec<u8>> = sel_script
+                        .query_row([op], |r| r.get(0))
+                        .optional()?
+                        .flatten();
+                    if let Some(script) = script_opt.as_deref() {
+                        if let Some(pkh) = pub_key_hash_hex_from_p2pkh(script) {
+                            spent_pub_key_hashes.insert(pkh);
+                        }
+                    }
+                    let updated = upd_spent.execute(params![
+                        commit.txid,
+                        commit.now_ms,
+                        op,
                         commit.intent_id
-                    )));
+                    ])?;
+                    if updated == 0 {
+                        return Err(StorageError::Conflict(format!(
+                            "cannot seal input {op}: not reserved by {}",
+                            commit.intent_id
+                        )));
+                    }
                 }
             }
 
@@ -2391,8 +2411,8 @@ impl AccountStore {
             }
 
             // BRC-264 §1.3 & §5.1: durably retire every spent input key BEFORE broadcast.
-            for pkh in &spent_pub_key_hashes {
-                tx.execute(
+            if !spent_pub_key_hashes.is_empty() {
+                let mut retire_stmt = tx.prepare_cached(
                     "INSERT INTO spending_keys (
                         pub_key_hash, lifecycle_state, hygiene_tier, provenance, role,
                         derivation_index, privacy_context, created_at_ms, updated_at_ms, retired_at_ms
@@ -2401,8 +2421,10 @@ impl AccountStore {
                         lifecycle_state = 'retired',
                         updated_at_ms = excluded.updated_at_ms,
                         retired_at_ms = COALESCE(spending_keys.retired_at_ms, excluded.retired_at_ms)",
-                    params![pkh, commit.now_ms],
                 )?;
+                for pkh in &spent_pub_key_hashes {
+                    retire_stmt.execute(params![pkh, commit.now_ms])?;
+                }
             }
 
             // Record transaction as 'signed' (or 'nosend' when broadcast is explicitly disabled).
@@ -3153,6 +3175,56 @@ impl AccountStore {
             }
             tx.commit()?;
             Ok(hash)
+        })
+    }
+
+    /// Batch-store fetched or compacted BEEF/raw transaction blobs in a single write transaction.
+    pub fn upsert_tx_blobs_batch(
+        &self,
+        entries: &[(String, &str, Vec<u8>)],
+        now_ms: i64,
+    ) -> Result<(), StorageError> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let hashed: Vec<(String, &str, String, &[u8])> = entries
+            .iter()
+            .map(|(txid, kind, bytes)| {
+                (txid.trim().to_ascii_lowercase(), *kind, encode_hex(&sha256(bytes)), bytes.as_slice())
+            })
+            .collect();
+        self.with_writer(|conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            {
+                let mut blob_stmt = tx.prepare_cached(
+                    "INSERT OR IGNORE INTO blobs (sha256, kind, byte_len, data, created_at_ms)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                )?;
+                let mut beef_stmt = tx.prepare_cached(
+                    "INSERT INTO transactions (txid, status, beef_blob_hash, created_at_ms, updated_at_ms)
+                     VALUES (?1, 'cached', ?2, ?3, ?3)
+                     ON CONFLICT(txid) DO UPDATE SET
+                        beef_blob_hash = COALESCE(excluded.beef_blob_hash, transactions.beef_blob_hash),
+                        updated_at_ms = excluded.updated_at_ms",
+                )?;
+                let mut raw_stmt = tx.prepare_cached(
+                    "INSERT INTO transactions (txid, status, raw_blob_hash, created_at_ms, updated_at_ms)
+                     VALUES (?1, 'cached', ?2, ?3, ?3)
+                     ON CONFLICT(txid) DO UPDATE SET
+                        raw_blob_hash = COALESCE(excluded.raw_blob_hash, transactions.raw_blob_hash),
+                        updated_at_ms = excluded.updated_at_ms",
+                )?;
+                for (key, kind, hash, bytes) in &hashed {
+                    blob_stmt.execute(params![hash, kind, bytes.len() as i64, *bytes, now_ms])?;
+                    if *kind == "beef" {
+                        beef_stmt.execute(params![key, hash, now_ms])?;
+                    } else {
+                        raw_stmt.execute(params![key, hash, now_ms])?;
+                    }
+                }
+            }
+            tx.commit()?;
+            Ok(())
         })
     }
 

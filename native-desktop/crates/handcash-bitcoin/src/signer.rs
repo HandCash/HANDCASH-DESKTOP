@@ -269,6 +269,28 @@ pub fn bip143_sighash(
     Ok(double_sha256(&pre))
 }
 
+/// Sign a single P2PKH input using precomputed BIP-143 digests and a precomputed compressed pubkey.
+pub fn sign_p2pkh_input_cached_with_pubkey(
+    tx: &mut Transaction,
+    cache: &Bip143DigestCache,
+    input_index: usize,
+    privkey: &SecretKeyBytes,
+    pubkey: &[u8],
+    prev_locking_script: &[u8],
+    prev_satoshis: u64,
+    sighash_type: u32,
+) -> Result<(), BitcoinError> {
+    let digest = bip143_sighash_cached(tx, cache, input_index, prev_locking_script, prev_satoshis, sighash_type)?;
+    let mut sig = sign_ecdsa_der(privkey, &digest)
+        .map_err(|e| BitcoinError::SpvFailed(e.to_string()))?;
+    sig.push((sighash_type & 0xff) as u8);
+    let mut unlocking = Vec::with_capacity(sig.len() + pubkey.len() + 4);
+    push_script_data(&mut unlocking, &sig);
+    push_script_data(&mut unlocking, pubkey);
+    tx.inputs[input_index].unlocking_script = unlocking;
+    Ok(())
+}
+
 /// Sign a single P2PKH input using precomputed BIP-143 digests.
 pub fn sign_p2pkh_input_cached(
     tx: &mut Transaction,
@@ -279,18 +301,19 @@ pub fn sign_p2pkh_input_cached(
     prev_satoshis: u64,
     sighash_type: u32,
 ) -> Result<(), BitcoinError> {
-    let digest = bip143_sighash_cached(tx, cache, input_index, prev_locking_script, prev_satoshis, sighash_type)?;
-    let mut sig = sign_ecdsa_der(privkey, &digest)
-        .map_err(|e| BitcoinError::SpvFailed(e.to_string()))?;
-    sig.push((sighash_type & 0xff) as u8);
     let pubkey = privkey
         .public_key_compressed()
         .map_err(|e| BitcoinError::SpvFailed(e.to_string()))?;
-    let mut unlocking = Vec::with_capacity(sig.len() + pubkey.len() + 4);
-    push_script_data(&mut unlocking, &sig);
-    push_script_data(&mut unlocking, &pubkey);
-    tx.inputs[input_index].unlocking_script = unlocking;
-    Ok(())
+    sign_p2pkh_input_cached_with_pubkey(
+        tx,
+        cache,
+        input_index,
+        privkey,
+        &pubkey,
+        prev_locking_script,
+        prev_satoshis,
+        sighash_type,
+    )
 }
 
 /// Sign a single P2PKH input with low-S DER ECDSA + `sighash_type` byte + compressed pubkey.
@@ -314,6 +337,43 @@ pub fn sign_p2pkh_input(
     push_script_data(&mut unlocking, &pubkey);
     tx.inputs[input_index].unlocking_script = unlocking;
     Ok(())
+}
+
+/// Verify a P2PKH input's unlocking signature using precomputed BIP-143 digests (`O(N)` for multi-input txs).
+pub fn verify_p2pkh_input_cached(
+    tx: &Transaction,
+    cache: &Bip143DigestCache,
+    input_index: usize,
+    prev_locking_script: &[u8],
+    prev_satoshis: u64,
+) -> Result<bool, BitcoinError> {
+    let unlocking = &tx
+        .inputs
+        .get(input_index)
+        .ok_or(BitcoinError::UnexpectedEof)?
+        .unlocking_script;
+    if unlocking.len() < 40 {
+        return Ok(false);
+    }
+    let sig_len = unlocking[0] as usize;
+    if !(9..=73).contains(&sig_len) || unlocking.len() < 1 + sig_len + 1 {
+        return Ok(false);
+    }
+    let sig_full = &unlocking[1..1 + sig_len];
+    let sighash_type = sig_full[sig_full.len() - 1] as u32;
+    validate_bsv_sighash_type(sighash_type)?;
+    let der = &sig_full[..sig_full.len() - 1];
+    let pk_len = unlocking[1 + sig_len] as usize;
+    if (pk_len != 33 && pk_len != 65) || unlocking.len() != 1 + sig_len + 1 + pk_len {
+        return Ok(false);
+    }
+    let pk = &unlocking[2 + sig_len..];
+    let expected_lock = p2pkh_locking_script_from_pubkey(pk);
+    if !crate::recover::script_pays_lock(prev_locking_script, &expected_lock) {
+        return Ok(false);
+    }
+    let digest = bip143_sighash_cached(tx, cache, input_index, prev_locking_script, prev_satoshis, sighash_type)?;
+    verify_ecdsa_der(pk, &digest, der).map_err(|e| BitcoinError::SpvFailed(e.to_string()))
 }
 
 /// Verify a P2PKH input's unlocking signature against `prev_locking_script` and `prev_satoshis`.
@@ -695,5 +755,47 @@ mod tests {
                 assert_eq!(cached, uncached, "mismatch idx={idx} flag=0x{flag:x}");
             }
         }
+    }
+
+    #[test]
+    fn cached_sign_and_verify_with_pubkey_matches_uncached_multi_input() {
+        let root = SecretKeyBytes::from_hex(&"11".repeat(32)).unwrap();
+        let pubkey = root.public_key_compressed().unwrap();
+        let lock = p2pkh_locking_script_from_pubkey(&pubkey);
+        let inputs: Vec<TxInput> = (0u32..32)
+            .map(|i| TxInput {
+                prev_txid: format!("{i:064x}"),
+                prev_vout: i % 3,
+                unlocking_script: Vec::new(),
+                sequence: 0xffff_ffff,
+            })
+            .collect();
+        let base = Transaction {
+            version: 1,
+            inputs,
+            outputs: vec![TxOutput { satoshis: 32, locking_script: lock.clone() }],
+            lock_time: 0,
+        };
+        let mut tx_uncached = base.clone();
+        let mut tx_cached = base;
+        let cache = Bip143DigestCache::new(&tx_cached).unwrap();
+        for idx in 0..32 {
+            let sats = 1000 + idx as u64;
+            sign_p2pkh_input(&mut tx_uncached, idx, &root, &lock, sats, SIGHASH_ALL_FORKID).unwrap();
+            sign_p2pkh_input_cached_with_pubkey(
+                &mut tx_cached,
+                &cache,
+                idx,
+                &root,
+                &pubkey,
+                &lock,
+                sats,
+                SIGHASH_ALL_FORKID,
+            )
+            .unwrap();
+            assert!(verify_p2pkh_input(&tx_uncached, idx, &lock, sats).unwrap());
+            assert!(verify_p2pkh_input_cached(&tx_cached, &cache, idx, &lock, sats).unwrap());
+        }
+        assert_eq!(tx_cached.to_bytes().unwrap(), tx_uncached.to_bytes().unwrap());
     }
 }

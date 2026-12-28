@@ -642,6 +642,7 @@ pub fn validate_beef_unproven_txs(
         let mut seen_inputs: HashSet<(String, u32)> = HashSet::with_capacity(tx.inputs.len());
         let mut all_parents_present = true;
         let mut total_in: u64 = 0;
+        let digest_cache = handcash_bitcoin::signer::Bip143DigestCache::new(tx).ok();
         for (vin, inp) in tx.inputs.iter().enumerate() {
             let prev_id = inp.prev_txid.trim().to_ascii_lowercase();
             if !seen_inputs.insert((prev_id.clone(), inp.prev_vout)) {
@@ -670,12 +671,23 @@ pub fn validate_beef_unproven_txs(
                     }
                 })?;
                 if is_standard_p2pkh_script(&prev_out.locking_script) {
-                    match handcash_bitcoin::signer::verify_p2pkh_input(
-                        tx,
-                        vin,
-                        &prev_out.locking_script,
-                        prev_out.satoshis,
-                    ) {
+                    let verify_res = if let Some(ref cache) = digest_cache {
+                        handcash_bitcoin::signer::verify_p2pkh_input_cached(
+                            tx,
+                            cache,
+                            vin,
+                            &prev_out.locking_script,
+                            prev_out.satoshis,
+                        )
+                    } else {
+                        handcash_bitcoin::signer::verify_p2pkh_input(
+                            tx,
+                            vin,
+                            &prev_out.locking_script,
+                            prev_out.satoshis,
+                        )
+                    };
+                    match verify_res {
                         Ok(true) => {}
                         Ok(false) => {
                             return Err(BeefValidationError::InvalidTransaction {
@@ -964,8 +976,9 @@ impl DraftPlan {
         now_ms: i64,
     ) -> Result<HydratedPlan, SpendPipelineError> {
         let required = self.required_source_txids();
-        let mut sources: HashMap<String, (TxSourceKind, Vec<u8>)> = HashMap::new();
+        let mut sources: HashMap<String, (TxSourceKind, Vec<u8>)> = HashMap::with_capacity(required.len());
         let mut missing = Vec::new();
+        let mut blobs_to_persist: Vec<(String, &str, Vec<u8>)> = Vec::new();
 
         let upgrade_raw_with_local_bump = |txid: &str, raw_bytes: Vec<u8>| -> (TxSourceKind, Vec<u8>) {
             if let Ok(Some(bump_bytes)) = self.lease.store.get_tx_bump_bytes(txid) {
@@ -1011,7 +1024,7 @@ impl DraftPlan {
                         }
                         let compact = beef.to_atomic_bytes(txid).unwrap_or_else(|_| bytes.clone());
                         if compact.len() < bytes.len() {
-                            let _ = self.lease.store.upsert_tx_blob(txid, "beef", &compact, now_ms);
+                            blobs_to_persist.push((txid.clone(), "beef", compact.clone()));
                         }
                         sources.insert(txid.clone(), (TxSourceKind::Beef, compact));
                     } else if let Some(raw_bytes) = self.lease.store.get_tx_raw_bytes(txid)? {
@@ -1035,7 +1048,7 @@ impl DraftPlan {
                                 if beef.has_matching_bump(txid) || beef.txs.len() > 1 {
                                     if let Ok(compact) = beef.to_atomic_bytes(txid) {
                                         if beef.has_matching_bump(txid) {
-                                            let _ = self.lease.store.upsert_tx_blob(txid, "beef", &compact, now_ms);
+                                            blobs_to_persist.push((txid.clone(), "beef", compact.clone()));
                                         }
                                         sources.insert(txid.clone(), (TxSourceKind::Beef, compact));
                                         continue;
@@ -1068,7 +1081,7 @@ impl DraftPlan {
                             if beef.has_matching_bump(txid) || beef.txs.len() > 1 {
                                 if let Ok(compact) = beef.to_atomic_bytes(txid) {
                                     if beef.has_matching_bump(txid) {
-                                        let _ = self.lease.store.upsert_tx_blob(txid, "beef", &compact, now_ms);
+                                        blobs_to_persist.push((txid.clone(), "beef", compact.clone()));
                                     }
                                     sources.insert(txid.clone(), (TxSourceKind::Beef, compact));
                                     continue;
@@ -1101,14 +1114,18 @@ impl DraftPlan {
                         }
                         TxSourceKind::RawTx => ("raw_tx", src.bytes),
                     };
-                    let _ = self
-                        .lease
-                        .store
-                        .upsert_tx_blob(&txid, kind_label, &store_bytes, now_ms);
+                    blobs_to_persist.push((txid.clone(), kind_label, store_bytes.clone()));
                     sources.insert(txid, (src.kind, store_bytes));
                 }
                 missing = still_missing;
             }
+        }
+
+        if !blobs_to_persist.is_empty() {
+            let _ = self
+                .lease
+                .store
+                .upsert_tx_blobs_batch(&blobs_to_persist, now_ms);
         }
 
         if !missing.is_empty() {
