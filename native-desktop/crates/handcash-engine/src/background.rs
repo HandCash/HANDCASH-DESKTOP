@@ -1984,6 +1984,7 @@ async fn run_brc150_pass_detailed(
         let shared_beef_est_bytes: usize = shared_beef
             .txs
             .values()
+            .filter_map(|btx| btx.tx.as_ref())
             .map(|tx| {
                 tx.inputs.iter().map(|i| i.unlocking_script.len() + 48).sum::<usize>()
                     + tx.outputs.iter().map(|o| o.locking_script.len() + 16).sum::<usize>()
