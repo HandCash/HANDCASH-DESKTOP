@@ -16,7 +16,7 @@ use handcash_primitives::keys::SecretKeyBytes;
 use handcash_shell::durable::DurableStore;
 use hkdf::Hkdf;
 use ring::rand::{SecureRandom, SystemRandom};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{json, Map, Value};
 use sha2::Sha256;
 use std::collections::{BTreeMap, BTreeSet};
@@ -33,6 +33,9 @@ pub const VAULT_META_HKDF_INFO: &str = "handcash vault metadata v1";
 const META_MEDIA: &str = "application/json";
 const CAS_ATTEMPTS: usize = 3;
 const MAX_CALL_RECORDS: usize = 200;
+/// Safe raw JSON byte budget for `account-meta.json` so the AES-GCM + base64
+/// `SealedMetadataEnvelope` stays under BRC-CLOUD's 2 MiB HTTP body limit.
+const MAX_ACCOUNT_META_RAW_JSON_BYTES: usize = 1_450_000;
 
 // Durable key constants (shared with `storage_registry.rs`).
 pub const KEY_DEV_KEYS: &str = "handcash.serverWallet.ledger.v1";
@@ -182,6 +185,102 @@ fn default_v1() -> u8 {
     1
 }
 
+fn deserialize_opt_vec_value<'de, D>(deserializer: D) -> Result<Option<Vec<Value>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let opt = Option::<Value>::deserialize(deserializer)?;
+    let Some(val) = opt else {
+        return Ok(None);
+    };
+    match val {
+        Value::Null => Ok(None),
+        Value::Array(arr) => Ok(Some(arr)),
+        Value::Object(mut obj) => {
+            for key in ["data", "items", "entries", "records"] {
+                if let Some(Value::Array(arr)) = obj.remove(key) {
+                    return Ok(Some(arr));
+                }
+            }
+            if obj.is_empty() {
+                return Ok(None);
+            }
+            let values: Vec<Value> = obj
+                .into_iter()
+                .map(|(k, mut v)| {
+                    if let Some(m) = v.as_object_mut() {
+                        if !m.contains_key("id")
+                            && !m.contains_key("origin")
+                            && !m.contains_key("identityKey")
+                            && !m.contains_key("handle")
+                            && !m.contains_key("serialNumber")
+                            && !m.contains_key("orderId")
+                            && !m.contains_key("outpoint")
+                        {
+                            m.insert("id".into(), Value::String(k));
+                        }
+                    }
+                    v
+                })
+                .collect();
+            Ok(Some(values))
+        }
+        _ => Ok(None),
+    }
+}
+
+fn deserialize_opt_vec_string<'de, D>(deserializer: D) -> Result<Option<Vec<String>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let opt = Option::<Value>::deserialize(deserializer)?;
+    let Some(val) = opt else {
+        return Ok(None);
+    };
+    match val {
+        Value::Null => Ok(None),
+        Value::Array(arr) => Ok(Some(
+            arr.into_iter()
+                .filter_map(|v| v.as_str().map(ToString::to_string))
+                .collect(),
+        )),
+        Value::Object(mut obj) => {
+            for key in ["data", "items", "entries"] {
+                if let Some(Value::Array(arr)) = obj.remove(key) {
+                    return Ok(Some(
+                        arr.into_iter()
+                            .filter_map(|v| v.as_str().map(ToString::to_string))
+                            .collect(),
+                    ));
+                }
+            }
+            if obj.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(obj.into_keys().collect()))
+            }
+        }
+        _ => Ok(None),
+    }
+}
+
+fn deserialize_opt_map_value<'de, D>(
+    deserializer: D,
+) -> Result<Option<Map<String, Value>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let opt = Option::<Value>::deserialize(deserializer)?;
+    let Some(val) = opt else {
+        return Ok(None);
+    };
+    match val {
+        Value::Null => Ok(None),
+        Value::Object(map) => Ok(Some(map)),
+        _ => Ok(None),
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AccountMetadataDocument {
@@ -193,51 +292,51 @@ pub struct AccountMetadataDocument {
     pub tombstones: AccountMetaTombstones,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dev_keys: Option<Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_opt_vec_value")]
     pub legacy_dev_keys: Option<Vec<Value>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub private_notes: Option<Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_opt_vec_value")]
     pub friends: Option<Vec<Value>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_opt_vec_value")]
     pub blocked_senders: Option<Vec<Value>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_opt_vec_value")]
     pub activity: Option<Vec<Value>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_opt_vec_value")]
     pub connected_apps: Option<Vec<Value>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_opt_map_value")]
     pub auto_pay: Option<Map<String, Value>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_opt_map_value")]
     pub spending_authorization: Option<Map<String, Value>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub public_identities: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub own_identity_profile: Option<Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_opt_vec_value")]
     pub claimed_handles: Option<Vec<Value>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claimed_handle: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cloud_handle: Option<Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_opt_vec_value")]
     pub handle_purchases: Option<Vec<Value>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_opt_vec_value")]
     pub messages: Option<Vec<Value>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_opt_vec_value")]
     pub call_history: Option<Vec<Value>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bsv_receive_addresses: Option<Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_opt_vec_value")]
     pub imported_sources: Option<Vec<Value>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sealed_imported_sources: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub legacy_imports: Option<Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_opt_vec_value")]
     pub market_listing_auths: Option<Vec<Value>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_opt_vec_value")]
     pub market_receipts: Option<Vec<Value>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_opt_vec_value")]
     pub direct_offers: Option<Vec<Value>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub swap_custody: Option<Value>,
@@ -249,9 +348,9 @@ pub struct AccountMetadataDocument {
     pub arc_usdc_wrap: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wallet_config: Option<Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_opt_vec_value")]
     pub certificates: Option<Vec<Value>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_opt_vec_string")]
     pub relinquished: Option<Vec<String>>,
 }
 
@@ -2371,6 +2470,78 @@ pub fn merge_handover_metadata_json(
     Ok(changed)
 }
 
+fn raw_json_len(doc: &AccountMetadataDocument) -> usize {
+    serde_json::to_vec(doc).map(|v| v.len()).unwrap_or(usize::MAX)
+}
+
+/// Deterministically trim non-custody/large fields on an outbound upload copy
+/// so the sealed `account-meta.json` payload stays under the server's 2 MiB
+/// body cap (preventing HTTP 413). Never mutates local `DurableStore`.
+pub fn fit_account_metadata_for_upload(
+    mut doc: AccountMetadataDocument,
+    max_raw_bytes: usize,
+) -> AccountMetadataDocument {
+    if raw_json_len(&doc) <= max_raw_bytes {
+        return doc;
+    }
+    if let Some(Value::Object(ref mut obj)) = doc.own_identity_profile {
+        obj.remove("imageDataUrl");
+        if let Some(Value::Object(ref mut rec)) = obj.get_mut("record") {
+            rec.remove("image");
+        }
+    }
+    if raw_json_len(&doc) <= max_raw_bytes {
+        return doc;
+    }
+    for (act_cap, msg_cap, aux_cap) in [(500usize, 500usize, 200usize), (100, 100, 50), (0, 25, 25)] {
+        if act_cap == 0 {
+            doc.activity = None;
+        } else if let Some(ref mut act) = doc.activity {
+            if act.len() > act_cap {
+                act.truncate(act_cap);
+            }
+        }
+        if let Some(ref mut msgs) = doc.messages {
+            if msgs.len() > msg_cap {
+                let drop_n = msgs.len() - msg_cap;
+                msgs.drain(..drop_n);
+            }
+        }
+        if let Some(ref mut calls) = doc.call_history {
+            if calls.len() > aux_cap {
+                calls.truncate(aux_cap);
+            }
+        }
+        if let Some(ref mut receipts) = doc.market_receipts {
+            if receipts.len() > aux_cap {
+                let drop_n = receipts.len() - aux_cap;
+                receipts.drain(..drop_n);
+            }
+        }
+        if let Some(ref mut offers) = doc.direct_offers {
+            if offers.len() > aux_cap {
+                let drop_n = offers.len() - aux_cap;
+                offers.drain(..drop_n);
+            }
+        }
+        if let Some(ref mut certs) = doc.certificates {
+            if certs.len() > aux_cap {
+                let drop_n = certs.len() - aux_cap;
+                certs.drain(..drop_n);
+            }
+        }
+        if raw_json_len(&doc) <= max_raw_bytes {
+            return doc;
+        }
+    }
+    doc.messages = None;
+    doc.call_history = None;
+    doc.market_receipts = None;
+    doc.direct_offers = None;
+    doc.legacy_imports = None;
+    doc
+}
+
 // ── Cloud CAS sync (`/v1/wallets/<id>/account-meta.json` & `vault-meta.json`) ─
 
 pub async fn sync_account_metadata_with_base(
@@ -2406,7 +2577,10 @@ pub async fn sync_account_metadata_with_base(
             return Err(format!("account-meta GET returned HTTP {status}"));
         };
 
-        let local_doc = export_account_metadata(durable, chain, account_index, &ik);
+        let local_doc = fit_account_metadata_for_upload(
+            export_account_metadata(durable, chain, account_index, &ik),
+            MAX_ACCOUNT_META_RAW_JSON_BYTES,
+        );
         let local_root = account_metadata_root(&local_doc);
         if remote_root.as_deref() == Some(local_root.as_str()) {
             return Ok(MetadataSyncOutcome::Synced { pulled, pushed: false, root: local_root });
@@ -2823,5 +2997,89 @@ mod tests {
             attach_brc38_handcash_metadata(arr.clone(), &durable, "main", 0, &ik, Some(&ik)),
             arr
         );
+    }
+
+    #[test]
+    fn handover_metadata_deserializes_map_shaped_sequence_fields() {
+        let key = SecretKeyBytes::from_bytes([0x66; 32]).unwrap();
+        let ik = key.public_key_hex().unwrap().to_ascii_lowercase();
+        let friend_ik = SecretKeyBytes::from_bytes([0x77; 32]).unwrap().public_key_hex().unwrap().to_ascii_lowercase();
+        let durable = temp_durable("handover-map");
+
+        let payload = json!({
+            "v": 1,
+            "identityKey": ik,
+            "chain": "main",
+            "updatedAt": 1000,
+            "tombstones": { "v": 1 },
+            "messages": { "v": 1, "data": [{ "id": "m1", "at": 1000, "body": "hello" }] },
+            "friends": { "f1": { "label": "$alice", "identityKey": friend_ik, "createdAt": 1000 } },
+            "connectedApps": {},
+            "relinquished": { "tx-old": true },
+            "autoPay": []
+        })
+        .to_string();
+
+        let changed = merge_handover_metadata_json(&durable, "main", 0, &ik, &payload).unwrap();
+        assert!(changed);
+        let exported = export_account_metadata(&durable, "main", 0, &ik);
+        assert_eq!(exported.messages.as_ref().map(Vec::len), Some(1));
+        assert_eq!(exported.friends.as_ref().map(Vec::len), Some(1));
+        assert_eq!(exported.relinquished, Some(vec!["tx-old".to_string()]));
+    }
+
+    #[test]
+    fn fit_account_metadata_for_upload_caps_oversized_document() {
+        let key = SecretKeyBytes::from_bytes([0x88; 32]).unwrap();
+        let ik = key.public_key_hex().unwrap().to_ascii_lowercase();
+        let big_pad = "x".repeat(1024);
+        let activity: Vec<Value> = (0..1600)
+            .map(|i| json!({ "id": format!("act-{i}"), "at": 2_000_000 - i, "pad": big_pad }))
+            .collect();
+        let doc = AccountMetadataDocument {
+            v: 1,
+            identity_key: ik.clone(),
+            chain: "main".into(),
+            updated_at: 5000,
+            tombstones: AccountMetaTombstones::default(),
+            dev_keys: Some(json!({ "v": 3, "next": 2, "keys": [] })),
+            legacy_dev_keys: None,
+            private_notes: None,
+            friends: Some(vec![json!({ "id": "f1", "label": "$bob", "createdAt": 1000 })]),
+            blocked_senders: None,
+            activity: Some(activity),
+            connected_apps: None,
+            auto_pay: None,
+            spending_authorization: None,
+            public_identities: None,
+            own_identity_profile: Some(json!({ "name": "Alice", "imageDataUrl": format!("data:image/png;base64,{}", "A".repeat(200_000)) })),
+            claimed_handles: None,
+            claimed_handle: None,
+            cloud_handle: None,
+            handle_purchases: None,
+            messages: None,
+            call_history: None,
+            bsv_receive_addresses: None,
+            imported_sources: None,
+            sealed_imported_sources: None,
+            legacy_imports: None,
+            market_listing_auths: None,
+            market_receipts: None,
+            direct_offers: None,
+            swap_custody: None,
+            swap_exolix: None,
+            swap_settle: None,
+            arc_usdc_wrap: None,
+            wallet_config: None,
+            certificates: None,
+            relinquished: None,
+        };
+
+        let fitted = fit_account_metadata_for_upload(doc, MAX_ACCOUNT_META_RAW_JSON_BYTES);
+        assert!(raw_json_len(&fitted) <= MAX_ACCOUNT_META_RAW_JSON_BYTES);
+        assert!(fitted.dev_keys.is_some());
+        assert_eq!(fitted.friends.as_ref().map(Vec::len), Some(1));
+        let fitted_again = fit_account_metadata_for_upload(fitted.clone(), MAX_ACCOUNT_META_RAW_JSON_BYTES);
+        assert_eq!(account_metadata_root(&fitted), account_metadata_root(&fitted_again));
     }
 }
