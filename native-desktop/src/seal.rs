@@ -48,6 +48,47 @@ fn active_provider() -> Option<Arc<dyn SealKeyProvider>> {
     provider_slot().read().ok().and_then(|g| g.clone())
 }
 
+/// Process-lifetime cache for the desktop OS keyring seal key.
+/// Avoids redundant macOS Keychain lookups (a single vault save previously triggered
+/// up to a dozen `get_password` reads, re-prompting whenever the user clicked "Allow").
+/// Never used when a custom `SealKeyProvider` or `TEST_OVERRIDE` is active.
+fn cached_os_key_slot() -> &'static RwLock<Option<Zeroizing<[u8; 32]>>> {
+    static CACHE: OnceLock<RwLock<Option<Zeroizing<[u8; 32]>>>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(None))
+}
+
+#[cfg(not(target_os = "android"))]
+fn read_os_key_uncached() -> Result<Option<Zeroizing<[u8; 32]>>, String> {
+    let entry = Entry::new(SERVICE, ACCOUNT).map_err(|e| e.to_string())?;
+    match entry.get_password() {
+        Ok(existing) => {
+            let existing = Zeroizing::new(existing);
+            let bytes = Zeroizing::new(B64.decode(existing.as_bytes()).map_err(|e| e.to_string())?);
+            if bytes.len() != 32 {
+                return Err("stored seal key has wrong length".into());
+            }
+            let mut out = Zeroizing::new([0u8; 32]);
+            out.copy_from_slice(&bytes);
+            Ok(Some(out))
+        }
+        Err(keyring::Error::NoEntry) => Ok(None),
+        Err(e) => Err(format!("OS credential store unavailable: {e}")),
+    }
+}
+
+fn cache_os_key(key: &Zeroizing<[u8; 32]>) {
+    if let Ok(mut guard) = cached_os_key_slot().write() {
+        *guard = Some(key.clone());
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn clear_cached_os_key_for_test() {
+    if let Ok(mut guard) = cached_os_key_slot().write() {
+        *guard = None;
+    }
+}
+
 /// Test-only thread-local override so unit tests never touch the real OS keyring or race each other.
 #[cfg(test)]
 #[derive(Clone, Copy, Debug)]
@@ -141,21 +182,16 @@ fn load_existing_key() -> Result<Option<Zeroizing<[u8; 32]>>, String> {
     }
     #[cfg(not(target_os = "android"))]
     {
-        let entry = Entry::new(SERVICE, ACCOUNT).map_err(|e| e.to_string())?;
-        match entry.get_password() {
-            Ok(existing) => {
-                let existing = Zeroizing::new(existing);
-                let bytes = Zeroizing::new(B64.decode(existing.as_bytes()).map_err(|e| e.to_string())?);
-                if bytes.len() != 32 {
-                    return Err("stored seal key has wrong length".into());
-                }
-                let mut out = Zeroizing::new([0u8; 32]);
-                out.copy_from_slice(&bytes);
-                Ok(Some(out))
+        if let Ok(guard) = cached_os_key_slot().read() {
+            if let Some(cached) = guard.as_ref() {
+                return Ok(Some(cached.clone()));
             }
-            Err(keyring::Error::NoEntry) => Ok(None),
-            Err(e) => Err(format!("OS credential store unavailable: {e}")),
         }
+        let loaded = read_os_key_uncached()?;
+        if let Some(ref key) = loaded {
+            cache_os_key(key);
+        }
+        Ok(loaded)
     }
     #[cfg(target_os = "android")]
     {
@@ -188,8 +224,11 @@ fn load_or_create_key() -> Result<Zeroizing<[u8; 32]>, String> {
         entry
             .set_password(&encoded)
             .map_err(|e| format!("OS credential store unavailable: {e}"))?;
-        match load_existing_key()? {
-            Some(readback) if *readback == *key => Ok(key),
+        match read_os_key_uncached()? {
+            Some(readback) if *readback == *key => {
+                cache_os_key(&key);
+                Ok(key)
+            }
             _ => Err("OS credential store did not persist seal key".into()),
         }
     }
@@ -270,5 +309,26 @@ mod tests {
         assert!(unseal(&sealed).is_err());
 
         clear_seal_key_provider();
+    }
+
+    #[test]
+    fn cached_os_key_is_used_and_isolated_from_overrides() {
+        clear_cached_os_key_for_test();
+        clear_seal_key_provider();
+
+        let cached = Zeroizing::new([0xAB; 32]);
+        cache_os_key(&cached);
+
+        // Cached key serves seal/unseal without hitting OS keyring again.
+        let sealed = seal("cached-vault").expect("seal from cache");
+        assert_eq!(unseal(&sealed).expect("unseal from cache"), "cached-vault");
+
+        // Test override takes precedence over cached OS key.
+        with_test_override(TestSealOverride::Unavailable, || {
+            assert!(seal("x").is_err());
+            assert!(unseal(&sealed).is_err());
+        });
+
+        clear_cached_os_key_for_test();
     }
 }

@@ -2,12 +2,32 @@
 /**
  * Package HandCash Desktop as a pure-Rust macOS .app (zero Electron, zero Node, zero JS renderer).
  * Layout: HandCash.app/Contents/{MacOS/{HandCash, handcash-webview}, Resources/{AppIcon.icns, sbom.cdx.json, THIRD_PARTY_NOTICES.txt}}
+ *
+ * Signing modes:
+ * - Developer ID via CSC_LINK + CSC_KEY_PASSWORD (CI): imports .p12 into an isolated temporary
+ *   keychain, signs inside-out with hardened runtime + timestamp, verifies a stable Designated
+ *   Requirement (no cdhash, so macOS Keychain does not re-prompt on updates), and notarizes/staples
+ *   when APPLE_ID + APPLE_APP_SPECIFIC_PASSWORD + APPLE_TEAM_ID are set.
+ * - Developer ID / Apple Development via CSC_NAME or APPLE_IDENTITY (local Mac): uses the named
+ *   identity already in the user's Keychain.
+ * - Ad-hoc (HANDCASH_ALLOW_UNSIGNED=1 or no signing env): ad-hoc signs for local dev only.
  */
 import { spawnSync } from 'node:child_process'
+import crypto from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import {
+  BUNDLE_ID,
+  WEBVIEW_BUNDLE_ID,
+  buildCodesignArgs,
+  parseSigningIdentities,
+  resolveSigningConfig,
+  selectSigningIdentity,
+  validateDesignatedRequirement,
+  validateEntitlementsPlist,
+} from './mac-signing.mjs'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const crate = path.join(root, 'native-desktop')
@@ -22,11 +42,16 @@ const resources = path.join(contents, 'Resources')
 function run(cmd, args, opts = {}) {
   const r = spawnSync(cmd, args, {
     cwd: opts.cwd ?? root,
-    stdio: 'inherit',
+    stdio: opts.capture ? ['ignore', 'pipe', 'pipe'] : 'inherit',
+    encoding: opts.capture ? 'utf8' : undefined,
     env: opts.env ?? process.env,
     shell: false,
   })
-  if (r.status !== 0) throw new Error(`${cmd} ${args.join(' ')} exited ${r.status}`)
+  if (r.status !== 0) {
+    const detail = opts.capture ? `\n${r.stderr || r.stdout || ''}` : ''
+    throw new Error(`${cmd} ${args.join(' ')} exited ${r.status}${detail}`)
+  }
+  return opts.capture ? `${r.stdout || ''}${r.stderr || ''}` : ''
 }
 
 function rimraf(p) {
@@ -46,7 +71,7 @@ function writeInfoPlist() {
   <key>CFBundleDevelopmentRegion</key><string>en</string>
   <key>CFBundleExecutable</key><string>HandCash</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>
-  <key>CFBundleIdentifier</key><string>io.handcash.brc100</string>
+  <key>CFBundleIdentifier</key><string>${BUNDLE_ID}</string>
   <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
   <key>CFBundleName</key><string>HandCash</string>
   <key>CFBundlePackageType</key><string>APPL</string>
@@ -66,6 +91,121 @@ function writeInfoPlist() {
   fs.writeFileSync(path.join(contents, 'Info.plist'), plist)
 }
 
+function decodeP12ToFile(cscLink, destPath) {
+  if (cscLink.startsWith('file://')) {
+    fs.copyFileSync(fileURLToPath(cscLink), destPath)
+    return
+  }
+  if (fs.existsSync(cscLink)) {
+    fs.copyFileSync(cscLink, destPath)
+    return
+  }
+  const cleaned = cscLink.replace(/^data:[^;]+;base64,/, '').replace(/\s+/g, '')
+  fs.writeFileSync(destPath, Buffer.from(cleaned, 'base64'), { mode: 0o600 })
+}
+
+function listUserKeychains() {
+  const out = run('security', ['list-keychains', '-d', 'user'], { capture: true })
+  return out
+    .split(/\r?\n/)
+    .map((line) => line.trim().replace(/^"|"$/g, ''))
+    .filter(Boolean)
+}
+
+function withTempSigningKeychain(signing, fn) {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hc-codesign-'))
+  const keychainPath = path.join(tempDir, 'signing.keychain-db')
+  const p12Path = path.join(tempDir, 'cert.p12')
+  const keychainPassword = crypto.randomBytes(24).toString('hex')
+  const priorKeychains = listUserKeychains()
+
+  try {
+    decodeP12ToFile(signing.cscLink, p12Path)
+    run('security', ['create-keychain', '-p', keychainPassword, keychainPath])
+    run('security', ['set-keychain-settings', '-lut', '21600', keychainPath])
+    run('security', ['unlock-keychain', '-p', keychainPassword, keychainPath])
+    run('security', ['import', p12Path, '-k', keychainPath, '-P', signing.cscKeyPassword, '-T', '/usr/bin/codesign', '-T', '/usr/bin/security'])
+    run('security', [
+      'set-key-partition-list',
+      '-S',
+      'apple-tool:,apple:,codesign:',
+      '-s',
+      '-k',
+      keychainPassword,
+      keychainPath,
+    ])
+    run('security', ['list-keychains', '-d', 'user', '-s', keychainPath, ...priorKeychains])
+
+    const identitiesOut = run('security', ['find-identity', '-v', '-p', 'codesigning', keychainPath], {
+      capture: true,
+    })
+    const identities = parseSigningIdentities(identitiesOut)
+    const chosen = selectSigningIdentity(identities, {
+      identityOverride: signing.identityOverride,
+      teamId: signing.teamId,
+    })
+    console.log(`==> using Developer ID identity: ${chosen.name} (${chosen.sha1})`)
+    return fn({ identity: chosen.sha1, keychainPath, teamId: signing.teamId || chosen.teamId })
+  } finally {
+    try {
+      if (priorKeychains.length > 0) {
+        spawnSync('security', ['list-keychains', '-d', 'user', '-s', ...priorKeychains], { stdio: 'ignore' })
+      }
+    } catch {}
+    try {
+      spawnSync('security', ['delete-keychain', keychainPath], { stdio: 'ignore' })
+    } catch {}
+    rimraf(tempDir)
+  }
+}
+
+function signAppInsideOut({ identity, keychainPath, entitlements, hardenedRuntime, timestamp }) {
+  const webviewBin = path.join(macos, 'handcash-webview')
+  if (fs.existsSync(webviewBin)) {
+    run(
+      'codesign',
+      buildCodesignArgs({
+        targetPath: webviewBin,
+        identity,
+        entitlements,
+        identifier: WEBVIEW_BUNDLE_ID,
+        keychainPath,
+        hardenedRuntime,
+        timestamp,
+      }),
+    )
+  }
+
+  run(
+    'codesign',
+    buildCodesignArgs({
+      targetPath: appPath,
+      identity,
+      entitlements,
+      identifier: BUNDLE_ID,
+      keychainPath,
+      hardenedRuntime,
+      timestamp,
+    }),
+  )
+}
+
+function notarizeArtifact(artifactPath, signing) {
+  console.log(`==> notarizing ${path.basename(artifactPath)}`)
+  run('xcrun', [
+    'notarytool',
+    'submit',
+    artifactPath,
+    '--apple-id',
+    signing.appleId,
+    '--password',
+    signing.applePassword,
+    '--team-id',
+    signing.teamId,
+    '--wait',
+  ])
+}
+
 const useDesktopWebview =
   process.argv.includes('--desktop') || process.env.HANDCASH_USE_DESKTOP === '1'
 const feature = useDesktopWebview ? 'desktop' : 'aeon'
@@ -77,7 +217,11 @@ if (!/^[a-zA-Z0-9_-]+$/.test(cargoProfile)) {
 }
 const cargoProfileArgs = cargoProfile === 'release' ? ['--release'] : ['--profile', cargoProfile]
 
-console.log(`==> pure-Rust Mac package v${version} (${arch}, ${binName})`)
+const entitlements = path.join(root, 'build/entitlements.mac.plist')
+validateEntitlementsPlist(fs.readFileSync(entitlements, 'utf8'))
+const signing = resolveSigningConfig(process.env)
+
+console.log(`==> pure-Rust Mac package v${version} (${arch}, ${binName}, signing=${signing.mode})`)
 run('cargo', ['build', ...cargoProfileArgs, '-p', 'handcash-app', '--no-default-features', '--features', feature, '--bin', binName], {
   cwd: crate,
   env: { ...process.env, CARGO_TARGET_DIR: cargoTargetDir, HANDCASH_APP_VERSION: version },
@@ -113,48 +257,45 @@ writeInfoPlist()
 console.log('==> generate built-artifact SBOM & third-party notices')
 run(process.execPath, [path.join(root, 'scripts/generate-sbom-notices.mjs'), '--out', resources])
 
-const entitlements = path.join(root, 'build/entitlements.mac.plist')
-if (process.env.HANDCASH_ALLOW_UNSIGNED === '1' || !process.env.CSC_LINK) {
-  console.log('==> ad-hoc codesign')
-  run('codesign', [
-    '--force',
-    '--deep',
-    '--sign',
-    '-',
-    '--entitlements',
-    entitlements,
-    appPath,
-  ])
-} else {
-  console.log('==> codesign (identity from env)')
-  const identity = process.env.CSC_NAME || process.env.APPLE_IDENTITY
-  if (!identity) throw new Error('set CSC_NAME / APPLE_IDENTITY for signed builds')
-  run('codesign', [
-    '--force',
-    '--deep',
-    '--options',
-    'runtime',
-    '--sign',
-    identity,
-    '--entitlements',
-    entitlements,
-    appPath,
-  ])
-}
-
 const zipName = `HandCash-${version}-${arch}-mac.zip`
 const dmgName = `HandCash-${version}-${arch}-mac.dmg`
 const releaseRoot = path.join(root, 'release')
 fs.mkdirSync(releaseRoot, { recursive: true })
-
 const zipPath = path.join(releaseRoot, zipName)
-rimraf(zipPath)
-run('ditto', ['-c', '-k', '--sequesterRsrc', '--keepParent', appPath, zipPath])
-
 const dmgPath = path.join(releaseRoot, dmgName)
-rimraf(dmgPath)
-const staging = fs.mkdtempSync(path.join(os.tmpdir(), 'hc-dmg-'))
-try {
+
+function packageDistributables({ identity, keychainPath, teamId, signed }) {
+  signAppInsideOut({
+    identity,
+    keychainPath,
+    entitlements,
+    hardenedRuntime: signed,
+    timestamp: signed,
+  })
+
+  run('codesign', ['--verify', '--deep', '--strict', appPath])
+
+  if (signed) {
+    const drOut = run('codesign', ['-dr', '-', appPath], { capture: true })
+    validateDesignatedRequirement(drOut, { bundleId: BUNDLE_ID, teamId })
+  }
+
+  if (signed && signing.notarize) {
+    const tmpNotaryZip = path.join(os.tmpdir(), `hc-notary-${process.pid}-${Date.now()}.zip`)
+    try {
+      run('ditto', ['-c', '-k', '--sequesterRsrc', '--keepParent', appPath, tmpNotaryZip])
+      notarizeArtifact(tmpNotaryZip, signing)
+      console.log('==> stapling HandCash.app')
+      run('xcrun', ['stapler', 'staple', appPath])
+    } finally {
+      rimraf(tmpNotaryZip)
+    }
+  }
+
+  rimraf(zipPath)
+  run('ditto', ['-c', '-k', '--sequesterRsrc', '--keepParent', appPath, zipPath])
+
+  rimraf(dmgPath)
   run('hdiutil', [
     'create',
     '-volname',
@@ -166,8 +307,52 @@ try {
     'UDZO',
     dmgPath,
   ])
-} finally {
-  rimraf(staging)
+
+  if (signed) {
+    console.log('==> signing DMG')
+    run(
+      'codesign',
+      buildCodesignArgs({
+        targetPath: dmgPath,
+        identity,
+        keychainPath,
+        hardenedRuntime: false,
+        timestamp: true,
+      }),
+    )
+    if (signing.notarize) {
+      notarizeArtifact(dmgPath, signing)
+      console.log('==> stapling DMG')
+      run('xcrun', ['stapler', 'staple', dmgPath])
+    }
+  }
+}
+
+if (signing.mode === 'p12') {
+  console.log('==> codesign (Developer ID from CSC_LINK)')
+  withTempSigningKeychain(signing, ({ identity, keychainPath, teamId }) => {
+    packageDistributables({ identity, keychainPath, teamId, signed: true })
+  })
+} else if (signing.mode === 'keychain-identity') {
+  console.log(`==> codesign (keychain identity: ${signing.identityOverride})`)
+  const identitiesOut = run('security', ['find-identity', '-v', '-p', 'codesigning'], {
+    capture: true,
+  })
+  const chosen = selectSigningIdentity(parseSigningIdentities(identitiesOut), {
+    identityOverride: signing.identityOverride,
+    teamId: signing.teamId,
+  })
+  packageDistributables({
+    identity: chosen.sha1,
+    keychainPath: null,
+    teamId: signing.teamId || chosen.teamId,
+    signed: true,
+  })
+} else {
+  console.warn(
+    '==> ad-hoc codesign (NOTE: ad-hoc signatures bind macOS Keychain ACLs to per-build cdhash, causing Keychain password prompts on every update. Set APPLE_IDENTITY locally or configure the 5 Apple signing secrets in CI.)',
+  )
+  packageDistributables({ identity: '-', keychainPath: null, teamId: null, signed: false })
 }
 
 const releaseDate = new Date().toISOString()

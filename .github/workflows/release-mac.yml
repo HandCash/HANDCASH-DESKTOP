@@ -75,35 +75,51 @@ jobs:
           echo "Building HandCash ${VERSION} → release ${TAG}"
 
       - name: Build macOS installers
+        id: build
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           HANDCASH_RELEASE_SIGNING_PUBLIC_KEY_HEX: ${{ secrets.HANDCASH_RELEASE_SIGNING_PUBLIC_KEY_HEX }}
           CSC_LINK: ${{ secrets.CSC_LINK }}
           CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
+          CSC_NAME: ${{ secrets.CSC_NAME }}
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
           set -euo pipefail
-          # Release builds normally sign and notarize. Until the Developer ID
-          # secrets exist the release is built through the explicit unsigned
-          # opt-out and flagged on the run, never silently.
-          if [[ -n "$CSC_LINK" && -n "$CSC_KEY_PASSWORD" && -n "$APPLE_ID" && -n "$APPLE_APP_SPECIFIC_PASSWORD" && -n "$APPLE_TEAM_ID" ]]; then
+          # Release builds sign with Developer ID and notarize as soon as all five
+          # Apple secrets exist (giving a stable Designated Requirement so macOS
+          # Keychain stops re-prompting on app updates). A partial secret set fails
+          # loudly instead of silently shipping an ad-hoc build.
+          names=(CSC_LINK CSC_KEY_PASSWORD APPLE_ID APPLE_APP_SPECIFIC_PASSWORD APPLE_TEAM_ID)
+          missing=()
+          for n in "${names[@]}"; do [[ -n "${!n}" ]] || missing+=("$n"); done
+          if [[ ${#missing[@]} -eq 0 ]]; then
             echo "Signing with Developer ID and notarizing"
-          else
-            echo "::warning title=Unsigned macOS release::Add the CSC_LINK, CSC_KEY_PASSWORD, APPLE_ID, APPLE_APP_SPECIFIC_PASSWORD and APPLE_TEAM_ID secrets to sign and notarize."
-            unset CSC_LINK CSC_KEY_PASSWORD APPLE_ID APPLE_APP_SPECIFIC_PASSWORD APPLE_TEAM_ID
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+          elif [[ ${#missing[@]} -eq ${#names[@]} ]]; then
+            echo "::warning title=Unsigned macOS release::Add the ${names[*]} secrets to sign with Developer ID and notarize (ad-hoc builds re-prompt for Keychain password on every update)."
+            unset "${names[@]}" CSC_NAME
             export HANDCASH_ALLOW_UNSIGNED=1 CSC_IDENTITY_AUTO_DISCOVERY=false
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "::error title=Incomplete Mac signing secrets::Missing ${missing[*]}. Set all five or none."
+            exit 1
           fi
           node scripts/package-native-mac.mjs --publish never
 
       - name: Verify Mac package integrity
+        env:
+          SIGNED: ${{ steps.build.outputs.signed }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
           set -euo pipefail
-          # package:mac builds the thin native shell for the runner's own
+          # package-native-mac builds the pure-Rust shell for the runner's own
           # architecture only (macos-latest is arm64), so verify that one app.
           if [[ "$(uname -m)" == "arm64" ]]; then ARCH=arm64; DIR=release/mac-arm64; else ARCH=x64; DIR=release/mac; fi
           APP="$DIR/HandCash.app"
+          DMG="release/HandCash-${{ steps.meta.outputs.version }}-$ARCH-mac.dmg"
+          ZIP="release/HandCash-${{ steps.meta.outputs.version }}-$ARCH-mac.zip"
           fail=0
           [[ -d "$APP" ]] || { echo "MISSING $APP" >&2; exit 1; }
           PLIST="$APP/Contents/Info.plist"
@@ -119,24 +135,47 @@ jobs:
           for f in node bridgeSidecar.cjs uiSidecar.cjs handcash-page.js app/index.html; do
             [[ ! -e "$RES/$f" ]] || { echo "legacy runtime shipped: $f" >&2; fail=1; }
           done
-          # A linker-only signature (Identifier=Electron, no sealed resources)
-          # makes Gatekeeper report "damaged" on Apple Silicon. The packager
-          # signs the bundle; refuse to ship if that did not stick.
           codesign --verify --deep --strict "$APP" || { echo "invalid code signature" >&2; fail=1; }
           codesign -dv --verbose=2 "$APP" 2>&1 | grep -q "Identifier=io.handcash.brc100" \
             || { echo "signature not bound to app bundle" >&2; fail=1; }
+          if [[ "$SIGNED" == "true" ]]; then
+            SIG="$(codesign -dv --verbose=4 "$APP" 2>&1)"
+            DR="$(codesign -dr - "$APP" 2>&1)"
+            ENT="$(codesign -d --entitlements - --xml "$APP" 2>/dev/null || true)"
+            grep -q "^Authority=Developer ID Application:" <<<"$SIG" || { echo "not signed with a Developer ID Application certificate" >&2; fail=1; }
+            grep -q "^TeamIdentifier=$APPLE_TEAM_ID$" <<<"$SIG" || { echo "signed by a team other than APPLE_TEAM_ID" >&2; fail=1; }
+            grep -q "(runtime)" <<<"$SIG" || { echo "hardened runtime missing" >&2; fail=1; }
+            ! grep -qi "cdhash" <<<"$DR" || { echo "Designated Requirement pinned to cdhash (will re-prompt Keychain on update)" >&2; fail=1; }
+            grep -q 'identifier "io.handcash.brc100"' <<<"$DR" || { echo "Designated Requirement missing bundle id" >&2; fail=1; }
+            grep -q "subject.OU.*$APPLE_TEAM_ID" <<<"$DR" || { echo "Designated Requirement missing Team ID" >&2; fail=1; }
+            grep -q "com.apple.security.device.camera" <<<"$ENT" || { echo "camera entitlement missing" >&2; fail=1; }
+            grep -q "com.apple.security.device.audio-input" <<<"$ENT" || { echo "audio-input entitlement missing" >&2; fail=1; }
+            ! grep -q "keychain-access-groups" <<<"$ENT" || { echo "keychain-access-groups must not be set without a provisioning profile" >&2; fail=1; }
+            xcrun stapler validate "$APP" || { echo "notarization ticket not stapled to HandCash.app" >&2; fail=1; }
+            xcrun stapler validate "$DMG" || { echo "notarization ticket not stapled to DMG" >&2; fail=1; }
+            spctl --assess --type execute --verbose=4 "$APP" || { echo "Gatekeeper rejected HandCash.app" >&2; fail=1; }
+          fi
           ls -lh release/*.dmg release/*.zip release/latest-mac.yml
-          test -f "release/HandCash-${{ steps.meta.outputs.version }}-$ARCH-mac.dmg" || { echo "missing $ARCH dmg" >&2; fail=1; }
-          test -f "release/HandCash-${{ steps.meta.outputs.version }}-$ARCH-mac.zip" || { echo "missing $ARCH zip" >&2; fail=1; }
+          test -f "$DMG" || { echo "missing $ARCH dmg" >&2; fail=1; }
+          test -f "$ZIP" || { echo "missing $ARCH zip" >&2; fail=1; }
           exit "$fail"
 
       - name: Ensure GitHub Release exists
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SIGNED: ${{ steps.build.outputs.signed }}
         run: |
           TAG="${{ steps.meta.outputs.tag }}"
           if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
             echo "Release $TAG already exists"
+          elif [[ "$SIGNED" == "true" ]]; then
+            NOTES="HandCash Desktop ${{ steps.meta.outputs.version }} (BETA) — macOS build from CI, signed with HandCash's Developer ID and notarized by Apple. Drag to Applications and open it."
+            gh release create "$TAG" \
+              --repo "${{ github.repository }}" \
+              --title "HandCash Desktop ${{ steps.meta.outputs.version }} BETA" \
+              --notes "$NOTES" \
+              --prerelease \
+              --target "${{ github.sha }}"
           else
             NOTES="HandCash Desktop ${{ steps.meta.outputs.version }} (BETA) — macOS build from CI (ad-hoc signed, not yet notarized). Drag to Applications, then run: xattr -cr /Applications/HandCash.app — and open it. Clearing quarantine is needed because the build is not notarized; on macOS 15+ right-click to Open no longer bypasses Gatekeeper."
             gh release create "$TAG" \

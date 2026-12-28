@@ -23,8 +23,12 @@ esac
 APP="$APP_DIR/HandCash.app"
 
 echo "==> Packaging native Mac .app ($ARCH)…"
-# Node runs build tooling only; the packaged app uses Rust transport services.
-HANDCASH_ALLOW_UNSIGNED=1 CSC_IDENTITY_AUTO_DISCOVERY=false npm run package:mac
+# Prefer a local Developer ID / Apple Development identity when set so macOS
+# Keychain keeps a stable Designated Requirement across rebuilds.
+if [[ -z "${CSC_LINK:-}" && -z "${CSC_NAME:-}" && -z "${APPLE_IDENTITY:-}" ]]; then
+  export HANDCASH_ALLOW_UNSIGNED=1 CSC_IDENTITY_AUTO_DISCOVERY=false
+fi
+node scripts/package-native-mac.mjs
 
 if [[ ! -d "$APP" ]]; then
   # electron-builder layout can vary by version — search once
@@ -55,7 +59,7 @@ for port in 2121 3321 5173; do
 done
 sleep 1
 
-VERSION="$(node -p "require('./package.json').version")"
+VERSION="$(tr -d '[:space:]' < VERSION)"
 echo "==> Launching $APP (v${VERSION})"
 # Prefer this build over a stale Dock /Applications copy on the same ports.
 if [[ -d /Applications/HandCash.app ]]; then
