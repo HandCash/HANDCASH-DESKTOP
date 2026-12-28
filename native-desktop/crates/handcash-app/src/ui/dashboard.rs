@@ -598,15 +598,6 @@ pub fn Dashboard(
                                     }
                                     span { class: "sr-only", ". {balance_toggle_title}" }
                                 }
-                                if display_snap.sync.syncing_balance && balance_known {
-                                    div {
-                                        class: "wallet-balance-sync-hairline",
-                                        "data-aeon-part": "balance-sync-hairline",
-                                        "data-aeon-state": "syncing",
-                                        aria_hidden: true,
-                                        style: "height:2px;width:48px;border-radius:1px;margin-top:4px;opacity:0.35;background:currentColor;",
-                                    }
-                                }
                                 if let Some(ref pending_lbl) = pending_ingestion_label {
                                     span {
                                         class: "wallet-hero-pending-ingestion",
