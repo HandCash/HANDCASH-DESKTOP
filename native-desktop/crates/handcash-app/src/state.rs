@@ -11746,6 +11746,26 @@ impl AppServices {
                 }
                 return;
             }
+            // Kick off lightweight profile/identity sync immediately so profile info and
+            // avatars are never stalled behind the 800ms inbox debounce or notice ingestion.
+            if !svc.is_network_disabled() && still_same() {
+                let svc_meta = Arc::clone(&svc);
+                let meta_acct_id = expected_account_id.clone();
+                svc.engine.runtime_handle().spawn(async move {
+                    let still_meta = || {
+                        svc_meta.current_session_summary().is_some_and(|s| {
+                            s.account_id == meta_acct_id && s.generation == expected_generation
+                        })
+                    };
+                    if !still_meta() {
+                        return;
+                    }
+                    let (_, _) = tokio::join!(
+                        crate::device_peer::sync_identities_from_connected_peers(&svc_meta),
+                        crate::native_services::sync_identity_metadata_now(&svc_meta),
+                    );
+                });
+            }
             // Yield briefly so the switched UI finishes painting and coalesced snapshot
             // hydration lands uncontended; cancel cleanly if the user switches again.
             tokio::time::sleep(std::time::Duration::from_millis(800)).await;
@@ -11754,12 +11774,10 @@ impl AppServices {
             }
             let _ = crate::messagebox::ingest_same_vault_pending_brc29_notices(&svc).await;
             if !svc.is_network_disabled() && still_same() {
-                let (_, _, _, _, _) = tokio::join!(
+                let (_, _, _) = tokio::join!(
                     crate::messagebox::flush_pending_brc29_payment_notices(&svc),
                     crate::messagebox::poll_active_account_brc29_inbox(&svc),
                     crate::messagebox::poll_active_account_bnt_inbox(&svc),
-                    crate::device_peer::sync_identities_from_connected_peers(&svc),
-                    crate::native_services::sync_identity_metadata_now(&svc),
                 );
             }
             if still_same() {

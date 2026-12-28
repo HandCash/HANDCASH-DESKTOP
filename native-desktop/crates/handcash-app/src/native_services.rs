@@ -363,22 +363,22 @@ pub async fn sync_identity_metadata_with_base(
         return Err("Wallet is locked.".into());
     };
     let _profile_guard = services.begin_sync_scope(false, false, true, false, false);
-    let acc_res = crate::account_metadata::sync_account_metadata_with_base(
-        &services.durable, &validated_base, &chain, acct_idx, &root_k, &ik,
-    )
-    .await;
-    let vault_res = crate::account_metadata::sync_vault_metadata_with_base(
-        &services.durable, &validated_base, &chain, &master_k, &master_ik,
-    )
-    .await;
-    let acc_out = acc_res?;
-    let vault_out = vault_res?;
-    let pulled = matches!(acc_out, crate::account_metadata::MetadataSyncOutcome::Synced { pulled: true, .. })
-        || matches!(vault_out, crate::account_metadata::MetadataSyncOutcome::Synced { pulled: true, .. });
+    let (acc_res, vault_res) = tokio::join!(
+        crate::account_metadata::sync_account_metadata_with_base(
+            &services.durable, &validated_base, &chain, acct_idx, &root_k, &ik,
+        ),
+        crate::account_metadata::sync_vault_metadata_with_base(
+            &services.durable, &validated_base, &chain, &master_k, &master_ik,
+        ),
+    );
+    let pulled = matches!(acc_res, Ok(crate::account_metadata::MetadataSyncOutcome::Synced { pulled: true, .. }))
+        || matches!(vault_res, Ok(crate::account_metadata::MetadataSyncOutcome::Synced { pulled: true, .. }));
     if pulled {
         services.invalidate_connected_apps_cache();
         services.notify_snapshot_changed();
     }
+    let acc_out = acc_res?;
+    let vault_out = vault_res?;
     Ok((acc_out, vault_out))
 }
 
