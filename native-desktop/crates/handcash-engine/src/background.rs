@@ -230,13 +230,13 @@ pub fn spawn_background_runtime(
 
     handle.spawn(async move {
         let mut proof_tick = tokio::time::interval_at(
-            tokio::time::Instant::now() + Duration::from_millis(400),
+            tokio::time::Instant::now() + Duration::from_millis(2_000),
             Duration::from_secs(PROOF_POLL_SECS),
         );
         let mut sweep_tick = tokio::time::interval(Duration::from_secs(INBOX_SWEEP_IDLE_SECS));
         let mut seal_tick = tokio::time::interval(Duration::from_secs(DELTA_SEAL_SECS));
 
-        // Brief 400ms yield on boot lets unlock/first-paint finish while avoiding a 20s stall.
+        // Brief 2s yield lets unlock/account-switch paint and snapshot hydration finish uncontended while avoiding a 20s stall.
         sweep_tick.reset();
         seal_tick.reset();
         let _ = &suspension_gaps;

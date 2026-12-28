@@ -659,15 +659,26 @@ pub fn WalletAccountMenu(
 
     // Subscribe to `snapshot` so background account discovery, BRC-249 holding changes,
     // and peer sync immediately re-render this menu even while it is open.
-    let _snap_accounts = snapshot.read().vault_accounts.clone();
-    let accounts = services.list_vault_accounts();
+    let (snap_accounts, snap_own_profile) = {
+        let s = snapshot.read();
+        (s.vault_accounts.clone(), s.own_profile.clone())
+    };
+    let accounts = if snap_accounts.is_empty() {
+        services.list_vault_accounts()
+    } else {
+        (*snap_accounts).clone()
+    };
     let signing_index = profile.account_index;
     let active_index = menu_ctx.viewed_account_index.unwrap_or(signing_index);
     let current_acc = accounts.iter().find(|a| a.index == active_index);
     let current_ik = current_acc
         .map(|a| a.identity_key.as_str())
         .unwrap_or(&profile.identity_key);
-    let current_prof = services.account_profile_for(&profile.chain, active_index, current_ik);
+    let current_prof = if active_index == signing_index {
+        snap_own_profile
+    } else {
+        services.account_profile_for(&profile.chain, active_index, current_ik)
+    };
     let current_handles = services.claimed_handles_for(&profile.chain, active_index, current_ik);
     let current_handle = current_handles.first().map(|h| format!("${}", h.handle));
     let current_handle_display = current_handles.first().map(|h| h.display.clone());
@@ -873,7 +884,9 @@ pub fn WalletAccountMenu(
                                                                 );
                                                             } else {
                                                                 svc_switch.set_persisted_viewed_account_index(None);
-                                                                svc_switch.spawn_recompose_if_empty(false);
+                                                                if let Some(cur) = svc_switch.current_session_summary() {
+                                                                    svc_switch.spawn_post_switch_reconcile(cur.account_id, cur.generation);
+                                                                }
                                                             }
                                                             menu_chart.send(WalletAccountMenuEvent::View {
                                                                 account_index: if held_here { None } else { Some(idx) },
@@ -894,47 +907,28 @@ pub fn WalletAccountMenu(
                                                             let switch_res = svc_bg
                                                                 .engine
                                                                 .runtime_handle()
-                                                                .spawn_blocking(move || svc_act.switch_vault_account(idx))
+                                                                .spawn_blocking(move || {
+                                                                    let next_profile = svc_act.switch_vault_account(idx)?;
+                                                                    let fast_snap = svc_act.fast_switch_snapshot(&next_profile);
+                                                                    Ok::<_, String>((next_profile, fast_snap))
+                                                                })
                                                                 .await
                                                                 .unwrap_or_else(|e| Err(format!("Switch wallet task failed: {e}")));
                                                             if seq_check.get() != my_seq {
                                                                 return;
                                                             }
                                                             match switch_res {
-                                                                Ok(next_profile) => {
-                                                                    let fast_snap = svc_bg.fast_switch_snapshot(&next_profile);
+                                                                Ok((next_profile, fast_snap)) => {
                                                                     let sats = fast_snap.balance.displayed_sats;
                                                                     let expected_id = next_profile.account_id.clone();
+                                                                    let expected_gen = next_profile.generation;
                                                                     snapshot.set(fast_snap);
                                                                     app_machine.send(AppEvent::AccountSwitched {
                                                                         profile: session_to_wallet_profile(&next_profile),
                                                                         balance_sats: sats,
                                                                     });
                                                                     menu_chart.send(WalletAccountMenuEvent::Switched);
-                                                                    svc_bg.spawn_sync_identities_from_peers();
-                                                                    svc_bg.spawn_poll_brc29_inbox();
-                                                                    svc_bg.spawn_recompose_if_empty(false);
-                                                                    let svc_snap = Arc::clone(&svc_bg);
-                                                                    if let Ok(full_snap) = svc_bg
-                                                                        .engine
-                                                                        .runtime_handle()
-                                                                        .spawn_blocking(move || svc_snap.read_snapshot())
-                                                                        .await
-                                                                    {
-                                                                        if seq_check.get() == my_seq
-                                                                            && svc_bg
-                                                                                .current_session_summary()
-                                                                                .is_some_and(|s| s.account_id == expected_id)
-                                                                        {
-                                                                            let full_sats = full_snap.balance.displayed_sats;
-                                                                            snapshot.set(full_snap);
-                                                                            if full_sats != sats {
-                                                                                app_machine.send(AppEvent::Refreshed {
-                                                                                    balance_sats: full_sats,
-                                                                                });
-                                                                            }
-                                                                        }
-                                                                    }
+                                                                    svc_bg.spawn_post_switch_reconcile(expected_id, expected_gen);
                                                                 }
                                                                 Err(e) => {
                                                                     menu_chart.send(WalletAccountMenuEvent::Fail { error: e.clone() });
@@ -986,16 +980,20 @@ pub fn WalletAccountMenu(
                                                                     let switch_res = svc_bg
                                                                         .engine
                                                                         .runtime_handle()
-                                                                        .spawn_blocking(move || svc_act.switch_vault_account(idx))
+                                                                        .spawn_blocking(move || {
+                                                                            let next_profile = svc_act.switch_vault_account(idx)?;
+                                                                            let fast_snap = svc_act.fast_switch_snapshot(&next_profile);
+                                                                            Ok::<_, String>((next_profile, fast_snap))
+                                                                        })
                                                                         .await
                                                                         .unwrap_or_else(|e| Err(format!("Switch wallet task failed: {e}")));
                                                                     if seq_check.get() != my_seq {
                                                                         return;
                                                                     }
-                                                                    if let Ok(next_profile) = switch_res {
-                                                                        let fast_snap = svc_bg.fast_switch_snapshot(&next_profile);
+                                                                    if let Ok((next_profile, fast_snap)) = switch_res {
                                                                         let sats = fast_snap.balance.displayed_sats;
                                                                         let expected_id = next_profile.account_id.clone();
+                                                                        let expected_gen = next_profile.generation;
                                                                         snapshot.set(fast_snap);
                                                                         app_machine.send(AppEvent::AccountSwitched {
                                                                             profile: session_to_wallet_profile(&next_profile),
@@ -1007,23 +1005,7 @@ pub fn WalletAccountMenu(
                                                                             }
                                                                             menu_chart.send(WalletAccountMenuEvent::View { account_index: None });
                                                                         }
-                                                                        svc_bg.spawn_poll_brc29_inbox();
-                                                                        svc_bg.spawn_recompose_if_empty(false);
-                                                                        let svc_snap = Arc::clone(&svc_bg);
-                                                                        if let Ok(full_snap) = svc_bg
-                                                                            .engine
-                                                                            .runtime_handle()
-                                                                            .spawn_blocking(move || svc_snap.read_snapshot())
-                                                                            .await
-                                                                        {
-                                                                            if seq_check.get() == my_seq
-                                                                                && svc_bg
-                                                                                    .current_session_summary()
-                                                                                    .is_some_and(|s| s.account_id == expected_id)
-                                                                            {
-                                                                                snapshot.set(full_snap);
-                                                                            }
-                                                                        }
+                                                                        svc_bg.spawn_post_switch_reconcile(expected_id, expected_gen);
                                                                     }
                                                                 });
                                                             }

@@ -11578,29 +11578,52 @@ impl AppServices {
     /// only when local state is absent (or `force_cloud` is true). When persisted local state is
     /// already present on reopen, restores immediately without forcing a full reload.
     pub fn spawn_recompose_if_empty(self: &Arc<Self>, force_cloud: bool) {
-        if !force_cloud && self.has_persisted_local_state() {
-            if let Some(summary) = self.current_session_summary() {
-                self.host_log.append(
-                    "info",
-                    "recompose",
-                    &format!(
-                        "Local state already present for a{}; skipping startup reload",
-                        summary.account_index
-                    ),
-                );
+        let svc = Arc::clone(self);
+        let target_summary = self.current_session_summary();
+        let target_owner = target_summary
+            .as_ref()
+            .map(|s| (s.account_id.clone(), s.generation));
+        self.engine.runtime_handle().spawn(async move {
+            let still_same = || match target_owner {
+                Some((ref acct_id, target_gen)) => svc
+                    .current_session_summary()
+                    .is_some_and(|s| s.account_id == *acct_id && s.generation == target_gen),
+                None => false,
+            };
+            let has_local = if force_cloud {
+                false
+            } else {
+                let svc_chk = Arc::clone(&svc);
+                svc.engine
+                    .runtime_handle()
+                    .spawn_blocking(move || svc_chk.has_persisted_local_state())
+                    .await
+                    .unwrap_or(false)
+            };
+            if !still_same() {
+                return;
             }
-            // Always pull & merge identity-keyed Settings backups and saved imports even when
-            // local chain state is already present and no backup URL was configured.
-            self.spawn_identity_metadata_sync();
-            // Run an immediate fast catch-up pass (journals, BRC-29/BNT inboxes, chain sync)
-            // when held here so stale boots never wait 20 s for the first Lane 2 tick.
-            if !self.is_network_disabled() && self.active_account_spend_refusal().is_none() {
-                let svc_fast = Arc::clone(self);
-                self.engine.runtime_handle().spawn(async move {
-                    let _guard = svc_fast.begin_sync_scope(true, true, false, false, false);
-                    if let Some(history_base) = crate::native_services::resolved_history_base_url(&svc_fast) {
+            if !force_cloud && has_local {
+                if let Some(summary) = svc.current_session_summary() {
+                    svc.host_log.append(
+                        "info",
+                        "recompose",
+                        &format!(
+                            "Local state already present for a{}; skipping startup reload",
+                            summary.account_index
+                        ),
+                    );
+                }
+                // Always pull & merge identity-keyed Settings backups and saved imports even when
+                // local chain state is already present and no backup URL was configured.
+                svc.spawn_identity_metadata_sync();
+                // Run an immediate fast catch-up pass (journals, BRC-29/BNT inboxes, chain sync)
+                // on boot when held here so stale boots never wait 20 s for the first Lane 2 tick.
+                if !svc.is_network_disabled() && svc.active_account_spend_refusal().is_none() {
+                    let _guard = svc.begin_sync_scope(true, true, false, false, false);
+                    if let Some(history_base) = crate::native_services::resolved_history_base_url(&svc) {
                         let jctx = {
-                            let g = svc_fast.session.lock().unwrap_or_else(|e| e.into_inner());
+                            let g = svc.session.lock().unwrap_or_else(|e| e.into_inner());
                             g.as_ref().map(|a| (
                                 a.summary.chain.clone(),
                                 a.deriver.root_key().clone(),
@@ -11609,35 +11632,33 @@ impl AppServices {
                         };
                         if let Some((chain, key, ik)) = jctx {
                             let (_, _) = tokio::join!(
-                                crate::native_services::sync_custody_journal_with_base(&svc_fast, &history_base, &chain, &key, &ik),
-                                crate::native_services::sync_notice_journal_with_base(&svc_fast, &history_base, &chain, &key, &ik),
+                                crate::native_services::sync_custody_journal_with_base(&svc, &history_base, &chain, &key, &ik),
+                                crate::native_services::sync_notice_journal_with_base(&svc, &history_base, &chain, &key, &ik),
                             );
                         }
                     }
+                    if !still_same() {
+                        return;
+                    }
                     let (_, _) = tokio::join!(
-                        crate::messagebox::poll_active_account_brc29_inbox(&svc_fast),
-                        crate::messagebox::poll_active_account_bnt_inbox(&svc_fast),
+                        crate::messagebox::poll_active_account_brc29_inbox(&svc),
+                        crate::messagebox::poll_active_account_bnt_inbox(&svc),
                     );
-                    let _ = svc_fast.sync_now_async().await;
-                });
+                    if still_same() {
+                        let _ = svc.sync_now_async().await;
+                    }
+                }
+                // Schedule a guarded automatic cloud history backup (skips if file-only or unchanged).
+                svc.schedule_history_backup_upload(60_000, false);
+                return;
             }
-            // Schedule a guarded automatic cloud history backup (skips if file-only or unchanged).
-            self.schedule_history_backup_upload(60_000, false);
-            return;
-        }
-        let svc = Arc::clone(self);
-        let target_summary = self.current_session_summary();
-        let target_owner = target_summary
-            .as_ref()
-            .map(|s| (s.account_id.clone(), s.generation));
-        if let Some(ref s) = target_summary {
-            self.host_log.append(
-                "info",
-                "recompose",
-                &format!("Starting recompose for a{} (force_cloud={force_cloud})", s.account_index),
-            );
-        }
-        self.engine.runtime_handle().spawn(async move {
+            if let Some(ref s) = target_summary {
+                svc.host_log.append(
+                    "info",
+                    "recompose",
+                    &format!("Starting recompose for a{} (force_cloud={force_cloud})", s.account_index),
+                );
+            }
             match crate::native_services::recompose_wallet(&svc).await {
                 Ok(msg) => {
                     // Only record hydration if the session still points to the same account & generation.
@@ -11666,6 +11687,83 @@ impl AppServices {
                 Err(err) => {
                     svc.host_log.append("warn", "recompose", &err);
                 }
+            }
+        });
+    }
+
+    /// Lightweight, generation-fenced background reconciliation after switching vault accounts.
+    /// Runs entirely off the UI thread: recomposes only if the target account has no local state
+    /// yet, and otherwise debounces briefly before polling inboxes/peers/metadata so rapid
+    /// account switches never trigger a `sync_now_async()` + `read_snapshot()` storm.
+    pub fn spawn_post_switch_reconcile(
+        self: &Arc<Self>,
+        expected_account_id: String,
+        expected_generation: u64,
+    ) {
+        let svc = Arc::clone(self);
+        self.engine.runtime_handle().spawn(async move {
+            let still_same = || {
+                svc.current_session_summary().is_some_and(|s| {
+                    s.account_id == expected_account_id && s.generation == expected_generation
+                })
+            };
+            if !still_same() {
+                return;
+            }
+            let svc_chk = Arc::clone(&svc);
+            let has_local = svc
+                .engine
+                .runtime_handle()
+                .spawn_blocking(move || svc_chk.has_persisted_local_state())
+                .await
+                .unwrap_or(false);
+            if !still_same() {
+                return;
+            }
+            if !has_local {
+                match crate::native_services::recompose_wallet(&svc).await {
+                    Ok(msg) => {
+                        if still_same() {
+                            let has_state = svc
+                                .engine
+                                .has_wallet_state(&expected_account_id, expected_generation)
+                                .unwrap_or(false);
+                            let confirmed_empty_cloud = msg.contains("HTTP 404");
+                            let history_errored = msg.contains("cloud history error:")
+                                || msg.contains("local archive error:")
+                                || (!confirmed_empty_cloud && msg.contains("local history ("));
+                            if has_state {
+                                svc.mark_account_hydrated(&expected_account_id);
+                            } else if confirmed_empty_cloud && !history_errored {
+                                svc.mark_account_confirmed_empty(&expected_account_id);
+                            }
+                        }
+                        svc.host_log.append("info", "recompose", &msg);
+                    }
+                    Err(err) => {
+                        svc.host_log.append("warn", "recompose", &err);
+                    }
+                }
+                return;
+            }
+            // Yield briefly so the switched UI finishes painting and coalesced snapshot
+            // hydration lands uncontended; cancel cleanly if the user switches again.
+            tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+            if !still_same() {
+                return;
+            }
+            let _ = crate::messagebox::ingest_same_vault_pending_brc29_notices(&svc).await;
+            if !svc.is_network_disabled() && still_same() {
+                let (_, _, _, _, _) = tokio::join!(
+                    crate::messagebox::flush_pending_brc29_payment_notices(&svc),
+                    crate::messagebox::poll_active_account_brc29_inbox(&svc),
+                    crate::messagebox::poll_active_account_bnt_inbox(&svc),
+                    crate::device_peer::sync_identities_from_connected_peers(&svc),
+                    crate::native_services::sync_identity_metadata_now(&svc),
+                );
+            }
+            if still_same() {
+                svc.schedule_history_backup_upload(60_000, false);
             }
         });
     }
