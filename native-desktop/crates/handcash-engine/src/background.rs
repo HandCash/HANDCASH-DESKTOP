@@ -1360,183 +1360,12 @@ pub async fn run_lane2_sync_pass(ctx: &BackgroundContext) -> Lane2SyncSummary {
         }
     }
 
-<<<<<<< HEAD
-    // 2b. Check Arcade landing status for unconfirmed transactions (seen / pending retry / rejected).
-    //     Respects outbox backoff and throttles old raw-only legacy rows (no BEEF, no queued outbox)
-    //     so un-broadcastable transactions never hammer Arcade/fallbacks or starve real sends.
-    if !ctx.scheduler.is_spend_active() {
-        if let Ok(unconfirmed) =
-            ctx.store
-                .list_due_unconfirmed_landing_txids(now, POLICY_RETRY_CAP_MS, 6)
-        {
-            for txid in unconfirmed {
-                if ctx.scheduler.is_spend_active() {
-                    break;
-                }
-                let ts = now_ms();
-                if ctx
-                    .store
-                    .find_seen_or_mined_descendant(&txid)
-                    .ok()
-                    .flatten()
-                    .is_some()
-                {
-                    let _ = ctx.store.mark_tx_seen_with_ancestors(
-                        &txid,
-                        Some("SEEN_ON_NETWORK"),
-                        &[],
-                        ts,
-                    );
-                    out.txs_seen += 1;
-                    continue;
-                }
-                if let Some((conflict_op, conflict_txid)) =
-                    find_local_mined_double_spend(&ctx.store, &txid)
-                {
-                    let short = &conflict_txid[..conflict_txid.len().min(12)];
-                    let reason = format!(
-                        "DOUBLE_SPEND_ATTEMPTED: input {conflict_op} already spent by mined tx {short}"
-                    );
-                    let _ = ctx.store.mark_tx_rejected_with_conflicts(
-                        &txid,
-                        "invalidated",
-                        &reason,
-                        Some(&conflict_txid),
-                        &[conflict_op],
-                        ts,
-                    );
-                    out.broadcasts_rejected += 1;
-                    continue;
-                }
-                let cached_beef = ctx
-                    .store
-                    .get_tx_source_bytes_capped(&txid, MAX_BG_BEEF_BYTES)
-                    .ok()
-                    .flatten()
-                    .filter(|(kind, _)| kind == "beef")
-                    .map(|(_, bytes)| bytes);
-                if let Some(ref bytes) = cached_beef {
-                    if let Some((anc_txid, anc_reason)) =
-                        find_permanently_rejected_ancestor(&ctx.store, bytes)
-                    {
-                        let _ = ctx.store.mark_tx_blocked_by_rejected_ancestor(
-                            &txid,
-                            &anc_txid,
-                            &anc_reason,
-                            ts,
-                        );
-                        out.broadcasts_rejected += 1;
-                        continue;
-                    }
-                }
-                match ctx.broadcaster.fetch_arcade_tx_status(&txid).await {
-                    ArcadeTxQueryStatus::SeenOnNetwork { status } => {
-                        let extra_ancestors = cached_beef
-                            .as_deref()
-                            .map(handcash_net::unproven_ancestor_txids)
-                            .unwrap_or_default();
-                        let _ = ctx.store.mark_tx_seen_with_ancestors(
-                            &txid,
-                            Some(&status),
-                            &extra_ancestors,
-                            ts,
-                        );
-                        let _ = ctx.store.enqueue_proof_request(&txid, ts);
-                        out.txs_seen += 1;
-                    }
-                    ArcadeTxQueryStatus::Sent { status } => {
-                        let _ = ctx.store.update_tx_status_with_arc(&txid, "accepted", Some(&status), ts);
-                    }
-                    ArcadeTxQueryStatus::PendingRetry { status, reason } => {
-                        // If Arcade is stuck on a missing parent, check whether any unproven
-                        // ancestor is already confirmed double-spent before looping fallbacks.
-                        if is_missing_parent_reason(&reason) {
-                            if let Some(ref bytes) = cached_beef {
-                                if detect_and_void_double_spent_ancestors(&ctx, &txid, bytes, true, ts)
-                                    .await
-                                    .is_some()
-                                {
-                                    out.broadcasts_rejected += 1;
-                                    continue;
-                                }
-                            }
-                        }
-                        // Arcade stalled or its backing Teranode is syncing: immediately try
-                        // non-Arcade fallback miners (Bitails -> WhatsOnChain) if we have the
-                        // stored BEEF so valid sends land instead of looping on Arcade.
-                        let mut landed_via_fallback = false;
-                        if let Ok(Some(entry)) = ctx.store.requeue_outbox_broadcast_now(&txid, ts) {
-                            if let Ok(Some(bytes)) = ctx.store.get_blob(&entry.payload_blob_hash) {
-                                if let BroadcastVerdict::Accepted { .. } =
-                                    ctx.broadcaster.post_beef_fallback(&bytes).await
-                                {
-                                    let _ = ctx.store.mark_outbox_delivered(&entry.id, ts);
-                                    let _ = ctx.store.mark_tx_broadcast_accepted(
-                                        &txid,
-                                        Some("ANNOUNCED_TO_NETWORK"),
-                                        ts,
-                                    );
-                                    out.broadcasts_accepted += 1;
-                                    landed_via_fallback = true;
-                                }
-                            }
-                            if !landed_via_fallback {
-                                let _ = ctx.store.update_tx_status_with_arc(&txid, "queued", Some(&status), ts);
-                                let backoff_ms = policy_rejection_backoff_ms(entry.attempts);
-                                let _ = ctx.store.bump_outbox_retry_with_error(&entry.id, ts + backoff_ms, &reason, ts);
-                            }
-                        } else {
-                            let _ = ctx.store.update_tx_status_with_arc(&txid, "queued", Some(&status), ts);
-                        }
-                    }
-                    ArcadeTxQueryStatus::Rejected { reason, conflict_txid, conflict_outpoints, .. } => {
-                        if should_mark_rejection_terminal(
-                            &ctx.store,
-                            &txid,
-                            &reason,
-                            conflict_txid.as_deref(),
-                            &conflict_outpoints,
-                            None,
-                        ) {
-                            let _ = ctx.store.mark_tx_rejected_with_conflicts(
-                                &txid,
-                                "proven_rejected",
-                                &reason,
-                                conflict_txid.as_deref(),
-                                &conflict_outpoints,
-                                ts,
-                            );
-                            out.broadcasts_rejected += 1;
-                        } else {
-                            // Validly signed tx rejected by Arcade for a non-double-spend policy reason:
-                            // never split-brain change vs. sealed inputs; keep queued with capped backoff.
-                            if let Ok(Some(entry)) = ctx.store.requeue_outbox_broadcast_now(&txid, ts) {
-                                let backoff_ms = policy_rejection_backoff_ms(entry.attempts);
-                                let _ = ctx.store.bump_outbox_retry_with_error(
-                                    &entry.id,
-                                    ts + backoff_ms,
-                                    &reason,
-                                    ts,
-                                );
-                            }
-                            let _ = ctx.store.touch_tx_updated_at(&txid, ts);
-                        }
-                    }
-                    ArcadeTxQueryStatus::Unknown => {
-                        let _ = ctx.store.touch_tx_updated_at(&txid, ts);
-                    }
-                }
-            }
-        }
-    }
-=======
     // 2b. Check Arcade landing status for due unconfirmed transactions (also runs on its own
     //     3 s `landing_tick` task in `spawn_background_runtime` for low-latency Activity updates).
     let landing = run_landing_status_pass(ctx).await;
     out.broadcasts_accepted += landing.broadcasts_accepted;
     out.broadcasts_rejected += landing.broadcasts_rejected;
     out.txs_seen += landing.txs_seen;
->>>>>>> 0844c290 (Fix Collect stuck pending scan)
 
     // 3. Poll due proof_requests and SPV-verify BUMPs against PoW-verified block headers.
     if let Ok(reqs) = ctx.store.list_due_proof_requests(now, 6) {
@@ -2316,11 +2145,6 @@ async fn run_brc150_pass_detailed(
         let shared_beef_est_bytes: usize = shared_beef
             .txs
             .values()
-<<<<<<< HEAD
-            .map(|tx| {
-                tx.inputs.iter().map(|i| i.unlocking_script.len() + 48).sum::<usize>()
-                    + tx.outputs.iter().map(|o| o.locking_script.len() + 16).sum::<usize>()
-=======
             .map(|btx| {
                 btx.tx.as_ref().map_or(32, |tx| {
                     tx.inputs
@@ -2332,7 +2156,6 @@ async fn run_brc150_pass_detailed(
                             .map(|o| o.locking_script.len() + 16)
                             .sum::<usize>()
                 })
->>>>>>> 0844c290 (Fix Collect stuck pending scan)
             })
             .sum();
         if shared_beef.txs.len() > 256 || shared_beef_est_bytes > MAX_SHARED_BEEF_BYTES {

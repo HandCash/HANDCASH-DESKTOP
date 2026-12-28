@@ -7864,11 +7864,7 @@ mod tests {
         assert!(restored.handcash_keyring().unwrap().is_some());
 
         let js_val = to_js_source_value(&src).expect("js_val");
-<<<<<<< HEAD
-        let from_js = from_js_source_value(&js_val, false).expect("from_js");
-=======
         let from_js = convert_js_source(&js_val, false).expect("from_js");
->>>>>>> 0844c290 (Fix Collect stuck pending scan)
         assert_eq!(from_js.kind, ImportSourceKind::HandCashSsss);
         assert_eq!(from_js.keys[0].address, src.keys[0].address);
     }
