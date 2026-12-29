@@ -3190,7 +3190,7 @@ mod tests {
             "imageDataUrl": huge_url,
             "record": { "image": { "contentType": "image/png", "bytesB64": huge_b64 } }
         });
-        assert!(durable.try_set(&prof_key, &serde_json::to_string(&stored_local).unwrap(), false));
+        durable.try_set(&prof_key, &serde_json::to_string(&stored_local).unwrap(), false).unwrap();
         let mut incoming = export_account_metadata(&durable, "main", 0, &ik);
         // Confirm export stripped the oversized avatar on the wire copy.
         assert!(incoming.own_identity_profile.as_ref().unwrap().get("imageDataUrl").is_none());
