@@ -2082,6 +2082,23 @@ impl WalletEngine {
         Ok(store.get_tx_source_bytes(txid)?)
     }
 
+    /// Return lowercase `txid_vout` input outpoints proven spent by locally stored,
+    /// SPV-verified mined transactions in the active account's `AccountStore`.
+    pub fn spv_spent_input_outpoints(
+        &self,
+        account_id: &str,
+        generation: u64,
+        candidates: &[String],
+    ) -> Result<std::collections::BTreeSet<String>, EngineError> {
+        let store = self.fenced_store(account_id, generation)?;
+        let filter: std::collections::BTreeSet<String> = candidates
+            .iter()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        spv_spent_input_outpoints_in_store(&store, &filter)
+    }
+
     /// Submit an AtomicBEEF/BEEF payload through the active account's broadcaster (used when
     /// verifying/relaying an inbound P2P BRC-29 payment before crediting it).
     pub async fn broadcast_beef_bytes(
@@ -2680,10 +2697,262 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
+/// Maximum BEEF blob size loaded during offline SPV spent-input scans.
+const MAX_SPV_SPENT_BEEF_BYTES: usize = 32 * 1024 * 1024;
+
+/// Inspect locally mined transactions in `store`, verify each transaction's BUMP against
+/// the cached PoW-verified `block_headers` row (plus matching txid), and return every
+/// input outpoint (`lowercase txid_vout`) proven spent by those transactions.
+/// If `candidates` is non-empty, only matching outpoints are returned.
+pub fn spv_spent_input_outpoints_in_store(
+    store: &AccountStore,
+    candidates: &std::collections::BTreeSet<String>,
+) -> Result<std::collections::BTreeSet<String>, EngineError> {
+    let mut spent = std::collections::BTreeSet::new();
+    let mined = store.list_mined_txs_from_height(1)?;
+    for (raw_txid, _height, _mr) in mined {
+        let txid = raw_txid.trim().to_ascii_lowercase();
+        if txid.len() != 64 {
+            continue;
+        }
+        let Some((source_kind, source_bytes)) =
+            store.get_tx_source_bytes_capped(&txid, MAX_SPV_SPENT_BEEF_BYTES)?
+        else {
+            continue;
+        };
+        let bump_from_col = store
+            .get_tx_bump_bytes(&txid)?
+            .and_then(|b| handcash_bitcoin::bump::Bump::from_bytes(&b).ok());
+        let (tx, bump_opt) = if source_kind == "raw" {
+            let Ok(tx) = handcash_bitcoin::tx::Transaction::from_bytes(&source_bytes) else {
+                continue;
+            };
+            (tx, bump_from_col)
+        } else {
+            let Ok(beef) = Beef::from_bytes(&source_bytes) else {
+                continue;
+            };
+            let Some(entry) = beef.txs.get(&txid) else {
+                continue;
+            };
+            let Some(tx) = entry.tx.clone() else {
+                continue;
+            };
+            let bump = bump_from_col
+                .or_else(|| entry.bump_index.and_then(|idx| beef.bumps.get(idx).cloned()));
+            (tx, bump)
+        };
+        let Some(bump) = bump_opt else {
+            continue;
+        };
+        if bump.block_height == 0 {
+            continue;
+        }
+        let Some(header) = store.get_header(bump.block_height)? else {
+            continue;
+        };
+        let Ok(computed_root) = bump.compute_merkle_root(&txid) else {
+            continue;
+        };
+        if !header.merkle_root.eq_ignore_ascii_case(&computed_root) {
+            continue;
+        }
+        let Ok(computed_txid) = tx.txid_hex() else {
+            continue;
+        };
+        if !computed_txid.eq_ignore_ascii_case(&txid) {
+            continue;
+        }
+        for inp in &tx.inputs {
+            let key = format!("{}_{}", inp.prev_txid.trim().to_ascii_lowercase(), inp.prev_vout);
+            if candidates.is_empty() || candidates.contains(&key) {
+                spent.insert(key);
+            }
+        }
+    }
+    Ok(spent)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use handcash_bitcoin::tx::{TxInput, TxOutput};
+
+    #[test]
+    fn spv_spent_input_outpoints_requires_verified_bump_and_matching_txid() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("hc-engine-spv-spent-{nanos}"));
+        let _ = std::fs::create_dir_all(&dir);
+        let store = AccountStore::open(&dir.join("wallet.sqlite3"), 1).unwrap();
+
+        let prev_a = "aa".repeat(32);
+        let prev_b = "bb".repeat(32);
+        let tx = handcash_bitcoin::tx::Transaction {
+            version: 1,
+            inputs: vec![
+                TxInput {
+                    prev_txid: prev_a.clone(),
+                    prev_vout: 0,
+                    unlocking_script: vec![],
+                    sequence: 0xffff_ffff,
+                },
+                TxInput {
+                    prev_txid: prev_b.clone(),
+                    prev_vout: 3,
+                    unlocking_script: vec![],
+                    sequence: 0xffff_ffff,
+                },
+            ],
+            outputs: vec![TxOutput {
+                satoshis: 1,
+                locking_script: vec![0x51],
+            }],
+            lock_time: 0,
+        };
+        let raw = tx.to_bytes().unwrap();
+        let txid = tx.txid_hex().unwrap();
+        let txid_raw = handcash_primitives::encoding::decode_hex(&txid).unwrap();
+        let mut txid_le = [0u8; 32];
+        for (i, b) in txid_raw.iter().rev().enumerate() {
+            txid_le[i] = *b;
+        }
+        let sibling = [0x42u8; 32];
+        let height = 900_001u64;
+        let bump = handcash_bitcoin::bump::Bump {
+            block_height: height,
+            path: vec![vec![
+                handcash_bitcoin::bump::BumpLeaf {
+                    offset: 0,
+                    hash: Some(txid_le),
+                    txid: true,
+                    duplicate: false,
+                },
+                handcash_bitcoin::bump::BumpLeaf {
+                    offset: 1,
+                    hash: Some(sibling),
+                    txid: false,
+                    duplicate: false,
+                },
+            ]],
+        };
+        let bump_bytes = bump.to_bytes();
+        let merkle_root = bump.compute_merkle_root(&txid).unwrap();
+
+        store.upsert_tx_blob(&txid, "raw", &raw, 1_000).unwrap();
+        store
+            .mark_tx_mined(&txid, height, &merkle_root, &bump_bytes, 2_000)
+            .unwrap();
+
+        // 1. Missing block header -> fail closed (nothing excluded).
+        let all = std::collections::BTreeSet::new();
+        assert!(spv_spent_input_outpoints_in_store(&store, &all).unwrap().is_empty());
+
+        // 2. Wrong merkle root in header -> fail closed.
+        store
+            .put_verified_header(
+                &handcash_storage::BlockHeaderRow {
+                    height,
+                    hash: "11".repeat(32),
+                    version: 1,
+                    previous_hash: "00".repeat(32),
+                    merkle_root: "ff".repeat(32),
+                    time: 1,
+                    bits: 1,
+                    nonce: 1,
+                },
+                3_000,
+            )
+            .unwrap();
+        assert!(spv_spent_input_outpoints_in_store(&store, &all).unwrap().is_empty());
+
+        // 3. Matching PoW-verified header at a fresh height -> excludes spent inputs.
+        let height_ok = 900_002u64;
+        let bump_ok = handcash_bitcoin::bump::Bump {
+            block_height: height_ok,
+            path: bump.path.clone(),
+        };
+        let bump_ok_bytes = bump_ok.to_bytes();
+        let merkle_root_ok = bump_ok.compute_merkle_root(&txid).unwrap();
+        store
+            .put_verified_header(
+                &handcash_storage::BlockHeaderRow {
+                    height: height_ok,
+                    hash: "22".repeat(32),
+                    version: 1,
+                    previous_hash: "11".repeat(32),
+                    merkle_root: merkle_root_ok.clone(),
+                    time: 2,
+                    bits: 1,
+                    nonce: 2,
+                },
+                4_000,
+            )
+            .unwrap();
+        store
+            .mark_tx_mined(&txid, height_ok, &merkle_root_ok, &bump_ok_bytes, 4_000)
+            .unwrap();
+        let spent = spv_spent_input_outpoints_in_store(&store, &all).unwrap();
+        assert!(spent.contains(&format!("{prev_a}_0")));
+        assert!(spent.contains(&format!("{prev_b}_3")));
+        assert_eq!(spent.len(), 2);
+
+        // 4. Candidate filter narrows results.
+        let mut only_a = std::collections::BTreeSet::new();
+        only_a.insert(format!("{prev_a}_0"));
+        let filtered = spv_spent_input_outpoints_in_store(&store, &only_a).unwrap();
+        assert_eq!(filtered, only_a);
+
+        // 5. Mismatched raw_tx bytes vs stored txid -> fail closed.
+        let bad_txid = "cc".repeat(32);
+        let bad_txid_raw = handcash_primitives::encoding::decode_hex(&bad_txid).unwrap();
+        let mut bad_txid_le = [0u8; 32];
+        for (i, b) in bad_txid_raw.iter().rev().enumerate() {
+            bad_txid_le[i] = *b;
+        }
+        let bad_bump = handcash_bitcoin::bump::Bump {
+            block_height: 900_003,
+            path: vec![vec![
+                handcash_bitcoin::bump::BumpLeaf {
+                    offset: 0,
+                    hash: Some(bad_txid_le),
+                    txid: true,
+                    duplicate: false,
+                },
+                handcash_bitcoin::bump::BumpLeaf {
+                    offset: 1,
+                    hash: Some(sibling),
+                    txid: false,
+                    duplicate: false,
+                },
+            ]],
+        };
+        let bad_mr = bad_bump.compute_merkle_root(&bad_txid).unwrap();
+        store
+            .put_verified_header(
+                &handcash_storage::BlockHeaderRow {
+                    height: 900_003,
+                    hash: "33".repeat(32),
+                    version: 1,
+                    previous_hash: "22".repeat(32),
+                    merkle_root: bad_mr.clone(),
+                    time: 3,
+                    bits: 1,
+                    nonce: 3,
+                },
+                5_000,
+            )
+            .unwrap();
+        store.upsert_tx_blob(&bad_txid, "raw", &raw, 5_000).unwrap();
+        store
+            .mark_tx_mined(&bad_txid, 900_003, &bad_mr, &bad_bump.to_bytes(), 5_000)
+            .unwrap();
+        assert_eq!(spv_spent_input_outpoints_in_store(&store, &all).unwrap().len(), 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn engine_activates_imports_brc38_reads_wal_and_fences_generations() {
