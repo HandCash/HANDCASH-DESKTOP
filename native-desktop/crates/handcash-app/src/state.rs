@@ -13563,13 +13563,18 @@ impl AppServices {
                         .get("record")
                         .and_then(|r| r.get("image"))
                         .and_then(|img| {
-                            let ct = img.get("contentType")?.as_str()?;
-                            let b64 = img.get("bytesB64")?.as_str()?;
+                            let ct = img.get("contentType")?.as_str()?.trim();
+                            let b64 = img.get("bytesB64")?.as_str()?.trim();
+                            if ct.is_empty() || b64.is_empty() {
+                                return None;
+                            }
                             Some(format!("data:{ct};base64,{b64}"))
                         })
                         .or_else(|| {
                             v.get("imageDataUrl")
                                 .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
                                 .map(ToString::to_string)
                         });
                     return Some(AccountProfileView {

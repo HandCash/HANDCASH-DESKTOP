@@ -15,6 +15,7 @@ mod loader {
         },
     };
     const MAX_ENCODED: usize = 2 * 1024 * 1024;
+    const INLINE_AVATAR_SYNC_MAX_BYTES: usize = 128 * 1024;
     const CACHE_BYTES: usize = 64 * 1024 * 1024;
     const MAX_PREWARMED_BYTES: usize = 16 * 1024 * 1024;
     /// Full SHA-256 content digest + max_dim (`HC-S48-02`).
@@ -204,6 +205,30 @@ mod loader {
                 Some(entry.1.clone())
             })?;
         let decoded = decode_capped_meta(&prewarmed, max_dim)?;
+        if let Ok(mut state) = cache().lock() {
+            insert_decoded_lru(&mut state, key, decoded.clone());
+        }
+        Some(decoded)
+    }
+
+    /// Check the decoded LRU/prewarm cache first; for small inline `data:image/*;base64,...`
+    /// avatars (like cached local PFPs <= 64 KB), decode immediately without waiting on an
+    /// async worker or network fetch, and cache the result for subsequent frames.
+    pub fn get_cached_or_inline_data_meta(src: &str, max_dim: u32) -> Option<DecodedArtwork> {
+        let max_dim = max_dim.clamp(64, 512);
+        if let Some(decoded) = get_cached_meta(src, max_dim) {
+            return Some(decoded);
+        }
+        if !src.starts_with("data:image/") || src.len() > INLINE_AVATAR_SYNC_MAX_BYTES {
+            return None;
+        }
+        let (head, body) = src.split_once(',')?;
+        if !head.ends_with(";base64") {
+            return None;
+        }
+        let bytes = base64::engine::general_purpose::STANDARD.decode(body).ok()?;
+        let decoded = decode_capped_meta(&bytes, max_dim)?;
+        let key = cache_key(src, max_dim);
         if let Ok(mut state) = cache().lock() {
             insert_decoded_lru(&mut state, key, decoded.clone());
         }
@@ -548,7 +573,9 @@ pub enum AvatarLoadState {
 pub fn use_avatar_load_state(src: Option<String>, max_dim: u32) -> AvatarLoadState {
     let max_dim = max_dim.clamp(64, 512);
     let key = src.as_deref().map(|s| loader::cache_key(s, max_dim));
-    let cached = src.as_deref().and_then(|s| loader::get_cached_meta(s, max_dim));
+    let cached = src
+        .as_deref()
+        .and_then(|s| loader::get_cached_or_inline_data_meta(s, max_dim));
     let src_for_load = if cached.is_some() { None } else { src };
     let result = use_resource(use_reactive((&key,), move |(key,)| {
         let src_opt = src_for_load.clone();
@@ -945,5 +972,19 @@ mod tests {
             mismatch.unwrap_err().reason,
             handcash_primitives::brc140::Brc140RecoveryFailure::IdentityMismatch
         );
+    }
+
+    #[test]
+    fn inline_data_avatar_renders_preemptively_without_prewarm() {
+        // 1x1 PNG data URL (never prewarmed, never fetched from network).
+        let data_url = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+        // First lookup decodes inline immediately and populates LRU cache.
+        let first = loader::get_cached_or_inline_data_meta(data_url, 96)
+            .expect("cached data URL avatar must decode synchronously on first render");
+        assert_eq!((first.pixels.width(), first.pixels.height()), (1, 1));
+        // Subsequent lookup hits the LRU cache directly.
+        assert!(loader::get_cached_meta(data_url, 96).is_some());
+        // Remote HTTPS URLs must never block the UI thread synchronously.
+        assert!(loader::get_cached_or_inline_data_meta("https://example.com/pfp.png", 96).is_none());
     }
 }

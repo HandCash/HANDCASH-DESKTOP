@@ -1333,19 +1333,84 @@ fn merge_swap_exolix(a: Option<&Value>, b: Option<&Value>) -> Option<Value> {
     }
 }
 
+fn profile_has_nonempty_str(v: &Value, key: &str) -> bool {
+    v.get(key)
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty())
+}
+
+fn profile_has_record_image(v: &Value) -> bool {
+    v.get("record")
+        .and_then(|r| r.get("image"))
+        .and_then(Value::as_object)
+        .is_some_and(|img| {
+            img.get("bytesB64")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty())
+        })
+}
+
+/// Copy cached avatar fields (`imageDataUrl` and `record.image`) from `fallback` into `winner`
+/// whenever `winner` lacks them (for example when an upload/export copy stripped oversized images).
+fn preserve_profile_image_fields(winner: &mut Value, fallback: &Value) {
+    let Some(w_obj) = winner.as_object_mut() else {
+        return;
+    };
+    if !w_obj
+        .get("imageDataUrl")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty())
+        && profile_has_nonempty_str(fallback, "imageDataUrl")
+    {
+        if let Some(img_url) = fallback.get("imageDataUrl").cloned() {
+            w_obj.insert("imageDataUrl".to_string(), img_url);
+        }
+    }
+    if !w_obj
+        .get("record")
+        .and_then(|r| r.get("image"))
+        .and_then(Value::as_object)
+        .is_some_and(|img| {
+            img.get("bytesB64")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty())
+        })
+        && profile_has_record_image(fallback)
+    {
+        if let Some(fb_img) = fallback.get("record").and_then(|r| r.get("image")).cloned() {
+            let rec = w_obj
+                .entry("record".to_string())
+                .or_insert_with(|| Value::Object(serde_json::Map::new()));
+            if let Some(rec_obj) = rec.as_object_mut() {
+                rec_obj.insert("image".to_string(), fb_img);
+            }
+        }
+    }
+}
+
 fn merge_own_identity_profile(a: Option<&Value>, b: Option<&Value>) -> Option<Value> {
     match (a, b) {
         (None, None) => None,
         (Some(x), None) | (None, Some(x)) => Some(x.clone()),
         (Some(va), Some(vb)) => {
-            let sa = va.get("issuedAt").and_then(Value::as_str).unwrap_or("");
-            let sb = vb.get("issuedAt").and_then(Value::as_str).unwrap_or("");
-            if !sa.is_empty() || !sb.is_empty() {
-                return Some(if sb > sa { vb.clone() } else { va.clone() });
-            }
-            let ta = va.get("issuedAt").and_then(Value::as_i64).unwrap_or(0);
-            let tb = vb.get("issuedAt").and_then(Value::as_i64).unwrap_or(0);
-            Some(if tb > ta { vb.clone() } else { va.clone() })
+            let pick_b = {
+                let sa = va.get("issuedAt").and_then(Value::as_str).unwrap_or("");
+                let sb = vb.get("issuedAt").and_then(Value::as_str).unwrap_or("");
+                if !sa.is_empty() || !sb.is_empty() {
+                    sb > sa
+                } else {
+                    let ta = va.get("issuedAt").and_then(Value::as_i64).unwrap_or(0);
+                    let tb = vb.get("issuedAt").and_then(Value::as_i64).unwrap_or(0);
+                    tb > ta
+                }
+            };
+            let (mut winner, loser) = if pick_b {
+                (vb.clone(), va)
+            } else {
+                (va.clone(), vb)
+            };
+            preserve_profile_image_fields(&mut winner, loser);
+            Some(winner)
         }
     }
 }
@@ -1821,7 +1886,16 @@ pub fn import_account_metadata(
                     .filter(|s| !s.is_empty())
             })
             .unwrap_or_else(|| ik.clone());
-        write_val(&format!("handcash.identityProfiles.v1:{ch}:{target_ik}"), prof);
+        let profile_key = format!("handcash.identityProfiles.v1:{ch}:{target_ik}");
+        // Never let an image-stripped export/remote copy wipe a locally cached avatar.
+        let existing_local = read_json_value(durable, &profile_key);
+        let mut to_write = prof.clone();
+        if let Some(ref existing) = existing_local {
+            preserve_profile_image_fields(&mut to_write, existing);
+        }
+        if existing_local.as_ref() != Some(&to_write) {
+            write_val(&profile_key, &to_write);
+        }
         let idx_key = format!("handcash.identityProfiles.v1:{ch}");
         let mut idx_val = read_json_value(durable, &idx_key)
             .unwrap_or_else(|| json!({ "version": 1, "entries": [] }));
@@ -3076,5 +3150,62 @@ mod tests {
         assert_eq!(fitted.friends.as_ref().map(Vec::len), Some(1));
         let fitted_again = fit_account_metadata_for_upload(fitted.clone(), MAX_ACCOUNT_META_RAW_JSON_BYTES);
         assert_eq!(account_metadata_root(&fitted), account_metadata_root(&fitted_again));
+    }
+
+    #[test]
+    fn own_identity_profile_merge_and_import_preserve_cached_avatar() {
+        let key = SecretKeyBytes::from_bytes([0x89; 32]).unwrap();
+        let ik = key.public_key_hex().unwrap().to_ascii_lowercase();
+        let avatar_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+        let avatar_url = format!("data:image/png;base64,{avatar_b64}");
+
+        // 1. Newer stripped remote profile must keep older local cached avatar fields.
+        let local_prof = json!({
+            "name": "Alice",
+            "description": "Old bio",
+            "issuedAt": "2026-12-28T00:00:00Z",
+            "imageDataUrl": avatar_url,
+            "record": { "image": { "contentType": "image/png", "bytesB64": avatar_b64 } }
+        });
+        let remote_stripped = json!({
+            "name": "Alice",
+            "description": "New bio",
+            "issuedAt": "2026-12-28T01:00:00Z"
+        });
+        let merged_prof = merge_own_identity_profile(Some(&local_prof), Some(&remote_stripped)).unwrap();
+        assert_eq!(merged_prof["description"], "New bio");
+        assert_eq!(merged_prof["imageDataUrl"], avatar_url);
+        assert_eq!(merged_prof["record"]["image"]["bytesB64"], avatar_b64);
+
+        // 2. Importing a stripped remote doc alongside another changed field must never wipe
+        //    an existing locally cached >256KB profile avatar from DurableStore.
+        let durable = temp_durable("preserve-avatar");
+        let huge_b64 = "A".repeat(300_000);
+        let huge_url = format!("data:image/png;base64,{huge_b64}");
+        let prof_key = format!("handcash.identityProfiles.v1:main:{ik}");
+        let stored_local = json!({
+            "name": "Alice",
+            "description": "Cached locally",
+            "issuedAt": "2026-12-28T00:00:00Z",
+            "imageDataUrl": huge_url,
+            "record": { "image": { "contentType": "image/png", "bytesB64": huge_b64 } }
+        });
+        assert!(durable.try_set(&prof_key, &serde_json::to_string(&stored_local).unwrap(), false));
+        let mut incoming = export_account_metadata(&durable, "main", 0, &ik);
+        // Confirm export stripped the oversized avatar on the wire copy.
+        assert!(incoming.own_identity_profile.as_ref().unwrap().get("imageDataUrl").is_none());
+        incoming.friends = Some(vec![json!({ "id": "f1", "label": "$bob", "createdAt": 1000 })]);
+        incoming.own_identity_profile = Some(json!({
+            "name": "Alice",
+            "description": "Updated bio",
+            "issuedAt": "2026-12-28T02:00:00Z",
+            "targetIdentityKey": ik
+        }));
+        let (_merged, changed) = import_account_metadata(&durable, "main", 0, &ik, &incoming).unwrap();
+        assert!(changed);
+        let after: Value = serde_json::from_str(&durable.get(&prof_key).unwrap()).unwrap();
+        assert_eq!(after["description"], "Updated bio");
+        assert_eq!(after["imageDataUrl"], huge_url);
+        assert_eq!(after["record"]["image"]["bytesB64"], huge_b64);
     }
 }

@@ -675,7 +675,16 @@ pub fn WalletAccountMenu(
         .map(|a| a.identity_key.as_str())
         .unwrap_or(&profile.identity_key);
     let current_prof = if active_index == signing_index {
-        snap_own_profile
+        let cached = || services.account_profile_for(&profile.chain, active_index, current_ik);
+        match snap_own_profile {
+            Some(mut prof) => {
+                if prof.image_data_url.as_deref().is_none_or(|u| u.trim().is_empty()) {
+                    prof.image_data_url = cached().and_then(|c| c.image_data_url);
+                }
+                Some(prof)
+            }
+            None => cached(),
+        }
     } else {
         services.account_profile_for(&profile.chain, active_index, current_ik)
     };
