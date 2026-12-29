@@ -7897,22 +7897,28 @@ fn ingest_inbound_bnt_transfer_wire_inner(
         }
         Ok(added)
     })?;
-    if persisted == 0 {
-        return Ok(false);
-    }
-
     // Persist the SPV-verified BEEF (and deploy blob when absent) into the local tx store
-    // so future spends and P2P transfers of this BNT/IPT output have its parent and history.
-    let store_beef = history_beef
-        .to_atomic_bytes(&subject_txid)
-        .unwrap_or_else(|_| beef_bytes.clone());
-    let _ = services.engine.block_on(services.engine.upsert_tx_blob(
-        &summary.account_id,
-        summary.generation,
-        subject_txid.clone(),
-        "beef".to_string(),
-        store_beef,
-    ));
+    // even on idempotent re-delivery (`persisted == 0`) so already-imported wallets self-heal
+    // and future spends/P2P transfers of this BNT/IPT output have its parent and history.
+    if persisted > 0
+        || services
+            .engine
+            .get_tx_source_bytes(&summary.account_id, summary.generation, &subject_txid)
+            .ok()
+            .flatten()
+            .is_none()
+    {
+        let store_beef = history_beef
+            .to_atomic_bytes(&subject_txid)
+            .unwrap_or_else(|_| beef_bytes.clone());
+        let _ = services.engine.block_on(services.engine.upsert_tx_blob(
+            &summary.account_id,
+            summary.generation,
+            subject_txid.clone(),
+            "beef".to_string(),
+            store_beef,
+        ));
+    }
     if services
         .engine
         .get_tx_source_bytes(&summary.account_id, summary.generation, deploy_txid)
@@ -7939,6 +7945,10 @@ fn ingest_inbound_bnt_transfer_wire_inner(
                 ));
             }
         }
+    }
+
+    if persisted == 0 {
+        return Ok(false);
     }
 
     let method = if deploy_record.fields.kind == BntKind::Item {
