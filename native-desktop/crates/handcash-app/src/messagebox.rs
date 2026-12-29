@@ -2045,7 +2045,7 @@ pub struct StoredPeerBrc29Notice {
     pub messagebox: Option<String>,
     #[serde(default)]
     pub memo: String,
-    pub status: String, // "pending" | "delivered" | "void"
+    pub status: String, // "pending" | "inbox_only" | "delivered" | "void"
     pub created_at_ms: i64,
     #[serde(default)]
     pub delivered_at_ms: Option<i64>,
@@ -2189,8 +2189,20 @@ pub fn list_brc29_payment_notices(
     list
 }
 
-/// Re-deliver a stored outbound BRC-29 payment notice (even if previously marked `delivered`)
-/// so a recipient who missed the original inbox message can receive the remittance + AtomicBEEF.
+/// Recover the original subject from stored or fetched BEEF. A raw transaction alone
+/// cannot be used as the proof for PeerPay. A plain BEEF may include unrelated subjects.
+fn notice_atomic_beef(txid: &str, bytes: Vec<u8>) -> Option<Vec<u8>> {
+    let beef = handcash_bitcoin::beef::Beef::from_bytes(&bytes).ok()?;
+    let atomic = match beef.atomic_txid.as_deref() {
+        Some(id) if id == txid && beef.find_tx(txid).is_some() => bytes,
+        Some(_) => return None,
+        None => beef.to_atomic_bytes(txid).ok()?,
+    };
+    (atomic.len() <= MAX_INLINE_BEEF_BYTES).then_some(atomic)
+}
+
+/// Retry only missing notice channels. Older records may say delivered without
+/// per-channel receipts, so use the receipts rather than inferring both succeeded.
 pub async fn resend_brc29_payment_notice(
     services: &AppServices,
     raw_txid: &str,
@@ -2223,25 +2235,39 @@ pub async fn resend_brc29_payment_notice(
             }
         }
     }
+    if notice.status == "void" {
+        return Err("This payment notice was canceled.".into());
+    }
+    let previous = load_notice_channel(services, &summary.chain, &summary.identity_key, &txid);
+    if previous.inbox && previous.payment_inbox {
+        if notice.status != "delivered" {
+            mark_brc29_payment_notice_status(
+                services, &summary.chain, &summary.identity_key, &txid, "delivered",
+            );
+        }
+        crate::native_services::settle_journal_notice(
+            services, &summary.chain, &summary.identity_key, &txid, notice.output_index,
+        );
+        return Ok("Both inboxes already accepted this notice. Nothing was sent again.".into());
+    }
     let mut atomic_beef = services
         .engine
         .get_tx_source_bytes(&summary.account_id, summary.generation, &txid)
         .ok()
         .flatten()
-        .map(|(_, b)| b)
-        .filter(|b| !b.is_empty());
+        .filter(|(kind, _)| kind == "beef")
+        .and_then(|(_, bytes)| notice_atomic_beef(&txid, bytes))
+        .or_else(|| {
+            journal_beef_for_txid(services, &summary.chain, &summary.identity_key, &txid)
+                .and_then(|bytes| notice_atomic_beef(&txid, bytes))
+        });
     if atomic_beef.is_none() {
-        atomic_beef = journal_beef_for_txid(services, &summary.chain, &summary.identity_key, &txid);
-    }
-    if atomic_beef.is_none() {
-        if let Ok(Some((_, bytes))) = services
+        if let Ok(Some((handcash_net::TxSourceKind::Beef, bytes))) = services
             .engine
             .fetch_tx_bytes_for_ingest(&summary.account_id, summary.generation, &txid)
             .await
         {
-            if !bytes.is_empty() {
-                atomic_beef = Some(bytes);
-            }
+            atomic_beef = notice_atomic_beef(&txid, bytes);
         }
     }
     let ok = deliver_brc29_payment_notice(
@@ -2254,11 +2280,19 @@ pub async fn resend_brc29_payment_notice(
     )
     .await;
     if !ok {
-        return Err("Failed to deliver payment notice to recipient messagebox (network or auth error).".into());
+        return Err("Delivery is unconfirmed. Retry the notice only. Do not pay again.".into());
     }
+    crate::native_services::settle_journal_notice(
+        services, &summary.chain, &summary.identity_key, &txid, notice.output_index,
+    );
     let short_tx = &txid[..12];
+    let outcome = if atomic_beef.is_none() && !previous.payment_inbox {
+        "HandCash inbox only. The PeerPay proof isn't ready. Retry the notice later."
+    } else {
+        "Both inboxes accepted the notice."
+    };
     Ok(format!(
-        "Resent BRC-29 payment notice for {short_tx}… ({} sats).",
+        "{outcome} No new payment was sent ({short_tx}… · {} sats).",
         notice.satoshis
     ))
 }
@@ -2344,8 +2378,7 @@ impl AppServices {
         list_brc29_payment_notices(self, &summary.chain, &summary.identity_key)
     }
 
-    /// Re-deliver an already-sent BRC-29 payment notice (derivation prefix/suffix + AtomicBEEF)
-    /// to the recipient's BRC-33 messagebox inbox.
+    /// Retry missing notice channels for an existing payment.
     pub async fn resend_brc29_payment_notice_async(&self, raw_txid: &str) -> Result<String, String> {
         resend_brc29_payment_notice(self, raw_txid).await
     }
@@ -2527,6 +2560,8 @@ pub fn mark_brc29_payment_notice_status(
         entry.status = status.to_string();
         if status == "delivered" {
             entry.delivered_at_ms = Some(now_ms());
+        } else if status == "inbox_only" {
+            entry.delivered_at_ms = None;
         }
         persist_notice_map(services, chain, own_ik, &map);
     }
@@ -2840,6 +2875,18 @@ struct NoticeChannelDelivery {
     payment_inbox: bool,
 }
 
+impl NoticeChannelDelivery {
+    // A successful lean notice still settles the HandCash journal. Never report
+    // PeerPay delivery without its own receipt. Keep failed posts retryable.
+    fn settled_status(&self, peerpay_available: bool) -> Option<&'static str> {
+        match (self.inbox, self.payment_inbox) {
+            (true, true) => Some("delivered"),
+            (true, false) if !peerpay_available => Some("inbox_only"),
+            _ => None,
+        }
+    }
+}
+
 fn notice_channels_storage_key(chain: &str, own_ik: &str) -> String {
     format!(
         "{BRC29_NOTICE_CHANNELS_KEY_PREFIX}:{}:{}",
@@ -3079,8 +3126,8 @@ pub async fn deliver_brc29_payment_notice(
         }
     }
 
-    if ch.inbox && (!peerpay_needed || ch.payment_inbox) {
-        mark_brc29_payment_notice_status(services, chain, own_ik, &notice.txid, "delivered");
+    if let Some(status) = ch.settled_status(peerpay_needed) {
+        mark_brc29_payment_notice_status(services, chain, own_ik, &notice.txid, status);
         return true;
     }
     false
@@ -3216,8 +3263,11 @@ pub async fn flush_pending_brc29_payment_notices(services: &AppServices) -> usiz
                 .ok()
                 .flatten()
                 .filter(|(k, _)| k == "beef")
-                .map(|(_, b)| b)
-                .or_else(|| journal_beef_for_txid(services, &chain, &account_ik, &notice.txid));
+                .and_then(|(_, bytes)| notice_atomic_beef(&notice.txid, bytes))
+                .or_else(|| {
+                    journal_beef_for_txid(services, &chain, &account_ik, &notice.txid)
+                        .and_then(|bytes| notice_atomic_beef(&notice.txid, bytes))
+                });
             if deliver_brc29_payment_notice(
                 services,
                 &root,
@@ -3401,7 +3451,7 @@ pub async fn ingest_same_vault_pending_brc29_notices_with_options(
                             ingested += 1;
                         }
                         if sibling_held {
-                            if notice.status == "pending" || notice.status == "void" {
+                            if matches!(notice.status.as_str(), "pending" | "inbox_only" | "void") {
                                 mark_brc29_payment_notice_status(
                                     services,
                                     &summary.chain,
@@ -6088,6 +6138,10 @@ mod tests {
         let txid = beef.merge_raw_tx(&tx.to_bytes().unwrap()).unwrap();
         beef.link_matching_bumps();
         let atomic = beef.to_atomic_bytes(&txid).unwrap();
+        assert!(notice_atomic_beef(&txid, tx.to_bytes().unwrap()).is_none());
+        assert!(notice_atomic_beef(&"01".repeat(32), atomic.clone()).is_none());
+        assert_eq!(notice_atomic_beef(&txid, beef.to_bytes().unwrap()), Some(atomic.clone()));
+        assert_eq!(notice_atomic_beef(&txid, atomic.clone()), Some(atomic.clone()));
 
         // Seed 105 identity-card spam messages BEFORE the BRC-29 payment notice (row #106, past LIMIT 100).
         let mut seeded: Vec<Value> = Vec::new();
@@ -6215,13 +6269,53 @@ mod tests {
 
             // 2. Resend an already-delivered outbound BRC-29 notice from Alice.
             let before_sends = send_count.load(std::sync::atomic::Ordering::SeqCst);
+            let mut notice = notice;
+            notice.messagebox = Some(base);
             save_brc29_payment_notice(&svc_a, &sum_a.chain, &sum_a.identity_key, notice);
             let resend_msg = resend_brc29_payment_notice(&svc_a, &txid).await.unwrap();
             assert!(resend_msg.contains("139082 sats"));
+            assert!(resend_msg.contains("HandCash inbox only"));
+            let saved =
+                load_brc29_payment_notice(&svc_a, &sum_a.chain, &sum_a.identity_key, &txid).unwrap();
+            assert_eq!(saved.status, "inbox_only");
+            assert_eq!(saved.delivered_at_ms, None);
             assert_eq!(send_count.load(std::sync::atomic::Ordering::SeqCst), before_sends + 1);
+
+            // A proof becomes available. Retry just the missing notice, then no-op.
+            assert!(crate::native_services::notice_journal_settled(
+                &svc_a, &sum_a.chain, &sum_a.identity_key, &txid, saved.output_index,
+            ));
+            svc_a.engine.upsert_tx_blob(
+                &sum_a.account_id, sum_a.generation, txid.clone(), "beef".into(), atomic,
+            ).await.unwrap();
+            let sent = resend_brc29_payment_notice(&svc_a, &txid).await.unwrap();
+            assert!(sent.contains("Both inboxes accepted"));
+            let final_notice =
+                load_brc29_payment_notice(&svc_a, &sum_a.chain, &sum_a.identity_key, &txid).unwrap();
+            assert_eq!(final_notice.status, "delivered");
+            let channels = load_notice_channel(&svc_a, &sum_a.chain, &sum_a.identity_key, &txid);
+            assert!(channels.inbox && channels.payment_inbox);
+            assert!(final_notice.delivered_at_ms.is_some());
+            let done = resend_brc29_payment_notice(&svc_a, &txid).await.unwrap();
+            assert!(done.contains("already accepted"));
+            assert_eq!(send_count.load(std::sync::atomic::Ordering::SeqCst), before_sends + 2);
 
             server.abort();
         });
+    }
+
+    #[test]
+    fn lean_notice_settles_without_claiming_peerpay_delivery() {
+        let mut ch = NoticeChannelDelivery::default();
+        assert_eq!(ch.settled_status(false), None);
+        ch.inbox = true;
+        assert_eq!(ch.settled_status(false), Some("inbox_only"));
+        assert_eq!(ch.settled_status(true), None);
+        ch.payment_inbox = true;
+        assert_eq!(ch.settled_status(true), Some("delivered"));
+        assert_eq!(ch.settled_status(false), Some("delivered"));
+        ch.inbox = false;
+        assert_eq!(ch.settled_status(true), None);
     }
 
     #[test]
@@ -6241,6 +6335,11 @@ mod tests {
             status: "pending".into(),
         };
         let beef = vec![0x01, 0x02, 0x03, 0x04];
+        assert!(build_peerpay_wire_body(&notice, None).is_none());
+        assert!(build_peerpay_wire_body(&notice, Some(&[])).is_none());
+        let padded = vec![1; MAX_INLINE_BEEF_BYTES + 1];
+        assert!(build_peerpay_wire_body(&notice, Some(&padded)).is_none());
+        assert!(build_peerpay_wire_body(&notice, Some(&padded[..MAX_INLINE_BEEF_BYTES])).is_some());
         let encoded = build_peerpay_wire_body(&notice, Some(&beef)).expect("peerpay json");
         // Without explicit txid on non-AtomicBEEF stub, returns None.
         assert!(parse_inbound_peerpay_payment(&encoded).is_none());

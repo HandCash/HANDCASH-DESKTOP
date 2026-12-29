@@ -187,6 +187,8 @@ In addition to HandCash's sealed `handcash-message:` envelope on box `inbox`, Ha
 - **Encryption**: On receive, HandCash accepts both plaintext JSON, HandCash BRC-169/BRC-78 envelopes, and standard `{"encryptedMessage": "<base64>"}` envelopes encrypted under BRC-2 protocol `[1, "messagebox"]`, keyID `"1"`, counterparty = sender identity key.
 - **Manual fallback**: `brc29:` settlement URIs remain supported when no shared messagebox host is reachable.
 
+If a usable proof does not fit the 160,000-byte inline limit or is unavailable, a successful HandCash notice settles its journal as before. The saved notice shows **HandCash inbox only** (`inbox_only`). An attempted post that fails remains retryable. In **Settings → Recover from transaction → Payment notices**, **Resend notice** can send a missing notice once the original proof fits. It skips acknowledged inboxes and never creates or broadcasts a payment. Inbox acceptance does not establish recipient credit.
+
 ## 4. Non-goals
 
 - Requiring messagebox for BSV or collectable **custody**.  

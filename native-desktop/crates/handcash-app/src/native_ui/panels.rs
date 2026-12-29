@@ -3244,10 +3244,10 @@ pub fn project_setting_subpage(
                 builder
                     .h3(panel)
                     .inline_style("margin:16px 0 6px;font-size:14px;")
-                    .text("Resend sent BRC-29 payment notice");
+                    .text("Payment notices");
                 builder
                     .p(panel)
-                    .text("Re-delivers the BRC-29 derivation info and transaction proof to the recipient's messagebox so they can receive a missed payment.");
+                    .text("Retry a missing notice without paying again. PeerPay needs the original transaction proof.");
                 if let Some(ref msg) = vm.settings_sub.resend_status {
                     builder.p(panel).text(msg.clone());
                 }
@@ -3261,9 +3261,13 @@ pub fn project_setting_subpage(
                     } else {
                         notice.txid.clone()
                     };
+                    let status = match notice.status.as_str() {
+                        "inbox_only" => "HandCash inbox only",
+                        other => other,
+                    };
                     builder.span(row).text(format!(
                         "{} sats · {} · {}",
-                        notice.satoshis, short_tx, notice.status
+                        notice.satoshis, short_tx, status
                     ));
                     let mut resend_btn = builder
                         .button(row)
