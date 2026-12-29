@@ -1929,6 +1929,20 @@ const MOVE_POLL_INTERVAL_MS: u64 = 1_000;
 const MAX_HOLDING_CONFLICTS: usize = 4;
 const MAX_MOVE_RESTARTS: usize = 2;
 
+/// Shared keep-alive HTTP client for BRC-249 holding reads/writes, release requests,
+/// and handover flushes. Per-request timeouts can still override the 10 s default.
+fn holding_http_client() -> Result<&'static reqwest::Client, String> {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    if let Some(c) = CLIENT.get() {
+        return Ok(c);
+    }
+    let built = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .map_err(|e| e.to_string())?;
+    Ok(CLIENT.get_or_init(|| built))
+}
+
 fn verify_compact_or_der_sig(pub_hex: &str, message: &[u8], sig_hex: &str) -> bool {
     let Ok(pk) = decode_hex(pub_hex) else { return false; };
     let Ok(sig) = decode_hex(sig_hex) else { return false; };
@@ -2475,7 +2489,7 @@ pub fn decide_request_answer(
     if request.seq < *local_seq {
         return RequestAnswer::DropOvertaken;
     }
-    if now_ms - request.at > REQUEST_MAX_AGE_MS || request.at - now_ms > REQUEST_MAX_AGE_MS {
+    if now_ms.abs_diff(request.at) > REQUEST_MAX_AGE_MS as u64 {
         return RequestAnswer::DropExpired;
     }
     RequestAnswer::Accept
@@ -2776,10 +2790,7 @@ pub async fn discover_vault_accounts_with_url(
     }
     let takeover = read_vault_takeover(services, &master_ik);
     let device_id = services.get_or_create_device_id();
-    let Ok(client) = reqwest::Client::builder()
-        .timeout(Duration::from_secs(8))
-        .build()
-    else {
+    let Ok(client) = holding_http_client() else {
         return Vec::new();
     };
 
@@ -2887,10 +2898,7 @@ pub async fn claim_vault_account_with_url(
         (active.vault.record.identity_key.clone(), next)
     };
     let device_id = services.get_or_create_device_id();
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .build()
-        .map_err(|e| e.to_string())?;
+    let client = holding_http_client()?;
 
     let mut conflicts = 0usize;
     while conflicts <= MAX_HOLDING_CONFLICTS {
@@ -3019,8 +3027,22 @@ async fn take_account_record(
     device_id: &str,
     force: bool,
 ) -> Result<HolderRecord, String> {
+    take_account_record_from_read(client, history_base, root, device_id, force, None).await
+}
+
+async fn take_account_record_from_read(
+    client: &reqwest::Client,
+    history_base: &str,
+    root: &SecretKeyBytes,
+    device_id: &str,
+    force: bool,
+    mut initial_read: Option<(HolderRecord, Option<String>)>,
+) -> Result<HolderRecord, String> {
     for _ in 0..=MAX_HOLDING_CONFLICTS {
-        let read = read_holder_record(client, history_base, root).await;
+        let read = match initial_read.take() {
+            Some((record, etag)) => HolderRead::Record { record, etag },
+            None => read_holder_record(client, history_base, root).await,
+        };
         let (seq, condition) = match read {
             HolderRead::Unreachable(reason) => {
                 return Err(format!("Could not reach backup host: {reason}"));
@@ -3164,10 +3186,7 @@ pub async fn move_account_here_with_config(
         (acc_key, ik, active.vault.record.identity_key.clone())
     };
     let device_id = services.get_or_create_device_id();
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .build()
-        .map_err(|e| e.to_string())?;
+    let client = holding_http_client()?;
 
     let mut sent_nonces: Vec<String> = Vec::new();
     let poll_dur = Duration::from_millis(poll_interval_ms.max(10));
@@ -3189,13 +3208,19 @@ pub async fn move_account_here_with_config(
                             "Your backup host cannot record which device holds a wallet.".into(),
                         );
                     }
-                    HolderRead::Record { record, .. }
+                    HolderRead::Record { record, etag }
                         if record.state == "released"
                             || (record.state == "held" && record.device_id == device_id) =>
                     {
-                        let taken =
-                            take_account_record(&client, history_base, &root, &device_id, false)
-                                .await?;
+                        let taken = take_account_record_from_read(
+                            client,
+                            history_base,
+                            &root,
+                            &device_id,
+                            false,
+                            Some((record, etag)),
+                        )
+                        .await?;
                         return Ok((taken, false));
                     }
                     HolderRead::Record { record, .. } => (record.seq, Some(record.device_id)),
@@ -3211,6 +3236,7 @@ pub async fn move_account_here_with_config(
                 &root,
                 &identity_key,
                 &req_env,
+                expected_holder_device.as_deref(),
             )
             .await
             .is_some_and(|acc| {
@@ -3283,14 +3309,20 @@ pub async fn move_account_here_with_config(
                     if accepted {
                         break;
                     }
-                    match read_holder_record(&client, history_base, &root).await {
-                        HolderRead::Record { record, .. }
+                    match read_holder_record(client, history_base, &root).await {
+                        HolderRead::Record { record, etag }
                             if record.state == "released"
                                 || (record.state == "held" && record.device_id == device_id) =>
                         {
-                            let taken =
-                                take_account_record(&client, history_base, &root, &device_id, false)
-                                    .await?;
+                            let taken = take_account_record_from_read(
+                                client,
+                                history_base,
+                                &root,
+                                &device_id,
+                                false,
+                                Some((record, etag)),
+                            )
+                            .await?;
                             return Ok((taken, false));
                         }
                         HolderRead::Record { record, .. }
@@ -3318,17 +3350,18 @@ pub async fn move_account_here_with_config(
             if accepted {
                 let release_deadline = Instant::now() + release_dur;
                 loop {
-                    match read_holder_record(&client, history_base, &root).await {
-                        HolderRead::Record { record, .. }
+                    match read_holder_record(client, history_base, &root).await {
+                        HolderRead::Record { record, etag }
                             if record.state == "released"
                                 || (record.state == "held" && record.device_id == device_id) =>
                         {
-                            let taken = take_account_record(
-                                &client,
+                            let taken = take_account_record_from_read(
+                                client,
                                 history_base,
                                 &root,
                                 &device_id,
                                 false,
+                                Some((record, etag)),
                             )
                             .await?;
                             return Ok((taken, false));
@@ -3510,19 +3543,18 @@ pub async fn reconcile_vault_holdings_with_url(
         (master_ik, active_account_id, active_generation, active_index, list)
     };
     let device_id = services.get_or_create_device_id();
-    let Ok(client) = reqwest::Client::builder()
-        .timeout(Duration::from_secs(8))
-        .build()
-    else {
+    let Ok(client) = holding_http_client() else {
         return;
     };
     let takeover = read_vault_takeover(services, &master_ik);
     let mut any_incomplete = false;
     for (index, ik, key) in accounts {
         let mut settled = false;
+        let mut is_here_after = false;
         for _ in 0..=MAX_HOLDING_CONFLICTS {
             let local = read_local_holding(services, &master_ik, index);
-            let read = read_holder_record(&client, history_base, &key).await;
+            is_here_after = local.is_here();
+            let read = read_holder_record(client, history_base, &key).await;
             // History-before-handover: a takeover install claims a wallet held by another
             // device only once this account's local history is restored/hydrated.
             if takeover && local.is_here() {
@@ -3545,13 +3577,14 @@ pub async fn reconcile_vault_holdings_with_url(
                     break;
                 }
                 HoldingStep::Adopt(next) => {
+                    is_here_after = next.is_here();
                     set_local_holding(services, &master_ik, index, &ik, &next);
                     settled = true;
                     break;
                 }
                 HoldingStep::Publish { seq, condition } => {
                     match write_holder_record(
-                        &client,
+                        client,
                         history_base,
                         &key,
                         &device_id,
@@ -3569,6 +3602,7 @@ pub async fn reconcile_vault_holdings_with_url(
                                 &ik,
                                 &LocalHolding::Here { seq: rec.seq },
                             );
+                            is_here_after = true;
                             settled = true;
                             break;
                         }
@@ -3584,22 +3618,23 @@ pub async fn reconcile_vault_holdings_with_url(
         if !settled {
             any_incomplete = true;
         }
-        if index == active_index
-            && read_local_holding(services, &master_ik, index).is_here()
-        {
+        if index == active_index && is_here_after {
             services.engine.record_holding_checked_for(
                 &active_account_id,
                 active_generation,
-                now_ms() as u64,
+                now_ms().max(0) as u64,
             );
         }
     }
     if takeover && !any_incomplete && only_indices.is_none() {
         clear_vault_takeover_if_discovered(services, &master_ik);
     }
-    // Immediately drain any newly enqueued displaced-holder handovers.
-    let mbox_base = default_messagebox_base(services);
-    flush_pending_handovers_with_urls(services, history_base, &mbox_base).await;
+    // Immediately drain any newly enqueued displaced-holder handovers on full reconciliation.
+    // Single-index spend-path gap checks (`ensure_holding_fresh`) perform only the one record read.
+    if only_indices.is_none() {
+        let mbox_base = default_messagebox_base(services);
+        flush_pending_handovers_with_urls(services, history_base, &mbox_base).await;
+    }
 }
 
 /// Poll `account-holding` once for every locally held account and answer valid `release-request`s
@@ -3625,7 +3660,7 @@ pub async fn serve_holding_channels_with_urls(
     }
     // Drive HoldingFreshness from real holding-service ticks so >15 s pauses
     // trigger FreshnessGap::ServePause and force a fresh holder.json check.
-    let _ = services.engine.record_holding_serve_tick(now_ms() as u64);
+    let _ = services.engine.record_holding_serve_tick(now_ms().max(0) as u64);
     // Retry any pending displaced-holder handovers on every serve tick.
     flush_pending_handovers_with_urls(services, history_base, messagebox_base).await;
     let rows = services.list_vault_accounts();
@@ -3655,10 +3690,7 @@ pub async fn serve_holding_channels_with_urls(
         return;
     }
     let device_id = services.get_or_create_device_id();
-    let Ok(client) = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .build()
-    else {
+    let Ok(client) = holding_http_client() else {
         return;
     };
 
@@ -3792,15 +3824,12 @@ pub(crate) async fn complete_accepted_release(
     let Some(history_base) = resolved_history_base_url(services) else {
         return;
     };
-    let Ok(client) = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .build()
-    else {
+    let Ok(client) = holding_http_client() else {
         return;
     };
     complete_accepted_release_with_client(
         services,
-        &client,
+        client,
         &history_base,
         master_ik,
         index,
@@ -4831,6 +4860,10 @@ pub async fn flush_pending_handovers_with_urls(
     history_base: &str,
     messagebox_base: &str,
 ) {
+    let pending_all = read_pending_handovers(services);
+    if pending_all.is_empty() {
+        return;
+    }
     let (master_ik, chain, keys_by_index) = {
         let guard = services.session.lock().unwrap_or_else(|e| e.into_inner());
         let Some(active) = guard.as_ref() else {
@@ -4838,7 +4871,6 @@ pub async fn flush_pending_handovers_with_urls(
         };
         let master_ik = active.vault.record.identity_key.clone();
         let chain = active.vault.record.chain.clone();
-        let pending_all = read_pending_handovers(services);
         let mut map = HashMap::new();
         for p in &pending_all {
             if p.master_identity_key == master_ik {
@@ -4849,7 +4881,7 @@ pub async fn flush_pending_handovers_with_urls(
         }
         (master_ik, chain, map)
     };
-    let owed: Vec<PendingHandoverRecord> = read_pending_handovers(services)
+    let owed: Vec<PendingHandoverRecord> = pending_all
         .into_iter()
         .filter(|p| p.master_identity_key == master_ik)
         .collect();
@@ -4857,10 +4889,7 @@ pub async fn flush_pending_handovers_with_urls(
         return;
     }
     let device_id = services.get_or_create_device_id();
-    let Ok(client) = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .build()
-    else {
+    let Ok(client) = holding_http_client() else {
         return;
     };
     for entry in owed {

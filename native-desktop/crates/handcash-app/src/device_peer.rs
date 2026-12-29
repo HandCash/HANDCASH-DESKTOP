@@ -1368,6 +1368,19 @@ fn remaining_attempt_timeout(
     }
 }
 
+/// Shared keep-alive HTTP client for direct peer holding probes.
+fn direct_holding_http_client() -> Option<&'static reqwest::Client> {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    if let Some(c) = CLIENT.get() {
+        return Some(c);
+    }
+    let built = reqwest::Client::builder()
+        .timeout(DIRECT_HOLDING_FALLBACK_TIMEOUT)
+        .build()
+        .ok()?;
+    Some(CLIENT.get_or_init(|| built))
+}
+
 struct HoldingProbeContext {
     client: reqwest::Client,
     auth_roots: Vec<SecretKeyBytes>,
@@ -1375,6 +1388,7 @@ struct HoldingProbeContext {
     identity_key: String,
     req_nonce: String,
     req_device_id: String,
+    expected_holder_device: Option<String>,
     deadline: tokio::time::Instant,
     per_request_timeout: Duration,
 }
@@ -1433,7 +1447,12 @@ async fn probe_single_holding_peer(
         if let Some(crate::native_services::HoldingMessage::ReleaseAccept(acc)) =
             crate::native_services::parse_holding_message(&accept_str, &ctx.identity_key)
         {
-            if acc.nonce == ctx.req_nonce && acc.device_id != ctx.req_device_id {
+            if crate::native_services::release_accept_matches_holder(
+                &acc,
+                &ctx.req_nonce,
+                &ctx.req_device_id,
+                ctx.expected_holder_device.as_deref(),
+            ) {
                 return Some(acc);
             }
         }
@@ -1446,6 +1465,7 @@ async fn send_direct_release_request_to_peers(
     auth_roots: Vec<SecretKeyBytes>,
     identity_key: &str,
     req_env: &crate::native_services::ReleaseRequestEnvelope,
+    expected_holder_device: Option<&str>,
     overall_timeout: Duration,
     per_request_timeout: Duration,
 ) -> Option<crate::native_services::ReleaseAcceptEnvelope> {
@@ -1457,10 +1477,7 @@ async fn send_direct_release_request_to_peers(
         return None;
     }
     let deadline = tokio::time::Instant::now() + overall_timeout;
-    let client = reqwest::Client::builder()
-        .timeout(per_request_timeout.min(overall_timeout))
-        .build()
-        .ok()?;
+    let client = direct_holding_http_client()?.clone();
     let req_val = serde_json::to_value(req_env).ok()?;
     let ctx = Arc::new(HoldingProbeContext {
         client,
@@ -1469,6 +1486,7 @@ async fn send_direct_release_request_to_peers(
         identity_key: identity_key.to_string(),
         req_nonce: req_env.nonce.clone(),
         req_device_id: req_env.device_id.clone(),
+        expected_holder_device: expected_holder_device.map(ToString::to_string),
         deadline,
         per_request_timeout,
     });
@@ -1515,6 +1533,7 @@ pub async fn send_direct_release_request(
     account_root: &SecretKeyBytes,
     identity_key: &str,
     req_env: &crate::native_services::ReleaseRequestEnvelope,
+    expected_holder_device: Option<&str>,
 ) -> Option<crate::native_services::ReleaseAcceptEnvelope> {
     if services.is_network_disabled() {
         return None;
@@ -1583,6 +1602,7 @@ pub async fn send_direct_release_request(
         auth_roots,
         identity_key,
         req_env,
+        expected_holder_device,
         DIRECT_HOLDING_FALLBACK_TIMEOUT,
         DIRECT_HOLDING_PER_REQUEST_TIMEOUT,
     )
@@ -2315,6 +2335,7 @@ mod tests {
                 vec![root, vault_root],
                 &ik,
                 &req_env,
+                None,
                 Duration::from_millis(350),
                 Duration::from_millis(200),
             )
@@ -2410,6 +2431,7 @@ mod tests {
                 vec![root],
                 &ik,
                 &req_env,
+                None,
                 Duration::from_secs(2),
                 Duration::from_millis(150),
             )
