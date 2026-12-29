@@ -5530,6 +5530,174 @@ pub fn transfer_bnt_asset(
     }
 }
 
+fn merge_source_into_bnt_history(
+    kind_is_beef: bool,
+    bytes: &[u8],
+    txs_by_id: &mut std::collections::HashMap<String, handcash_bitcoin::tx::Transaction>,
+    beef: &mut handcash_bitcoin::beef::Beef,
+) -> bool {
+    if kind_is_beef {
+        if let Ok(parsed) = handcash_bitcoin::beef::Beef::from_bytes(bytes) {
+            for entry in parsed.txs.values() {
+                if let Some(ref tx) = entry.tx {
+                    if let Ok(tid) = tx.txid_hex() {
+                        txs_by_id.entry(tid).or_insert_with(|| tx.clone());
+                    }
+                }
+            }
+            beef.merge_beef(parsed);
+            return true;
+        }
+        false
+    } else if let Ok(tx) = handcash_bitcoin::tx::Transaction::from_bytes(bytes) {
+        if let Ok(tid) = tx.txid_hex() {
+            txs_by_id.entry(tid).or_insert_with(|| tx.clone());
+        }
+        let _ = beef.merge_raw_tx(bytes);
+        true
+    } else {
+        false
+    }
+}
+
+/// Bounded BFS ancestry crawl for BNT and countersigned IPT assets, mirroring BRC-150:
+/// checks local SQLite blobs first, then falls back to network fetching and persists any
+/// fetched blobs locally. Stops at non-asset (funding) inputs and the deploy tx.
+fn crawl_bnt_ancestry_into(
+    services: &AppServices,
+    summary: &SessionSummary,
+    subject_txid: &str,
+    deploy_txid: &str,
+    asset_id: &str,
+    txs_by_id: &mut std::collections::HashMap<String, handcash_bitcoin::tx::Transaction>,
+    beef: &mut handcash_bitcoin::beef::Beef,
+) {
+    const MAX_CRAWL_TXS: usize = 128;
+    const MAX_NET_FETCHES: usize = 64;
+    const MAX_DEPLOY_PARENTS: usize = 8;
+
+    let subj_low = subject_txid.trim().to_ascii_lowercase();
+    let deploy_low = deploy_txid.trim().to_ascii_lowercase();
+    let asset_low = asset_id.trim().to_ascii_lowercase();
+    let mut net_fetches = 0usize;
+
+    let mut hydrate_one = |tid: &str| -> bool {
+        let key = tid.trim().to_ascii_lowercase();
+        if key.len() != 64 {
+            return false;
+        }
+        if txs_by_id.contains_key(&key) {
+            return true;
+        }
+        if let Ok(Some((kind, bytes))) = services.engine.get_tx_source_bytes(
+            &summary.account_id,
+            summary.generation,
+            &key,
+        ) {
+            if merge_source_into_bnt_history(kind == "beef", &bytes, txs_by_id, beef) {
+                return txs_by_id.contains_key(&key);
+            }
+        }
+        if !services.is_network_disabled() && net_fetches < MAX_NET_FETCHES {
+            net_fetches += 1;
+            if let Ok(Some((kind, bytes))) = services.engine.block_on(
+                services.engine.fetch_tx_bytes_for_ingest(
+                    &summary.account_id,
+                    summary.generation,
+                    &key,
+                ),
+            ) {
+                let is_beef = kind == handcash_net::TxSourceKind::Beef;
+                let kind_label = if is_beef { "beef" } else { "raw_tx" };
+                if merge_source_into_bnt_history(is_beef, &bytes, txs_by_id, beef) {
+                    let _ = services.engine.block_on(services.engine.upsert_tx_blob(
+                        &summary.account_id,
+                        summary.generation,
+                        key.clone(),
+                        kind_label.to_string(),
+                        bytes,
+                    ));
+                    return txs_by_id.contains_key(&key);
+                }
+            }
+        }
+        false
+    };
+
+    let _ = hydrate_one(&subj_low);
+    let _ = hydrate_one(&deploy_low);
+
+    let deploy_parents: Vec<String> = txs_by_id
+        .get(&deploy_low)
+        .map(|dtx| {
+            dtx.inputs
+                .iter()
+                .map(|inp| inp.prev_txid.trim().to_ascii_lowercase())
+                .filter(|pid| pid.len() == 64 && !txs_by_id.contains_key(pid))
+                .take(MAX_DEPLOY_PARENTS)
+                .collect()
+        })
+        .unwrap_or_default();
+    for pid in deploy_parents {
+        let _ = hydrate_one(&pid);
+    }
+
+    let mut queue = std::collections::VecDeque::new();
+    let mut visited: HashSet<String> = HashSet::new();
+    if subj_low != deploy_low {
+        queue.push_back(subj_low);
+    }
+    while let Some(cur_id) = queue.pop_front() {
+        if cur_id == deploy_low || visited.len() >= MAX_CRAWL_TXS {
+            continue;
+        }
+        if !visited.insert(cur_id.clone()) {
+            continue;
+        }
+        if !hydrate_one(&cur_id) {
+            continue;
+        }
+        let inputs: Vec<(String, u32)> = txs_by_id
+            .get(&cur_id)
+            .map(|tx| {
+                tx.inputs
+                    .iter()
+                    .map(|inp| (inp.prev_txid.trim().to_ascii_lowercase(), inp.prev_vout))
+                    .collect()
+            })
+            .unwrap_or_default();
+        for (pid, pvout) in inputs {
+            if pid.len() != 64 || pid == deploy_low || visited.contains(&pid) {
+                continue;
+            }
+            if !txs_by_id.contains_key(&pid) {
+                if visited.len() + queue.len() >= MAX_CRAWL_TXS {
+                    continue;
+                }
+                if !hydrate_one(&pid) {
+                    continue;
+                }
+            }
+            let is_asset_parent = txs_by_id
+                .get(&pid)
+                .and_then(|ptx| ptx.outputs.get(pvout as usize))
+                .and_then(|out| parse_bnt_script_output(&out.locking_script))
+                .is_some_and(|parsed| match parsed {
+                    ParsedBntScript::Held { asset_id: aid, .. }
+                    | ParsedBntScript::Authority { asset_id: aid, .. } => {
+                        aid.eq_ignore_ascii_case(&asset_low)
+                    }
+                    ParsedBntScript::Deploy { .. } => false,
+                });
+            if is_asset_parent && !visited.contains(&pid) {
+                queue.push_back(pid);
+            }
+        }
+    }
+
+    beef.link_matching_bumps();
+}
+
 /// Best-effort BRC-33 messagebox delivery of a BNT transfer wire message (`BNT_BOX = "bnt"`).
 /// Wire-compatible with both Rust `ingest_inbound_bnt_transfer_wire` and TS `ingestTransfer`.
 #[allow(clippy::too_many_arguments)]
@@ -5548,41 +5716,62 @@ fn deliver_bnt_transfer_to_peer_box(
     if services.is_network_disabled() || deploy.txid.len() != 64 {
         return false;
     }
+    const MAX_WIRE_BEEF_BYTES: usize = 220_000;
+    let mut full_beef = handcash_bitcoin::beef::Beef::from_bytes(atomic_beef).unwrap_or_default();
+    full_beef.link_matching_bumps();
+    let mut txs_by_id: std::collections::HashMap<String, handcash_bitcoin::tx::Transaction> =
+        std::collections::HashMap::new();
+    for entry in full_beef.txs.values() {
+        if let Some(ref tx) = entry.tx {
+            if let Ok(tid) = tx.txid_hex() {
+                txs_by_id.entry(tid).or_insert_with(|| tx.clone());
+            }
+        }
+    }
+    crawl_bnt_ancestry_into(
+        services,
+        summary,
+        subject_txid,
+        &deploy.txid,
+        asset_id,
+        &mut txs_by_id,
+        &mut full_beef,
+    );
+    let full_atomic_beef = full_beef.to_atomic_bytes(subject_txid).ok();
+
     let mut txs_ef: Vec<String> = Vec::new();
     let mut deploys_ef: Vec<String> = Vec::new();
     let deploy_tid_low = deploy.txid.to_ascii_lowercase();
     let mut seen_ef: HashSet<String> = HashSet::new();
     let mut deploy_included = false;
-    if let Ok(beef) = handcash_bitcoin::beef::Beef::from_bytes(atomic_beef) {
-        if let Ok(ef) = beef.ef_bytes_for(subject_txid) {
-            txs_ef.push(encode_hex(&ef));
-            seen_ef.insert(subject_txid.to_ascii_lowercase());
-        }
-        if let Ok(def) = beef.ef_bytes_for(&deploy.txid) {
-            deploys_ef.push(encode_hex(&def));
+    if let Ok(ef) = full_beef.ef_bytes_for(subject_txid) {
+        txs_ef.push(encode_hex(&ef));
+        seen_ef.insert(subject_txid.to_ascii_lowercase());
+    }
+    if let Ok(def) = full_beef.ef_bytes_for(&deploy.txid) {
+        deploys_ef.push(encode_hex(&def));
+        seen_ef.insert(deploy_tid_low.clone());
+        deploy_included = true;
+    } else if let Some(dtx) = full_beef.find_tx(&deploy.txid) {
+        if let Ok(raw) = dtx.to_bytes() {
+            deploys_ef.push(encode_hex(&raw));
             seen_ef.insert(deploy_tid_low.clone());
             deploy_included = true;
-        } else if let Some(dtx) = beef.find_tx(&deploy.txid) {
-            if let Ok(raw) = dtx.to_bytes() {
-                deploys_ef.push(encode_hex(&raw));
-                seen_ef.insert(deploy_tid_low.clone());
-                deploy_included = true;
-            }
         }
-        // Include all intermediate ancestor EF/raw transactions so recipients can verify full BRC-255 ancestry (`HC-S18-11`).
-        for (tid, entry) in &beef.txs {
-            let low = tid.to_ascii_lowercase();
-            if seen_ef.contains(&low) {
-                continue;
-            }
-            if let Ok(ef) = beef.ef_bytes_for(&low) {
-                txs_ef.push(encode_hex(&ef));
+    }
+    // Include all intermediate ancestor EF/raw transactions so recipients can verify full BRC-255/BRC-253 ancestry (`HC-S18-11`).
+    for (tid, entry) in &full_beef.txs {
+        let low = tid.to_ascii_lowercase();
+        if seen_ef.contains(&low) {
+            continue;
+        }
+        if let Ok(ef) = full_beef.ef_bytes_for(&low) {
+            txs_ef.push(encode_hex(&ef));
+            seen_ef.insert(low);
+        } else if let Some(ref atx) = entry.tx {
+            if let Ok(raw) = atx.to_bytes() {
+                txs_ef.push(encode_hex(&raw));
                 seen_ef.insert(low);
-            } else if let Some(ref atx) = entry.tx {
-                if let Ok(raw) = atx.to_bytes() {
-                    txs_ef.push(encode_hex(&raw));
-                    seen_ef.insert(low);
-                }
             }
         }
     }
@@ -5603,8 +5792,6 @@ fn deliver_bnt_transfer_to_peer_box(
                             seen_ef.insert(deploy_tid_low.clone());
                         }
                     }
-                    // Include the deploy tx's parent transactions so the recipient's
-                    // `verify_deploy_signed_by_issuer` can inspect the issuer input prevout.
                     for (tid, entry) in &dbeef.txs {
                         let low = tid.to_ascii_lowercase();
                         if seen_ef.contains(&low) {
@@ -5646,7 +5833,12 @@ fn deliver_bnt_transfer_to_peer_box(
             "deploys": deploys_ef,
         },
     });
-    if !atomic_beef.is_empty() && atomic_beef.len() <= 220_000 {
+    if let Some(fb) = full_atomic_beef
+        .as_ref()
+        .filter(|b| !b.is_empty() && b.len() <= MAX_WIRE_BEEF_BYTES)
+    {
+        wire["beef"] = Value::String(BASE64.encode(fb));
+    } else if !atomic_beef.is_empty() && atomic_beef.len() <= MAX_WIRE_BEEF_BYTES {
         wire["beef"] = Value::String(BASE64.encode(atomic_beef));
     }
     let wire_str = wire.to_string();
@@ -7426,11 +7618,12 @@ fn ingest_inbound_bnt_transfer_wire_inner(
     services
         .engine
         .block_on(services.engine.verify_beef_spv_for_active(
-            beef_bytes,
+            beef_bytes.clone(),
             &subject_txid,
             false,
         ))
         .map_err(|e| format!("INVALID: BNT BEEF SPV verification failed: {e}"))?;
+    let mut history_beef = beef.clone();
     for entry in beef.txs.into_values() {
         if let Some(tx) = entry.tx {
             if let Ok(tid) = tx.txid_hex() {
@@ -7438,8 +7631,8 @@ fn ingest_inbound_bnt_transfer_wire_inner(
             }
         }
     }
-    // Also hydrate optional deploy/ancestor EF txs from `proof` and local storage for
-    // already-mined deploy ancestors whose inputs were pruned above a verified BUMP.
+    // Also hydrate optional deploy/ancestor EF txs from `proof` and crawl missing
+    // BNT/IPT ancestry from local storage and network (mirroring BRC-150).
     if let Some(p) = proof {
         for field in ["txs", "deploys"] {
             if let Some(arr) = p.get(field).and_then(Value::as_array) {
@@ -7453,6 +7646,9 @@ fn ingest_inbound_bnt_transfer_wire_inner(
                     let parsed_tx = handcash_bitcoin::tx::Transaction::from_ef_bytes(&raw)
                         .or_else(|_| handcash_bitcoin::tx::Transaction::from_bytes(&raw));
                     if let Ok(tx) = parsed_tx {
+                        if let Ok(raw_tx) = tx.to_bytes() {
+                            let _ = history_beef.merge_raw_tx(&raw_tx);
+                        }
                         if let Ok(tid) = tx.txid_hex() {
                             txs_by_id.entry(tid).or_insert(tx);
                         }
@@ -7461,105 +7657,15 @@ fn ingest_inbound_bnt_transfer_wire_inner(
             }
         }
     }
-    if !txs_by_id.contains_key(deploy_txid) {
-        if let Ok(Some((kind, bytes))) = services.engine.get_tx_source_bytes(
-            &summary.account_id,
-            summary.generation,
-            deploy_txid,
-        ) {
-            if kind == "beef" {
-                if let Ok(dbeef) = handcash_bitcoin::beef::Beef::from_bytes(&bytes) {
-                    for entry in dbeef.txs.into_values() {
-                        if let Some(tx) = entry.tx {
-                            if let Ok(tid) = tx.txid_hex() {
-                                txs_by_id.entry(tid).or_insert(tx);
-                            }
-                        }
-                    }
-                }
-            } else if let Ok(tx) = handcash_bitcoin::tx::Transaction::from_bytes(&bytes) {
-                if let Ok(tid) = tx.txid_hex() {
-                    txs_by_id.entry(tid).or_insert(tx);
-                }
-            }
-        }
-    }
-    // If a mined deploy tx was pruned above a BUMP in the sender's BEEF delivery,
-    // hydrate it (and any missing issuer-input parent txs) from chain providers.
-    // All hashes remain pinned by the SPV-verified ancestry walk and issuer signature check.
-    if !txs_by_id.contains_key(deploy_txid) && !services.is_network_disabled() {
-        if let Ok(Some((kind, bytes))) = services.engine.block_on(
-            services.engine.fetch_tx_bytes_for_ingest(
-                &summary.account_id,
-                summary.generation,
-                deploy_txid,
-            ),
-        ) {
-            match kind {
-                handcash_net::TxSourceKind::Beef => {
-                    if let Ok(dbeef) = handcash_bitcoin::beef::Beef::from_bytes(&bytes) {
-                        for entry in dbeef.txs.into_values() {
-                            if let Some(tx) = entry.tx {
-                                if let Ok(tid) = tx.txid_hex() {
-                                    txs_by_id.entry(tid).or_insert(tx);
-                                }
-                            }
-                        }
-                    }
-                }
-                handcash_net::TxSourceKind::RawTx => {
-                    if let Ok(tx) = handcash_bitcoin::tx::Transaction::from_bytes(&bytes) {
-                        if let Ok(tid) = tx.txid_hex() {
-                            txs_by_id.entry(tid).or_insert(tx);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    let missing_deploy_parents: Vec<String> = txs_by_id
-        .get(deploy_txid)
-        .filter(|_| !services.is_network_disabled())
-        .map(|deploy_tx_ref| {
-            deploy_tx_ref
-                .inputs
-                .iter()
-                .map(|inp| inp.prev_txid.trim().to_ascii_lowercase())
-                .filter(|pid| pid.len() == 64 && !txs_by_id.contains_key(pid))
-                .take(4)
-                .collect()
-        })
-        .unwrap_or_default();
-    for pid in missing_deploy_parents {
-        if let Ok(Some((kind, bytes))) = services.engine.block_on(
-            services.engine.fetch_tx_bytes_for_ingest(
-                &summary.account_id,
-                summary.generation,
-                &pid,
-            ),
-        ) {
-            match kind {
-                handcash_net::TxSourceKind::Beef => {
-                    if let Ok(pbeef) = handcash_bitcoin::beef::Beef::from_bytes(&bytes) {
-                        for entry in pbeef.txs.into_values() {
-                            if let Some(tx) = entry.tx {
-                                if let Ok(tid) = tx.txid_hex() {
-                                    txs_by_id.entry(tid).or_insert(tx);
-                                }
-                            }
-                        }
-                    }
-                }
-                handcash_net::TxSourceKind::RawTx => {
-                    if let Ok(tx) = handcash_bitcoin::tx::Transaction::from_bytes(&bytes) {
-                        if let Ok(tid) = tx.txid_hex() {
-                            txs_by_id.entry(tid).or_insert(tx);
-                        }
-                    }
-                }
-            }
-        }
-    }
+    crawl_bnt_ancestry_into(
+        services,
+        summary,
+        &subject_txid,
+        deploy_txid,
+        &asset_id,
+        &mut txs_by_id,
+        &mut history_beef,
+    );
 
     let subject_tx = txs_by_id
         .get(&subject_txid)
@@ -7793,6 +7899,46 @@ fn ingest_inbound_bnt_transfer_wire_inner(
     })?;
     if persisted == 0 {
         return Ok(false);
+    }
+
+    // Persist the SPV-verified BEEF (and deploy blob when absent) into the local tx store
+    // so future spends and P2P transfers of this BNT/IPT output have its parent and history.
+    let store_beef = history_beef
+        .to_atomic_bytes(&subject_txid)
+        .unwrap_or_else(|_| beef_bytes.clone());
+    let _ = services.engine.block_on(services.engine.upsert_tx_blob(
+        &summary.account_id,
+        summary.generation,
+        subject_txid.clone(),
+        "beef".to_string(),
+        store_beef,
+    ));
+    if services
+        .engine
+        .get_tx_source_bytes(&summary.account_id, summary.generation, deploy_txid)
+        .ok()
+        .flatten()
+        .is_none()
+    {
+        if let Ok(deploy_blob) = history_beef.to_atomic_bytes(deploy_txid) {
+            let _ = services.engine.block_on(services.engine.upsert_tx_blob(
+                &summary.account_id,
+                summary.generation,
+                deploy_txid.to_string(),
+                "beef".to_string(),
+                deploy_blob,
+            ));
+        } else if let Some(dtx) = txs_by_id.get(deploy_txid) {
+            if let Ok(raw) = dtx.to_bytes() {
+                let _ = services.engine.block_on(services.engine.upsert_tx_blob(
+                    &summary.account_id,
+                    summary.generation,
+                    deploy_txid.to_string(),
+                    "raw_tx".to_string(),
+                    raw,
+                ));
+            }
+        }
     }
 
     let method = if deploy_record.fields.kind == BntKind::Item {
@@ -10848,7 +10994,7 @@ fn finalize_accepted_ipt_proposal(
         .to_bytes()
         .map_err(|e| BntRefusal::new("invalid-build", format!("Cannot serialize accepted IPT tx: {e}")))?;
     let mut beef = handcash_bitcoin::beef::Beef::default();
-    // Hydrate local parent sources so AtomicBEEF/delivery carries ancestry when available.
+    // Hydrate local parent sources (preserving BUMPs) so AtomicBEEF/delivery carries full ancestry.
     for inp in &signed_tx.inputs {
         if let Ok(Some((kind, bytes))) = services.engine.get_tx_source_bytes(
             &summary.account_id,
@@ -10857,13 +11003,7 @@ fn finalize_accepted_ipt_proposal(
         ) {
             if kind == "beef" {
                 if let Ok(pb) = handcash_bitcoin::beef::Beef::from_bytes(&bytes) {
-                    for entry in pb.txs.into_values() {
-                        if let Some(ptx) = entry.tx {
-                            if let Ok(pr) = ptx.to_bytes() {
-                                let _ = beef.merge_raw_tx(&pr);
-                            }
-                        }
-                    }
+                    beef.merge_beef(pb);
                 }
             } else {
                 let _ = beef.merge_raw_tx(&bytes);
@@ -10871,7 +11011,15 @@ fn finalize_accepted_ipt_proposal(
         }
     }
     let _ = beef.merge_raw_tx(&raw_tx);
+    beef.link_matching_bumps();
     let atomic_beef = beef.to_atomic_bytes(&txid).unwrap_or_else(|_| raw_tx.clone());
+    let _ = services.engine.block_on(services.engine.upsert_tx_blob(
+        &summary.account_id,
+        summary.generation,
+        txid.clone(),
+        "beef".to_string(),
+        atomic_beef.clone(),
+    ));
 
     // Best-effort broadcast when online (never blocks local finalization).
     if !services.is_network_disabled() {

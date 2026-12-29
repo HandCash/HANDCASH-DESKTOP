@@ -3520,6 +3520,27 @@ impl WalletEngine {
                     }
                 }
             }
+            if base_beef.find_tx(&tid).is_none() {
+                if let Ok(src) = fetcher.fetch_tx_source(&tid, true).await {
+                    if src.bytes.len() <= MAX_SPEND_BEEF_BYTES {
+                        let kind_str = match src.kind {
+                            TxSourceKind::Beef => "beef",
+                            TxSourceKind::RawTx => "raw_tx",
+                        };
+                        let _ = store.upsert_tx_blob(&tid, kind_str, &src.bytes, now_ms());
+                        match src.kind {
+                            TxSourceKind::Beef => {
+                                if let Ok(parsed) = Beef::from_bytes(&src.bytes) {
+                                    base_beef.merge_beef(parsed);
+                                }
+                            }
+                            TxSourceKind::RawTx => {
+                                let _ = base_beef.merge_raw_tx(&src.bytes);
+                            }
+                        }
+                    }
+                }
+            }
             let parent = base_beef.find_tx(&tid).ok_or_else(|| {
                 EngineError::InvalidParam(format!(
                     "Custom input parent transaction {tid} missing from local store and offer BEEF"
