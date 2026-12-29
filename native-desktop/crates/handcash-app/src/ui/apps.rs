@@ -12,10 +12,10 @@ use crate::icons::{
     AppsIcon, CheckIcon, CodeIcon, CopyIcon, EyeIcon, EyeOffIcon, FileIcon, GlobeIcon, KeyIcon,
     LaunchIcon, SettingsIcon, ViewGridIcon,
 };
-use crate::machines::{CollectionView, NavChild, ToastNotice};
+use crate::machines::{CollectionView, DisplayCurrency, FiatCode, NavChild, ToastNotice};
 use crate::state::{
-    copy_to_clipboard, format_relative_time, note_title, now_ms,
-    AppServices, ConnectedAppRecord, WalletSnapshot,
+    copy_to_clipboard, format_bsv, format_relative_time, note_title, now_ms,
+    AppServices, ConnectedAppRecord, FxRates, WalletSnapshot,
 };
 use crate::ui::chrome::{ActionIcon, ActionTone, DockActionSpec, DockSpec, DockTrigger};
 use crate::ui::collectables::CollectionViewToggle;
@@ -1305,10 +1305,22 @@ fn mark_dev_key_copied(mut draft: Signal<DevKeysUiDraft>, target: String) {
     });
 }
 
+fn format_dev_amount(sats: u64, currency: DisplayCurrency, fiat_code: FiatCode, fx: &FxRates) -> String {
+    match currency {
+        DisplayCurrency::Bsv => format_bsv(sats),
+        DisplayCurrency::Usd => fx
+            .format_sats(sats, fiat_code)
+            .unwrap_or_else(|| format!("{sats} sats")),
+    }
+}
+
 fn execute_dev_key_pending_action(
     mut draft: Signal<DevKeysUiDraft>,
     action_chart: aeon_dioxus::AeonMachineHandle<AsyncActionMachine>,
     svc_go: Arc<AppServices>,
+    currency: Signal<DisplayCurrency>,
+    fiat_code: Signal<FiatCode>,
+    fx_rates: Signal<FxRates>,
     mut toast: Signal<Option<ToastNotice>>,
 ) {
     let pending = draft.write().pending_action.take();
@@ -1407,8 +1419,9 @@ fn execute_dev_key_pending_action(
                     Ok((_, satoshis)) => {
                         action_chart.send(AsyncActionEvent::Succeed);
                         bump_dev_keys_rev(draft);
+                        let amount = format_dev_amount(satoshis, *currency.peek(), *fiat_code.peek(), &fx_rates.peek());
                         toast.set(Some(ToastNotice {
-                            title: format!("Recovered {satoshis} sats"),
+                            title: format!("Recovered {amount}"),
                             body: None,
                             tone: "success",
                         }));
@@ -1476,6 +1489,9 @@ fn execute_dev_key_pending_action(
 pub fn DevKeysPanel(
     mut toast: Signal<Option<ToastNotice>>,
     mut nav_child: Signal<Option<NavChild>>,
+    currency: Signal<DisplayCurrency>,
+    fiat_code: Signal<FiatCode>,
+    fx_rates: Signal<FxRates>,
 ) -> Element {
     let services = use_context::<Arc<AppServices>>();
     let dev_keys_chart = use_aeon_machine::<DevKeysPanelMachine>();
@@ -1558,7 +1574,15 @@ pub fn DevKeysPanel(
             slot.request.set(None);
         }
         if approved {
-            execute_dev_key_pending_action(draft, action_chart, Arc::clone(&svc_dec), toast);
+            execute_dev_key_pending_action(
+                draft,
+                action_chart,
+                Arc::clone(&svc_dec),
+                currency,
+                fiat_code,
+                fx_rates,
+                toast,
+            );
         } else {
             draft.write().pending_action = None;
             action_chart.send(AsyncActionEvent::Cancel);
@@ -1663,12 +1687,15 @@ pub fn DevKeysPanel(
         .iter()
         .filter_map(|h| h.map(|s| s.money))
         .sum();
+    let cur_currency = *currency.read();
+    let cur_fiat = *fiat_code.read();
+    let cur_fx = fx_rates.read().clone();
     let held_label = if reading {
         "Reading…".to_string()
     } else if unreachable == wallet_statuses.len() && !wallet_statuses.is_empty() {
         "—".to_string()
     } else {
-        format!("{total_money} sats")
+        format_dev_amount(total_money, cur_currency, cur_fiat, &cur_fx)
     };
 
     let active_certs = cur_keys
@@ -1749,11 +1776,7 @@ pub fn DevKeysPanel(
                             } else {
                                 format!("key:{}", key.n)
                             };
-                            let title = if let Some(ref stub) = key.legacy_stub {
-                                stub.label.clone()
-                            } else {
-                                format!("Key {}", key.n)
-                            };
+                            let title = crate::dev_keys::dev_key_title(&key);
                             let n = key.n;
                             let is_inspecting_cert = inspect_key == Some(n) && key.legacy_stub.is_none();
                             let is_revealed = revealed_key == Some(n) && key.legacy_stub.is_none();
@@ -1838,7 +1861,9 @@ pub fn DevKeysPanel(
                                     if let Some(ref w) = wallet_opt {
                                         {
                                             let held = crate::dev_keys::dev_wallet_holdings(&w.status);
-                                            let bal = held.map(|s| format!("{} sats", s.money)).unwrap_or_else(|| "—".into());
+                                            let bal = held
+                                                .map(|s| format_dev_amount(s.money, cur_currency, cur_fiat, &cur_fx))
+                                                .unwrap_or_else(|| "—".into());
                                             let items = held.map(|s| s.items.to_string()).unwrap_or_else(|| "—".into());
                                             let tokens = held.map(|s| s.tokens.to_string()).unwrap_or_else(|| "—".into());
                                             let note = crate::dev_keys::dev_key_wallet_note(&w.status, &w.storage_host);

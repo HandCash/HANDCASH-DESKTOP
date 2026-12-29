@@ -1600,7 +1600,13 @@ pub fn Dashboard(
                                                 apps::NotesPanel { toast }
                                             },
                                             NavChild::DevKeys => rsx! {
-                                                apps::DevKeysPanel { toast, nav_child }
+                                                apps::DevKeysPanel {
+                                                    toast,
+                                                    nav_child,
+                                                    currency,
+                                                    fiat_code,
+                                                    fx_rates,
+                                                }
                                             },
                                             NavChild::ChartApp(app_id) => rsx! {
                                                 panels::ChartAppsPanel {

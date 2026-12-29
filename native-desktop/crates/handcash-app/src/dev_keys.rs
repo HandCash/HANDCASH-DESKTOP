@@ -144,6 +144,10 @@ pub struct DevKeyRecord {
     #[serde(default)]
     pub created_at: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label_updated_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub certificate: Option<DevServerCertificate>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revoked_at: Option<i64>,
@@ -267,6 +271,7 @@ pub struct DevKeyView {
     pub n: u32,
     pub public_key: Option<String>,
     pub created_at: i64,
+    pub label: Option<String>,
     pub sign: Option<DevKeySignView>,
     pub certificate: Option<DevKeyCertView>,
     pub wallet: Option<DevKeyWalletView>,
@@ -601,6 +606,8 @@ pub fn parse_dev_key_ledger_json(raw: &str, chain: &str, identity_key: &str) -> 
                 material: DevKeyMaterial::Derived,
                 wallet: Some(wallet),
                 created_at: 0,
+                label: None,
+                label_updated_at: None,
                 certificate: None,
                 revoked_at: None,
             }],
@@ -696,6 +703,26 @@ pub fn merge_dev_key_ledgers(
             (Some(x), None) | (None, Some(x)) => Some(x),
             (None, None) => None,
         };
+        let lbl_at_a = existing.label_updated_at.filter(|&t| t > 0);
+        let lbl_at_b = clean.label_updated_at.filter(|&t| t > 0);
+        let lbl_a = existing.label.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+        let lbl_b = clean.label.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+        let (merged_label, merged_label_at) = match (lbl_at_a, lbl_at_b) {
+            (Some(ta), Some(tb)) if ta > tb => (lbl_a, Some(ta)),
+            (Some(ta), Some(tb)) if tb > ta => (lbl_b, Some(tb)),
+            (Some(t), Some(_)) => (match (lbl_a, lbl_b) {
+                (Some(a), Some(b)) => Some(if a <= b { a } else { b }),
+                (a, b) => a.or(b),
+            }, Some(t)),
+            (Some(ta), None) => (lbl_a, Some(ta)),
+            (None, Some(tb)) => (lbl_b, Some(tb)),
+            (None, None) => (match (lbl_a, lbl_b) {
+                (Some(a), Some(b)) => Some(if a <= b { a } else { b }),
+                (a, b) => a.or(b),
+            }, None),
+        };
+        existing.label = merged_label;
+        existing.label_updated_at = merged_label_at;
         // Deterministic tie-break for certificate if both sides hold different certs
         if existing.certificate.is_none() {
             existing.certificate = clean.certificate;
@@ -1348,6 +1375,12 @@ pub fn list_dev_keys(services: &AppServices) -> Vec<DevKeyView> {
                 n: record.n,
                 public_key,
                 created_at: record.created_at,
+                label: record
+                    .label
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string),
                 sign,
                 certificate,
                 wallet,
@@ -1363,13 +1396,66 @@ pub fn list_dev_keys(services: &AppServices) -> Vec<DevKeyView> {
             n: 0,
             public_key: Some(stub.public_key.clone()),
             created_at: stub.created_at,
+            label: None,
             sign: None,
             certificate: None,
             wallet: None,
             legacy_stub: Some(stub),
         });
     }
+    sort_dev_keys_by_balance(&mut views);
     views
+}
+
+/// Spendable / settling satoshis used to order developer keys (highest balance first).
+pub fn dev_key_sort_balance(key: &DevKeyView) -> u64 {
+    key.wallet.as_ref().map_or(0, |w| {
+        dev_wallet_holdings(&w.status)
+            .map(|s| s.money)
+            .unwrap_or_else(|| match w.status {
+                DevWalletStatus::Settling { funding, .. } => funding,
+                _ => 0,
+            })
+    })
+}
+
+/// Sort developer keys by balance descending (most money at the top), then
+/// non-legacy before legacy, then ascending key index / stub id.
+pub fn sort_dev_keys_by_balance(keys: &mut [DevKeyView]) {
+    keys.sort_by(|a, b| {
+        dev_key_sort_balance(b)
+            .cmp(&dev_key_sort_balance(a))
+            .then_with(|| a.legacy_stub.is_some().cmp(&b.legacy_stub.is_some()))
+            .then_with(|| a.n.cmp(&b.n))
+            .then_with(|| {
+                let ia = a.legacy_stub.as_ref().map(|s| s.id.as_str()).unwrap_or("");
+                let ib = b.legacy_stub.as_ref().map(|s| s.id.as_str()).unwrap_or("");
+                ia.cmp(ib)
+            })
+    });
+}
+
+/// Display title for a developer key card (custom label, legacy stub label, or `Key N`).
+pub fn dev_key_title(key: &DevKeyView) -> String {
+    if let Some(ref stub) = key.legacy_stub {
+        let label = stub.label.trim();
+        if !label.is_empty() {
+            return label.to_string();
+        }
+    }
+    if let Some(label) = key
+        .label
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return label.to_string();
+    }
+    if key.n > 0 {
+        format!("Key {}", key.n)
+    } else {
+        "Legacy key".to_string()
+    }
 }
 
 /// Recognized own developer wallet / key for Send Money, confirm, and Activity views.
@@ -1389,6 +1475,14 @@ pub struct OwnDevWalletMatch {
 
 /// Human-readable label for a developer wallet / key when shown as a payment recipient.
 pub fn dev_wallet_display_label(key: &DevKeyView) -> String {
+    if let Some(label) = key
+        .label
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return label.to_string();
+    }
     if let Some(ref stub) = key.legacy_stub {
         let label = stub.label.trim();
         if !label.is_empty() {
@@ -1582,11 +1676,73 @@ pub fn generate_dev_key(services: &AppServices) -> Result<u32, String> {
         material: DevKeyMaterial::Derived,
         wallet: Some(wallet),
         created_at: now_ms(),
+        label: None,
+        label_updated_at: None,
         certificate: Some(certificate),
         revoked_at: None,
     });
     write_dev_key_ledger(services, &ledger)?;
     Ok(n)
+}
+
+const MAX_DEV_KEY_LABEL_LEN: usize = 64;
+
+fn normalize_dev_key_label(raw: &str) -> Result<Option<String>, String> {
+    if raw.chars().any(|c| c.is_control()) {
+        return Err("Label cannot contain control characters.".to_string());
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.chars().count() > MAX_DEV_KEY_LABEL_LEN {
+        return Err(format!("Label must be at most {MAX_DEV_KEY_LABEL_LEN} characters."));
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
+/// Set or clear the persisted human-readable label for developer key `n`.
+/// Empty or whitespace-only input clears the label back to default `Key N`.
+pub fn rename_dev_key(services: &AppServices, n: u32, raw_label: &str) -> Result<Option<String>, String> {
+    let _summary = services
+        .current_session_summary()
+        .ok_or_else(|| "Unlock your wallet first.".to_string())?;
+    let normalized = normalize_dev_key_label(raw_label)?;
+    let mut ledger = read_dev_key_ledger(services);
+    let Some(record) = ledger.keys.iter_mut().find(|k| k.n == n) else {
+        return Err(format!("Developer key {n} was not found."));
+    };
+    record.label = normalized.clone();
+    record.label_updated_at = Some(now_ms());
+    write_dev_key_ledger(services, &ledger)?;
+    Ok(normalized)
+}
+
+/// Update the persisted label on a preserved legacy Rust stub record in `handcash.devKeys.v1`.
+pub fn rename_legacy_stub_dev_key(
+    services: &AppServices,
+    id: &str,
+    raw_label: &str,
+) -> Result<String, String> {
+    let label = normalize_dev_key_label(raw_label)?.unwrap_or_else(|| "Legacy key".to_string());
+    for legacy_key in legacy_stub_storage_keys(services) {
+        let Some(raw) = services.durable.get(&legacy_key) else {
+            continue;
+        };
+        let Ok(mut stubs) = serde_json::from_str::<Vec<LegacyRustDevKeyRecord>>(&raw) else {
+            continue;
+        };
+        if let Some(stub) = stubs.iter_mut().find(|s| s.id == id) {
+            stub.label = label.clone();
+            let serialized = serde_json::to_string(&stubs).map_err(|e| e.to_string())?;
+            services
+                .durable
+                .try_set(&legacy_key, &serialized, false)
+                .map_err(|e| e.to_string())?;
+            return Ok(label);
+        }
+    }
+    Err("Legacy developer key not found.".to_string())
 }
 
 /// Export ONLY the raw 64-char lowercase hex `SERVER_PRIVATE_KEY`
@@ -4125,6 +4281,7 @@ mod tests {
             n: 1,
             public_key: Some("02112233445566778899aabbccddeeff00112233445566778899aabbccddeeff00".into()),
             created_at: 1_700_000_000_000,
+            label: None,
             sign: None,
             certificate: Some(DevKeyCertView {
                 serial_number: "abc".into(),
@@ -4313,6 +4470,8 @@ mod tests {
                     pending_recover: None,
                 }),
                 created_at: 1000,
+                label: None,
+                label_updated_at: None,
                 certificate: Some(cert1.clone()),
                 revoked_at: Some(2000),
             }],
@@ -4349,6 +4508,8 @@ mod tests {
                         }),
                     }),
                     created_at: 1000,
+                    label: None,
+                    label_updated_at: None,
                     certificate: Some(cert1),
                     revoked_at: None,
                 },
@@ -4362,6 +4523,8 @@ mod tests {
                         pending_recover: None,
                     }),
                     created_at: 1500,
+                    label: None,
+                    label_updated_at: None,
                     certificate: None,
                     revoked_at: None,
                 },
@@ -4370,6 +4533,8 @@ mod tests {
                     material: DevKeyMaterial::Derived,
                     wallet: None,
                     created_at: 1800,
+                    label: None,
+                    label_updated_at: None,
                     certificate: None,
                     revoked_at: None,
                 },
@@ -4433,6 +4598,8 @@ mod tests {
             },
             wallet: None,
             created_at: 1000,
+            label: None,
+            label_updated_at: None,
             certificate: None,
             revoked_at: None,
         });
@@ -4448,6 +4615,8 @@ mod tests {
             material: DevKeyMaterial::Derived,
             wallet: None,
             created_at: 1200,
+            label: None,
+            label_updated_at: None,
             certificate: None,
             revoked_at: None,
         });
@@ -4460,6 +4629,103 @@ mod tests {
         assert_eq!(after.next, 4);
 
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn rename_dev_key_persists_trims_and_clears_and_merges_lww() {
+        let dir = temp_dir("rename-persist");
+        let svc = AppServices::open_in(dir.clone(), false).unwrap();
+        let _ = svc.create_vault("alice", "supersecret123", "main").unwrap();
+        let n = generate_dev_key(&svc).unwrap();
+
+        assert_eq!(rename_dev_key(&svc, n, "  Checkout API  ").unwrap().as_deref(), Some("Checkout API"));
+        let listed = list_dev_keys(&svc);
+        assert_eq!(listed[0].label.as_deref(), Some("Checkout API"));
+        assert_eq!(dev_key_title(&listed[0]), "Checkout API");
+        assert_eq!(dev_wallet_display_label(&listed[0]), "Checkout API");
+
+        // Clearing via whitespace resets back to Key N
+        assert_eq!(rename_dev_key(&svc, n, "   ").unwrap(), None);
+        let cleared = list_dev_keys(&svc);
+        assert_eq!(cleared[0].label, None);
+        assert_eq!(dev_key_title(&cleared[0]), format!("Key {n}"));
+
+        // LWW merge: newer cleared label beats older non-empty label symmetrically
+        let older = DevKeyLedger {
+            v: 3,
+            next: 2,
+            keys: vec![DevKeyRecord {
+                n: 1,
+                material: DevKeyMaterial::Derived,
+                wallet: None,
+                created_at: 100,
+                label: Some("Old".into()),
+                label_updated_at: Some(1000),
+                certificate: None,
+                revoked_at: None,
+            }],
+            removed: BTreeMap::new(),
+            settled_funds: BTreeMap::new(),
+            settled_recovers: BTreeMap::new(),
+        };
+        let newer_clear = DevKeyLedger {
+            v: 3,
+            next: 2,
+            keys: vec![DevKeyRecord {
+                n: 1,
+                material: DevKeyMaterial::Derived,
+                wallet: None,
+                created_at: 100,
+                label: None,
+                label_updated_at: Some(2000),
+                certificate: None,
+                revoked_at: None,
+            }],
+            removed: BTreeMap::new(),
+            settled_funds: BTreeMap::new(),
+            settled_recovers: BTreeMap::new(),
+        };
+        let ext = BTreeMap::new();
+        let ab = merge_dev_key_ledgers(Some(&older), Some(&newer_clear), &ext);
+        let ba = merge_dev_key_ledgers(Some(&newer_clear), Some(&older), &ext);
+        assert_eq!(ab, ba);
+        assert_eq!(ab.keys[0].label, None);
+        assert_eq!(ab.keys[0].label_updated_at, Some(2000));
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn sort_dev_keys_orders_by_balance_descending() {
+        let make_view = |n: u32, status: Option<DevWalletStatus>, legacy: bool| DevKeyView {
+            n,
+            public_key: None,
+            created_at: 0,
+            label: None,
+            sign: None,
+            certificate: None,
+            wallet: status.map(|s| DevKeyWalletView {
+                status: s,
+                storage_host: "h".into(),
+                refreshing: false,
+            }),
+            legacy_stub: legacy.then(|| LegacyRustDevKeyRecord {
+                id: format!("s{n}"),
+                public_key: String::new(),
+                created_at: 0,
+                label: "Legacy".into(),
+            }),
+        };
+        let mut keys = vec![
+            make_view(1, Some(DevWalletStatus::Ready { summary: DevWalletSummary { money: 250, ..Default::default() } }), false),
+            make_view(0, None, true),
+            make_view(2, Some(DevWalletStatus::Ready { summary: DevWalletSummary { money: 5000, ..Default::default() } }), false),
+            make_view(3, Some(DevWalletStatus::Settling { summary: None, funding: 1200, recovering: 0 }), false),
+            make_view(4, Some(DevWalletStatus::Ready { summary: DevWalletSummary::default() }), false),
+        ];
+        sort_dev_keys_by_balance(&mut keys);
+        let order: Vec<(u32, bool)> = keys.iter().map(|k| (k.n, k.legacy_stub.is_some())).collect();
+        assert_eq!(order, vec![(2, false), (3, false), (1, false), (4, false), (0, true)]);
     }
 
     #[test]
@@ -4585,6 +4851,8 @@ mod tests {
                 material: DevKeyMaterial::Derived,
                 wallet: None,
                 created_at: 1000,
+                label: None,
+                label_updated_at: None,
                 certificate: None,
                 revoked_at: None,
             }],

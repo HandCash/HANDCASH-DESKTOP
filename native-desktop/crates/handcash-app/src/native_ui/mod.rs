@@ -36,8 +36,8 @@ use crate::native_ui::bootstrap::{
 };
 use crate::native_ui::dashboard::{project_dashboard, DashboardViewModel, IdentityHandleDraft, SendDraft};
 use crate::native_ui::panels::{
-    CollectablesState, DevKeysPendingAction, DevKeysState, DevicesState, LegacyImportState,
-    MessagesState, MessagesTab, SettingsBackupKind, SettingsSubState, SwapDraft,
+    CollectablesState, DevKeysPendingAction, DevKeysRenameTarget, DevKeysState, DevicesState,
+    LegacyImportState, MessagesState, MessagesTab, SettingsBackupKind, SettingsSubState, SwapDraft,
 };
 use handcash_machines::async_action::{AsyncActionConfirm, AsyncActionEvent};
 use handcash_machines::dev_keys_panel::DevKeysPanelEvent;
@@ -146,6 +146,7 @@ pub enum InputField {
     ServiceMessagebox,
     ServiceOverlay,
     SettingsDeviceAuthPassword,
+    DevKeyLabel,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -315,6 +316,10 @@ pub enum TreeAction {
     },
     // Developer keys
     DevKeyCreate,
+    DevKeyStartRename(u32),
+    DevKeyStartRenameLegacyStub(String),
+    DevKeySaveRename,
+    DevKeyCancelRename,
     DevKeyCopyPubkey(String),
     DevKeyToggleReveal(u32),
     DevKeyCopyPrivateKey(u32),
@@ -1683,8 +1688,15 @@ impl HandCashTreeApp {
                     if let Some(ref svc) = self.services {
                         self.snap = svc.read_snapshot();
                     }
+                    let amount = match self.currency {
+                        DisplayCurrency::Bsv => crate::state::format_bsv(satoshis),
+                        DisplayCurrency::Usd => self
+                            .fx
+                            .format_sats(satoshis, self.fiat_code)
+                            .unwrap_or_else(|| format!("{satoshis} sats")),
+                    };
                     self.toast = Some(ToastNotice {
-                        title: format!("Recovered {satoshis} sats"),
+                        title: format!("Recovered {amount}"),
                         body: None,
                         tone: "success",
                     });
@@ -5031,6 +5043,74 @@ impl HandCashTreeApp {
                 }
                 true
             }
+            TreeAction::DevKeyStartRename(n) => {
+                let Some(ref svc) = self.services else {
+                    return false;
+                };
+                let initial = crate::dev_keys::list_dev_keys(svc)
+                    .into_iter()
+                    .find(|k| k.n == n && k.legacy_stub.is_none())
+                    .and_then(|k| k.label)
+                    .unwrap_or_default();
+                self.dev_keys.renaming_target = Some(DevKeysRenameTarget::Key(n));
+                self.dev_keys.rename_draft = initial;
+                true
+            }
+            TreeAction::DevKeyStartRenameLegacyStub(id) => {
+                let Some(ref svc) = self.services else {
+                    return false;
+                };
+                let initial = crate::dev_keys::list_dev_keys(svc)
+                    .into_iter()
+                    .find_map(|k| k.legacy_stub.filter(|s| s.id == id).map(|s| s.label))
+                    .unwrap_or_default();
+                self.dev_keys.renaming_target = Some(DevKeysRenameTarget::LegacyStub(id));
+                self.dev_keys.rename_draft = initial;
+                true
+            }
+            TreeAction::DevKeyCancelRename => {
+                self.dev_keys.renaming_target = None;
+                self.dev_keys.rename_draft.clear();
+                true
+            }
+            TreeAction::DevKeySaveRename => {
+                let Some(ref svc) = self.services else {
+                    return false;
+                };
+                let Some(target) = self.dev_keys.renaming_target.clone() else {
+                    return false;
+                };
+                let draft = self.dev_keys.rename_draft.clone();
+                let res = match target {
+                    DevKeysRenameTarget::Key(n) => {
+                        crate::dev_keys::rename_dev_key(svc, n, &draft).map(|lbl| {
+                            lbl.unwrap_or_else(|| format!("Key {n}"))
+                        })
+                    }
+                    DevKeysRenameTarget::LegacyStub(id) => {
+                        crate::dev_keys::rename_legacy_stub_dev_key(svc, &id, &draft)
+                    }
+                };
+                match res {
+                    Ok(display_name) => {
+                        self.dev_keys.renaming_target = None;
+                        self.dev_keys.rename_draft.clear();
+                        self.toast = Some(ToastNotice {
+                            title: format!("Renamed to {display_name}"),
+                            body: None,
+                            tone: "success",
+                        });
+                    }
+                    Err(err) => {
+                        self.toast = Some(ToastNotice {
+                            title: "Developer key".into(),
+                            body: Some(err),
+                            tone: "error",
+                        });
+                    }
+                }
+                true
+            }
             TreeAction::DevKeyCopyPubkey(pk) => {
                 if crate::state::copy_to_clipboard(&pk).is_ok() {
                     self.mark_dev_key_copied(format!("pub:{pk}"));
@@ -5841,6 +5921,9 @@ impl AeonTreeApp for HandCashTreeApp {
                             self.settings_sub.device_auth_password_draft = value;
                             self.settings_sub.device_auth_status = None;
                         }
+                        InputField::DevKeyLabel => {
+                            self.dev_keys.rename_draft = value;
+                        }
                     }
                 }
                 EventResponse::ignored()
@@ -5869,6 +5952,13 @@ impl AeonTreeApp for HandCashTreeApp {
                     };
                     let _ = resolve_pending_permission(id, false);
                     self.pending_permission = current_pending_permission();
+                    return EventResponse::rebuild().with_prevent_default();
+                }
+                if self.nav_child == Some(NavChild::DevKeys)
+                    && self.dev_keys.renaming_target.is_some()
+                {
+                    self.dev_keys.renaming_target = None;
+                    self.dev_keys.rename_draft.clear();
                     return EventResponse::rebuild().with_prevent_default();
                 }
                 if self.nav_child == Some(NavChild::DevKeys)

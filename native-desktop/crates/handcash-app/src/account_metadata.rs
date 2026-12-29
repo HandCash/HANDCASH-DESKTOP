@@ -638,6 +638,24 @@ pub fn merge_dev_key_ledger_values(
                     (Some(x), Some(y)) => Some(x.min(y)),
                     (x, y) => x.or(y),
                 };
+                let lbl_at_a = existing.get("labelUpdatedAt").and_then(Value::as_i64).filter(|&v| v > 0);
+                let lbl_at_b = clean.get("labelUpdatedAt").and_then(Value::as_i64).filter(|&v| v > 0);
+                let lbl_a = existing.get("label").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+                let lbl_b = clean.get("label").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+                let (merged_label, merged_label_at) = match (lbl_at_a, lbl_at_b) {
+                    (Some(ta), Some(tb)) if ta > tb => (lbl_a, Some(ta)),
+                    (Some(ta), Some(tb)) if tb > ta => (lbl_b, Some(tb)),
+                    (Some(t), Some(_)) => (match (lbl_a, lbl_b) {
+                        (Some(a), Some(b)) => Some(if a <= b { a } else { b }),
+                        (a, b) => a.or(b),
+                    }, Some(t)),
+                    (Some(ta), None) => (lbl_a, Some(ta)),
+                    (None, Some(tb)) => (lbl_b, Some(tb)),
+                    (None, None) => (match (lbl_a, lbl_b) {
+                        (Some(a), Some(b)) => Some(if a <= b { a } else { b }),
+                        (a, b) => a.or(b),
+                    }, None),
+                };
                 let created_a = existing.get("createdAt").and_then(Value::as_i64).unwrap_or(0);
                 let created_b = clean.get("createdAt").and_then(Value::as_i64).unwrap_or(0);
                 let created_at = if created_a > 0 && created_b > 0 {
@@ -753,6 +771,14 @@ pub fn merge_dev_key_ledger_values(
                 if let Some(obj) = existing.as_object_mut() {
                     obj.insert("createdAt".into(), json!(created_at));
                     obj.insert("revokedAt".into(), match revoked_at { Some(t) => json!(t), None => Value::Null });
+                    match merged_label {
+                        Some(ref lbl) => { obj.insert("label".into(), Value::String(lbl.clone())); }
+                        None => { obj.remove("label"); }
+                    }
+                    match merged_label_at {
+                        Some(t) => { obj.insert("labelUpdatedAt".into(), json!(t)); }
+                        None => { obj.remove("labelUpdatedAt"); }
+                    }
                     if let Some(c) = cert {
                         obj.insert("certificate".into(), c);
                     }
@@ -3294,6 +3320,8 @@ mod tests {
             "keys": [{
                 "n": 1,
                 "createdAt": 1000,
+                "label": "Old label",
+                "labelUpdatedAt": 1500,
                 "certificate": { "serialNumber": "bbb" },
                 "wallet": {
                     "storageIdentityKey": "not-a-pubkey",
@@ -3309,6 +3337,8 @@ mod tests {
             "keys": [{
                 "n": 1,
                 "createdAt": 1000,
+                "label": "Payments API",
+                "labelUpdatedAt": 2500,
                 "certificate": { "serialNumber": "aaa" },
                 "wallet": {
                     "storageIdentityKey": "02".to_string() + &"11".repeat(32),
@@ -3321,6 +3351,8 @@ mod tests {
         let ab = merge_dev_key_ledger_values(Some(&a), Some(&b), &ext).unwrap();
         let ba = merge_dev_key_ledger_values(Some(&b), Some(&a), &ext).unwrap();
         assert_eq!(ab, ba);
+        assert_eq!(ab["keys"][0]["label"].as_str(), Some("Payments API"));
+        assert_eq!(ab["keys"][0]["labelUpdatedAt"].as_i64(), Some(2500));
         assert_eq!(ab["keys"][0]["certificate"]["serialNumber"].as_str(), Some("aaa"));
         assert_eq!(
             ab["keys"][0]["wallet"]["pendingRecover"]["txid"].as_str(),

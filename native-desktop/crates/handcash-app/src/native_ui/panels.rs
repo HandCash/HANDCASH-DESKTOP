@@ -11,8 +11,8 @@ use crate::bnt_native::{list_bnt_assets, list_countersigned_assets};
 use crate::brc100_native::pending_permission_diagnostics;
 use crate::dev_keys::{
     dev_key_recoverable, dev_key_removable, dev_key_short_pubkey, dev_key_sign_label,
-    dev_key_sign_note, dev_key_wallet_note, dev_wallet_holdings, list_dev_keys, DevKeyView,
-    DevWalletStatus,
+    dev_key_sign_note, dev_key_title, dev_key_wallet_note, dev_wallet_holdings, list_dev_keys,
+    DevKeyView, DevWalletStatus,
 };
 use crate::legacy_import::{get_source_for_active, list_sources_for_active, MAX_ITEMS_PER_SWEEP_TX};
 use crate::machines::{DisplayCurrency, MarketCoin, NavChild, SettingSubpage};
@@ -4271,10 +4271,18 @@ pub enum DevKeysPendingAction {
     RemoveLegacyStub(String),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DevKeysRenameTarget {
+    Key(u32),
+    LegacyStub(String),
+}
+
 pub struct DevKeysState {
     pub panel_machine: MachineHost<DevKeysPanelMachine>,
     pub action_machine: MachineHost<AsyncActionMachine>,
     pub pending_action: Option<DevKeysPendingAction>,
+    pub renaming_target: Option<DevKeysRenameTarget>,
+    pub rename_draft: String,
     pub copied_target: Option<String>,
     pub copied_gen: u64,
 }
@@ -4285,6 +4293,8 @@ impl Default for DevKeysState {
             panel_machine: MachineHost::default(),
             action_machine: MachineHost::default(),
             pending_action: None,
+            renaming_target: None,
+            rename_draft: String::new(),
             copied_target: None,
             copied_gen: 0,
         }
@@ -4329,6 +4339,8 @@ impl DevKeysState {
             self.panel_machine.send(handcash_machines::dev_keys_panel::DevKeysPanelEvent::CloseCert);
         }
         self.pending_action = None;
+        self.renaming_target = None;
+        self.rename_draft.clear();
         if matches!(self.action_machine.state(), AsyncActionState::Confirming) {
             self.action_machine.send(handcash_machines::async_action::AsyncActionEvent::Cancel);
         }
@@ -4564,10 +4576,12 @@ fn project_dev_key_card(
         DevWalletStatus::Settling { .. } => ("Settling", "settling"),
         DevWalletStatus::Unreachable { .. } => ("Unreachable", "unreachable"),
     });
-    let title = if let Some(ref stub) = key.legacy_stub {
-        stub.label.clone()
-    } else {
-        format!("Key {}", key.n)
+    let title = dev_key_title(key);
+    let has_custom_label = key.legacy_stub.is_none() && key.label.is_some();
+    let is_renaming = match (&vm.dev_keys.renaming_target, &key.legacy_stub) {
+        (Some(DevKeysRenameTarget::LegacyStub(id)), Some(stub)) => id == &stub.id,
+        (Some(DevKeysRenameTarget::Key(n)), None) => *n == key.n,
+        _ => false,
     };
     let sign_badge = dev_key_sign_label(key);
     let created_str = if key.created_at > 0 {
@@ -4592,12 +4606,47 @@ fn project_dev_key_card(
                     b.div(head)
                         .attr("data-aeon-part", "key-title")
                         .children(|b, left| {
-                            b.h3(left).text(title.clone());
-                            if let Some(ref created) = created_str {
+                            if is_renaming {
+                                b.div(left)
+                                    .attr("data-aeon-part", "key-rename")
+                                    .children(|b, ren| {
+                                        let input_id = b
+                                            .input(ren)
+                                            .attr("type", "text")
+                                            .attr("placeholder", if key.legacy_stub.is_some() { "Key label" } else { "Optional label (blank resets)" })
+                                            .attr("aria-label", format!("Rename {title}"))
+                                            .input_value(vm.dev_keys.rename_draft.clone())
+                                            .finish();
+                                        actions.on_input(input_id, InputField::DevKeyLabel);
+                                        actions.on_submit(input_id, TreeAction::DevKeySaveRename);
+                                        let save_btn = b
+                                            .button(ren)
+                                            .class("btn btn-primary")
+                                            .clickable()
+                                            .text("Save")
+                                            .finish();
+                                        actions.on_click(save_btn, TreeAction::DevKeySaveRename);
+                                        let cancel_btn = b
+                                            .button(ren)
+                                            .class("btn btn-ghost")
+                                            .clickable()
+                                            .text("Cancel")
+                                            .finish();
+                                        actions.on_click(cancel_btn, TreeAction::DevKeyCancelRename);
+                                    });
+                            } else {
+                                b.h3(left).text(title.clone());
+                            }
+                            if has_custom_label || created_str.is_some() {
                                 b.div(left)
                                     .attr("data-aeon-part", "key-meta")
                                     .children(|b, meta| {
-                                        b.span(meta).text(created.clone());
+                                        if has_custom_label {
+                                            b.span(meta).text(format!("Key {}", key.n));
+                                        }
+                                        if let Some(ref created) = created_str {
+                                            b.span(meta).text(created.clone());
+                                        }
                                     });
                             }
                         });
@@ -4815,6 +4864,15 @@ fn project_dev_key_card(
                 .attr("data-aeon-part", "key-actions")
                 .children(|b, row| {
                     if let Some(ref stub) = key.legacy_stub {
+                        if !is_renaming {
+                            let ren_btn = b
+                                .button(row)
+                                .class("btn btn-ghost")
+                                .clickable()
+                                .text("Rename")
+                                .finish();
+                            actions.on_click(ren_btn, TreeAction::DevKeyStartRenameLegacyStub(stub.id.clone()));
+                        }
                         let copy_btn = b
                             .button(row)
                             .class("btn btn-ghost")
@@ -4832,6 +4890,18 @@ fn project_dev_key_card(
                             actions.on_click(rm_btn, TreeAction::DevKeyRequestRemoveLegacyStub(stub.id.clone()));
                         }
                         return;
+                    }
+
+                    if !is_renaming {
+                        let ren_btn = b
+                            .button(row)
+                            .class("btn btn-ghost")
+                            .clickable()
+                            .text("Rename")
+                            .finish();
+                        if !busy {
+                            actions.on_click(ren_btn, TreeAction::DevKeyStartRename(key.n));
+                        }
                     }
 
                     let copy_btn = b
