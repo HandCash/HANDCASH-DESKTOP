@@ -228,6 +228,135 @@ pub fn activity_status_label(
     }
 }
 
+/// True when the transaction is confirmed/mined on chain (and not reorg-orphaned).
+pub fn activity_is_confirmed(
+    row: &ActivityRow,
+    meta: Option<&ActivityDisplayMeta>,
+) -> bool {
+    let status_low = meta
+        .and_then(|m| m.tx_status.as_deref())
+        .unwrap_or(row.status.as_str())
+        .to_ascii_lowercase();
+    let row_low = row.status.to_ascii_lowercase();
+    if status_low == "reorg_orphaned"
+        || row_low == "reorg_orphaned"
+        || row_low.contains("orphan")
+    {
+        return false;
+    }
+    let arc_low = meta
+        .and_then(|m| m.arc_status.as_deref())
+        .unwrap_or("")
+        .to_ascii_uppercase();
+    matches!(
+        status_low.as_str(),
+        "mined" | "confirmed" | "complete" | "completed"
+    ) || matches!(
+        row_low.as_str(),
+        "mined" | "confirmed" | "complete" | "completed"
+    ) || arc_low == "MINED"
+        || meta.and_then(|m| m.block_height).is_some_and(|h| h > 0)
+}
+
+/// Whether the user can safely click "Retry broadcast now" on this row without creating a new spend.
+pub fn activity_can_rebroadcast(
+    row: &ActivityRow,
+    meta: Option<&ActivityDisplayMeta>,
+) -> bool {
+    let Some(txid) = row.txid.as_deref() else {
+        return false;
+    };
+    if txid.len() != 64 || !txid.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return false;
+    }
+    if activity_network_label(row, meta).is_some() {
+        return false;
+    }
+    if activity_is_confirmed(row, meta) {
+        return false;
+    }
+    let state = activity_lifecycle_state(row, meta);
+    let has_beef = meta.is_some_and(|m| m.has_beef);
+    let is_double_spent = activity_is_double_spent(row, meta);
+    let transient_rejection = meta
+        .and_then(|m| m.failure_reason.as_deref())
+        .is_some_and(handcash_net::is_transient_arcade_reason);
+    let is_proven_rejected = row.status.eq_ignore_ascii_case("proven_rejected")
+        || meta
+            .and_then(|m| m.tx_status.as_deref())
+            .is_some_and(|s| s.eq_ignore_ascii_case("proven_rejected"));
+    if matches!(state, "settled") || is_double_spent {
+        return false;
+    }
+    if matches!(state, "invalidated" | "failed") {
+        return has_beef && (transient_rejection || is_proven_rejected);
+    }
+    let outbox_queued = meta
+        .and_then(|m| m.outbox_status.as_deref())
+        .is_some_and(|s| s.eq_ignore_ascii_case("queued"));
+    outbox_queued || (has_beef && matches!(state, "retrying" | "orphaned" | "signed" | "sent"))
+}
+
+/// Action mark identifier for an Activity row.
+pub fn action_mark(row: &ActivityRow, meta: Option<&ActivityDisplayMeta>) -> Option<&'static str> {
+    let raw_method = meta
+        .and_then(|m| m.method.as_deref())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(row.kind.as_str());
+    let kind = raw_method.to_ascii_lowercase();
+    let named = match kind.as_str() {
+        "market-list" | "direct-offer-list" => Some("list"),
+        "market-cancel" | "direct-offer-cancel" => Some("cancel"),
+        "market-sale" | "market-sale-proceeds" | "direct-offer-sale" => Some("sale"),
+        "market-purchase" | "market-purchase-receive" | "direct-offer-buy" => Some("purchase"),
+        _ => None,
+    };
+    if named.is_none() && is_event(row) && !meta.is_some_and(|m| m.is_item) {
+        return None;
+    }
+    if is_failed(row) {
+        return Some("failed");
+    }
+    if named.is_some() {
+        return named;
+    }
+    if is_burn_activity(row, meta) {
+        return Some("burn");
+    }
+    if kind.contains("mint") {
+        return Some("mint");
+    }
+    Some(if is_spent(row) { "send" } else { "receive" })
+}
+
+/// TS `showSending` label in `HistoryIconCluster`.
+pub fn pending_mark_label(row: &ActivityRow, mark: Option<&str>) -> Option<&'static str> {
+    if !is_pending(row) || is_failed(row) {
+        return None;
+    }
+    match mark {
+        Some("burn") => Some("Burning"),
+        Some("list") => Some("Listing"),
+        Some("cancel") => Some("Cancelling"),
+        _ if is_spent(row) && !is_event(row) => Some("Sending"),
+        _ => None,
+    }
+}
+
+pub fn action_mark_label(mark: &str) -> &'static str {
+    match mark {
+        "failed" => "Failed",
+        "list" => "Listing",
+        "cancel" => "Cancel listing",
+        "sale" => "Sold",
+        "purchase" => "Purchase",
+        "burn" => "Burn",
+        "mint" => "Mint",
+        "send" => "Send",
+        _ => "Receive",
+    }
+}
+
 /// Compact status text for the right-side state slot in the Activity list.
 pub fn activity_row_state_label(
     row: &ActivityRow,
@@ -478,14 +607,14 @@ pub fn format_bsv_significant(sats: u64, max_significant: usize) -> String {
     }
 }
 
-fn is_wallet_origin(origin: Option<&str>) -> bool {
+pub fn is_wallet_origin(origin: Option<&str>) -> bool {
     match origin.map(str::trim) {
         None | Some("") => true,
         Some(o) => o.eq_ignore_ascii_case("handcash") || o.eq_ignore_ascii_case("wallet"),
     }
 }
 
-fn activity_app_display_name(origin: &str) -> String {
+pub fn activity_app_display_name(origin: &str) -> String {
     let trimmed = origin.trim();
     let without_scheme = trimmed
         .strip_prefix("https://")

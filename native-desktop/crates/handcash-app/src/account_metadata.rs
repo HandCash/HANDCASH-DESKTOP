@@ -30,6 +30,10 @@ pub const ACCOUNT_META_OBJECT: &str = "account-meta.json";
 pub const ACCOUNT_META_HKDF_INFO: &str = "handcash account metadata v1";
 pub const VAULT_META_OBJECT: &str = "vault-meta.json";
 pub const VAULT_META_HKDF_INFO: &str = "handcash vault metadata v1";
+/// Optional CAS-guarded head pointer manifest beside `wallet.brc39`.
+pub const HEAD_POINTER_OBJECT: &str = "wallet-head.json";
+/// Current provenance verifier version bound to replicated `proven_items` / `validated_tokens`.
+pub const VERIFIER_VERSION: u32 = 1;
 const META_MEDIA: &str = "application/json";
 const CAS_ATTEMPTS: usize = 3;
 const MAX_CALL_RECORDS: usize = 200;
@@ -352,6 +356,14 @@ pub struct AccountMetadataDocument {
     pub certificates: Option<Vec<Value>>,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_opt_vec_string")]
     pub relinquished: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verifier_version: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_opt_vec_value")]
+    pub proven_items: Option<Vec<Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_opt_vec_string")]
+    pub origin_commitments: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_opt_vec_value")]
+    pub validated_tokens: Option<Vec<Value>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1115,7 +1127,27 @@ fn merge_activity(a: Option<&[Value]>, b: Option<&[Value]>) -> Option<Vec<Value>
             Some(prev) => {
                 let rp = status_rank(prev.get("status").and_then(Value::as_str).unwrap_or("complete"));
                 let rn = status_rank(row.get("status").and_then(Value::as_str).unwrap_or("complete"));
-                let mut merged = if rn > rp { row.clone() } else { prev.clone() };
+                let (primary, secondary) = if rn > rp { (row, prev) } else { (prev, row) };
+                let mut merged = primary.clone();
+                if rn == rp {
+                    if let (Some(dst), Some(src)) = (merged.as_object_mut(), secondary.as_object()) {
+                        for (k, v) in src {
+                            let dst_missing = match dst.get(k) {
+                                None | Some(Value::Null) => true,
+                                Some(Value::String(s)) => s.trim().is_empty(),
+                                _ => false,
+                            };
+                            let src_present = match v {
+                                Value::Null => false,
+                                Value::String(s) => !s.trim().is_empty(),
+                                _ => true,
+                            };
+                            if dst_missing && src_present {
+                                dst.insert(k.clone(), v.clone());
+                            }
+                        }
+                    }
+                }
                 let arch_a = prev.get("archivedAt").and_then(Value::as_i64).filter(|&x| x > 0);
                 let arch_b = row.get("archivedAt").and_then(Value::as_i64).filter(|&x| x > 0);
                 if let Some(arch) = match (arch_a, arch_b) { (Some(x), Some(y)) => Some(x.min(y)), (x, y) => x.or(y) } {
@@ -1504,8 +1536,223 @@ pub fn merge_account_metadata_documents(
         wallet_config: merge_wallet_config(local.wallet_config.as_ref(), remote.wallet_config.as_ref()),
         certificates: merge_records_by_id(local.certificates.as_deref(), remote.certificates.as_deref(), &["serialNumber", "id"], None),
         relinquished: merge_string_vecs(local.relinquished.as_deref(), remote.relinquished.as_deref()),
+        verifier_version: match (local.verifier_version, remote.verifier_version) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        },
+        proven_items: merge_proven_items_monotonic(local.proven_items.as_deref(), remote.proven_items.as_deref()),
+        origin_commitments: merge_string_vecs(local.origin_commitments.as_deref(), remote.origin_commitments.as_deref()),
+        validated_tokens: merge_validated_tokens_monotonic(local.validated_tokens.as_deref(), remote.validated_tokens.as_deref()),
         tombstones,
     }
+}
+
+/// Monotonic grow-only merge of compact BRC-150 `proven_brc150` verdict outcomes.
+/// Requires non-empty `outpoint` and `originOutpoint`; never downgrades an existing verdict.
+fn merge_proven_items_monotonic(a: Option<&[Value]>, b: Option<&[Value]>) -> Option<Vec<Value>> {
+    if a.is_none() && b.is_none() {
+        return None;
+    }
+    let mut by_outpoint: BTreeMap<String, Value> = BTreeMap::new();
+    for row in a.into_iter().flatten().chain(b.into_iter().flatten()) {
+        let Some(obj) = row.as_object() else { continue; };
+        let outpoint = obj.get("outpoint").and_then(Value::as_str).unwrap_or("").trim().to_ascii_lowercase().replace('_', ".");
+        let origin = obj.get("originOutpoint").and_then(Value::as_str).unwrap_or("").trim().to_ascii_lowercase();
+        if outpoint.is_empty() || origin.is_empty() {
+            continue;
+        }
+        let incoming_ts = obj.get("verifiedAtMs").and_then(Value::as_i64).unwrap_or(0);
+        match by_outpoint.get(&outpoint) {
+            Some(existing) => {
+                let cur_ts = existing.get("verifiedAtMs").and_then(Value::as_i64).unwrap_or(0);
+                if incoming_ts < cur_ts && cur_ts > 0 {
+                    continue;
+                }
+                if incoming_ts == cur_ts {
+                    continue;
+                }
+                by_outpoint.insert(outpoint, row.clone());
+            }
+            None => {
+                by_outpoint.insert(outpoint, row.clone());
+            }
+        }
+    }
+    Some(by_outpoint.into_values().collect())
+}
+
+/// Monotonic grow-only merge of validated BNT/IPT token verdicts keyed by `(assetId, txid)`.
+fn merge_validated_tokens_monotonic(a: Option<&[Value]>, b: Option<&[Value]>) -> Option<Vec<Value>> {
+    if a.is_none() && b.is_none() {
+        return None;
+    }
+    let mut by_key: BTreeMap<(String, String), Value> = BTreeMap::new();
+    for row in a.into_iter().flatten().chain(b.into_iter().flatten()) {
+        let Some(obj) = row.as_object() else { continue; };
+        let asset = obj.get("assetId").and_then(Value::as_str).unwrap_or("").trim().to_ascii_lowercase();
+        let txid = obj.get("txid").and_then(Value::as_str).unwrap_or("").trim().to_ascii_lowercase();
+        if asset.is_empty() || txid.len() != 64 || !txid.bytes().all(|ch| ch.is_ascii_hexdigit()) {
+            continue;
+        }
+        let incoming_ts = obj.get("verifiedAtMs").and_then(Value::as_i64).unwrap_or(0);
+        let key = (asset, txid);
+        match by_key.get(&key) {
+            Some(existing) => {
+                let cur_ts = existing.get("verifiedAtMs").and_then(Value::as_i64).unwrap_or(0);
+                if incoming_ts > cur_ts {
+                    by_key.insert(key, row.clone());
+                }
+            }
+            None => {
+                by_key.insert(key, row.clone());
+            }
+        }
+    }
+    Some(by_key.into_values().collect())
+}
+
+/// Export compact proven BRC-150 items and validated BNT/IPT tokens from `AccountStore`
+/// into `doc` for same-vault cross-device replication (never carries raw BEEF).
+pub fn export_proven_verdicts_from_store(
+    store: &handcash_storage::AccountStore,
+    doc: &mut AccountMetadataDocument,
+) -> Result<(), String> {
+    let items = store.export_proven_items().map_err(|e| e.to_string())?;
+    let tokens = store.export_validated_tokens().map_err(|e| e.to_string())?;
+    if !items.is_empty() || !tokens.is_empty() {
+        doc.verifier_version = Some(VERIFIER_VERSION);
+    }
+    if !items.is_empty() {
+        let mut commitments: BTreeSet<String> = doc
+            .origin_commitments
+            .iter()
+            .flatten()
+            .cloned()
+            .collect();
+        let mut vals = Vec::with_capacity(items.len());
+        for it in items {
+            if !it.origin_outpoint.trim().is_empty() {
+                commitments.insert(it.origin_outpoint.trim().to_ascii_lowercase());
+            }
+            if let Ok(v) = serde_json::to_value(it) {
+                vals.push(v);
+            }
+        }
+        doc.proven_items = Some(vals);
+        doc.origin_commitments = Some(commitments.into_iter().collect());
+    }
+    if !tokens.is_empty() {
+        let vals = tokens
+            .into_iter()
+            .filter_map(|t| serde_json::to_value(t).ok())
+            .collect();
+        doc.validated_tokens = Some(vals);
+    }
+    Ok(())
+}
+
+/// Apply replicated proven item/token verdicts from a same-vault sibling device.
+/// Skips rows when `verifier_version` is older than `VERIFIER_VERSION` (fail-closed).
+pub fn apply_replicated_verdicts_to_store(
+    store: &handcash_storage::AccountStore,
+    doc: &AccountMetadataDocument,
+    now_ms_val: i64,
+) -> Result<(usize, usize), String> {
+    if doc.verifier_version.unwrap_or(0) < VERIFIER_VERSION {
+        return Ok((0, 0));
+    }
+    let items: Vec<handcash_storage::store::ReplicatedProvenItem> = doc
+        .proven_items
+        .iter()
+        .flatten()
+        .filter_map(|v| serde_json::from_value(v.clone()).ok())
+        .collect();
+    let tokens: Vec<handcash_storage::store::ReplicatedValidatedToken> = doc
+        .validated_tokens
+        .iter()
+        .flatten()
+        .filter_map(|v| serde_json::from_value(v.clone()).ok())
+        .collect();
+    let applied_items = store
+        .apply_replicated_proven_items(&items, now_ms_val)
+        .map_err(|e| e.to_string())?;
+    let applied_tokens = store
+        .apply_replicated_validated_tokens(&tokens, now_ms_val)
+        .map_err(|e| e.to_string())?;
+    Ok((applied_items, applied_tokens))
+}
+
+/// Optional vault-signed CAS head pointer manifest stored beside `wallet.brc39`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HeadPointerManifest {
+    pub v: u8,
+    pub seq: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prev_hash: Option<String>,
+    pub snapshot_sha256: String,
+    pub meta_root: String,
+    pub exported_at: i64,
+    pub identity_key: String,
+    pub sig: String,
+}
+
+pub fn head_pointer_object_url(history_base: &str, identity_key: &str) -> String {
+    let ik = identity_key.trim().to_ascii_lowercase();
+    format!("{}/v1/wallets/{ik}/{HEAD_POINTER_OBJECT}", history_base.trim_end_matches('/'))
+}
+
+pub fn head_pointer_signing_payload(manifest: &HeadPointerManifest) -> Vec<u8> {
+    format!(
+        "hc-wallet-head-v1\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
+        manifest.v,
+        manifest.seq,
+        manifest.prev_hash.as_deref().unwrap_or(""),
+        manifest.snapshot_sha256,
+        manifest.meta_root,
+        manifest.exported_at,
+        manifest.identity_key.trim().to_ascii_lowercase(),
+    )
+    .into_bytes()
+}
+
+/// Cheap signed GET probe for the optional CAS head pointer manifest.
+/// Returns `Ok(None)` on `404`/`405`/`501` so older hosts fall back cleanly to `ETag` + `If-Match`.
+pub async fn fetch_head_pointer_with_base(
+    history_base: &str,
+    key: &SecretKeyBytes,
+    identity_key: &str,
+) -> Result<Option<(HeadPointerManifest, Option<String>)>, String> {
+    let ik = identity_key.trim().to_ascii_lowercase();
+    let url = head_pointer_object_url(history_base, &ik);
+    let client = crate::native_services::shared_http_client()?;
+    let headers = signed_identity_request_headers(key, "history", "GET", &url, "", &[], now_ms(), "", "", "")?;
+    let mut req = client.get(&url).timeout(Duration::from_secs(6));
+    for (k, v) in headers {
+        req = req.header(k, v);
+    }
+    let resp = req.send().await.map_err(|e| format!("wallet-head GET failed: {e}"))?;
+    let status = resp.status().as_u16();
+    if matches!(status, 404 | 405 | 501) {
+        return Ok(None);
+    }
+    if !resp.status().is_success() {
+        return Err(format!("wallet-head GET returned HTTP {status}"));
+    }
+    let etag = resp
+        .headers()
+        .get("etag")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let manifest: HeadPointerManifest = resp
+        .json()
+        .await
+        .map_err(|e| format!("wallet-head parse failed: {e}"))?;
+    if manifest.v != 1 || !manifest.identity_key.eq_ignore_ascii_case(&ik) {
+        return Ok(None);
+    }
+    Ok(Some((manifest, etag)))
 }
 
 fn merge_claimed_handles_lists(
@@ -1819,6 +2066,10 @@ pub fn export_account_metadata(
         wallet_config,
         certificates: read_json_vec(durable, &cert_key),
         relinquished,
+        verifier_version: None,
+        proven_items: None,
+        origin_commitments: None,
+        validated_tokens: None,
     }
 }
 
@@ -2285,6 +2536,10 @@ impl AccountMetadataDocument {
             && self.wallet_config.is_none()
             && self.certificates.is_none()
             && self.relinquished.is_none()
+            && self.verifier_version.is_none()
+            && self.proven_items.is_none()
+            && self.origin_commitments.is_none()
+            && self.validated_tokens.is_none()
     }
 }
 
@@ -2547,25 +2802,41 @@ fn raw_json_len(doc: &AccountMetadataDocument) -> usize {
 /// so the sealed `account-meta.json` payload stays under the server's 2 MiB
 /// body cap (preventing HTTP 413). Never mutates local `DurableStore`.
 pub fn fit_account_metadata_for_upload(
-    mut doc: AccountMetadataDocument,
+    doc: AccountMetadataDocument,
     max_raw_bytes: usize,
 ) -> AccountMetadataDocument {
-    if raw_json_len(&doc) <= max_raw_bytes {
-        return doc;
+    let (fitted, _trimmed) = fit_account_metadata_for_upload_with_report(doc, max_raw_bytes);
+    fitted
+}
+
+/// Same as [`fit_account_metadata_for_upload`], also returning a human-readable
+/// summary when trimming occurred so upload paths can surface it.
+pub fn fit_account_metadata_for_upload_with_report(
+    mut doc: AccountMetadataDocument,
+    max_raw_bytes: usize,
+) -> (AccountMetadataDocument, Option<String>) {
+    let orig_bytes = raw_json_len(&doc);
+    if orig_bytes <= max_raw_bytes {
+        return (doc, None);
     }
+    let mut notes: Vec<String> = Vec::new();
     if let Some(Value::Object(ref mut obj)) = doc.own_identity_profile {
-        obj.remove("imageDataUrl");
-        if let Some(Value::Object(ref mut rec)) = obj.get_mut("record") {
-            rec.remove("image");
+        let removed_url = obj.remove("imageDataUrl").is_some();
+        let removed_rec = obj
+            .get_mut("record")
+            .and_then(Value::as_object_mut)
+            .is_some_and(|rec| rec.remove("image").is_some());
+        if removed_url || removed_rec {
+            notes.push("stripped cached avatar".into());
         }
     }
     if raw_json_len(&doc) <= max_raw_bytes {
-        return doc;
+        return (doc, Some(notes.join(", ")));
     }
-    for (act_cap, msg_cap, aux_cap) in [(500usize, 500usize, 200usize), (100, 100, 50), (0, 25, 25)] {
-        if act_cap == 0 {
-            doc.activity = None;
-        } else if let Some(ref mut act) = doc.activity {
+    let orig_act = doc.activity.as_ref().map(Vec::len).unwrap_or(0);
+    let orig_msg = doc.messages.as_ref().map(Vec::len).unwrap_or(0);
+    for (act_cap, msg_cap, aux_cap) in [(500usize, 500usize, 200usize), (100, 100, 50), (25, 25, 25)] {
+        if let Some(ref mut act) = doc.activity {
             if act.len() > act_cap {
                 act.truncate(act_cap);
             }
@@ -2600,7 +2871,16 @@ pub fn fit_account_metadata_for_upload(
             }
         }
         if raw_json_len(&doc) <= max_raw_bytes {
-            return doc;
+            let new_act = doc.activity.as_ref().map(Vec::len).unwrap_or(0);
+            let new_msg = doc.messages.as_ref().map(Vec::len).unwrap_or(0);
+            if new_act < orig_act {
+                notes.push(format!("activity {orig_act}->{new_act}"));
+            }
+            if new_msg < orig_msg {
+                notes.push(format!("messages {orig_msg}->{new_msg}"));
+            }
+            notes.push(format!("aux_cap={aux_cap}"));
+            return (doc, Some(notes.join(", ")));
         }
     }
     doc.messages = None;
@@ -2608,7 +2888,27 @@ pub fn fit_account_metadata_for_upload(
     doc.market_receipts = None;
     doc.direct_offers = None;
     doc.legacy_imports = None;
-    doc
+    notes.push("dropped aux caches".into());
+    // Keep recent activity entries if possible; only shrink further when still oversized.
+    if raw_json_len(&doc) > max_raw_bytes {
+        if let Some(ref mut act) = doc.activity {
+            while !act.is_empty() && raw_json_len(&doc) > max_raw_bytes {
+                let next_len = act.len() / 2;
+                act.truncate(next_len);
+            }
+            if act.is_empty() {
+                doc.activity = None;
+            }
+        }
+    }
+    let new_act = doc.activity.as_ref().map(Vec::len).unwrap_or(0);
+    if new_act < orig_act {
+        notes.push(format!("activity {orig_act}->{new_act}"));
+    }
+    if orig_msg > 0 {
+        notes.push(format!("messages {orig_msg}->0"));
+    }
+    (doc, Some(notes.join(", ")))
 }
 
 // ── Cloud CAS sync (`/v1/wallets/<id>/account-meta.json` & `vault-meta.json`) ─
@@ -2623,11 +2923,11 @@ pub async fn sync_account_metadata_with_base(
 ) -> Result<MetadataSyncOutcome, String> {
     let ik = identity_key.trim().to_ascii_lowercase();
     let url = format!("{}/v1/wallets/{ik}/{ACCOUNT_META_OBJECT}", history_base.trim_end_matches('/'));
-    let client = reqwest::Client::builder().timeout(Duration::from_secs(10)).build().map_err(|e| e.to_string())?;
+    let client = crate::native_services::shared_http_client()?;
     let mut pulled = false;
     for _ in 0..CAS_ATTEMPTS {
         let get_headers = signed_identity_request_headers(key, "history", "GET", &url, "", &[], now_ms(), "", "", "")?;
-        let mut req = client.get(&url);
+        let mut req = client.get(&url).timeout(Duration::from_secs(10));
         for (k, v) in get_headers { req = req.header(k, v); }
         let resp = req.send().await.map_err(|e| format!("account-meta GET failed: {e}"))?;
         let status = resp.status().as_u16();
@@ -2646,10 +2946,13 @@ pub async fn sync_account_metadata_with_base(
             return Err(format!("account-meta GET returned HTTP {status}"));
         };
 
-        let local_doc = fit_account_metadata_for_upload(
+        let (local_doc, trimmed) = fit_account_metadata_for_upload_with_report(
             export_account_metadata(durable, chain, account_index, &ik),
             MAX_ACCOUNT_META_RAW_JSON_BYTES,
         );
+        if let Some(summary) = trimmed {
+            eprintln!("[account-meta] outbound upload trimmed to fit {MAX_ACCOUNT_META_RAW_JSON_BYTES}B: {summary}");
+        }
         let local_root = account_metadata_root(&local_doc);
         if remote_root.as_deref() == Some(local_root.as_str()) {
             return Ok(MetadataSyncOutcome::Synced { pulled, pushed: false, root: local_root });
@@ -2688,11 +2991,11 @@ pub async fn sync_vault_metadata_with_base(
 ) -> Result<MetadataSyncOutcome, String> {
     let master = master_identity_key.trim().to_ascii_lowercase();
     let url = format!("{}/v1/wallets/{master}/{VAULT_META_OBJECT}", history_base.trim_end_matches('/'));
-    let client = reqwest::Client::builder().timeout(Duration::from_secs(10)).build().map_err(|e| e.to_string())?;
+    let client = crate::native_services::shared_http_client()?;
     let mut pulled = false;
     for _ in 0..CAS_ATTEMPTS {
         let get_headers = signed_identity_request_headers(master_key, "history", "GET", &url, "", &[], now_ms(), "", "", "")?;
-        let mut req = client.get(&url);
+        let mut req = client.get(&url).timeout(Duration::from_secs(10));
         for (k, v) in get_headers { req = req.header(k, v); }
         let resp = req.send().await.map_err(|e| format!("vault-meta GET failed: {e}"))?;
         let status = resp.status().as_u16();
@@ -2837,6 +3140,7 @@ mod tests {
             imported_sources: None, sealed_imported_sources: None, legacy_imports: None, market_listing_auths: None, market_receipts: None,
             direct_offers: None, swap_custody: None, swap_exolix: None, swap_settle: None, arc_usdc_wrap: None,
             wallet_config: None, certificates: None, relinquished: None,
+            verifier_version: None, proven_items: None, origin_commitments: None, validated_tokens: None,
         };
         let b = AccountMetadataDocument {
             v: 1, identity_key: ik.clone(), chain: "main".into(), updated_at: 5100,
@@ -2866,6 +3170,7 @@ mod tests {
             imported_sources: None, sealed_imported_sources: None, legacy_imports: None, market_listing_auths: None, market_receipts: None,
             direct_offers: None, swap_custody: None, swap_exolix: None, swap_settle: None, arc_usdc_wrap: None,
             wallet_config: None, certificates: None, relinquished: None,
+            verifier_version: None, proven_items: None, origin_commitments: None, validated_tokens: None,
         };
 
         let ab = merge_account_metadata_documents(&a, &b);
@@ -3142,14 +3447,46 @@ mod tests {
             wallet_config: None,
             certificates: None,
             relinquished: None,
+            verifier_version: None,
+            proven_items: None,
+            origin_commitments: None,
+            validated_tokens: None,
         };
 
-        let fitted = fit_account_metadata_for_upload(doc, MAX_ACCOUNT_META_RAW_JSON_BYTES);
+        let (fitted, trimmed) = fit_account_metadata_for_upload_with_report(doc, MAX_ACCOUNT_META_RAW_JSON_BYTES);
         assert!(raw_json_len(&fitted) <= MAX_ACCOUNT_META_RAW_JSON_BYTES);
+        assert!(trimmed.is_some());
+        assert!(fitted.activity.as_ref().is_some_and(|a| !a.is_empty()));
         assert!(fitted.dev_keys.is_some());
         assert_eq!(fitted.friends.as_ref().map(Vec::len), Some(1));
-        let fitted_again = fit_account_metadata_for_upload(fitted.clone(), MAX_ACCOUNT_META_RAW_JSON_BYTES);
+        let (fitted_again, trimmed_again) = fit_account_metadata_for_upload_with_report(fitted.clone(), MAX_ACCOUNT_META_RAW_JSON_BYTES);
+        assert!(trimmed_again.is_none());
         assert_eq!(account_metadata_root(&fitted), account_metadata_root(&fitted_again));
+    }
+
+    #[test]
+    fn merge_activity_field_merges_missing_keys_on_equal_status_rank() {
+        let local = vec![json!({
+            "id": "act-1",
+            "status": "completed",
+            "at": 1000,
+            "title": "",
+            "counterparty": "$alice"
+        })];
+        let remote = vec![json!({
+            "id": "act-1",
+            "status": "complete",
+            "at": 1000,
+            "title": "Payment received",
+            "appOrigin": "https://app.example",
+            "counterparty": "$bob"
+        })];
+        let merged = merge_activity(Some(&local), Some(&remote)).unwrap();
+        assert_eq!(merged.len(), 1);
+        let row = &merged[0];
+        assert_eq!(row.get("title").and_then(Value::as_str), Some("Payment received"));
+        assert_eq!(row.get("appOrigin").and_then(Value::as_str), Some("https://app.example"));
+        assert_eq!(row.get("counterparty").and_then(Value::as_str), Some("$alice"));
     }
 
     #[test]
@@ -3207,5 +3544,64 @@ mod tests {
         assert_eq!(after["description"], "Updated bio");
         assert_eq!(after["imageDataUrl"], huge_url);
         assert_eq!(after["record"]["image"]["bytesB64"], huge_b64);
+    }
+
+    #[test]
+    fn proven_verdicts_merge_monotonically_and_head_pointer_round_trips() {
+        let tx1 = "a".repeat(64);
+        let op1 = format!("{tx1}.0");
+        let origin1 = format!("{}.0", "b".repeat(64));
+        let a = AccountMetadataDocument {
+            v: 1,
+            identity_key: "02".to_string() + &"c".repeat(64),
+            chain: "main".into(),
+            updated_at: 1000,
+            tombstones: AccountMetaTombstones::default(),
+            dev_keys: None, legacy_dev_keys: None, private_notes: None, friends: None,
+            blocked_senders: None, activity: None, connected_apps: None, auto_pay: None,
+            spending_authorization: None, public_identities: None, own_identity_profile: None,
+            claimed_handles: None, claimed_handle: None, cloud_handle: None, handle_purchases: None,
+            messages: None, call_history: None, bsv_receive_addresses: None, imported_sources: None,
+            sealed_imported_sources: None, legacy_imports: None, market_listing_auths: None,
+            market_receipts: None, direct_offers: None, swap_custody: None, swap_exolix: None,
+            swap_settle: None, arc_usdc_wrap: None, wallet_config: None, certificates: None,
+            relinquished: None,
+            verifier_version: Some(VERIFIER_VERSION),
+            proven_items: Some(vec![
+                json!({ "outpoint": op1, "originOutpoint": origin1, "verifiedAtMs": 2000 }),
+                json!({ "outpoint": "bad.0", "originOutpoint": "", "verifiedAtMs": 3000 }),
+            ]),
+            origin_commitments: Some(vec![origin1.clone()]),
+            validated_tokens: Some(vec![json!({ "assetId": "tok1", "txid": tx1, "verifiedAtMs": 2000 })]),
+        };
+        let b = AccountMetadataDocument {
+            updated_at: 900,
+            proven_items: Some(vec![json!({ "outpoint": op1, "originOutpoint": origin1, "verifiedAtMs": 1000 })]),
+            validated_tokens: Some(vec![json!({ "assetId": "tok1", "txid": "bad", "verifiedAtMs": 5000 })]),
+            ..a.clone()
+        };
+        let merged = merge_account_metadata_documents(&a, &b);
+        assert_eq!(merged.verifier_version, Some(VERIFIER_VERSION));
+        let items = merged.proven_items.as_ref().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["verifiedAtMs"], 2000);
+        let toks = merged.validated_tokens.as_ref().unwrap();
+        assert_eq!(toks.len(), 1);
+        assert_eq!(toks[0]["txid"], tx1);
+
+        let manifest = HeadPointerManifest {
+            v: 1,
+            seq: 3,
+            prev_hash: Some("d".repeat(64)),
+            snapshot_sha256: "e".repeat(64),
+            meta_root: account_metadata_root(&merged),
+            exported_at: 2000,
+            identity_key: a.identity_key.clone(),
+            sig: "f".repeat(128),
+        };
+        let raw = serde_json::to_string(&manifest).unwrap();
+        let decoded: HeadPointerManifest = serde_json::from_str(&raw).unwrap();
+        assert_eq!(decoded, manifest);
+        assert!(head_pointer_signing_payload(&manifest).starts_with(b"hc-wallet-head-v1\n"));
     }
 }

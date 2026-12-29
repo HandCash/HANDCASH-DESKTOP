@@ -407,7 +407,7 @@ impl Broadcaster {
             .ok()?;
         let code = resp.status().as_u16();
         let body = resp.text().await.unwrap_or_default();
-        if (200..300).contains(&code) || body_means_already_known(&body) {
+        if (200..300).contains(&code) || is_already_known_tx_body(&body) {
             self.limiter.note_success(host).await;
             return Some(BroadcastVerdict::Accepted {
                 provider: "whatsonchain".into(),
@@ -421,12 +421,43 @@ impl Broadcaster {
     }
 }
 
-fn body_means_already_known(body: &str) -> bool {
+/// True when a node/indexer response means the transaction is already known or in the mempool.
+pub fn is_already_known_tx_body(body: &str) -> bool {
     let low = body.to_ascii_lowercase();
     low.contains("txn-already-known")
         || low.contains("txn-already-in-mempool")
         || low.contains("already in mempool")
         || low.contains("already known")
+}
+
+/// True when a broadcast error indicates inputs are missing, already spent, or conflicting.
+pub fn is_missing_or_spent_broadcast_error(err: &str) -> bool {
+    let low = err.to_ascii_lowercase();
+    low.contains("missing inputs")
+        || low.contains("missing-inputs")
+        || low.contains("missingorspent")
+        || low.contains("bad-txns-inputs-missingorspent")
+        || low.contains("bad-txns-inputs-spent")
+        || low.contains("utxo_spent")
+        || low.contains("txn-mempool-conflict")
+        || low.contains("already spent")
+        || low.contains("already-spent")
+        || low.contains("inputs spent")
+        || low.contains("has no output")
+        || low.contains("parent rejected")
+}
+
+/// True when a broadcast error indicates the unconfirmed mempool ancestor chain limit was hit.
+pub fn is_too_long_mempool_chain_error(err: &str) -> bool {
+    let low = err.to_ascii_lowercase();
+    low.contains("too-long-mempool-chain")
+        || low.contains("too many unconfirmed ancestors")
+        || low.contains("ancestor limit")
+        || low.contains("mempool chain")
+}
+
+fn body_means_already_known(body: &str) -> bool {
+    is_already_known_tx_body(body)
 }
 
 /// Classify Bitails `POST /tx/broadcast` response.
@@ -1172,5 +1203,21 @@ mod tests {
         assert!(is_explicit_double_spend_reason("txn-mempool-conflict"));
         assert!(is_explicit_double_spend_reason("double-spend detected"));
         assert!(is_explicit_double_spend_reason("bad-txns-inputs-spent"));
+    }
+
+    #[test]
+    fn shared_broadcast_matchers_cover_known_missing_and_chain_limit() {
+        assert!(is_already_known_tx_body("txn-already-in-mempool"));
+        assert!(is_already_known_tx_body("Transaction already known"));
+        assert!(!is_already_known_tx_body("missing-inputs"));
+
+        assert!(is_missing_or_spent_broadcast_error("25: bad-txns-inputs-missingorspent"));
+        assert!(is_missing_or_spent_broadcast_error("txn-mempool-conflict"));
+        assert!(is_missing_or_spent_broadcast_error("parent rejected by node"));
+        assert!(!is_missing_or_spent_broadcast_error("service unavailable"));
+
+        assert!(is_too_long_mempool_chain_error("too-long-mempool-chain"));
+        assert!(is_too_long_mempool_chain_error("too many unconfirmed ancestors"));
+        assert!(!is_too_long_mempool_chain_error("insufficient fee"));
     }
 }

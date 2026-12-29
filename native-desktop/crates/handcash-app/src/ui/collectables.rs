@@ -38,16 +38,7 @@ use handcash_storage::ItemCardRow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-/// Strictly follows AGENTS.md authenticity order:
-/// only complete BRC-150 proofs display as verified; indexer/marker claims stay `unproven`.
-pub fn authenticity_display(status: &str) -> (&'static str, &'static str) {
-    match status.trim().to_ascii_lowercase().as_str() {
-        "brc150" | "proven_brc150" | "brc156" => ("Verified · 1sat", "brc150"),
-        "verifying" | "pending" => ("Verifying…", "verifying"),
-        "invalid" => ("Cannot be verified", "unproven"),
-        _ => ("Unverified identity", "unproven"),
-    }
-}
+pub use crate::ui_helpers::authenticity_display;
 
 fn non_empty(value: Option<&str>) -> Option<&str> {
     value.map(str::trim).filter(|v| !v.is_empty())
@@ -960,77 +951,9 @@ fn group_by_identity(
     (shelves, loose, ungrouped_bnt)
 }
 
-/// An item is ready to display when it has a verified BRC-150 proof, artwork, attribution/metadata,
-/// or a non-empty name. Completely empty unscanned placeholders stay hidden behind the pending counter.
-pub(crate) fn is_item_ready_for_display(item: &ItemCardRow, snap: &WalletSnapshot) -> bool {
-    if authenticity_display(&item.authenticity_status).1 == "brc150" {
-        return true;
-    }
-    if item.art_blob_hash.is_some() {
-        return true;
-    }
-    if snap
-        .item_art
-        .get(&item.outpoint)
-        .is_some_and(|src| !src.trim().is_empty())
-    {
-        return true;
-    }
-    if item
-        .issuer_key
-        .as_deref()
-        .is_some_and(|k| !k.trim().is_empty())
-    {
-        return true;
-    }
-    if snap.item_meta.get(&item.outpoint).is_some_and(|m| {
-        m.signer.is_some()
-            || m.app.is_some()
-            || m.collection_id.is_some()
-            || m.content.is_some()
-    }) {
-        return true;
-    }
-    !item.name.trim().is_empty()
-}
-
-/// Whether `item` is still awaiting its initial background BRC-150 / artwork scan.
-/// Items that are already displayable or that have already been attempted by the scanner
-/// (carrying a non-placeholder `authenticity_reason` or `invalid` status) are no longer
-/// counted as pending scan, preventing the banner from getting stuck on unprovable rows.
-pub(crate) fn is_item_pending_scan(item: &ItemCardRow, snap: &WalletSnapshot) -> bool {
-    if is_item_ready_for_display(item, snap) {
-        return false;
-    }
-    let status = item.authenticity_status.trim();
-    if status.eq_ignore_ascii_case("invalid") {
-        return false;
-    }
-    if status.eq_ignore_ascii_case("pending") || status.eq_ignore_ascii_case("verifying") {
-        return true;
-    }
-    matches!(
-        item.authenticity_reason.as_deref().map(str::trim),
-        None | Some("")
-            | Some("pending")
-            | Some("verifying")
-            | Some("imported_brc38")
-            | Some("overlay_hydrating")
-            | Some("replayed_custody_journal")
-    )
-}
-
-/// Total items still awaiting background scan: unattempted unready rows in the loaded snapshot
-/// plus any unloaded rows beyond the snapshot page cap.
-pub(crate) fn pending_scan_count_for_snapshot(snap: &WalletSnapshot) -> u64 {
-    let pending_in_snap = snap
-        .items
-        .iter()
-        .filter(|item| is_item_pending_scan(item, snap))
-        .count() as u64;
-    let unloaded = snap.items_total.saturating_sub(snap.items.len() as u64);
-    pending_in_snap.saturating_add(unloaded)
-}
+pub(crate) use crate::ui_helpers::{
+    is_item_pending_scan, is_item_ready_for_display, pending_scan_count_for_snapshot,
+};
 
 fn compute_grouped_inventory(
     snap: &WalletSnapshot,

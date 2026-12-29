@@ -9,6 +9,49 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore};
 
+/// Capped exponential backoff helper with optional `Retry-After` override.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExponentialBackoff {
+    pub base: Duration,
+    pub max: Duration,
+    pub max_shift: u32,
+}
+
+impl ExponentialBackoff {
+    pub const fn new(base: Duration, max: Duration, max_shift: u32) -> Self {
+        Self {
+            base,
+            max,
+            max_shift,
+        }
+    }
+
+    /// Compute capped delay for a 0-based `attempt` index (`base * 2^attempt`).
+    pub fn delay_for_attempt(&self, attempt: u32) -> Duration {
+        let shift = attempt.min(self.max_shift);
+        let mult = 1u32.checked_shl(shift).unwrap_or(u32::MAX);
+        self.base.saturating_mul(mult).min(self.max)
+    }
+
+    /// Compute capped delay honoring an explicit `Retry-After` duration when provided.
+    pub fn delay_with_retry_after(
+        &self,
+        attempt: u32,
+        retry_after: Option<Duration>,
+    ) -> Duration {
+        match retry_after {
+            Some(ra) => ra.min(self.max),
+            None => self.delay_for_attempt(attempt),
+        }
+    }
+
+    /// Parse a numeric `Retry-After` HTTP header value (in seconds), clamped to `self.max`.
+    pub fn parse_retry_after_secs(&self, header_value: Option<&str>) -> Option<Duration> {
+        let secs: u64 = header_value?.trim().parse().ok()?;
+        Some(Duration::from_secs(secs).min(self.max))
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct HostPolicy {
     pub max_concurrent: usize,
@@ -187,5 +230,26 @@ mod tests {
         assert!(blocked.is_err());
 
         limiter.note_success("api.whatsonchain.com").await;
+    }
+
+    #[test]
+    fn exponential_backoff_caps_and_honors_retry_after() {
+        let b = ExponentialBackoff::new(Duration::from_secs(2), Duration::from_secs(30), 5);
+        assert_eq!(b.delay_for_attempt(0), Duration::from_secs(2));
+        assert_eq!(b.delay_for_attempt(1), Duration::from_secs(4));
+        assert_eq!(b.delay_for_attempt(10), Duration::from_secs(30));
+        assert_eq!(
+            b.delay_with_retry_after(0, Some(Duration::from_secs(12))),
+            Duration::from_secs(12)
+        );
+        assert_eq!(
+            b.delay_with_retry_after(0, Some(Duration::from_secs(99))),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            b.parse_retry_after_secs(Some(" 7 ")),
+            Some(Duration::from_secs(7))
+        );
+        assert_eq!(b.parse_retry_after_secs(Some("invalid")), None);
     }
 }

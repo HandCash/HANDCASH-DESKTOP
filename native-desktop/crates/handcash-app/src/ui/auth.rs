@@ -87,33 +87,7 @@ pub(crate) fn resolve_migration_entry_action(
     Ok(AuthFormMode::Create)
 }
 
-/// Derive a standalone 2-of-3 BRC-140 slice set from a mnemonic when `CreateKeysBackupPanel`
-/// is rendered outside an unlocked `AppServices` context.
-pub(crate) fn issue_brc140_set_from_mnemonic(mnemonic: &str) -> Result<Brc140IssuedSet, String> {
-    let unlocked = handcash_primitives::vault::restore_vault_from_mnemonic(
-        "",
-        mnemonic,
-        "",
-        "temp-brc140-preview-wrap",
-        "main",
-        MnemonicScheme::Brc157,
-    )
-    .map_err(|e| e.to_string())?;
-    let split = create_brc140_shares(
-        unlocked.master.key_hex(),
-        BRC140_DEFAULT_THRESHOLD,
-        BRC140_DEFAULT_TOTAL,
-    )
-    .map_err(|e| e.to_string())?;
-    Ok(Brc140IssuedSet {
-        threshold: split.threshold,
-        total_shares: split.total_shares,
-        shares: split.shares.clone(),
-        integrity: split.integrity.clone(),
-        issued_at: crate::state::now_ms(),
-        origin: "issued".into(),
-    })
-}
+pub(crate) use crate::ui_helpers::issue_brc140_set_from_mnemonic;
 
 const AUTH_ENTRY_TAGLINES: &[&str] = &[
     "Exchange directly with peers.",

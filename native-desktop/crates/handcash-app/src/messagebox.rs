@@ -1813,10 +1813,7 @@ pub async fn sync_messagebox_identities(
     request_targets.dedup();
 
     let base_url = default_messagebox_base(services);
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(8))
-        .build()
-        .map_err(|e| e.to_string())?;
+    let client = crate::native_services::shared_http_client()?;
 
     let mut totals = IdentityMergeStats::default();
 
@@ -1824,7 +1821,7 @@ pub async fn sync_messagebox_identities(
     for (acc_idx, _acc_ik, acc_root) in &held_accounts {
         let first = poll_account_inbox_cards(
             services,
-            &client,
+            client,
             &base_url,
             acc_root,
             &summary.chain,
@@ -2025,10 +2022,60 @@ pub async fn sync_messagebox_identities(
 
     // 3. Also poll incoming BRC-29 payment notices, BNT/IPT transfers (`bnt` box), and flush pending outbound notices.
     let _ = flush_pending_brc29_payment_notices(services).await;
-    let _ = poll_active_account_brc29_inbox(services).await;
-    let _ = poll_active_account_bnt_inbox(services).await;
+    let _ = poll_active_inboxes(services, InboxPollScope::Payments).await;
 
     Ok(totals)
+}
+
+/// Scope for the unified inbound messagebox poller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InboxPollScope {
+    /// Poll BRC-29 and BNT/IPT payment inboxes (used by background sync & recovery).
+    Payments,
+    /// Poll BRC-29, BNT/IPT, coin-payment, and chat inboxes (used by recompose).
+    All,
+}
+
+/// Counts returned by [`poll_active_inboxes`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InboxPollStats {
+    pub brc29: usize,
+    pub bnt: usize,
+    pub coin_payments: usize,
+    pub chat: usize,
+}
+
+/// Unified inbound messagebox poller dispatching active account inboxes in parallel.
+/// `poll_active_account_bnt_inbox` internally chains the `ipt` box poll.
+pub async fn poll_active_inboxes(services: &AppServices, scope: InboxPollScope) -> InboxPollStats {
+    match scope {
+        InboxPollScope::Payments => {
+            let (brc29, bnt) = tokio::join!(
+                poll_active_account_brc29_inbox(services),
+                poll_active_account_bnt_inbox(services),
+            );
+            InboxPollStats {
+                brc29,
+                bnt,
+                coin_payments: 0,
+                chat: 0,
+            }
+        }
+        InboxPollScope::All => {
+            let (brc29, bnt, coin_res, chat_res) = tokio::join!(
+                poll_active_account_brc29_inbox(services),
+                poll_active_account_bnt_inbox(services),
+                crate::coin_wallet::poll_coin_payment_box(services, None),
+                crate::p2p_chat_calls::poll_chat_inbox_once(services),
+            );
+            InboxPollStats {
+                brc29,
+                bnt,
+                coin_payments: coin_res.unwrap_or(0),
+                chat: chat_res.unwrap_or(0),
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2381,6 +2428,7 @@ pub(crate) async fn send_delivery_receipt(
     let Ok(sealed) = seal_peer_message(root, &peer, &wire, &iso_utc_from_ms(now_ms())) else {
         return false;
     };
+<<<<<<< HEAD
     let Ok(client) = reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
         .build()
@@ -2392,6 +2440,16 @@ pub(crate) async fn send_delivery_receipt(
     let sent = send_message(&client, &base_url, root, &peer, "inbox", &sealed).await;
     if !sent && base_url != fallback {
         return send_message(&client, &fallback, root, &peer, "inbox", &sealed).await;
+=======
+    let Ok(client) = crate::native_services::shared_http_client() else {
+        return false;
+    };
+    let fallback = default_messagebox_base(services);
+    let base_url = resolve_peer_messagebox_base_for_recipient(services, client, None, &peer, &fallback).await;
+    let sent = send_message(client, &base_url, root, &peer, "inbox", &sealed).await;
+    if !sent && base_url != fallback {
+        return send_message(client, &fallback, root, &peer, "inbox", &sealed).await;
+>>>>>>> b5034269 (Execute Phases 2–5 wallet plan)
     }
     sent
 }
@@ -2443,16 +2501,24 @@ pub async fn deliver_stored_asset_notice(
         record_asset_notice_failure(services, chain, own_ik, &notice.txid, "seal failed", now_ms());
         return false;
     };
+<<<<<<< HEAD
     let Ok(client) = reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
         .build()
     else {
+=======
+    let Ok(client) = crate::native_services::shared_http_client() else {
+>>>>>>> b5034269 (Execute Phases 2–5 wallet plan)
         return false;
     };
     let fallback = default_messagebox_base(services);
     let base_url = resolve_peer_messagebox_base_for_recipient(
         services,
+<<<<<<< HEAD
         &client,
+=======
+        client,
+>>>>>>> b5034269 (Execute Phases 2–5 wallet plan)
         notice.messagebox.as_deref(),
         &notice.recipient_identity_key,
         &fallback,
@@ -3531,9 +3597,12 @@ impl AppServices {
         // 1. If a plain txid was entered while online, poll BRC-29 inbox first in case the sender
         //    just resent the notice, then check same-vault sibling BRC-29 notices.
         if explicit_brc29.is_none() && !self.is_network_disabled() {
-            let inbox_added = poll_active_account_brc29_inbox(self).await;
-            if inbox_added > 0 {
-                parts.push(format!("{inbox_added} BRC-29 inbox item/payment(s)"));
+            let polled = poll_active_inboxes(self, InboxPollScope::Payments).await;
+            if polled.brc29 > 0 {
+                parts.push(format!("{} BRC-29 inbox item/payment(s)", polled.brc29));
+            }
+            if polled.bnt > 0 {
+                parts.push(format!("{} BNT/IPT inbox notice(s)", polled.bnt));
             }
         }
         let brc29_ingested = ingest_same_vault_brc29_notice_by_txid(self, &txid)
@@ -4405,16 +4474,13 @@ pub async fn deliver_brc29_payment_notice_with_options(
     if services.is_network_disabled() {
         return false;
     }
-    let Ok(client) = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .build()
-    else {
+    let Ok(client) = crate::native_services::shared_http_client() else {
         return false;
     };
     let fallback = default_messagebox_base(services);
     let base_url = resolve_peer_messagebox_base_for_recipient(
         services,
-        &client,
+        client,
         notice.messagebox.as_deref(),
         &notice.recipient_identity_key,
         &fallback,
@@ -4758,10 +4824,21 @@ pub async fn flush_pending_brc29_payment_notices_with_options(
                     }
                     // Once HTTP 2xx succeeded without recipient ACK, allow at most ONE gentle
                     // auto-resend after 24 h so legacy wallets that don't emit receipts aren't spammed.
+<<<<<<< HEAD
                     if !n.auto_resent_after_delivery {
                         if let Some(del_ms) = n.delivered_at_ms {
                             if now.saturating_sub(del_ms) >= UNACKED_AUTO_RESEND_DELAY_MS {
                                 return Some((n, true));
+=======
+                    // Honor durable backoff if a previous auto-resend attempt failed.
+                    if !n.auto_resent_after_delivery {
+                        if let Some(del_ms) = n.delivered_at_ms {
+                            if now.saturating_sub(del_ms) >= UNACKED_AUTO_RESEND_DELAY_MS {
+                                let due = n.next_retry_at_ms.map(|t| now >= t).unwrap_or(true);
+                                if force_retry || due {
+                                    return Some((n, true));
+                                }
+>>>>>>> b5034269 (Execute Phases 2–5 wallet plan)
                             }
                         }
                     }
@@ -5819,10 +5896,7 @@ async fn poll_active_account_brc29_inbox_inner(
         return ingested;
     }
     let base_url = default_messagebox_base(services);
-    let Ok(client) = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .build()
-    else {
+    let Ok(client) = crate::native_services::shared_http_client() else {
         return ingested;
     };
     let root = deriver.root_key();
@@ -6262,14 +6336,11 @@ pub async fn poll_active_account_bnt_inbox(services: &AppServices) -> usize {
         return 0;
     }
     let base_url = default_messagebox_base(services);
-    let Ok(client) = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .build()
-    else {
+    let Ok(client) = crate::native_services::shared_http_client() else {
         return 0;
     };
     let root = deriver.root_key();
-    let Some(messages) = list_messages(&client, &base_url, root, BNT_BOX).await else {
+    let Some(messages) = list_messages(client, &base_url, root, BNT_BOX).await else {
         return 0;
     };
     let mut ack_ids: Vec<String> = Vec::new();
@@ -6440,13 +6511,10 @@ pub async fn send_ipt_wire_message(
     let Ok(sealed) = seal_peer_message(root, recipient_ik, plaintext_json, &iso_utc_from_ms(now_ms())) else {
         return false;
     };
-    let Ok(client) = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .build()
-    else {
+    let Ok(client) = crate::native_services::shared_http_client() else {
         return false;
     };
-    send_message(&client, &base_url, root, recipient_ik, IPT_BOX, &sealed).await
+    send_message(client, &base_url, root, recipient_ik, IPT_BOX, &sealed).await
 }
 
 /// Poll the active account's `ipt` messagebox (`BRC-253 §§5-10`) for countersign requests,
@@ -6474,14 +6542,11 @@ pub async fn poll_active_account_ipt_inbox(services: &AppServices) -> usize {
         return 0;
     }
     let base_url = default_messagebox_base(services);
-    let Ok(client) = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .build()
-    else {
+    let Ok(client) = crate::native_services::shared_http_client() else {
         return 0;
     };
     let root = deriver.root_key();
-    let Some(messages) = list_messages(&client, &base_url, root, IPT_BOX).await else {
+    let Some(messages) = list_messages(client, &base_url, root, IPT_BOX).await else {
         return 0;
     };
     let mut ack_ids: Vec<String> = Vec::new();
@@ -7045,16 +7110,13 @@ pub async fn deliver_brc29_item_notice(
     if services.is_network_disabled() {
         return false;
     }
-    let Ok(client) = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .build()
-    else {
+    let Ok(client) = crate::native_services::shared_http_client() else {
         return false;
     };
     let fallback = default_messagebox_base(services);
     let base_url = resolve_peer_messagebox_base_for_recipient(
         services,
-        &client,
+        client,
         notice.messagebox.as_deref(),
         &notice.recipient_identity_key,
         &fallback,
@@ -8978,5 +9040,105 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir_a);
         let _ = std::fs::remove_dir_all(&dir_b);
         let _ = std::fs::remove_dir_all(&dir_c);
+    }
+
+    #[test]
+    fn asset_notice_backoff_ack_and_receipt_guards() {
+        // 1. Retry backoff is strictly bounded (max 30 minutes).
+        assert_eq!(brc29_retry_backoff_ms(0), 30_000);
+        assert_eq!(brc29_retry_backoff_ms(1), 30_000);
+        assert_eq!(brc29_retry_backoff_ms(2), 60_000);
+        assert_eq!(brc29_retry_backoff_ms(3), 120_000);
+        assert_eq!(brc29_retry_backoff_ms(4), 300_000);
+        assert_eq!(brc29_retry_backoff_ms(5), 900_000);
+        assert_eq!(brc29_retry_backoff_ms(6), 1_800_000);
+        assert_eq!(brc29_retry_backoff_ms(u32::MAX), 1_800_000);
+
+        // 2. Delivery receipt parser validates type and 64-hex txid.
+        let txid = "ab".repeat(32);
+        assert_eq!(
+            parse_delivery_receipt(&json!({ "v": 1, "t": "receipt", "txid": txid.to_ascii_uppercase(), "kind": "BNT" }).to_string()),
+            Some((txid.clone(), "bnt".to_string()))
+        );
+        assert_eq!(
+            parse_delivery_receipt(&json!({ "v": 1, "t": "other", "txid": txid }).to_string()),
+            None
+        );
+        assert_eq!(
+            parse_delivery_receipt(&json!({ "v": 1, "t": "receipt", "txid": "not-hex" }).to_string()),
+            None
+        );
+
+        // 3. Durable asset notice store: backoff, sender-verified ACK, no ACK regression.
+        let dir = temp_dir("asset-notice-guards");
+        let svc = AppServices::open_in(dir.clone(), false).unwrap();
+        let own_ik = "02".to_string() + &"11".repeat(32);
+        let peer_ik = "03".to_string() + &"22".repeat(32);
+        let wrong_ik = "03".to_string() + &"33".repeat(32);
+
+        upsert_asset_notice(
+            &svc,
+            "main",
+            &own_ik,
+            StoredAssetNotice {
+                txid: txid.clone(),
+                kind: "bnt".into(),
+                box_name: BNT_BOX.into(),
+                recipient_identity_key: peer_ik.clone(),
+                messagebox: None,
+                label: "10 TOKEN".into(),
+                status: "pending".into(),
+                created_at_ms: 1_000,
+                delivered_at_ms: None,
+                recipient_acked_at_ms: None,
+                attempts: 0,
+                next_retry_at_ms: None,
+                last_error: None,
+                auto_resent_after_delivery: false,
+                wire_body: Some("{}".into()),
+            },
+        );
+
+        let (att1, delay1) = record_asset_notice_failure(&svc, "main", &own_ik, &txid, "timeout", 5_000);
+        assert_eq!((att1, delay1), (1, 30_000));
+        let (_, delay2) = record_asset_notice_failure(&svc, "main", &own_ik, &txid, "timeout", 40_000);
+        assert_eq!(delay2, 60_000);
+        let after_fail = load_asset_notice(&svc, "main", &own_ik, &txid).unwrap();
+        assert_eq!(after_fail.attempts, 2);
+        assert_eq!(after_fail.next_retry_at_ms, Some(100_000));
+
+        // Wrong sender cannot ACK someone else's notice.
+        assert!(!record_asset_notice_acked(&svc, "main", &own_ik, &txid, &wrong_ik));
+        assert_eq!(load_asset_notice(&svc, "main", &own_ik, &txid).unwrap().status, "pending");
+
+        // Matching recipient ACKs and clears retry backoff.
+        assert!(record_asset_notice_acked(&svc, "main", &own_ik, &txid, &peer_ik));
+        let acked = load_asset_notice(&svc, "main", &own_ik, &txid).unwrap();
+        assert_eq!(acked.status, "acked");
+        assert!(acked.recipient_acked_at_ms.is_some());
+        assert!(acked.next_retry_at_ms.is_none());
+        assert!(acked.last_error.is_none());
+
+        // Subsequent upsert as pending must never regress an ACK.
+        let mut stale = acked.clone();
+        stale.status = "pending".into();
+        stale.recipient_acked_at_ms = None;
+        upsert_asset_notice(&svc, "main", &own_ik, stale);
+        assert_eq!(load_asset_notice(&svc, "main", &own_ik, &txid).unwrap().status, "acked");
+
+        // UI status labels.
+        let row = OutboundNoticeRow {
+            txid,
+            kind: "bnt".into(),
+            label: "10 TOKEN".into(),
+            status: "acked".into(),
+            created_at_ms: 1_000,
+            delivered_at_ms: Some(2_000),
+            recipient_acked_at_ms: Some(3_000),
+            attempts: 0,
+            last_error: None,
+        };
+        assert_eq!(row.status_label(), "Received by recipient");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

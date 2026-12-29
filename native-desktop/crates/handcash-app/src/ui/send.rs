@@ -22,22 +22,7 @@ use handcash_machines::send::{
 };
 use std::sync::Arc;
 
-pub(crate) fn parse_positive_fiat(raw: &str) -> Option<f64> {
-    let mut s = raw.trim();
-    if let Some(first) = s.chars().next() {
-        if matches!(
-            first,
-            '$' | '€' | '£' | '¥' | '₹' | '₩' | '₽' | '₺' | '₴' | '₫' | '฿' | '₱' | '₦' | '₪' | '¢'
-        ) {
-            s = s[first.len_utf8()..].trim_start();
-        }
-    }
-    let normalized = crate::multicoin::normalize_decimal_input(s)?;
-    normalized
-        .parse::<f64>()
-        .ok()
-        .filter(|v| v.is_finite() && *v > 0.0)
-}
+pub(crate) use crate::ui_helpers::parse_positive_fiat;
 
 fn format_fiat_input(value: f64, code: FiatCode) -> String {
     if !value.is_finite() || value <= 0.0 {

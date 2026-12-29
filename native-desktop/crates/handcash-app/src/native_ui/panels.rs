@@ -330,12 +330,12 @@ pub fn project_collectables_section(
 ) {
     let st = vm.collectables;
     let q = st.search.trim().to_ascii_lowercase();
-    let unscanned_count = crate::ui::collectables::pending_scan_count_for_snapshot(vm.snap);
+    let unscanned_count = crate::ui_helpers::pending_scan_count_for_snapshot(vm.snap);
     let filtered: Vec<_> = vm
         .snap
         .items
         .iter()
-        .filter(|it| crate::ui::collectables::is_item_ready_for_display(it, vm.snap))
+        .filter(|it| crate::ui_helpers::is_item_ready_for_display(it, vm.snap))
         .filter(|it| q.is_empty() || it.name.to_ascii_lowercase().contains(&q))
         .collect();
 
@@ -3776,8 +3776,8 @@ fn project_profile_bubble(
     verified: bool,
     logo: Option<aeon_native::ImageAttr>,
 ) {
-    let fp = crate::ui::primitives::profile_fingerprint(identity_key);
-    let (plate, ink) = crate::ui::primitives::identicon_colors(fp.hue);
+    let fp = crate::ui_helpers::profile_fingerprint(identity_key);
+    let (plate, ink) = crate::ui_helpers::identicon_colors(fp.hue);
     let pill_style = if verified {
         "display:inline-flex;align-items:center;gap:5px;padding:2px 8px 2px 2px;border-radius:999px;background:rgba(34,197,94,0.10);border:1px solid rgba(34,197,94,0.28);max-width:100%;min-width:0;flex-shrink:0;"
     } else {

@@ -162,11 +162,8 @@ pub async fn send_peer_chat_envelope(
         .map_err(|e| format!("Chat encryption failed: {e}"))?;
     let body_b64 = base64::engine::general_purpose::STANDARD.encode(&ct);
     let base = default_messagebox_base(services);
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(12))
-        .build()
-        .map_err(|e| e.to_string())?;
-    let status = send_message_status(&client, &base, &root, &peer_ik, CHAT_MESSAGE_BOX, &body_b64)
+    let client = crate::native_services::shared_http_client()?;
+    let status = send_message_status(client, &base, &root, &peer_ik, CHAT_MESSAGE_BOX, &body_b64)
         .await
         .ok_or_else(|| "Chat delivery failed: could not reach messagebox".to_string())?;
     if !(200..300).contains(&status) {
@@ -230,11 +227,8 @@ pub async fn poll_chat_inbox_once(services: &AppServices) -> Result<usize, Strin
             .clone()
     };
     let base = default_messagebox_base(services);
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(12))
-        .build()
-        .map_err(|e| e.to_string())?;
-    let Some(msgs) = crate::messagebox::list_messages(&client, &base, &root, CHAT_MESSAGE_BOX).await else {
+    let client = crate::native_services::shared_http_client()?;
+    let Some(msgs) = crate::messagebox::list_messages(client, &base, &root, CHAT_MESSAGE_BOX).await else {
         return Ok(0);
     };
     if msgs.is_empty() {
@@ -353,11 +347,8 @@ pub async fn poll_call_signals_once(services: &AppServices) -> Result<usize, Str
             .clone()
     };
     let base = default_messagebox_base(services);
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .build()
-        .map_err(|e| e.to_string())?;
-    let Some(msgs) = crate::messagebox::list_messages(&client, &base, &root, CALL_SIGNAL_BOX).await else {
+    let client = crate::native_services::shared_http_client()?;
+    let Some(msgs) = crate::messagebox::list_messages(client, &base, &root, CALL_SIGNAL_BOX).await else {
         return Ok(0);
     };
     let mut ack_ids = Vec::new();
@@ -699,11 +690,8 @@ pub async fn send_call_signal(
         .map_err(|e| format!("Call signal encryption failed: {e}"))?;
     let body_b64 = base64::engine::general_purpose::STANDARD.encode(&ct);
     let base = default_messagebox_base(services);
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .build()
-        .map_err(|e| e.to_string())?;
-    let status = send_message_status(&client, &base, &root, &peer_ik, CALL_SIGNAL_BOX, &body_b64)
+    let client = crate::native_services::shared_http_client()?;
+    let status = send_message_status(client, &base, &root, &peer_ik, CALL_SIGNAL_BOX, &body_b64)
         .await
         .ok_or_else(|| "Call signal failed: could not reach messagebox".to_string())?;
     if !(200..300).contains(&status) {

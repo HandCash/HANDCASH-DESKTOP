@@ -917,15 +917,15 @@ fn project_child(
                         vm.fx,
                     );
                     let when = crate::activity_display::format_activity_when(row.sort_ts_ms, now);
-                    let mark = crate::ui::activity::action_mark(row, meta);
+                    let mark = crate::activity_display::action_mark(row, meta);
                     b.p(panel).text(format!("Title: {title}"));
                     b.p(panel).text(format!("Status: {status}"));
                     if let Some(m) = mark {
                         b.p(panel)
                             .attr("data-aeon-part", "tx-action")
-                            .text(format!("Action: {}", crate::ui::activity::action_mark_label(m)));
+                            .text(format!("Action: {}", crate::activity_display::action_mark_label(m)));
                     }
-                    if let Some(p_lbl) = crate::ui::activity::pending_mark_label(row, mark) {
+                    if let Some(p_lbl) = crate::activity_display::pending_mark_label(row, mark) {
                         b.p(panel).text(format!("Progress: {p_lbl}"));
                     }
                     if let Some(bc) = meta.map(|m| m.batch_count).filter(|&c| c > 1) {
@@ -1025,10 +1025,10 @@ fn project_child(
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                     {
-                        let app_text = if crate::ui::activity::is_wallet_origin(Some(origin)) {
+                        let app_text = if crate::activity_display::is_wallet_origin(Some(origin)) {
                             "Wallet".to_string()
                         } else {
-                            let app_label = crate::ui::activity::activity_app_display_name(origin);
+                            let app_label = crate::activity_display::activity_app_display_name(origin);
                             if app_label.eq_ignore_ascii_case(origin) {
                                 app_label
                             } else {
@@ -1058,7 +1058,11 @@ fn project_child(
                             .is_some_and(|n| !n.is_void() && !n.is_acked());
                         let can_cpfp = crate::activity_display::activity_can_cpfp(row, meta);
                         let has_cpfp_anchor = can_cpfp && vm.services.can_cpfp_tx(txid);
+<<<<<<< HEAD
                         let can_rebroadcast = crate::ui::activity::activity_can_rebroadcast(row, meta);
+=======
+                        let can_rebroadcast = crate::activity_display::activity_can_rebroadcast(row, meta);
+>>>>>>> b5034269 (Execute Phases 2–5 wallet plan)
                         if can_cpfp || can_rebroadcast || can_resend_notice {
                             let btn_row = b
                                 .div(panel)
@@ -1415,8 +1419,8 @@ fn project_section(
                         let ext_app_label = row
                             .app_origin
                             .as_deref()
-                            .filter(|o| !crate::ui::activity::is_wallet_origin(Some(o)))
-                            .map(crate::ui::activity::activity_app_display_name);
+                            .filter(|o| !crate::activity_display::is_wallet_origin(Some(o)))
+                            .map(crate::activity_display::activity_app_display_name);
                         let row_id = b.li(ul)
                             .scope("activity-row")
                             .state(&row.status)
@@ -1565,8 +1569,8 @@ fn project_section(
                                         .trim_end_matches('/')
                                         .to_string()
                                 });
-                            let fp = crate::ui::primitives::profile_fingerprint(&seed);
-                            let (plate, ink) = crate::ui::primitives::identicon_colors(fp.hue);
+                            let fp = crate::ui_helpers::profile_fingerprint(&seed);
+                            let (plate, ink) = crate::ui_helpers::identicon_colors(fp.hue);
                             let initial = label
                                 .chars()
                                 .next()

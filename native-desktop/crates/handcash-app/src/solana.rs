@@ -2779,11 +2779,7 @@ pub async fn check_legacy_recovery_notices_async(
 pub(crate) async fn enforce_solana_holding_guard_async(
     services: &crate::state::AppServices,
 ) -> Result<(), String> {
-    if let Some(refusal) = services.active_account_spend_refusal() {
-        return Err(refusal);
-    }
-    crate::native_services::ensure_holding_fresh(services).await?;
-    Ok(())
+    crate::native_services::ensure_send_allowed(services).await
 }
 
 /// Derive the active account's Solana base58 address.

@@ -1037,10 +1037,7 @@ pub fn should_follow_exolix_record(r: &SwapRecord, now_ms: i64) -> bool {
 }
 
 fn http_client() -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
-        .timeout(Duration::from_secs(12))
-        .build()
-        .map_err(|e| format!("HTTP client failed: {e}"))
+    crate::native_services::shared_http_client().cloned()
 }
 
 fn swap_cloud_origin(base: Option<&str>) -> String {

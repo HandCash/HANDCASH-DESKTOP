@@ -157,12 +157,10 @@ pub async fn upload_support_logs_signed(
         return Err("No session log lines to upload.".into());
     }
     let bytes_sent = body.len();
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(15))
-        .build()
-        .map_err(|e| format!("HTTP client error: {e}"))?;
+    let client = shared_http_client()?;
     let mut req = client
         .post(&url)
+        .timeout(Duration::from_secs(15))
         .header("Content-Type", "text/plain; charset=utf-8")
         .header("X-HandCash-Version", app_version);
     if let Some(sk) = root {
@@ -742,10 +740,15 @@ pub(crate) fn is_http_413_error(error: &str) -> bool {
 }
 
 pub(crate) fn compute_http_413_backoff_ms(consecutive_413_count: u32) -> i64 {
-    let shift = consecutive_413_count.saturating_sub(1).min(5);
-    HISTORY_BACKUP_413_BASE_BACKOFF_MS
-        .saturating_mul(1i64 << shift)
-        .min(HISTORY_BACKUP_413_MAX_BACKOFF_MS)
+    let backoff = handcash_net::ExponentialBackoff::new(
+        Duration::from_millis(HISTORY_BACKUP_413_BASE_BACKOFF_MS as u64),
+        Duration::from_millis(HISTORY_BACKUP_413_MAX_BACKOFF_MS as u64),
+        5,
+    );
+    backoff
+        .delay_for_attempt(consecutive_413_count.saturating_sub(1))
+        .as_millis()
+        .min(i64::MAX as u128) as i64
 }
 
 pub(crate) fn history_backup_413_backoff_active(meta: &HistoryBackupMeta, now_ms: i64) -> bool {
@@ -938,16 +941,12 @@ async fn upload_brc39_cloud_for_account_with_base(
     let local_outputs = if has_any_outputs { 1 } else { 0 };
     let meta = read_history_backup_meta(services, chain, identity_key);
     let direct_fallbacks = direct_brc_cloud_fallback_bases(services, &validated_base);
-    let head_client = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(15))
-        .timeout(Duration::from_secs(20))
-        .build()
-        .map_err(|e| e.to_string())?;
+    let head_client = shared_http_client()?;
     // Signed HEAD probe for empty-local, thin-overwrite, and conditional If-Match ETag guard.
     let mut head_url = history_backup_object_url(&validated_base, identity_key);
     let mut head_res = {
         let head_headers = signed_identity_request_headers(root, "history", "HEAD", &head_url, "", &[], now_ms(), "", "", "")?;
-        let mut head_req = head_client.head(&head_url);
+        let mut head_req = head_client.head(&head_url).timeout(Duration::from_secs(20));
         for (k, v) in head_headers {
             head_req = head_req.header(k, v);
         }
@@ -1051,11 +1050,7 @@ async fn upload_brc39_cloud_for_account_with_base(
             .reason
             .unwrap_or_else(|| "Refused thin BRC-39 overwrite.".into()));
     }
-    let put_client = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(15))
-        .timeout(Duration::from_secs(120))
-        .build()
-        .map_err(|e| e.to_string())?;
+    let put_client = shared_http_client()?;
     let sats_str = bal.spendable_sats.to_string();
     let act_str = act.total.to_string();
     let if_match_val = remote_etag.as_deref().unwrap_or("");
@@ -1103,6 +1098,7 @@ async fn upload_brc39_cloud_for_account_with_base(
             )?;
             let mut req = put_client
                 .put(&put_url)
+                .timeout(Duration::from_secs(120))
                 .header("Content-Type", BRC39_MEDIA)
                 .header("X-HandCash-Exported-At", &exported_at)
                 .header("X-HandCash-Spendable-Sats", &sats_str)
@@ -1221,11 +1217,7 @@ pub async fn download_brc39_cloud_for_key(
     for direct_base in &direct_fallbacks {
         get_bases.push(direct_base.as_str());
     }
-    let client = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(15))
-        .timeout(Duration::from_secs(180))
-        .build()
-        .map_err(|e| e.to_string())?;
+    let client = shared_http_client()?;
     let mut resp_opt: Option<reqwest::Response> = None;
     let mut last_err: Option<String> = None;
     for (idx, get_base) in get_bases.iter().enumerate() {
@@ -1233,6 +1225,7 @@ pub async fn download_brc39_cloud_for_key(
         let headers = signed_identity_request_headers(root, "history", "GET", &url, "", &[], now_ms(), "", "", "")?;
         let mut req = client
             .get(&url)
+            .timeout(Duration::from_secs(180))
             .header("Accept", format!("{BRC39_MEDIA}, application/octet-stream, */*"));
         for (k, v) in headers {
             req = req.header(k, v);
@@ -1330,11 +1323,7 @@ pub async fn merge_arrived_for_spend_with_base(
     for direct_base in &direct_fallbacks {
         get_bases.push(direct_base.as_str());
     }
-    let client = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(15))
-        .timeout(Duration::from_secs(180))
-        .build()
-        .map_err(|e| e.to_string())?;
+    let client = shared_http_client()?;
     let mut resp_opt: Option<reqwest::Response> = None;
     let mut last_err: Option<String> = None;
     for (idx, get_base) in get_bases.iter().enumerate() {
@@ -1342,6 +1331,7 @@ pub async fn merge_arrived_for_spend_with_base(
         let headers = signed_identity_request_headers(&root, "history", "GET", &url, "", &[], now_ms(), "", "", "")?;
         let mut req = client
             .get(&url)
+            .timeout(Duration::from_secs(180))
             .header("Accept", format!("{BRC39_MEDIA}, application/octet-stream, */*"));
         for (k, v) in headers {
             req = req.header(k, v);
@@ -1752,11 +1742,7 @@ pub fn spawn_fetch_viewed_account_readonly_snapshot(
             crate::messagebox::collect_same_vault_brc29_notices_for_recipient(&svc, &chain, &viewed_ik);
         let mut unspent_notices = Vec::new();
         let probe_client = if !testnet && !svc.is_network_disabled() && !candidate_notices.is_empty() {
-            reqwest::Client::builder()
-                .connect_timeout(Duration::from_secs(4))
-                .timeout(Duration::from_secs(5))
-                .build()
-                .ok()
+            shared_http_client().ok().cloned()
         } else {
             None
         };
@@ -1908,10 +1894,7 @@ pub async fn recompose_wallet(services: &AppServices) -> Result<String, String> 
     if !services.is_network_disabled() {
         let _ = crate::messagebox::flush_pending_brc29_payment_notices(services).await;
     }
-    let (_, _) = tokio::join!(
-        crate::messagebox::poll_active_account_brc29_inbox(services),
-        crate::messagebox::poll_active_account_bnt_inbox(services),
-    );
+    let _ = crate::messagebox::poll_active_inboxes(services, crate::messagebox::InboxPollScope::All).await;
     services.notify_snapshot_changed();
     let chain_note = services.sync_now_async().await?;
     services.notify_snapshot_changed();
@@ -1932,18 +1915,26 @@ const MOVE_POLL_INTERVAL_MS: u64 = 1_000;
 const MAX_HOLDING_CONFLICTS: usize = 4;
 const MAX_MOVE_RESTARTS: usize = 2;
 
-/// Shared keep-alive HTTP client for BRC-249 holding reads/writes, release requests,
-/// and handover flushes. Per-request timeouts can still override the 10 s default.
-fn holding_http_client() -> Result<&'static reqwest::Client, String> {
+/// Shared pooled keep-alive HTTP client for wallet services (history, metadata,
+/// messagebox, swaps, chat, and previews). Pass per-request `.timeout(...)` on
+/// requests that need a shorter or longer deadline than the 30 s default.
+pub fn shared_http_client() -> Result<&'static reqwest::Client, String> {
     static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
     if let Some(c) = CLIENT.get() {
         return Ok(c);
     }
     let built = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(30))
         .build()
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| format!("HTTP client error: {e}"))?;
     Ok(CLIENT.get_or_init(|| built))
+}
+
+/// Shared keep-alive HTTP client for BRC-249 holding reads/writes, release requests,
+/// and handover flushes. Per-request timeouts can still override the 30 s default.
+fn holding_http_client() -> Result<&'static reqwest::Client, String> {
+    shared_http_client()
 }
 
 fn verify_compact_or_der_sig(pub_hex: &str, message: &[u8], sig_hex: &str) -> bool {
@@ -3455,6 +3446,51 @@ pub async fn reconcile_vault_holdings(services: &AppServices) {
     reconcile_vault_holdings_with_url(services, &history_base, None).await;
 }
 
+/// Shared spend guard combining local BRC-249 holding refusal check with gap-checked
+/// remote freshness (`ensure_holding_fresh`). Never prompts the user.
+pub async fn ensure_send_allowed(services: &AppServices) -> Result<(), String> {
+    if let Some(refusal) = services.active_account_spend_refusal() {
+        return Err(refusal);
+    }
+    ensure_holding_fresh(services).await
+}
+
+/// Synchronous wrapper around [`ensure_send_allowed`] safe to call from both
+/// Tokio runtime threads and plain OS threads.
+pub fn ensure_send_allowed_sync(services: &AppServices) -> Result<(), String> {
+    if let Some(refusal) = services.active_account_spend_refusal() {
+        return Err(refusal);
+    }
+    if tokio::runtime::Handle::try_current().is_ok() {
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                services
+                    .engine
+                    .runtime_handle()
+                    .block_on(ensure_holding_fresh(services))
+            })
+            .join()
+            .map_err(|_| "Holding guard check failed unexpectedly.".to_string())?
+        })
+    } else {
+        services
+            .engine
+            .runtime_handle()
+            .block_on(ensure_holding_fresh(services))
+    }
+}
+
+/// Fail closed when a broadcast verdict is `ProvenRejected`; `None` and other verdicts pass.
+pub fn reject_if_proven_rejected(
+    verdict: Option<&handcash_net::BroadcastVerdict>,
+    label: &str,
+) -> Result<(), String> {
+    if let Some(handcash_net::BroadcastVerdict::ProvenRejected { reason, .. }) = verdict {
+        return Err(format!("{label} broadcast rejected: {reason}"));
+    }
+    Ok(())
+}
+
 /// BRC-249 spend-path freshness guard (`src/wallet/accountMove.ts:ensureHoldingFresh`).
 /// Reads the active account's `holder.json` at most once per freshness gap, updates local
 /// holding, fails closed if held elsewhere, and marks `HoldingFreshness` checked when held
@@ -4451,15 +4487,12 @@ async fn sync_grow_only_journal_with_base(
 ) -> Result<JournalSyncOutcome, String> {
     let ik = identity_key.trim().to_ascii_lowercase();
     let url = journal_object_url(history_base, &ik, object);
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .build()
-        .map_err(|e| e.to_string())?;
+    let client = shared_http_client()?;
     let mut total_pulled = 0usize;
     for _ in 0..JOURNAL_CAS_ATTEMPTS {
         let get_headers =
             signed_identity_request_headers(key, "history", "GET", &url, "", &[], now_ms(), "", "", "")?;
-        let mut get_req = client.get(&url);
+        let mut get_req = client.get(&url).timeout(Duration::from_secs(10));
         for (k, v) in get_headers {
             get_req = get_req.header(k, v);
         }
@@ -7150,5 +7183,62 @@ mod tests {
             server.abort();
             let _ = std::fs::remove_dir_all(&dir);
         });
+    }
+
+    #[test]
+    fn ensure_send_allowed_and_reject_if_proven_rejected_guards() {
+        assert!(reject_if_proven_rejected(None, "Listing").is_ok());
+        assert!(reject_if_proven_rejected(
+            Some(&handcash_net::BroadcastVerdict::Accepted {
+                provider: "arcade".into(),
+                status_code: 200,
+            }),
+            "Listing",
+        )
+        .is_ok());
+        assert!(reject_if_proven_rejected(
+            Some(&handcash_net::BroadcastVerdict::Retryable {
+                reason: "timeout".into(),
+            }),
+            "Direct offer",
+        )
+        .is_ok());
+        let err = reject_if_proven_rejected(
+            Some(&handcash_net::BroadcastVerdict::ProvenRejected {
+                provider: "arcade".into(),
+                status_code: 400,
+                reason: "missing-inputs".into(),
+                conflict_txid: None,
+                conflict_outpoints: Vec::new(),
+            }),
+            "Direct offer",
+        )
+        .unwrap_err();
+        assert!(err.contains("Direct offer broadcast rejected"));
+        assert!(err.contains("missing-inputs"));
+
+        let dir = std::env::temp_dir().join(format!("hc-send-guard-{}", now_ms()));
+        let svc = AppServices::open_in(dir.clone(), true).unwrap();
+        let (sum, _) = svc.create_vault("guard", "Pass1234!", "test").unwrap();
+        // Held elsewhere must fail closed on both async and sync guards.
+        let rec_key = format!(
+            "handcash.brc249.holder.{}.{}",
+            sum.chain.to_ascii_lowercase(),
+            sum.account_index
+        );
+        let _ = svc.durable.set(
+            &rec_key,
+            &json!({
+                "holding": { "kind": "elsewhere", "seq": 2, "deviceId": "other-device" }
+            })
+            .to_string(),
+        );
+        let sync_res = ensure_send_allowed_sync(&svc);
+        if svc.active_account_spend_refusal().is_some() {
+            assert!(sync_res.is_err());
+            let async_res = svc.engine.runtime_handle().block_on(ensure_send_allowed(&svc));
+            assert!(async_res.is_err());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -755,7 +755,7 @@ impl HandCashTreeApp {
                 self.auth_form
                     .pending_backup_phrase
                     .as_deref()
-                    .and_then(|m| crate::ui::auth::issue_brc140_set_from_mnemonic(m).ok())
+                    .and_then(|m| crate::ui_helpers::issue_brc140_set_from_mnemonic(m).ok())
             } else {
                 None
             }
@@ -2019,9 +2019,8 @@ impl HandCashTreeApp {
         let wake = self.wake_handle.clone();
         let base_url = crate::health::PUBLIC_BRC_CLOUD_ORIGIN.to_string();
         svc.engine.runtime_handle().spawn(async move {
-            let client = reqwest::Client::builder()
-                .timeout(std::time::Duration::from_secs(8))
-                .build()
+            let client = crate::native_services::shared_http_client()
+                .cloned()
                 .unwrap_or_else(|_| reqwest::Client::new());
             if let Ok(glb) =
                 crate::handle_card_3d::fetch_handle_card_glb(&client, &base_url, &target, &ik).await
@@ -3127,7 +3126,7 @@ impl HandCashTreeApp {
                 use handcash_machines::send::{SendEdit, SendEditingState, SendEvent, SendState};
                 let to = self.send_draft.recipient.trim().to_string();
                 let raw_amt = self.send_draft.amount_sats.trim().to_string();
-                let parsed_fiat = crate::ui::send::parse_positive_fiat(&raw_amt);
+                let parsed_fiat = crate::ui_helpers::parse_positive_fiat(&raw_amt);
                 let amt = parsed_fiat
                     .and_then(|f| self.fx.fiat_to_coin_units(self.selected_coin, f, self.fiat_code));
                 let chain = self

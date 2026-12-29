@@ -799,10 +799,20 @@ pub fn import_brc38_json_authenticated(
                 let act_id = format!("tx:{txid}");
                 let dir = if is_outgoing { "out" } else { "in" };
                 tx.execute(
-                    "INSERT OR REPLACE INTO activity_view (
+                    "INSERT INTO activity_view (
                         activity_id, txid, kind, direction, satoshis, status,
                         title, counterparty, app_origin, sort_ts_ms
-                     ) VALUES (?1, ?2, 'tx', ?3, ?4, ?5, ?6, NULL, NULL, ?7)",
+                     ) VALUES (?1, ?2, 'tx', ?3, ?4, ?5, ?6, NULL, NULL, ?7)
+                     ON CONFLICT(activity_id) DO UPDATE SET
+                        txid = COALESCE(activity_view.txid, excluded.txid),
+                        kind = CASE WHEN activity_view.kind != '' THEN activity_view.kind ELSE excluded.kind END,
+                        direction = excluded.direction,
+                        satoshis = excluded.satoshis,
+                        status = CASE WHEN activity_view.status = 'mined' THEN 'mined' ELSE excluded.status END,
+                        title = CASE WHEN activity_view.title != '' THEN activity_view.title ELSE excluded.title END,
+                        counterparty = COALESCE(activity_view.counterparty, excluded.counterparty),
+                        app_origin = COALESCE(activity_view.app_origin, excluded.app_origin),
+                        sort_ts_ms = excluded.sort_ts_ms",
                     params![act_id, txid, dir, satoshis, status, description, ts],
                 )?;
                 stats.transactions += 1;
@@ -1694,6 +1704,57 @@ mod tests {
             .map(|r| r.txid)
             .collect();
         assert_eq!(due, vec![tx_live]);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn brc38_import_preserves_existing_activity_metadata_on_conflict() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("hc-brc38-act-preserve-{nanos}.sqlite3"));
+        let store = AccountStore::open(&path, 2).unwrap();
+        let txid = "77".repeat(32);
+        let act_id = format!("tx:{txid}");
+
+        store.with_writer(|conn| {
+            conn.execute(
+                "INSERT INTO activity_view (
+                    activity_id, txid, kind, direction, satoshis, status,
+                    title, counterparty, app_origin, sort_ts_ms
+                 ) VALUES (?1, ?2, 'payment', 'out', -500, 'mined', 'Coffee for Bob', '$bob', 'https://app.example', 1000)",
+                params![act_id, txid],
+            )?;
+            Ok(())
+        }).unwrap();
+
+        let doc = serde_json::json!({
+            "brc": 38,
+            "schema": "brc-38",
+            "tables": {
+                "transactions": [
+                    { "transactionId": 1, "txid": txid, "status": "unproven", "satoshis": -500, "description": "" }
+                ]
+            }
+        });
+        import_brc38_json(&store, &doc.to_string(), 2_000).unwrap();
+
+        let (kind, status, title, counterparty, app_origin): (String, String, String, Option<String>, Option<String>) =
+            store.with_writer(|conn| {
+                conn.query_row(
+                    "SELECT kind, status, title, counterparty, app_origin FROM activity_view WHERE activity_id = ?1",
+                    [&act_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                )
+                .map_err(Into::into)
+            }).unwrap();
+        assert_eq!(kind, "payment");
+        assert_eq!(status, "mined");
+        assert_eq!(title, "Coffee for Bob");
+        assert_eq!(counterparty.as_deref(), Some("$bob"));
+        assert_eq!(app_origin.as_deref(), Some("https://app.example"));
 
         let _ = std::fs::remove_file(&path);
     }

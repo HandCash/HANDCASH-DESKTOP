@@ -2589,16 +2589,13 @@ impl ScanEndpoints {
 }
 
 fn parse_retry_after_secs(header_value: Option<&str>) -> Option<Duration> {
-    let secs: u64 = header_value?.trim().parse().ok()?;
-    Some(Duration::from_secs(secs).min(WOC_RETRY_MAX_BACKOFF))
+    handcash_net::ExponentialBackoff::new(Duration::ZERO, WOC_RETRY_MAX_BACKOFF, 5)
+        .parse_retry_after_secs(header_value)
 }
 
 fn woc_backoff_delay(attempt: u32, base: Duration, retry_after: Option<Duration>) -> Duration {
-    if let Some(ra) = retry_after {
-        return ra.min(WOC_RETRY_MAX_BACKOFF);
-    }
-    let mult = 1u32.checked_shl(attempt.min(5)).unwrap_or(32);
-    base.saturating_mul(mult).min(WOC_RETRY_MAX_BACKOFF)
+    handcash_net::ExponentialBackoff::new(base, WOC_RETRY_MAX_BACKOFF, 5)
+        .delay_with_retry_after(attempt, retry_after)
 }
 
 fn pace_woc_request(gate: &Mutex<Option<Instant>>, min_spacing: Duration) {
@@ -2827,16 +2824,18 @@ impl SweepBroadcastError {
 }
 
 fn sweep_retry_backoff_ms(attempt_count: u32) -> i64 {
-    let mult = 1i64.checked_shl(attempt_count.min(6)).unwrap_or(64);
-    SWEEP_RETRY_BASE_MS.saturating_mul(mult).min(SWEEP_RETRY_MAX_MS)
+    handcash_net::ExponentialBackoff::new(
+        Duration::from_millis(SWEEP_RETRY_BASE_MS as u64),
+        Duration::from_millis(SWEEP_RETRY_MAX_MS as u64),
+        6,
+    )
+    .delay_for_attempt(attempt_count)
+    .as_millis()
+    .min(i64::MAX as u128) as i64
 }
 
 fn is_too_long_mempool_chain_error(err: &str) -> bool {
-    let low = err.to_ascii_lowercase();
-    low.contains("too-long-mempool-chain")
-        || low.contains("too many unconfirmed ancestors")
-        || low.contains("ancestor limit")
-        || low.contains("mempool chain")
+    handcash_net::is_too_long_mempool_chain_error(err)
 }
 
 fn is_permanent_invalid_broadcast_error(err: &str) -> bool {
@@ -2865,27 +2864,11 @@ fn is_permanent_invalid_broadcast_error(err: &str) -> bool {
 }
 
 fn is_already_known_tx_body(body: &str) -> bool {
-    let low = body.to_ascii_lowercase();
-    low.contains("txn-already-known")
-        || low.contains("txn-already-in-mempool")
-        || low.contains("already in mempool")
-        || low.contains("already known")
+    handcash_net::is_already_known_tx_body(body)
 }
 
 fn is_missing_or_spent_broadcast_error(err: &str) -> bool {
-    let low = err.to_ascii_lowercase();
-    low.contains("missing inputs")
-        || low.contains("missing-inputs")
-        || low.contains("missingorspent")
-        || low.contains("bad-txns-inputs-missingorspent")
-        || low.contains("bad-txns-inputs-spent")
-        || low.contains("utxo_spent")
-        || low.contains("txn-mempool-conflict")
-        || low.contains("already spent")
-        || low.contains("already-spent")
-        || low.contains("inputs spent")
-        || low.contains("has no output")
-        || low.contains("parent rejected")
+    handcash_net::is_missing_or_spent_broadcast_error(err)
 }
 
 fn is_script_or_signature_broadcast_error(err: &str) -> bool {

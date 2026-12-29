@@ -54,26 +54,7 @@ fn parse_byte_array(val: Option<&Value>) -> Result<Vec<u8>, String> {
 /// Cooperative BRC-249 holding guard for Solana bridge signing (`HC-S25-04`).
 /// Enforces local + gap-checked holding without manual UI prompts.
 fn enforce_solana_holding_guard(services: &AppServices) -> Result<(), String> {
-    if let Some(refusal) = services.active_account_spend_refusal() {
-        return Err(refusal);
-    }
-    if tokio::runtime::Handle::try_current().is_ok() {
-        std::thread::scope(|s| {
-            s.spawn(|| {
-                services
-                    .engine
-                    .runtime_handle()
-                    .block_on(crate::native_services::ensure_holding_fresh(services))
-            })
-            .join()
-            .map_err(|_| "Holding guard check failed unexpectedly.".to_string())?
-        })
-    } else {
-        services
-            .engine
-            .runtime_handle()
-            .block_on(crate::native_services::ensure_holding_fresh(services))
-    }
+    crate::native_services::ensure_send_allowed_sync(services)
 }
 
 /// Decode and validate a serialized Solana transaction and verify that `kp` is a

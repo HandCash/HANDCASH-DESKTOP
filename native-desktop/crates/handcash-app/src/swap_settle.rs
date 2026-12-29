@@ -1282,10 +1282,7 @@ pub struct SettleEndpoints {
 }
 
 fn http_client() -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
-        .timeout(Duration::from_secs(15))
-        .build()
-        .map_err(|e| format!("HTTP client failed: {e}"))
+    crate::native_services::shared_http_client().cloned()
 }
 
 fn phase_from_str(s: Option<&str>) -> SwapSettleState {

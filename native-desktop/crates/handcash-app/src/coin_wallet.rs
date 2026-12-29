@@ -165,6 +165,8 @@ pub struct StoredCoinPayment {
     pub attempts: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_retry_at_ms: Option<i64>,
 }
 
 fn default_sent() -> String {
@@ -567,21 +569,26 @@ pub async fn refresh_coin_wallet(
     let tip_height = client.tip_height(coin).await.unwrap_or(0);
     let needed = coin_confirmations(coin);
     // Refresh unconfirmed payment confirmation statuses without holding the store lock across .await.
-    let unconfirmed_payments: Vec<(String, String, String)> = read_coin_state(services, &summary, coin)
-        .payments
-        .iter()
-        .filter(|(_, p)| p.confirmed != Some(true))
-        .map(|(k, p)| (k.clone(), p.status.clone(), p.hex.clone()))
-        .collect();
+    const MAX_COIN_REBROADCAST_ATTEMPTS: u32 = 8;
+    let now_before_rebroadcast = now_ms();
+    let unconfirmed_payments: Vec<(String, String, String, u32, Option<i64>)> =
+        read_coin_state(services, &summary, coin)
+            .payments
+            .iter()
+            .filter(|(_, p)| p.confirmed != Some(true))
+            .map(|(k, p)| (k.clone(), p.status.clone(), p.hex.clone(), p.attempts, p.next_retry_at_ms))
+            .collect();
     let mut confirmed_txids = Vec::<String>::new();
     let mut sent_txids = Vec::<String>::new();
     let mut rebroadcast_errors = Vec::<(String, String)>::new();
-    for (txid, status, raw_hex) in unconfirmed_payments {
+    for (txid, status, raw_hex, attempts, next_retry_at_ms) in unconfirmed_payments {
+        let retry_due = attempts < MAX_COIN_REBROADCAST_ATTEMPTS
+            && next_retry_at_ms.is_none_or(|due| now_before_rebroadcast >= due);
         match client.tx_status(coin, &txid).await {
             Ok(st) if st.confirmed => confirmed_txids.push(txid),
             Ok(_) if status == "broadcasting" => sent_txids.push(txid),
             Ok(_) => {}
-            Err(_) if status == "broadcasting" && !raw_hex.is_empty() => {
+            Err(_) if status == "broadcasting" && !raw_hex.is_empty() && retry_due => {
                 match client.broadcast(coin, &raw_hex).await {
                     Ok(_) => sent_txids.push(txid),
                     Err(e) => rebroadcast_errors.push((txid, e)),
@@ -693,18 +700,31 @@ pub async fn refresh_coin_wallet(
                 p.confirmed = Some(true);
                 p.status = "sent".into();
                 p.last_error = None;
+                p.next_retry_at_ms = None;
             }
         }
         for txid in &sent_txids {
             if let Some(p) = state.payments.get_mut(txid) {
                 p.status = "sent".into();
                 p.last_error = None;
+                p.next_retry_at_ms = None;
             }
         }
+        let rebroadcast_backoff = handcash_net::ExponentialBackoff::new(
+            std::time::Duration::from_secs(30),
+            std::time::Duration::from_secs(1_800),
+            6,
+        );
         for (txid, err) in &rebroadcast_errors {
             if let Some(p) = state.payments.get_mut(txid) {
+                let prev_attempt = p.attempts;
                 p.attempts = p.attempts.saturating_add(1);
                 p.last_error = Some(err.clone());
+                let delay_ms = rebroadcast_backoff
+                    .delay_for_attempt(prev_attempt)
+                    .as_millis()
+                    .min(i64::MAX as u128) as i64;
+                p.next_retry_at_ms = Some(now.saturating_add(delay_ms));
             }
         }
         Ok(state.clone())
@@ -948,11 +968,8 @@ pub async fn send_coin_payment_async(
         );
         let notified = if let Ok(sealed) = seal_peer_message(&root, peer_ik, &notice_body) {
             let base = default_messagebox_base(services);
-            if let Ok(http) = reqwest::Client::builder()
-                .timeout(std::time::Duration::from_secs(15))
-                .build()
-            {
-                send_message(&http, &base, &root, peer_ik, COIN_PAYMENT_BOX, &sealed).await
+            if let Ok(http) = crate::native_services::shared_http_client() {
+                send_message(http, &base, &root, peer_ik, COIN_PAYMENT_BOX, &sealed).await
             } else {
                 false
             }
@@ -1066,11 +1083,8 @@ pub async fn poll_coin_payment_box(
     let base = messagebox_base_override
         .map(ToString::to_string)
         .unwrap_or_else(|| default_messagebox_base(services));
-    let http = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(15))
-        .build()
-        .map_err(|e| e.to_string())?;
-    let msgs = list_messages(&http, &base, &root, COIN_PAYMENT_BOX)
+    let http = crate::native_services::shared_http_client()?;
+    let msgs = list_messages(http, &base, &root, COIN_PAYMENT_BOX)
         .await
         .ok_or_else(|| "Failed to list coin-payment inbox".to_string())?;
     if msgs.is_empty() {

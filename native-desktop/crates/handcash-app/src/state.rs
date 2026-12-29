@@ -4497,10 +4497,7 @@ impl AppServices {
                 crate::coin_wallet::refresh_all_coin_wallets(&svc),
             );
             if svc.active_account_spend_refusal().is_none() {
-                let (_, _) = tokio::join!(
-                    crate::messagebox::poll_active_account_brc29_inbox(&svc),
-                    crate::messagebox::poll_active_account_bnt_inbox(&svc),
-                );
+                let _ = crate::messagebox::poll_active_inboxes(&svc, crate::messagebox::InboxPollScope::Payments).await;
                 let _ = svc.sync_now_async().await;
             }
         });
@@ -11708,10 +11705,7 @@ impl AppServices {
                     if !still_same() {
                         return;
                     }
-                    let (_, _) = tokio::join!(
-                        crate::messagebox::poll_active_account_brc29_inbox(&svc),
-                        crate::messagebox::poll_active_account_bnt_inbox(&svc),
-                    );
+                    let _ = crate::messagebox::poll_active_inboxes(&svc, crate::messagebox::InboxPollScope::Payments).await;
                     if still_same() {
                         let _ = svc.sync_now_async().await;
                     }

@@ -42,6 +42,13 @@ const SELLER_SIGHASH_BYTE: u8 = (SIGHASH_SINGLE | SIGHASH_ANYONECANPAY | SIGHASH
 const BRC29_PROTOCOL: (u8, &str) = (2, "3241645161d8");
 const DIRECT_OFFERS_KEY_PREFIX: &str = "handcash.directOffers.v1";
 
+fn ensure_offer_broadcast_accepted(
+    verdict: Option<&handcash_net::BroadcastVerdict>,
+) -> Result<(), DirectOfferRefusal> {
+    crate::native_services::reject_if_proven_rejected(verdict, "Direct offer")
+        .map_err(|msg| DirectOfferRefusal::new("BROADCAST_REJECTED", msg))
+}
+
 #[derive(Debug, Clone)]
 pub struct DirectOfferRefusal {
     pub code: &'static str,
@@ -1247,7 +1254,7 @@ pub fn create_direct_offer(
 
     let sent = services.engine.runtime_handle().block_on(async {
         let _ = services.seed_engine_from_toolbox_if_empty(summary).await;
-        crate::native_services::ensure_holding_fresh(services)
+        crate::native_services::ensure_send_allowed(services)
             .await
             .map_err(|e| e.to_string())?;
         services
@@ -1323,6 +1330,11 @@ pub fn create_direct_offer(
     push_script_data(&mut seller_unlock, &sig);
     let seller_unlock_hex = encode_hex(&seller_unlock);
 
+    // Commit direct offer listing ONLY after an accepted (non-rejected) broadcast verdict (`HC-S22-01`).
+    if let Err(r) = ensure_offer_broadcast_accepted(sent.broadcast_verdict.as_ref()) {
+        return r.to_reply();
+    }
+
     if let Err(r) = verify_seller_0xc3_unlock(
         &sent.txid,
         0,
@@ -1332,11 +1344,6 @@ pub fn create_direct_offer(
         &price_script,
     ) {
         return r.to_reply();
-    }
-
-    // Commit direct offer listing ONLY after an accepted (non-rejected) broadcast verdict (`HC-S22-01`).
-    if let Some(handcash_net::BroadcastVerdict::ProvenRejected { reason, .. }) = &sent.broadcast_verdict {
-        return DirectOfferRefusal::new("BROADCAST_REJECTED", format!("Direct offer broadcast rejected: {reason}")).to_reply();
     }
 
     // Update durable BNT ledger atomically: mark spent inputs, add listed lot in direct-offers and optional change in filing.
@@ -3398,5 +3405,21 @@ mod tests {
         let _ = headers;
         svc.lock();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn proven_rejected_blocks_direct_offer_before_unlock_verify() {
+        let rejected = handcash_net::BroadcastVerdict::ProvenRejected {
+            provider: "arcade".into(),
+            status_code: 466,
+            reason: "missing input".into(),
+            conflict_txid: None,
+            conflict_outpoints: vec![],
+        };
+        let err = ensure_offer_broadcast_accepted(Some(&rejected))
+            .expect_err("ProvenRejected must block direct offer before unlock verification");
+        assert_eq!(err.code, "BROADCAST_REJECTED");
+        assert!(err.message.contains("missing input"));
+        assert!(ensure_offer_broadcast_accepted(None).is_ok());
     }
 }

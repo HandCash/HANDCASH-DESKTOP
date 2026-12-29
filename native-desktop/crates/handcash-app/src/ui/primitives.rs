@@ -198,62 +198,7 @@ pub fn MiddleEllipsisName(label: String, #[props(default)] class: Option<String>
 // Profile identicon / fingerprint / avatar
 // ---------------------------------------------------------------------------
 
-/// TS `profileFingerprint` (`src/wallet/issuerTrust.ts`).
-#[derive(Clone, Debug, PartialEq)]
-pub struct ProfileFingerprintData {
-    pub hue: u32,
-    pub cells: [bool; 25],
-    pub short: String,
-}
-
-pub fn profile_fingerprint(id: &str) -> ProfileFingerprintData {
-    let digest = Sha256::digest(id.as_bytes());
-    let bit = |i: usize| (digest[1 + (i >> 3)] >> (i & 7)) & 1 == 1;
-    let mut cells = [false; 25];
-    for row in 0..5 {
-        for col in 0..5usize {
-            cells[row * 5 + col] = bit(row * 3 + col.min(4 - col));
-        }
-    }
-    let hue = ((digest[0] as f64) / 256.0 * 360.0).round() as u32;
-    let chars: Vec<char> = id.chars().collect();
-    let short = if chars.len() > 12 {
-        format!(
-            "{}…{}",
-            chars[..6].iter().collect::<String>(),
-            chars[chars.len() - 4..].iter().collect::<String>()
-        )
-    } else {
-        id.to_string()
-    };
-    ProfileFingerprintData { hue, cells, short }
-}
-
-/// Convert HSL (hue in degrees 0..360, s/l in 0..100) to `#rrggbb` hex so inline SVGs
-/// render identically across `resvg`/`usvg`, `aeon-native`, and WebViews.
-pub fn hsl_to_hex(hue_deg: u32, sat_pct: f64, light_pct: f64) -> String {
-    let h = (hue_deg % 360) as f64;
-    let s = (sat_pct / 100.0).clamp(0.0, 1.0);
-    let l = (light_pct / 100.0).clamp(0.0, 1.0);
-    let c = (1.0 - (2.0 * l - 1.0).abs()) * s;
-    let x = c * (1.0 - ((h / 60.0) % 2.0 - 1.0).abs());
-    let m = l - c / 2.0;
-    let (r1, g1, b1) = match h as u32 {
-        0..=59 => (c, x, 0.0),
-        60..=119 => (x, c, 0.0),
-        120..=179 => (0.0, c, x),
-        180..=239 => (0.0, x, c),
-        240..=299 => (x, 0.0, c),
-        _ => (c, 0.0, x),
-    };
-    let to_u8 = |v: f64| ((v + m).clamp(0.0, 1.0) * 255.0).round() as u8;
-    format!("#{:02x}{:02x}{:02x}", to_u8(r1), to_u8(g1), to_u8(b1))
-}
-
-/// Deterministic `(plate_hex, ink_hex)` palette matching `ProfileIdenticon`.
-pub fn identicon_colors(hue: u32) -> (String, String) {
-    (hsl_to_hex(hue, 48.0, 91.0), hsl_to_hex(hue, 62.0, 40.0))
-}
+pub use crate::ui_helpers::{hsl_to_hex, identicon_colors, profile_fingerprint, ProfileFingerprintData};
 
 /// TS `ProfileIdenticon`: 5×5 mirrored grid on a tinted plate.
 #[component]

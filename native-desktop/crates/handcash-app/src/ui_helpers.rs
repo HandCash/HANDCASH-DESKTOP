@@ -690,6 +690,204 @@ pub struct ImportedSourceView {
     pub last_sweep_summary: Option<String>,
 }
 
+/// TS `profileFingerprint` (`src/wallet/issuerTrust.ts`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProfileFingerprintData {
+    pub hue: u32,
+    pub cells: [bool; 25],
+    pub short: String,
+}
+
+pub fn profile_fingerprint(id: &str) -> ProfileFingerprintData {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(id.as_bytes());
+    let bit = |i: usize| (digest[1 + (i >> 3)] >> (i & 7)) & 1 == 1;
+    let mut cells = [false; 25];
+    for row in 0..5 {
+        for col in 0..5usize {
+            cells[row * 5 + col] = bit(row * 3 + col.min(4 - col));
+        }
+    }
+    let hue = ((digest[0] as f64) / 256.0 * 360.0).round() as u32;
+    let chars: Vec<char> = id.chars().collect();
+    let short = if chars.len() > 12 {
+        format!(
+            "{}…{}",
+            chars[..6].iter().collect::<String>(),
+            chars[chars.len() - 4..].iter().collect::<String>()
+        )
+    } else {
+        id.to_string()
+    };
+    ProfileFingerprintData { hue, cells, short }
+}
+
+/// Convert HSL (hue in degrees 0..360, s/l in 0..100) to `#rrggbb` hex so inline SVGs
+/// render identically across `resvg`/`usvg`, `aeon-native`, and WebViews.
+pub fn hsl_to_hex(hue_deg: u32, sat_pct: f64, light_pct: f64) -> String {
+    let h = (hue_deg % 360) as f64;
+    let s = (sat_pct / 100.0).clamp(0.0, 1.0);
+    let l = (light_pct / 100.0).clamp(0.0, 1.0);
+    let c = (1.0 - (2.0 * l - 1.0).abs()) * s;
+    let x = c * (1.0 - ((h / 60.0) % 2.0 - 1.0).abs());
+    let m = l - c / 2.0;
+    let (r1, g1, b1) = match h as u32 {
+        0..=59 => (c, x, 0.0),
+        60..=119 => (x, c, 0.0),
+        120..=179 => (0.0, c, x),
+        180..=239 => (0.0, x, c),
+        240..=299 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    let to_u8 = |v: f64| ((v + m).clamp(0.0, 1.0) * 255.0).round() as u8;
+    format!("#{:02x}{:02x}{:02x}", to_u8(r1), to_u8(g1), to_u8(b1))
+}
+
+/// Deterministic `(plate_hex, ink_hex)` palette matching `ProfileIdenticon`.
+pub fn identicon_colors(hue: u32) -> (String, String) {
+    (hsl_to_hex(hue, 48.0, 91.0), hsl_to_hex(hue, 62.0, 40.0))
+}
+
+pub fn parse_positive_fiat(raw: &str) -> Option<f64> {
+    let mut s = raw.trim();
+    if let Some(first) = s.chars().next() {
+        if matches!(
+            first,
+            '$' | '€' | '£' | '¥' | '₹' | '₩' | '₽' | '₺' | '₴' | '₫' | '฿' | '₱' | '₦' | '₪' | '¢'
+        ) {
+            s = s[first.len_utf8()..].trim_start();
+        }
+    }
+    let normalized = crate::multicoin::normalize_decimal_input(s)?;
+    normalized
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite() && *v > 0.0)
+}
+
+/// Strictly follows AGENTS.md authenticity order:
+/// only complete BRC-150 proofs display as verified; indexer/marker claims stay `unproven`.
+pub fn authenticity_display(status: &str) -> (&'static str, &'static str) {
+    match status.trim().to_ascii_lowercase().as_str() {
+        "brc150" | "proven_brc150" | "brc156" => ("Verified · 1sat", "brc150"),
+        "verifying" | "pending" => ("Verifying…", "verifying"),
+        "invalid" => ("Cannot be verified", "unproven"),
+        _ => ("Unverified identity", "unproven"),
+    }
+}
+
+/// An item is ready to display when it has a verified BRC-150 proof, artwork, attribution/metadata,
+/// or a non-empty name. Completely empty unscanned placeholders stay hidden behind the pending counter.
+pub fn is_item_ready_for_display(
+    item: &crate::state::ItemCardRow,
+    snap: &crate::state::WalletSnapshot,
+) -> bool {
+    if authenticity_display(&item.authenticity_status).1 == "brc150" {
+        return true;
+    }
+    if item.art_blob_hash.is_some() {
+        return true;
+    }
+    if snap
+        .item_art
+        .get(&item.outpoint)
+        .is_some_and(|src| !src.trim().is_empty())
+    {
+        return true;
+    }
+    if item
+        .issuer_key
+        .as_deref()
+        .is_some_and(|k| !k.trim().is_empty())
+    {
+        return true;
+    }
+    if snap.item_meta.get(&item.outpoint).is_some_and(|m| {
+        m.signer.is_some()
+            || m.app.is_some()
+            || m.collection_id.is_some()
+            || m.content.is_some()
+    }) {
+        return true;
+    }
+    !item.name.trim().is_empty()
+}
+
+/// Whether `item` is still awaiting its initial background BRC-150 / artwork scan.
+/// Items that are already displayable or that have already been attempted by the scanner
+/// (carrying a non-placeholder `authenticity_reason` or `invalid` status) are no longer
+/// counted as pending scan, preventing the banner from getting stuck on unprovable rows.
+pub fn is_item_pending_scan(
+    item: &crate::state::ItemCardRow,
+    snap: &crate::state::WalletSnapshot,
+) -> bool {
+    if is_item_ready_for_display(item, snap) {
+        return false;
+    }
+    let status = item.authenticity_status.trim();
+    if status.eq_ignore_ascii_case("invalid") {
+        return false;
+    }
+    if status.eq_ignore_ascii_case("pending") || status.eq_ignore_ascii_case("verifying") {
+        return true;
+    }
+    matches!(
+        item.authenticity_reason.as_deref().map(str::trim),
+        None | Some("")
+            | Some("pending")
+            | Some("verifying")
+            | Some("imported_brc38")
+            | Some("overlay_hydrating")
+            | Some("replayed_custody_journal")
+    )
+}
+
+/// Total items still awaiting background scan: unattempted unready rows in the loaded snapshot
+/// plus any unloaded rows beyond the snapshot page cap.
+pub fn pending_scan_count_for_snapshot(snap: &crate::state::WalletSnapshot) -> u64 {
+    let pending_in_snap = snap
+        .items
+        .iter()
+        .filter(|item| is_item_pending_scan(item, snap))
+        .count() as u64;
+    let unloaded = snap.items_total.saturating_sub(snap.items.len() as u64);
+    pending_in_snap.saturating_add(unloaded)
+}
+
+/// Derive a standalone 2-of-3 BRC-140 slice set from a mnemonic when `CreateKeysBackupPanel`
+/// is rendered outside an unlocked `AppServices` context.
+pub fn issue_brc140_set_from_mnemonic(
+    mnemonic: &str,
+) -> Result<handcash_primitives::brc140::Brc140IssuedSet, String> {
+    use handcash_primitives::brc140::{
+        create_brc140_shares, BRC140_DEFAULT_THRESHOLD, BRC140_DEFAULT_TOTAL,
+    };
+    use handcash_primitives::keys::MnemonicScheme;
+    let unlocked = handcash_primitives::vault::restore_vault_from_mnemonic(
+        "",
+        mnemonic,
+        "",
+        "temp-brc140-preview-wrap",
+        "main",
+        MnemonicScheme::Brc157,
+    )
+    .map_err(|e| e.to_string())?;
+    let split = create_brc140_shares(
+        unlocked.master.key_hex(),
+        BRC140_DEFAULT_THRESHOLD,
+        BRC140_DEFAULT_TOTAL,
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(handcash_primitives::brc140::Brc140IssuedSet {
+        threshold: split.threshold,
+        total_shares: split.total_shares,
+        shares: split.shares.clone(),
+        integrity: split.integrity.clone(),
+        issued_at: crate::state::now_ms(),
+        origin: "issued".into(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -292,6 +292,14 @@ fn json_reply(status: u16, value: Value) -> BridgeReply {
     }
 }
 
+fn ensure_listing_broadcast_accepted(
+    verdict: Option<&handcash_net::BroadcastVerdict>,
+    label: &str,
+) -> Result<(), BridgeReply> {
+    crate::native_services::reject_if_proven_rejected(verdict, label)
+        .map_err(|msg| err_reply(400, "MARKET_LISTING_REJECTED", &msg))
+}
+
 fn err_reply(status: u16, code: &str, description: &str) -> BridgeReply {
     json_reply(
         status,
@@ -1525,7 +1533,7 @@ pub fn purchase_market_listing(
         ));
         services.engine.block_on(async {
             let _ = services.seed_engine_from_toolbox_if_empty(summary).await;
-            crate::native_services::ensure_holding_fresh(services).await?;
+            crate::native_services::ensure_send_allowed(services).await?;
             services
                 .engine
                 .purchase_token_market_listing(
@@ -1560,7 +1568,7 @@ pub fn purchase_market_listing(
     } else {
         services.engine.block_on(async {
             let _ = services.seed_engine_from_toolbox_if_empty(summary).await;
-            crate::native_services::ensure_holding_fresh(services).await?;
+            crate::native_services::ensure_send_allowed(services).await?;
             services
                 .engine
                 .purchase_market_listing(
@@ -2641,6 +2649,11 @@ pub fn create_market_listing_advert(
         }
     };
 
+    // Pre-sign settlement unlocks ONLY after an accepted (non-rejected) broadcast verdict.
+    if let Err(reply) = ensure_listing_broadcast_accepted(sent.broadcast_verdict.as_ref(), "Market listing") {
+        return reply;
+    }
+
     // 4. Pre-sign list-time settlement unlocks (ordinal-v2, SINGLE|ANYONECANPAY).
     let settlement_unlocks = match build_market_settlement_unlocks(
         &sent.txid,
@@ -3164,6 +3177,11 @@ fn create_token_market_listing_advert(
             return err_reply(400, code, &err);
         }
     };
+
+    // Pre-sign settlement unlocks and mutate the BNT/IPT ledger ONLY after an accepted broadcast verdict.
+    if let Err(reply) = ensure_listing_broadcast_accepted(sent.broadcast_verdict.as_ref(), "Market token listing") {
+        return reply;
+    }
 
     let settlement_unlocks = match build_token_market_settlement_unlocks(
         &sent.txid,
@@ -5131,5 +5149,31 @@ mod tests {
 
         svc.lock();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn proven_rejected_blocks_market_listing_before_signing() {
+        let rejected = handcash_net::BroadcastVerdict::ProvenRejected {
+            provider: "arcade".into(),
+            status_code: 466,
+            reason: "double spend".into(),
+            conflict_txid: None,
+            conflict_outpoints: vec![],
+        };
+        let err = ensure_listing_broadcast_accepted(Some(&rejected), "Market listing")
+            .expect_err("ProvenRejected must block listing before signing/ledger mutation");
+        assert_eq!(err.status, 400);
+        assert!(err.body.contains("MARKET_LISTING_REJECTED"));
+        assert!(err.body.contains("double spend"));
+
+        assert!(ensure_listing_broadcast_accepted(None, "Market listing").is_ok());
+        assert!(ensure_listing_broadcast_accepted(
+            Some(&handcash_net::BroadcastVerdict::Accepted {
+                provider: "arcade".into(),
+                status_code: 200,
+            }),
+            "Market token listing"
+        )
+        .is_ok());
     }
 }
