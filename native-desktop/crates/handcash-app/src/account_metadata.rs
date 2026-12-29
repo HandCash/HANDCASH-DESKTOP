@@ -2891,14 +2891,16 @@ pub fn fit_account_metadata_for_upload_with_report(
     notes.push("dropped aux caches".into());
     // Keep recent activity entries if possible; only shrink further when still oversized.
     if raw_json_len(&doc) > max_raw_bytes {
-        if let Some(ref mut act) = doc.activity {
-            while !act.is_empty() && raw_json_len(&doc) > max_raw_bytes {
+        while doc.activity.as_ref().is_some_and(|a| !a.is_empty())
+            && raw_json_len(&doc) > max_raw_bytes
+        {
+            if let Some(ref mut act) = doc.activity {
                 let next_len = act.len() / 2;
                 act.truncate(next_len);
             }
-            if act.is_empty() {
-                doc.activity = None;
-            }
+        }
+        if doc.activity.as_ref().is_some_and(Vec::is_empty) {
+            doc.activity = None;
         }
     }
     let new_act = doc.activity.as_ref().map(Vec::len).unwrap_or(0);

@@ -779,7 +779,7 @@ pub fn authenticity_display(status: &str) -> (&'static str, &'static str) {
 /// An item is ready to display when it has a verified BRC-150 proof, artwork, attribution/metadata,
 /// or a non-empty name. Completely empty unscanned placeholders stay hidden behind the pending counter.
 pub fn is_item_ready_for_display(
-    item: &crate::state::ItemCardRow,
+    item: &handcash_storage::ItemCardRow,
     snap: &crate::state::WalletSnapshot,
 ) -> bool {
     if authenticity_display(&item.authenticity_status).1 == "brc150" {
@@ -818,7 +818,7 @@ pub fn is_item_ready_for_display(
 /// (carrying a non-placeholder `authenticity_reason` or `invalid` status) are no longer
 /// counted as pending scan, preventing the banner from getting stuck on unprovable rows.
 pub fn is_item_pending_scan(
-    item: &crate::state::ItemCardRow,
+    item: &handcash_storage::ItemCardRow,
     snap: &crate::state::WalletSnapshot,
 ) -> bool {
     if is_item_ready_for_display(item, snap) {

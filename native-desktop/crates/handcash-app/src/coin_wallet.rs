@@ -258,6 +258,7 @@ fn apply_wltc_migration_from_raw(legacy_raw: Option<&str>, state: &mut StoredCoi
                         at: w.get("at").and_then(Value::as_i64).unwrap_or_else(now_ms),
                         attempts: w.get("attempts").and_then(Value::as_u64).unwrap_or(0) as u32,
                         last_error: w.get("lastError").and_then(Value::as_str).map(ToString::to_string),
+                        next_retry_at_ms: None,
                     };
                     if let Some(ref ch) = payment.change {
                         let ck = format!("{txid}:{}", ch.vout);
@@ -471,6 +472,7 @@ pub fn reserve_coin_utxos_pre_broadcast(
                 at: now_ms(),
                 attempts: 1,
                 last_error: None,
+                next_retry_at_ms: None,
             },
         );
         Ok(())
@@ -1015,6 +1017,7 @@ pub async fn send_coin_payment_async(
         at: now_ms(),
         attempts: 1,
         last_error: None,
+        next_retry_at_ms: None,
     };
     let change_coin = change.as_ref().map(|ch| {
         (

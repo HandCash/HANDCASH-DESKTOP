@@ -1058,11 +1058,7 @@ fn project_child(
                             .is_some_and(|n| !n.is_void() && !n.is_acked());
                         let can_cpfp = crate::activity_display::activity_can_cpfp(row, meta);
                         let has_cpfp_anchor = can_cpfp && vm.services.can_cpfp_tx(txid);
-<<<<<<< HEAD
-                        let can_rebroadcast = crate::ui::activity::activity_can_rebroadcast(row, meta);
-=======
                         let can_rebroadcast = crate::activity_display::activity_can_rebroadcast(row, meta);
->>>>>>> b5034269 (Execute Phases 2–5 wallet plan)
                         if can_cpfp || can_rebroadcast || can_resend_notice {
                             let btn_row = b
                                 .div(panel)

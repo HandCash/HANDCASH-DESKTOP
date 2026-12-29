@@ -2428,19 +2428,6 @@ pub(crate) async fn send_delivery_receipt(
     let Ok(sealed) = seal_peer_message(root, &peer, &wire, &iso_utc_from_ms(now_ms())) else {
         return false;
     };
-<<<<<<< HEAD
-    let Ok(client) = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .build()
-    else {
-        return false;
-    };
-    let fallback = default_messagebox_base(services);
-    let base_url = resolve_peer_messagebox_base_for_recipient(services, &client, None, &peer, &fallback).await;
-    let sent = send_message(&client, &base_url, root, &peer, "inbox", &sealed).await;
-    if !sent && base_url != fallback {
-        return send_message(&client, &fallback, root, &peer, "inbox", &sealed).await;
-=======
     let Ok(client) = crate::native_services::shared_http_client() else {
         return false;
     };
@@ -2449,7 +2436,6 @@ pub(crate) async fn send_delivery_receipt(
     let sent = send_message(client, &base_url, root, &peer, "inbox", &sealed).await;
     if !sent && base_url != fallback {
         return send_message(client, &fallback, root, &peer, "inbox", &sealed).await;
->>>>>>> b5034269 (Execute Phases 2–5 wallet plan)
     }
     sent
 }
@@ -2501,31 +2487,20 @@ pub async fn deliver_stored_asset_notice(
         record_asset_notice_failure(services, chain, own_ik, &notice.txid, "seal failed", now_ms());
         return false;
     };
-<<<<<<< HEAD
-    let Ok(client) = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .build()
-    else {
-=======
     let Ok(client) = crate::native_services::shared_http_client() else {
->>>>>>> b5034269 (Execute Phases 2–5 wallet plan)
         return false;
     };
     let fallback = default_messagebox_base(services);
     let base_url = resolve_peer_messagebox_base_for_recipient(
         services,
-<<<<<<< HEAD
-        &client,
-=======
         client,
->>>>>>> b5034269 (Execute Phases 2–5 wallet plan)
         notice.messagebox.as_deref(),
         &notice.recipient_identity_key,
         &fallback,
     )
     .await;
     let mut ok = send_message(
-        &client,
+        client,
         &base_url,
         sender_root,
         &notice.recipient_identity_key,
@@ -2535,7 +2510,7 @@ pub async fn deliver_stored_asset_notice(
     .await;
     if !ok && base_url != fallback {
         ok = send_message(
-            &client,
+            client,
             &fallback,
             sender_root,
             &notice.recipient_identity_key,
@@ -4824,12 +4799,6 @@ pub async fn flush_pending_brc29_payment_notices_with_options(
                     }
                     // Once HTTP 2xx succeeded without recipient ACK, allow at most ONE gentle
                     // auto-resend after 24 h so legacy wallets that don't emit receipts aren't spammed.
-<<<<<<< HEAD
-                    if !n.auto_resent_after_delivery {
-                        if let Some(del_ms) = n.delivered_at_ms {
-                            if now.saturating_sub(del_ms) >= UNACKED_AUTO_RESEND_DELAY_MS {
-                                return Some((n, true));
-=======
                     // Honor durable backoff if a previous auto-resend attempt failed.
                     if !n.auto_resent_after_delivery {
                         if let Some(del_ms) = n.delivered_at_ms {
@@ -4838,7 +4807,6 @@ pub async fn flush_pending_brc29_payment_notices_with_options(
                                 if force_retry || due {
                                     return Some((n, true));
                                 }
->>>>>>> b5034269 (Execute Phases 2–5 wallet plan)
                             }
                         }
                     }
