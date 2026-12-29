@@ -1,5 +1,11 @@
 # Changelog
 
+## [2.3.1] - 2026-12-29
+
+### Fixed
+
+- **BRC-29 / Candy Cane incoming delivery & tx recovery:** Merged `b91eab4a` (`messagebox.rs`, `native_services.rs`), adding owed-journal notice collection, automatic sender-side BRC-29 payment notice retry/flush on `recompose_wallet`, 413 provenance-stripping fallback for item notices, BRC-29 metadata export, and BRC-29 derived output recovery in `recover_from_tx_async`.
+
 ## [2.3.0] - 2026-12-29
 
 ### Changed
