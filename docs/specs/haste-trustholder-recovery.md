@@ -143,22 +143,22 @@ idle → otpVerified → waiting (7d) → ready (now >= release_at) → claimed 
    - After `7d` with no cancel and no `device-returned`, the new device claims both sealed shares, decrypts locally with `sk_rec_1` and `sk_rec_2`, and calls `recover_root_key_from_brc140_shares([S1, S2])`.
    - Client verifies `integrity` and `authorityPubKey`, seals `root_key` into local OS keychain, restores BRC-39 history (`recomposeWallet`), and prompts rotation to a fresh split.
 
-## 7. Deployment Options (Unresolved Choice)
+## 7. Deployment Model (Selected: Option B — Separate Dual Enclaves)
 
-Both options run the **exact same** BRC-140/BRC-154 wire format and Email #1 / Email #2 different-MX rule above:
+**Decision:** Run **two completely separate enclaves** — one operated by HandCash on HandCash's cloud account, and one operated by Haste Arcade on Haste's own cloud account (ideally a different cloud provider), with zero shared databases, storage, mail credentials, or keys. The only shared artifact is the **reproducibly built enclave image** (tagged commit, measurement fingerprinted on BSV). Neither enclave ever sees the other's share; the recovering device fetches each `pk_rec`-sealed share separately and rebuilds the key locally.
 
-| Dimension | Option A: Plain dual-service (#1) | Option B: Dual enclaves (#2) |
+Both models below share the **exact same** BRC-140/BRC-154 wire format and Email #1 / Email #2 different-MX rule above:
+
+| Dimension | Option A: Plain dual-service (not selected) | Option B: Separate dual enclaves (**selected**) |
 |---|---|---|
-| Runtime | HandCash Worker + Haste Worker (separate accounts/DB/R2/mail) | Reproducibly built Nitro/TDX confidential VMs on separate clouds |
+| Runtime | HandCash Worker + Haste Worker (separate accounts/DB/R2/mail) | Two separate reproducibly built Nitro/TDX confidential VMs on separate clouds |
 | Insider / DB-breach safety | Operators hold KMS keys; relies on isolation + 7d wait + alerts | Hardware attestation (`PCR`/`MRTD`), anti-rollback, BSV release/cancel log |
 | Effort & recurring cost | Lowest (reuses existing `BRC-CLOUD` OTP/D1/R2 stack) | High (14–22 wks, confidential VM fleet, partner SLA) |
 | Custody / legal gate | **Required** (two contracted operators jointly hold threshold) | **Required** (two contracted operators jointly hold threshold) |
 
-Recommended phasing if approved: ship **Option A** only after legal sign-off and physical infra separation; treat **Option B** as a drop-in runtime hardening upgrade with zero client share-format migration.
-
 ## 8. Open Decisions
 
-1. **Deployment model:** Ship Option A (plain dual-service) first or wait for Option B (dual enclaves)?
+1. **Deployment model (decided):** **Option B — separate dual enclaves** (HandCash and Haste each run their own enclave on separate cloud accounts/providers, sharing only the reproducibly built BSV-fingerprinted image).
 2. **Legal / custody clearance:** External counsel review confirming whether HandCash + Haste Arcade jointly holding `2-of-2` (plain or enclaved) is acceptable non-custodial operation in target jurisdictions.
 3. **Wait & `device-returned` policy:** Confirm 7-day default wait, whether users can opt into a longer wait at enrollment, and whether `device-returned` resets the timer or hard-cancels the release.
 4. **Alerts when HandCash is down:** Should Haste Arcade rely on email only, or also run an independent BRC-33 messagebox endpoint to reach active devices?
