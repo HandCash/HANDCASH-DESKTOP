@@ -2333,7 +2333,15 @@ pub fn DevKeysPanel(
                         action_chart.send(AsyncActionEvent::Cancel);
                     },
                     on_confirm: move |_| {
-                        execute_dev_key_pending_action(draft, action_chart, Arc::clone(&svc_confirm), toast);
+                        execute_dev_key_pending_action(
+                            draft,
+                            action_chart,
+                            Arc::clone(&svc_confirm),
+                            currency,
+                            fiat_code,
+                            fx_rates,
+                            toast,
+                        );
                     },
                 }
             }

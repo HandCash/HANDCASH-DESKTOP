@@ -5581,7 +5581,15 @@ fn crawl_bnt_ancestry_into(
     let asset_low = asset_id.trim().to_ascii_lowercase();
     let mut net_fetches = 0usize;
 
-    let mut hydrate_one = |tid: &str| -> bool {
+    fn hydrate_one_bnt_tx(
+        services: &AppServices,
+        summary: &SessionSummary,
+        tid: &str,
+        txs_by_id: &mut std::collections::HashMap<String, handcash_bitcoin::tx::Transaction>,
+        beef: &mut handcash_bitcoin::beef::Beef,
+        net_fetches: &mut usize,
+        max_net_fetches: usize,
+    ) -> bool {
         let key = tid.trim().to_ascii_lowercase();
         if key.len() != 64 {
             return false;
@@ -5598,8 +5606,8 @@ fn crawl_bnt_ancestry_into(
                 return txs_by_id.contains_key(&key);
             }
         }
-        if !services.is_network_disabled() && net_fetches < MAX_NET_FETCHES {
-            net_fetches += 1;
+        if !services.is_network_disabled() && *net_fetches < max_net_fetches {
+            *net_fetches += 1;
             if let Ok(Some((kind, bytes))) = services.engine.block_on(
                 services.engine.fetch_tx_bytes_for_ingest(
                     &summary.account_id,
@@ -5622,10 +5630,10 @@ fn crawl_bnt_ancestry_into(
             }
         }
         false
-    };
+    }
 
-    let _ = hydrate_one(&subj_low);
-    let _ = hydrate_one(&deploy_low);
+    let _ = hydrate_one_bnt_tx(services, summary, &subj_low, txs_by_id, beef, &mut net_fetches, MAX_NET_FETCHES);
+    let _ = hydrate_one_bnt_tx(services, summary, &deploy_low, txs_by_id, beef, &mut net_fetches, MAX_NET_FETCHES);
 
     let deploy_parents: Vec<String> = txs_by_id
         .get(&deploy_low)
@@ -5639,7 +5647,7 @@ fn crawl_bnt_ancestry_into(
         })
         .unwrap_or_default();
     for pid in deploy_parents {
-        let _ = hydrate_one(&pid);
+        let _ = hydrate_one_bnt_tx(services, summary, &pid, txs_by_id, beef, &mut net_fetches, MAX_NET_FETCHES);
     }
 
     let mut queue = std::collections::VecDeque::new();
@@ -5654,7 +5662,7 @@ fn crawl_bnt_ancestry_into(
         if !visited.insert(cur_id.clone()) {
             continue;
         }
-        if !hydrate_one(&cur_id) {
+        if !hydrate_one_bnt_tx(services, summary, &cur_id, txs_by_id, beef, &mut net_fetches, MAX_NET_FETCHES) {
             continue;
         }
         let inputs: Vec<(String, u32)> = txs_by_id
@@ -5674,7 +5682,7 @@ fn crawl_bnt_ancestry_into(
                 if visited.len() + queue.len() >= MAX_CRAWL_TXS {
                     continue;
                 }
-                if !hydrate_one(&pid) {
+                if !hydrate_one_bnt_tx(services, summary, &pid, txs_by_id, beef, &mut net_fetches, MAX_NET_FETCHES) {
                     continue;
                 }
             }
