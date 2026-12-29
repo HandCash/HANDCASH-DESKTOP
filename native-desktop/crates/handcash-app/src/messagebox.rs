@@ -7718,11 +7718,11 @@ mod tests {
         let svc_a = AppServices::open_in(dir_a.clone(), false).unwrap();
         let svc_b = AppServices::open_in(dir_b.clone(), false).unwrap();
         let sum_a = svc_a
-            .create_new_vault("bukake", "Pass1234!", "main")
+            .create_vault("bukake", "Pass1234!", "main")
             .unwrap()
             .0;
         let sum_b = svc_b
-            .create_new_vault("gerard", "Pass1234!", "main")
+            .create_vault("gerard", "Pass1234!", "main")
             .unwrap()
             .0;
         let root_a = svc_a
@@ -7863,11 +7863,11 @@ mod tests {
         let svc_a = AppServices::open_in(dir_a.clone(), false).unwrap();
         let svc_b = AppServices::open_in(dir_b.clone(), false).unwrap();
         let sum_a = svc_a
-            .create_new_vault("bukake", "Pass1234!", "main")
+            .create_vault("bukake", "Pass1234!", "main")
             .unwrap()
             .0;
         let sum_b = svc_b
-            .create_new_vault("gerard", "Pass1234!", "main")
+            .create_vault("gerard", "Pass1234!", "main")
             .unwrap()
             .0;
         let deriver_a = svc_a.session.lock().unwrap().as_ref().unwrap().deriver.clone();
@@ -7887,7 +7887,7 @@ mod tests {
         let tx = Transaction {
             version: 1,
             inputs: vec![TxInput {
-                prev_txid_le: [0x11; 32],
+                prev_txid: "11".repeat(32),
                 prev_vout: 0,
                 unlocking_script: vec![0x00],
                 sequence: 0xffff_ffff,
@@ -7899,7 +7899,9 @@ mod tests {
             lock_time: 0,
         };
         let txid = tx.txid_hex().unwrap();
-        let beef_bytes = Beef::from_single_tx(tx).to_atomic_bytes(&txid).unwrap();
+        let mut beef = Beef::default();
+        beef.merge_tx(tx, txid.clone());
+        let beef_bytes = beef.to_atomic_bytes(&txid).unwrap();
         let beef_b64 = base64::engine::general_purpose::STANDARD.encode(&beef_bytes);
 
         // Simulate historical state: item notice marked `delivered` WITHOUT `delivered_at_ms`
@@ -8060,9 +8062,9 @@ mod tests {
         let svc_a = AppServices::open_in(dir_a.clone(), false).unwrap();
         let svc_b = AppServices::open_in(dir_b.clone(), false).unwrap();
         let svc_c = AppServices::open_in(dir_c.clone(), false).unwrap();
-        let sum_a = svc_a.create_new_vault("bukake", "Pass1234!", "main").unwrap().0;
-        let sum_b = svc_b.create_new_vault("gerard", "Pass1234!", "main").unwrap().0;
-        let _sum_c = svc_c.create_new_vault("other", "Pass1234!", "main").unwrap().0;
+        let sum_a = svc_a.create_vault("bukake", "Pass1234!", "main").unwrap().0;
+        let sum_b = svc_b.create_vault("gerard", "Pass1234!", "main").unwrap().0;
+        let _sum_c = svc_c.create_vault("other", "Pass1234!", "main").unwrap().0;
         let deriver_a = svc_a.session.lock().unwrap().as_ref().unwrap().deriver.clone();
 
         // 1. Build 1-sat BRC-29 Candy Cane tx on vout 1 (with unrelated change on vout 0).
@@ -8079,7 +8081,7 @@ mod tests {
         let item_tx = Transaction {
             version: 1,
             inputs: vec![TxInput {
-                prev_txid_le: [0x22; 32],
+                prev_txid: "22".repeat(32),
                 prev_vout: 0,
                 unlocking_script: vec![0x00],
                 sequence: 0xffff_ffff,
@@ -8097,7 +8099,9 @@ mod tests {
             lock_time: 0,
         };
         let item_txid = item_tx.txid_hex().unwrap();
-        let item_beef = Beef::from_single_tx(item_tx).to_atomic_bytes(&item_txid).unwrap();
+        let mut item_beef_obj = Beef::default();
+        item_beef_obj.merge_tx(item_tx, item_txid.clone());
+        let item_beef = item_beef_obj.to_atomic_bytes(&item_txid).unwrap();
 
         save_brc29_item_notice(
             &svc_a,
@@ -8139,7 +8143,7 @@ mod tests {
         let pay_tx = Transaction {
             version: 1,
             inputs: vec![TxInput {
-                prev_txid_le: [0x33; 32],
+                prev_txid: "33".repeat(32),
                 prev_vout: 0,
                 unlocking_script: vec![0x00],
                 sequence: 0xffff_ffff,
@@ -8157,7 +8161,9 @@ mod tests {
             lock_time: 0,
         };
         let pay_txid = pay_tx.txid_hex().unwrap();
-        let pay_beef = Beef::from_single_tx(pay_tx).to_atomic_bytes(&pay_txid).unwrap();
+        let mut pay_beef_obj = Beef::default();
+        pay_beef_obj.merge_tx(pay_tx, pay_txid.clone());
+        let pay_beef = pay_beef_obj.to_atomic_bytes(&pay_txid).unwrap();
 
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(async {
