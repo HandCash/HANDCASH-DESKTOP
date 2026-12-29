@@ -2235,23 +2235,46 @@ fn persist_asset_notice_map(
 
 fn compact_oversized_asset_wire_body(raw: &str, max_bytes: usize) -> Option<String> {
     let mut val = serde_json::from_str::<Value>(raw).ok()?;
-    let proof = val.get_mut("proof").and_then(Value::as_object_mut)?;
-    if let Some(deploys) = proof.get_mut("deploys").and_then(Value::as_array_mut) {
+    if val.get("proof").and_then(Value::as_object).is_none() {
+        return None;
+    }
+    if let Some(deploys) = val
+        .get_mut("proof")
+        .and_then(|p| p.get_mut("deploys"))
+        .and_then(Value::as_array_mut)
+    {
         deploys.clear();
     }
     let after_deploys = val.to_string();
     if after_deploys.len() <= max_bytes {
         return Some(after_deploys);
     }
-    if let Some(txs) = proof.get_mut("txs").and_then(Value::as_array_mut) {
-        if txs.len() > 1 {
+    let txs_len = val
+        .get("proof")
+        .and_then(|p| p.get("txs"))
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    if txs_len > 1 {
+        if let Some(txs) = val
+            .get_mut("proof")
+            .and_then(|p| p.get_mut("txs"))
+            .and_then(Value::as_array_mut)
+        {
             txs.truncate(1);
         }
         let after_ancestors = val.to_string();
         if after_ancestors.len() <= max_bytes {
             return Some(after_ancestors);
         }
-        txs.clear();
+    }
+    if txs_len > 0 {
+        if let Some(txs) = val
+            .get_mut("proof")
+            .and_then(|p| p.get_mut("txs"))
+            .and_then(Value::as_array_mut)
+        {
+            txs.clear();
+        }
         let after_txs = val.to_string();
         if after_txs.len() <= max_bytes {
             return Some(after_txs);

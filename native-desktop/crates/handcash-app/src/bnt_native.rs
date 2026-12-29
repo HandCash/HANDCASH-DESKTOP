@@ -5782,19 +5782,32 @@ fn build_bounded_bnt_transfer_wire(
         }
     }
     // Step 3: trim non-subject ancestor entries from proof.txs (keeping subject EF if it fits).
-    if let Some(txs) = wire
-        .get_mut("proof")
-        .and_then(|p| p.get_mut("txs"))
-        .and_then(Value::as_array_mut)
-    {
-        if txs.len() > 1 {
+    let txs_len = wire
+        .get("proof")
+        .and_then(|p| p.get("txs"))
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    if txs_len > 1 {
+        if let Some(txs) = wire
+            .get_mut("proof")
+            .and_then(|p| p.get_mut("txs"))
+            .and_then(Value::as_array_mut)
+        {
             txs.truncate(1);
-            wire_str = wire.to_string();
-            if wire_str.len() <= max_wire_bytes {
-                return wire_str;
-            }
         }
-        txs.clear();
+        wire_str = wire.to_string();
+        if wire_str.len() <= max_wire_bytes {
+            return wire_str;
+        }
+    }
+    if txs_len > 0 {
+        if let Some(txs) = wire
+            .get_mut("proof")
+            .and_then(|p| p.get_mut("txs"))
+            .and_then(Value::as_array_mut)
+        {
+            txs.clear();
+        }
         wire_str = wire.to_string();
         if wire_str.len() <= max_wire_bytes {
             return wire_str;
@@ -15953,7 +15966,7 @@ pub(crate) mod tests {
             let fund_p_txid = fund_parent.txid_hex().unwrap();
 
             // Deploy tx spending an issuer input parent.
-            let deploy_script = bnt_deploy_lock(100, &fields, &holder_pub).unwrap();
+            let deploy_script = bnt_deploy_lock(100, b"{}", &fields, &holder_pub).unwrap();
             let deploy_tx = handcash_bitcoin::tx::Transaction {
                 version: 1,
                 inputs: vec![handcash_bitcoin::tx::TxInput {
