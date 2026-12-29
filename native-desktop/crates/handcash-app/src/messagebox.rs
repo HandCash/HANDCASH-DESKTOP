@@ -7799,9 +7799,13 @@ mod tests {
                             }
                         }
                         let req = String::from_utf8_lossy(&buf[..total]);
+                        let first_line = req.lines().next().unwrap_or("");
                         let body_str = req.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
-                        // Reject payloads > 4000 bytes with HTTP 413 (simulates strict box limit when BEEF or provenance is inline).
-                        let (status, resp_body) = if body_str.len() > 4000 {
+                        // Ignore BRC-104 auth probes (/.well-known/auth) and only record /sendMessage calls.
+                        let (status, resp_body) = if !first_line.contains("/sendMessage") {
+                            ("404 Not Found", json!({ "error": "not-found" }).to_string())
+                        } else if body_str.len() > 4000 {
+                            // Reject payloads > 4000 bytes with HTTP 413 (simulates strict box limit when BEEF or provenance is inline).
                             ("413 Payload Too Large", json!({ "error": "too large" }).to_string())
                         } else {
                             rx.lock().unwrap().push(body_str.to_string());
@@ -7836,7 +7840,11 @@ mod tests {
             let bodies = received_bodies.lock().unwrap();
             assert_eq!(bodies.len(), 1);
             let req_val: Value = serde_json::from_str(&bodies[0]).unwrap();
-            let sealed_body = req_val.get("body").and_then(Value::as_str).unwrap();
+            let sealed_body = req_val
+                .pointer("/message/body")
+                .or_else(|| req_val.get("body"))
+                .and_then(Value::as_str)
+                .unwrap();
             let (plain, _) = open_peer_message(&root_b, sealed_body, Some(&sum_a.identity_key)).unwrap();
             let parsed = parse_inbound_brc29_item(&plain).expect("minimal derivation-only item wire parses");
             assert_eq!(parsed.txid, txid);
@@ -7884,12 +7892,31 @@ mod tests {
                 false,
             )
             .unwrap();
+        // Build a synthetic SPV-valid 1-sat BRC-29 Candy Cane transfer anchored on genesis.
+        let genesis_hex = concat!(
+            "01000000010000000000000000000000000000000000000000000000000000000000000000ffffffff4d",
+            "04ffff001d0104455468652054696d65732030332f4a616e2f32303039204368616e63656c6c6f72206f6e206272696e6b206f66207365636f6e64206261696c6f757420666f722062616e6b73",
+            "ffffffff0100f2052a0100000043",
+            "4104678afdb0fe5548271967f1a67130b7105cd6a828e03909a67962e0ea1f61deb649f6bc3f4cef38c4f35504e51ec112de5c384df7ba0b8d578a4c702b6bf11d5fac00000000"
+        );
+        let genesis_raw = handcash_primitives::encoding::decode_hex(genesis_hex).unwrap();
+        let genesis_tx = Transaction::from_bytes(&genesis_raw).unwrap();
+        let genesis_txid = genesis_tx.txid_hex().unwrap();
+        let genesis_bump = handcash_bitcoin::bump::Bump {
+            block_height: 0,
+            path: vec![vec![handcash_bitcoin::bump::BumpLeaf {
+                offset: 0,
+                hash: Some(genesis_tx.txid_internal_bytes().unwrap()),
+                txid: true,
+                duplicate: false,
+            }]],
+        };
         let tx = Transaction {
             version: 1,
             inputs: vec![TxInput {
-                prev_txid: "11".repeat(32),
+                prev_txid: genesis_txid,
                 prev_vout: 0,
-                unlocking_script: vec![0x00],
+                unlocking_script: vec![0x51],
                 sequence: 0xffff_ffff,
             }],
             outputs: vec![TxOutput {
@@ -7898,9 +7925,11 @@ mod tests {
             }],
             lock_time: 0,
         };
-        let txid = tx.txid_hex().unwrap();
         let mut beef = Beef::default();
-        beef.merge_tx(tx, txid.clone());
+        beef.merge_raw_tx(&genesis_raw).unwrap();
+        beef.bumps.push(genesis_bump);
+        let txid = beef.merge_raw_tx(&tx.to_bytes().unwrap()).unwrap();
+        beef.link_matching_bumps();
         let beef_bytes = beef.to_atomic_bytes(&txid).unwrap();
         let beef_b64 = base64::engine::general_purpose::STANDARD.encode(&beef_bytes);
 
@@ -7986,7 +8015,12 @@ mod tests {
                                 ("503 Service Unavailable", json!({ "error": "down" }).to_string())
                             } else {
                                 let parsed: Value = serde_json::from_str(body_str).unwrap_or(Value::Null);
-                                let body = parsed.get("body").and_then(Value::as_str).unwrap_or("").to_string();
+                                let body = parsed
+                                    .pointer("/message/body")
+                                    .or_else(|| parsed.get("body"))
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .to_string();
                                 inbox.lock().unwrap().push(json!({
                                     "messageId": "msg-candy-1",
                                     "sender": sender_ik,
@@ -8078,12 +8112,31 @@ mod tests {
                 false,
             )
             .unwrap();
+        // Anchor both synthetic txs on genesis so SPV validation passes.
+        let genesis_hex = concat!(
+            "01000000010000000000000000000000000000000000000000000000000000000000000000ffffffff4d",
+            "04ffff001d0104455468652054696d65732030332f4a616e2f32303039204368616e63656c6c6f72206f6e206272696e6b206f66207365636f6e64206261696c6f757420666f722062616e6b73",
+            "ffffffff0100f2052a0100000043",
+            "4104678afdb0fe5548271967f1a67130b7105cd6a828e03909a67962e0ea1f61deb649f6bc3f4cef38c4f35504e51ec112de5c384df7ba0b8d578a4c702b6bf11d5fac00000000"
+        );
+        let genesis_raw = handcash_primitives::encoding::decode_hex(genesis_hex).unwrap();
+        let genesis_tx = Transaction::from_bytes(&genesis_raw).unwrap();
+        let genesis_txid = genesis_tx.txid_hex().unwrap();
+        let make_genesis_bump = || handcash_bitcoin::bump::Bump {
+            block_height: 0,
+            path: vec![vec![handcash_bitcoin::bump::BumpLeaf {
+                offset: 0,
+                hash: Some(genesis_tx.txid_internal_bytes().unwrap()),
+                txid: true,
+                duplicate: false,
+            }]],
+        };
         let item_tx = Transaction {
             version: 1,
             inputs: vec![TxInput {
-                prev_txid: "22".repeat(32),
+                prev_txid: genesis_txid.clone(),
                 prev_vout: 0,
-                unlocking_script: vec![0x00],
+                unlocking_script: vec![0x51],
                 sequence: 0xffff_ffff,
             }],
             outputs: vec![
@@ -8098,9 +8151,11 @@ mod tests {
             ],
             lock_time: 0,
         };
-        let item_txid = item_tx.txid_hex().unwrap();
         let mut item_beef_obj = Beef::default();
-        item_beef_obj.merge_tx(item_tx, item_txid.clone());
+        item_beef_obj.merge_raw_tx(&genesis_raw).unwrap();
+        item_beef_obj.bumps.push(make_genesis_bump());
+        let item_txid = item_beef_obj.merge_raw_tx(&item_tx.to_bytes().unwrap()).unwrap();
+        item_beef_obj.link_matching_bumps();
         let item_beef = item_beef_obj.to_atomic_bytes(&item_txid).unwrap();
 
         save_brc29_item_notice(
@@ -8143,9 +8198,9 @@ mod tests {
         let pay_tx = Transaction {
             version: 1,
             inputs: vec![TxInput {
-                prev_txid: "33".repeat(32),
+                prev_txid: genesis_txid,
                 prev_vout: 0,
-                unlocking_script: vec![0x00],
+                unlocking_script: vec![0x51],
                 sequence: 0xffff_ffff,
             }],
             outputs: vec![
@@ -8160,9 +8215,11 @@ mod tests {
             ],
             lock_time: 0,
         };
-        let pay_txid = pay_tx.txid_hex().unwrap();
         let mut pay_beef_obj = Beef::default();
-        pay_beef_obj.merge_tx(pay_tx, pay_txid.clone());
+        pay_beef_obj.merge_raw_tx(&genesis_raw).unwrap();
+        pay_beef_obj.bumps.push(make_genesis_bump());
+        let pay_txid = pay_beef_obj.merge_raw_tx(&pay_tx.to_bytes().unwrap()).unwrap();
+        pay_beef_obj.link_matching_bumps();
         let pay_beef = pay_beef_obj.to_atomic_bytes(&pay_txid).unwrap();
 
         let rt = tokio::runtime::Runtime::new().unwrap();
