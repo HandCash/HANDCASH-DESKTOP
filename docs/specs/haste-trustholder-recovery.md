@@ -119,7 +119,7 @@ Legacy `GET/PUT/DELETE /share` routes remain **disabled (`410`)** and are replac
 | `POST /emails/remove` | Signed active-device request (or OTP session) | Removes a recovery email if at least 1 verified email remains while enrolled; alerts remaining emails, removed email, and active devices |
 | `POST /share/retrieve/start` | OTP (any verified email in operator's array) + signed body with ephemeral `pk_rec` | Rechecks full-set MX separation; records `release_requests` row (`state = 'waiting'`, `release_at = now + 7d`); alerts all active devices + **all** verified emails on both operators with single-use cancel tokens |
 | `POST /share/retrieve/cancel` | Signed active-device request **or** email cancel token | Transitions `waiting|ready → cancelled`; invalidates `pk_rec` |
-| `POST /share/retrieve/device-returned` | Signed active-device presence | Resets wait or cancels pending release when an existing device checks in (`device-returned`) |
+| `POST /share/retrieve/device-returned` | Signed active-device presence | **Hard-cancels** any pending release (`waiting|ready → cancelled`, burns `pk_rec`) whenever an existing device checks in after `request.created_at` |
 | `POST /share/retrieve/claim` | Signed body bound to `pk_rec` | Only when `state = 'waiting'` and `now >= release_at` and not cancelled and no device returned; atomically `UPDATE ... SET state = 'claimed' WHERE state = 'waiting'`, returns share **sealed to `pk_rec`** |
 
 ### 5.1 Sealing & crypto boundary
@@ -134,13 +134,14 @@ Legacy `GET/PUT/DELETE /share` routes remain **disabled (`410`)** and are replac
 ```text
 idle → otpVerified → waiting (7d) → ready (now >= release_at) → claimed (terminal)
                          │                │
-                         ├── deviceReturned ──→ waiting (reset timer) or cancelled
+                         ├── deviceReturned (last_seen_at >= created_at) ──→ cancelled (terminal, burns pk_rec)
                          ├── cancel (device or email link) ──→ cancelled (terminal)
                          └── ttlExpired ──→ expired (terminal)
 ```
 
 - Every transition uses a guarded conditional `UPDATE ... WHERE state = ?` so a release cannot be approved or claimed twice.
-- Default wait: `RELEASE_WAIT_MS = 7 * 24 * 60 * 60_000` (7 days).
+- Fixed v1 wait: `RELEASE_WAIT_MS = 7 * 24 * 60 * 60_000` (7 days; no custom wait knob in v1).
+- `device-returned` check: compares `last_seen_at >= request.created_at` (not `created_at - 7d`, so a user who truly lost their phone today is not falsely blocked). If a device was seen within the prior 7 days before `retrieve/start`, the UI shows a non-blocking hint suggesting `scan_login` instead.
 - Optional post-recovery **30-day freeze** notice or immediate key rotation prompt guides the user to run vault rotation (`docs/specs/vault-rotation.md`) once funds are accessible.
 
 ## 6. Key Split & Client Recovery Flow (`HANDCASH-DESKTOP` / Mobile)
@@ -151,7 +152,7 @@ idle → otpVerified → waiting (7d) → ready (now >= release_at) → claimed 
    - Client verifies both enrollment ACKs before reporting recovery as active; raw shares are zeroized from memory.
 2. **Recovery (all devices lost):**
    - New device requests release from HandCash (Email #1 OTP + fresh `pk_rec_1`) and Haste Arcade (Email #2 OTP + fresh `pk_rec_2`).
-   - Both operators alert all active devices (via messagebox/device list) and both email addresses with cancel links.
+   - **Alerts:** HandCash alerts all active devices (via BRC-33 messagebox / device list) and all verified HandCash recovery emails; **Haste sends email alerts only** to all verified Haste recovery emails (zero extra messagebox infra for Haste). Every alert includes a single-use cancel link.
    - After `7d` with no cancel and no `device-returned`, the new device claims both sealed shares, decrypts locally with `sk_rec_1` and `sk_rec_2`, and calls `recover_root_key_from_brc140_shares([S1, S2])`.
    - Client verifies `integrity` and `authorityPubKey`, seals `root_key` into local OS keychain, restores BRC-39 history (`recomposeWallet`), and prompts rotation to a fresh split.
 
@@ -172,8 +173,8 @@ Both models below share the **exact same** BRC-140/BRC-154 wire format and Email
 
 1. **Deployment model (decided):** **Option B — separate dual enclaves** (HandCash and Haste each run their own enclave on separate cloud accounts/providers, sharing only the reproducibly built BSV-fingerprinted image).
 2. **Legal / custody clearance:** External counsel review confirming whether HandCash + Haste Arcade jointly holding `2-of-2` (plain or enclaved) is acceptable non-custodial operation in target jurisdictions.
-3. **Wait & `device-returned` policy (baseline verified in `BRC-CLOUD`):** `src/trustholder.mjs` has no cancellation policy today (only a `lifecycle` status block). In `workers/brc250-google`, `RELEASE_WAIT_MS` is 7 days, signed `POST /v1/login/refuse` sets terminal `state = 'refused'`, and pre-retirement `device-returned` (removed in `57e43b9`) cleared `release_at = NULL` and reset `state = 'open'` whenever an active device was seen within 7 days. Confirm whether the new enclave service should **hard-cancel** or **reset the 7-day timer** on `device-returned`, and whether users can opt into a longer wait at enrollment.
-4. **Alerts when HandCash is down:** Should Haste Arcade rely on email only, or also run an independent BRC-33 messagebox endpoint to reach active devices?
+3. **Wait & `device-returned` policy (decided):** Fixed **7-day wait** (`RELEASE_WAIT_MS = 604800s`, no custom wait knob in v1). **`device-returned` hard-cancels** (`waiting|ready → cancelled`, burns `pk_rec`) whenever an active device checks in with `last_seen_at >= request.created_at` (avoids leaving an attacker's request retrying and avoids falsely blocking someone who lost their phone today). Prior-7-day activity shows a non-blocking `scan_login` hint at `retrieve/start`.
+4. **Alerts when HandCash is down (decided):** **Email only** on Haste Arcade (simpler, zero extra messagebox infra). HandCash handles active-device BRC-33 messagebox alerts on its side.
 5. **Service lifetime & legacy flags:** This service is cheap enough to run indefinitely (no planned sunset). Confirm legacy `ENABLE_LEGACY_TRUSTHOLDERS` stays `false` permanently and `brc250-google` stays retired (`410`), with new routes under a versioned v2 prefix/capability.
 6. **Optional 3rd slice (decided):** Keep strictly **`2-of-2`** (no hidden 3rd OS-keychain slice); users who want local copies back up their keys normally (phrase / manual slices / `.brc39`).
 7. **Keyless fallback caveat:** Accept that if both email providers are permanently lost (or both operators shut down with no device left), keyless recovery cannot succeed — Layer 2 `.brc39` / optional phrase or manual slices remain available.
@@ -184,6 +185,6 @@ Both models below share the **exact same** BRC-140/BRC-154 wire format and Email
 - **MX separation (fail-closed):** Rejects identical domains, rejects `gmail.com` + Google Workspace custom domain (`{google}` overlap), rejects `outlook.com` + Microsoft 365 custom domain, rejects DNS timeout/null MX, rejects tampered/expired HandCash attestation, and rechecks at `retrieve/start`.
 - **OTP & auth hardening:** Fails closed when mail credentials are missing outside isolated dev; max 5 attempts; single-use consumption; 3/10m rate limit; signature skew and `used_nonces` replay rejection.
 - **No plaintext release:** Legacy `GET/PUT/DELETE /share` returns `410`; `retrieve/claim` requires `now >= release_at`, refuses cancelled/expired/`device-returned` requests, executes atomically once, and returns only `pk_rec`-sealed ciphertext.
-- **Alerts & cancel:** Both email addresses and every registered active device receive alerts at `retrieve/start`; cancel link and signed active-device cancel both transition to `cancelled` and block `claim`.
+- **Alerts & cancel:** At `retrieve/start`, all verified emails on both operators receive alerts (HandCash also alerts every registered active device via BRC-33 messagebox; Haste is email-only). Cancel links and signed active-device cancels both transition to `cancelled` and block `claim`.
 - **1-share invariant & blind metadata:** `PRIMARY KEY (account_id)` rejects accumulating two shares; payloads contain zero balance, address, or transaction fields.
 - **Multi-email management:** Adding/removing recovery emails verifies OTP, refuses cross-operator domain or MX-bucket overlap across the full union of both arrays, refuses deleting the last verified email while enrolled, and alerts all existing/removed emails plus active devices.
