@@ -81,11 +81,7 @@ pub fn encode_chat_attachment(
     })
 }
 
-/// Open native file picker and load an attachment (<= 8 MB).
-pub fn pick_chat_attachment() -> Result<Option<ChatAttachment>, String> {
-    let Some(path) = crate::platform::pick_file(None, &[]) else {
-        return Ok(None);
-    };
+fn read_chat_attachment(path: std::path::PathBuf) -> Result<ChatAttachment, String> {
     let bytes = std::fs::read(&path).map_err(|e| format!("Could not read file: {e}"))?;
     let filename = path
         .file_name()
@@ -105,7 +101,26 @@ pub fn pick_chat_attachment() -> Result<Option<ChatAttachment>, String> {
         "txt" => "text/plain",
         _ => "application/octet-stream",
     };
-    encode_chat_attachment(&filename, mime, &bytes).map(Some)
+    encode_chat_attachment(&filename, mime, &bytes)
+}
+
+/// Open native file picker and load an attachment (<= 8 MB).
+pub fn pick_chat_attachment() -> Result<Option<ChatAttachment>, String> {
+    let Some(path) = crate::platform::pick_file(None, &[]) else {
+        return Ok(None);
+    };
+    read_chat_attachment(path).map(Some)
+}
+
+/// Non-blocking variant of [`pick_chat_attachment`] for UI handlers.
+pub async fn pick_chat_attachment_async() -> Result<Option<ChatAttachment>, String> {
+    let Some(path) = crate::platform::pick_file_async(None, &[]).await else {
+        return Ok(None);
+    };
+    tokio::task::spawn_blocking(move || read_chat_attachment(path))
+        .await
+        .map_err(|e| format!("Could not read file: {e}"))?
+        .map(Some)
 }
 
 /// Encrypt and send a BRC-33 chat envelope to a peer identity key.

@@ -770,31 +770,38 @@ pub fn FriendDetailsPanel(
                         r#type: "button",
                         class: "friend-copy-action",
                         onclick: move |_| { crate::sound::click();
-                            if let Some(path) = crate::platform::pick_file(
-                                Some("HandCash Identity Card (.json)"),
-                                &["json"],
-                            ) {
-                                match std::fs::read_to_string(&path)
-                                    .map_err(|e| e.to_string())
-                                    .and_then(|raw| svc_import.import_peer_identity_card_json(&chain_import, &friend_ik_import, &raw))
+                            let svc_import = Arc::clone(&svc_import);
+                            let chain_import = chain_import.clone();
+                            let friend_ik_import = friend_ik_import.clone();
+                            spawn(async move {
+                                if let Some(path) = crate::platform::pick_file_async(
+                                    Some("HandCash Identity Card (.json)"),
+                                    &["json"],
+                                )
+                                .await
                                 {
-                                    Ok(name) => {
-                                        notify_friends_changed(&svc_import);
-                                        let next = *rev.read() + 1;
-                                        rev.set(next);
-                                        toast.set(Some(ToastNotice {
-                                            title: "Identity card verified".into(),
-                                            body: Some(name),
-                                            tone: "success",
-                                        }));
+                                    match std::fs::read_to_string(&path)
+                                        .map_err(|e| e.to_string())
+                                        .and_then(|raw| svc_import.import_peer_identity_card_json(&chain_import, &friend_ik_import, &raw))
+                                    {
+                                        Ok(name) => {
+                                            notify_friends_changed(&svc_import);
+                                            let next = *rev.read() + 1;
+                                            rev.set(next);
+                                            toast.set(Some(ToastNotice {
+                                                title: "Identity card verified".into(),
+                                                body: Some(name),
+                                                tone: "success",
+                                            }));
+                                        }
+                                        Err(e) => toast.set(Some(ToastNotice {
+                                            title: "Import failed".into(),
+                                            body: Some(e),
+                                            tone: "error",
+                                        })),
                                     }
-                                    Err(e) => toast.set(Some(ToastNotice {
-                                        title: "Import failed".into(),
-                                        body: Some(e),
-                                        tone: "error",
-                                    })),
                                 }
-                            }
+                            });
                         },
                         "Import card"
                     }
@@ -1061,39 +1068,44 @@ pub fn MessagesPanel(
                                 can_attach: true,
                                 on_draft_change: move |next| draft.set(next),
                                 on_attach: move |_| {
-                                    match crate::p2p_chat_calls::pick_chat_attachment() {
-                                        Ok(Some(att)) => {
-                                            use base64::Engine as _;
-                                            let summary = format!("[file: {} ({} B)]", att.filename, att.size_bytes);
-                                            let decoded = base64::engine::general_purpose::STANDARD
-                                                .decode(&att.data_base64)
-                                                .ok();
-                                            let res = match decoded.as_deref() {
-                                                Some(bytes) => svc_attach.send_chat_message_with_attachment(
-                                                    &fid_attach,
-                                                    &summary,
-                                                    Some((&att.filename, &att.mime_type, bytes)),
-                                                ),
-                                                None => svc_attach.send_chat_message(&fid_attach, &summary),
-                                            };
-                                            if res.is_ok() {
-                                                let next = *msg_rev.read() + 1;
-                                                msg_rev.set(next);
+                                    let svc_attach = Arc::clone(&svc_attach);
+                                    let fid_attach = fid_attach.clone();
+                                    let fik_attach = fik_attach.clone();
+                                    spawn(async move {
+                                        match crate::p2p_chat_calls::pick_chat_attachment_async().await {
+                                            Ok(Some(att)) => {
+                                                use base64::Engine as _;
+                                                let summary = format!("[file: {} ({} B)]", att.filename, att.size_bytes);
+                                                let decoded = base64::engine::general_purpose::STANDARD
+                                                    .decode(&att.data_base64)
+                                                    .ok();
+                                                let res = match decoded.as_deref() {
+                                                    Some(bytes) => svc_attach.send_chat_message_with_attachment(
+                                                        &fid_attach,
+                                                        &summary,
+                                                        Some((&att.filename, &att.mime_type, bytes)),
+                                                    ),
+                                                    None => svc_attach.send_chat_message(&fid_attach, &summary),
+                                                };
+                                                if res.is_ok() {
+                                                    let next = *msg_rev.read() + 1;
+                                                    msg_rev.set(next);
+                                                }
+                                                crate::p2p_chat_calls::dispatch_peer_chat_envelope(
+                                                    Arc::clone(&svc_attach),
+                                                    fik_attach.clone(),
+                                                    summary,
+                                                    Some(att),
+                                                );
                                             }
-                                            crate::p2p_chat_calls::dispatch_peer_chat_envelope(
-                                                Arc::clone(&svc_attach),
-                                                fik_attach.clone(),
-                                                summary,
-                                                Some(att),
-                                            );
+                                            Ok(None) => {}
+                                            Err(err) => toast.set(Some(ToastNotice {
+                                                title: "Attachment failed".into(),
+                                                body: Some(err),
+                                                tone: "error",
+                                            })),
                                         }
-                                        Ok(None) => {}
-                                        Err(err) => toast.set(Some(ToastNotice {
-                                            title: "Attachment failed".into(),
-                                            body: Some(err),
-                                            tone: "error",
-                                        })),
-                                    }
+                                    });
                                 },
                                 on_submit: move |_| {
                                     let text = draft.read().clone();

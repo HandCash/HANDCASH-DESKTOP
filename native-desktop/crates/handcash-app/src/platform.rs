@@ -751,19 +751,46 @@ pub fn save_file(
     }
 }
 
+/// Open an async native file picker dialog (returns `None` when cancelled or unsupported on mobile).
+///
+/// Uses `rfd::AsyncFileDialog` so the main UI event loop (Wayland/X11/macOS/Windows) stays
+/// responsive while the OS file dialog is open.
+pub async fn pick_file_async(filter_name: Option<&str>, extensions: &[&str]) -> Option<PathBuf> {
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    {
+        let mut dialog = rfd::AsyncFileDialog::new();
+        if let Some(name) = filter_name {
+            if !extensions.is_empty() {
+                dialog = dialog.add_filter(name, extensions);
+            }
+        }
+        let handle = dialog.pick_file().await?;
+        Some(handle.path().to_path_buf())
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        let _ = (filter_name, extensions);
+        None
+    }
+}
+
 /// Open an async native save-file dialog (returns `None` when cancelled or unsupported on mobile).
+///
+/// Uses `rfd::AsyncFileDialog` so the main UI event loop stays responsive while the dialog is open.
 pub async fn save_file_async(
     default_name: &str,
-    filter_name: &str,
+    filter_name: Option<&str>,
     extensions: &[&str],
 ) -> Option<PathBuf> {
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     {
-        let handle = rfd::AsyncFileDialog::new()
-            .add_filter(filter_name, extensions)
-            .set_file_name(default_name)
-            .save_file()
-            .await?;
+        let mut dialog = rfd::AsyncFileDialog::new().set_file_name(default_name);
+        if let Some(name) = filter_name {
+            if !extensions.is_empty() {
+                dialog = dialog.add_filter(name, extensions);
+            }
+        }
+        let handle = dialog.save_file().await?;
         Some(handle.path().to_path_buf())
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]

@@ -1384,20 +1384,24 @@ pub fn PublicIdentitiesPanel(
                                         more_open.set(false);
                                         match svc_export.export_public_identities_backup_json(&prof_export) {
                                             Ok(json_str) => {
-                                                if let Some(path) = crate::platform::save_file(
-                                                    "handcash-identities-backup.json",
-                                                    Some("JSON"),
-                                                    &["json"],
-                                                ) {
-                                                    match std::fs::write(&path, json_str) {
-                                                        Ok(()) => toast.set(Some(ToastNotice {
-                                                            title: "Issuer backup saved".into(),
-                                                            body: Some(path.display().to_string()),
-                                                            tone: "success",
-                                                        })),
-                                                        Err(e) => status_err.set(Some(e.to_string())),
+                                                spawn(async move {
+                                                    if let Some(path) = crate::platform::save_file_async(
+                                                        "handcash-identities-backup.json",
+                                                        Some("JSON"),
+                                                        &["json"],
+                                                    )
+                                                    .await
+                                                    {
+                                                        match std::fs::write(&path, json_str) {
+                                                            Ok(()) => toast.set(Some(ToastNotice {
+                                                                title: "Issuer backup saved".into(),
+                                                                body: Some(path.display().to_string()),
+                                                                tone: "success",
+                                                            })),
+                                                            Err(e) => status_err.set(Some(e.to_string())),
+                                                        }
                                                     }
-                                                }
+                                                });
                                             }
                                             Err(e) => status_err.set(Some(e)),
                                         }
@@ -1410,27 +1414,33 @@ pub fn PublicIdentitiesPanel(
                                     role: "menuitem",
                                     onclick: move |_| { crate::sound::click();
                                         more_open.set(false);
-                                        if let Some(path) = crate::platform::pick_file(
-                                            Some("JSON"),
-                                            &["json"],
-                                        ) {
-                                            match std::fs::read_to_string(&path)
-                                                .map_err(|e| e.to_string())
-                                                .and_then(|raw| svc_restore.restore_public_identities_backup_json(&prof_restore, &raw))
+                                        let svc_restore = Arc::clone(&svc_restore);
+                                        let prof_restore = prof_restore.clone();
+                                        spawn(async move {
+                                            if let Some(path) = crate::platform::pick_file_async(
+                                                Some("JSON"),
+                                                &["json"],
+                                            )
+                                            .await
                                             {
-                                                Ok(msg) => {
-                                                    status_err.set(None);
-                                                    let n = *rev.read() + 1;
-                                                    rev.set(n);
-                                                    toast.set(Some(ToastNotice {
-                                                        title: "Identities restored".into(),
-                                                        body: Some(msg),
-                                                        tone: "success",
-                                                    }));
+                                                match std::fs::read_to_string(&path)
+                                                    .map_err(|e| e.to_string())
+                                                    .and_then(|raw| svc_restore.restore_public_identities_backup_json(&prof_restore, &raw))
+                                                {
+                                                    Ok(msg) => {
+                                                        status_err.set(None);
+                                                        let n = *rev.read() + 1;
+                                                        rev.set(n);
+                                                        toast.set(Some(ToastNotice {
+                                                            title: "Identities restored".into(),
+                                                            body: Some(msg),
+                                                            tone: "success",
+                                                        }));
+                                                    }
+                                                    Err(e) => status_err.set(Some(e)),
                                                 }
-                                                Err(e) => status_err.set(Some(e)),
                                             }
-                                        }
+                                        });
                                     },
                                     "Restore backup"
                                 }
@@ -1700,20 +1710,24 @@ pub fn PublicIdentitiesPanel(
                                                                 row_menu_key.set(None);
                                                                 match svc_row_card.export_identity_card_json(&prof_row_card, &ik_card) {
                                                                     Ok(card_json) => {
-                                                                        if let Some(path) = crate::platform::save_file(
-                                                                            "handcash-identity-card.json",
-                                                                            Some("JSON"),
-                                                                            &["json"],
-                                                                        ) {
-                                                                            match std::fs::write(&path, card_json) {
-                                                                                Ok(()) => toast.set(Some(ToastNotice {
-                                                                                    title: "Identity card saved".into(),
-                                                                                    body: Some(path.display().to_string()),
-                                                                                    tone: "success",
-                                                                                })),
-                                                                                Err(e) => status_err.set(Some(e.to_string())),
+                                                                        spawn(async move {
+                                                                            if let Some(path) = crate::platform::save_file_async(
+                                                                                "handcash-identity-card.json",
+                                                                                Some("JSON"),
+                                                                                &["json"],
+                                                                            )
+                                                                            .await
+                                                                            {
+                                                                                match std::fs::write(&path, card_json) {
+                                                                                    Ok(()) => toast.set(Some(ToastNotice {
+                                                                                        title: "Identity card saved".into(),
+                                                                                        body: Some(path.display().to_string()),
+                                                                                        tone: "success",
+                                                                                    })),
+                                                                                    Err(e) => status_err.set(Some(e.to_string())),
+                                                                                }
                                                                             }
-                                                                        }
+                                                                        });
                                                                     }
                                                                     Err(e) => status_err.set(Some(e)),
                                                                 }
@@ -1850,37 +1864,41 @@ pub fn PublicIdentitiesPanel(
                                         "data-aeon-state": if cur_img.is_some() { "set" } else { "empty" },
                                         aria_label: if cur_img.is_some() { "Change image" } else { "Choose image" },
                                         onclick: move |_| { crate::sound::click();
-                                            if let Some(path) = crate::platform::pick_file(
-                                                Some("Image (PNG / JPEG / WebP)"),
-                                                &["png", "jpg", "jpeg", "webp"],
-                                            ) {
-                                                match std::fs::read(&path) {
-                                                    Ok(bytes) => {
-                                                        if bytes.len() > 65_536 {
-                                                            status_err.set(Some("Choose an image 64 KB or smaller.".into()));
-                                                            return;
+                                            spawn(async move {
+                                                if let Some(path) = crate::platform::pick_file_async(
+                                                    Some("Image (PNG / JPEG / WebP)"),
+                                                    &["png", "jpg", "jpeg", "webp"],
+                                                )
+                                                .await
+                                                {
+                                                    match std::fs::read(&path) {
+                                                        Ok(bytes) => {
+                                                            if bytes.len() > 65_536 {
+                                                                status_err.set(Some("Choose an image 64 KB or smaller.".into()));
+                                                                return;
+                                                            }
+                                                            let ext = path
+                                                                .extension()
+                                                                .and_then(|e| e.to_str())
+                                                                .unwrap_or("png")
+                                                                .to_ascii_lowercase();
+                                                            let mime = match ext.as_str() {
+                                                                "jpg" | "jpeg" => "image/jpeg",
+                                                                "webp" => "image/webp",
+                                                                _ => "image/png",
+                                                            };
+                                                            pub_chart.send(PublicIdentitiesEvent::Image {
+                                                                image: IssuerIdentityImage {
+                                                                    content_type: mime.to_string(),
+                                                                    bytes,
+                                                                },
+                                                            });
+                                                            status_err.set(None);
                                                         }
-                                                        let ext = path
-                                                            .extension()
-                                                            .and_then(|e| e.to_str())
-                                                            .unwrap_or("png")
-                                                            .to_ascii_lowercase();
-                                                        let mime = match ext.as_str() {
-                                                            "jpg" | "jpeg" => "image/jpeg",
-                                                            "webp" => "image/webp",
-                                                            _ => "image/png",
-                                                        };
-                                                        pub_chart.send(PublicIdentitiesEvent::Image {
-                                                            image: IssuerIdentityImage {
-                                                                content_type: mime.to_string(),
-                                                                bytes,
-                                                            },
-                                                        });
-                                                        status_err.set(None);
+                                                        Err(e) => status_err.set(Some(e.to_string())),
                                                     }
-                                                    Err(e) => status_err.set(Some(e.to_string())),
                                                 }
-                                            }
+                                            });
                                         },
                                         if let Some(ref src) = cur_img {
                                             ProfileImagePreview { src: src.clone() }
@@ -4379,29 +4397,34 @@ pub fn SettingSubpagePanel(
                             variant: button::ButtonVariant::Solid,
                             class: "btn btn-primary",
                             onclick: move |_| { crate::sound::click();
-                                if let Some(path) = crate::platform::pick_file(
-                                    Some("History Backup (.brc39 / .json)"),
-                                    &["brc39", "json"],
-                                ) {
-                                    match std::fs::read(&path)
-                                        .map_err(|e| e.to_string())
-                                        .and_then(|bytes| svc_import.restore_brc39_backup_bytes(&bytes, None))
+                                let svc_import = Arc::clone(&svc_import);
+                                spawn(async move {
+                                    if let Some(path) = crate::platform::pick_file_async(
+                                        Some("History Backup (.brc39 / .json)"),
+                                        &["brc39", "json"],
+                                    )
+                                    .await
                                     {
-                                        Ok(msg) => {
-                                            snapshot.set(svc_import.read_snapshot());
-                                            toast.set(Some(ToastNotice {
-                                                title: "Import complete".into(),
-                                                body: Some(msg),
-                                                tone: "success",
-                                            }));
+                                        match std::fs::read(&path)
+                                            .map_err(|e| e.to_string())
+                                            .and_then(|bytes| svc_import.restore_brc39_backup_bytes(&bytes, None))
+                                        {
+                                            Ok(msg) => {
+                                                snapshot.set(svc_import.read_snapshot());
+                                                toast.set(Some(ToastNotice {
+                                                    title: "Import complete".into(),
+                                                    body: Some(msg),
+                                                    tone: "success",
+                                                }));
+                                            }
+                                            Err(e) => toast.set(Some(ToastNotice {
+                                                title: "Import failed".into(),
+                                                body: Some(e),
+                                                tone: "error",
+                                            })),
                                         }
-                                        Err(e) => toast.set(Some(ToastNotice {
-                                            title: "Import failed".into(),
-                                            body: Some(e),
-                                            tone: "error",
-                                        })),
                                     }
-                                }
+                                });
                             },
                             DownloadIcon { size: 16 }
                             button::Label { "Choose backup file (.brc39 / .json)" }
@@ -6102,32 +6125,38 @@ fn HistoryBackupPanel(
                                     onclick: move |_| { crate::sound::click();
                                         match svc_download.create_brc39_backup_bytes() {
                                             Ok(bytes) => {
-                                                if let Some(path) = crate::platform::save_file(
-                                                    &default_filename,
-                                                    Some("BRC-39 History Backup"),
-                                                    &["brc39"],
-                                                ) {
-                                                    match std::fs::write(&path, &bytes) {
-                                                        Ok(()) => {
-                                                            svc_download.mark_history_backup_confirmed();
-                                                            let next = *rev.read() + 1;
-                                                            rev.set(next);
-                                                            toast.set(Some(ToastNotice {
-                                                                title: "History backup saved".into(),
-                                                                body: Some(path.display().to_string()),
-                                                                tone: "success",
-                                                            }));
+                                                let svc_download = Arc::clone(&svc_download);
+                                                let default_filename = default_filename.clone();
+                                                spawn(async move {
+                                                    if let Some(path) = crate::platform::save_file_async(
+                                                        &default_filename,
+                                                        Some("BRC-39 History Backup"),
+                                                        &["brc39"],
+                                                    )
+                                                    .await
+                                                    {
+                                                        match std::fs::write(&path, &bytes) {
+                                                            Ok(()) => {
+                                                                svc_download.mark_history_backup_confirmed();
+                                                                let next = *rev.read() + 1;
+                                                                rev.set(next);
+                                                                toast.set(Some(ToastNotice {
+                                                                    title: "History backup saved".into(),
+                                                                    body: Some(path.display().to_string()),
+                                                                    tone: "success",
+                                                                }));
+                                                            }
+                                                            Err(e) => toast.set(Some(ToastNotice {
+                                                                title: "Save failed".into(),
+                                                                body: Some(e.to_string()),
+                                                                tone: "error",
+                                                            })),
                                                         }
-                                                        Err(e) => toast.set(Some(ToastNotice {
-                                                            title: "Save failed".into(),
-                                                            body: Some(e.to_string()),
-                                                            tone: "error",
-                                                        })),
+                                                    } else {
+                                                        let next = *rev.read() + 1;
+                                                        rev.set(next);
                                                     }
-                                                } else {
-                                                    let next = *rev.read() + 1;
-                                                    rev.set(next);
-                                                }
+                                                });
                                             }
                                             Err(e) => toast.set(Some(ToastNotice {
                                                 title: "Export failed".into(),
@@ -6156,31 +6185,36 @@ fn HistoryBackupPanel(
                                     variant: button::ButtonVariant::Ghost,
                                     class: "btn btn-ghost settings-action-btn",
                                     onclick: move |_| { crate::sound::click();
-                                        if let Some(path) = crate::platform::pick_file(
-                                            Some("History Backup (.brc39 / .json)"),
-                                            &["brc39", "json"],
-                                        ) {
-                                            match std::fs::read(&path)
-                                                .map_err(|e| e.to_string())
-                                                .and_then(|bytes| svc_import.restore_brc39_backup_bytes(&bytes, None))
+                                        let svc_import = Arc::clone(&svc_import);
+                                        spawn(async move {
+                                            if let Some(path) = crate::platform::pick_file_async(
+                                                Some("History Backup (.brc39 / .json)"),
+                                                &["brc39", "json"],
+                                            )
+                                            .await
                                             {
-                                                Ok(msg) => {
-                                                    snapshot.set(svc_import.read_snapshot());
-                                                    let next = *rev.read() + 1;
-                                                    rev.set(next);
-                                                    toast.set(Some(ToastNotice {
-                                                        title: "History merged".into(),
-                                                        body: Some(msg),
-                                                        tone: "success",
-                                                    }));
+                                                match std::fs::read(&path)
+                                                    .map_err(|e| e.to_string())
+                                                    .and_then(|bytes| svc_import.restore_brc39_backup_bytes(&bytes, None))
+                                                {
+                                                    Ok(msg) => {
+                                                        snapshot.set(svc_import.read_snapshot());
+                                                        let next = *rev.read() + 1;
+                                                        rev.set(next);
+                                                        toast.set(Some(ToastNotice {
+                                                            title: "History merged".into(),
+                                                            body: Some(msg),
+                                                            tone: "success",
+                                                        }));
+                                                    }
+                                                    Err(e) => toast.set(Some(ToastNotice {
+                                                        title: "Restore failed".into(),
+                                                        body: Some(e),
+                                                        tone: "error",
+                                                    })),
                                                 }
-                                                Err(e) => toast.set(Some(ToastNotice {
-                                                    title: "Restore failed".into(),
-                                                    body: Some(e),
-                                                    tone: "error",
-                                                })),
                                             }
-                                        }
+                                        });
                                     },
                                     button::Label { "Import" }
                                 }

@@ -20,13 +20,8 @@ use std::time::{Duration, Instant};
 // Native QR Scanner (Image File / Clipboard)
 // ---------------------------------------------------------------------------
 
-/// Attempt to decode a QR payload from a local image file via `zbarimg`,
-/// or fall back to reading a QR payload directly from the system clipboard.
-pub fn scan_qr_from_file_or_clipboard() -> Result<String, String> {
-    if let Some(path) = crate::platform::pick_file(
-        Some("Images"),
-        &["png", "jpg", "jpeg", "webp", "bmp"],
-    ) {
+fn decode_qr_from_path_or_clipboard(path: Option<std::path::PathBuf>) -> Result<String, String> {
+    if let Some(path) = path {
         let path_str = path.to_string_lossy().to_string();
         if let Ok(out) = Command::new("zbarimg")
             .args(["--quiet", "--raw", &path_str])
@@ -47,6 +42,28 @@ pub fn scan_qr_from_file_or_clipboard() -> Result<String, String> {
         return Err("No QR payload found in clipboard.".into());
     }
     Ok(trimmed)
+}
+
+/// Attempt to decode a QR payload from a local image file via `zbarimg`,
+/// or fall back to reading a QR payload directly from the system clipboard.
+pub fn scan_qr_from_file_or_clipboard() -> Result<String, String> {
+    let path = crate::platform::pick_file(
+        Some("Images"),
+        &["png", "jpg", "jpeg", "webp", "bmp"],
+    );
+    decode_qr_from_path_or_clipboard(path)
+}
+
+/// Non-blocking variant of [`scan_qr_from_file_or_clipboard`] for UI handlers.
+pub async fn scan_qr_from_file_or_clipboard_async() -> Result<String, String> {
+    let path = crate::platform::pick_file_async(
+        Some("Images"),
+        &["png", "jpg", "jpeg", "webp", "bmp"],
+    )
+    .await;
+    tokio::task::spawn_blocking(move || decode_qr_from_path_or_clipboard(path))
+        .await
+        .map_err(|e| format!("QR scan failed: {e}"))?
 }
 
 // ---------------------------------------------------------------------------

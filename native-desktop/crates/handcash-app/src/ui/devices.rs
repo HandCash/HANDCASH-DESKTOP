@@ -63,15 +63,18 @@ pub fn QrScanner(
                     variant: button::ButtonVariant::Ghost,
                     class: "btn btn-ghost",
                     onclick: move |_| { crate::sound::click();
-                        match crate::native_media_auth::scan_qr_from_file_or_clipboard() {
-                            Ok(decoded) => {
-                                scanner.send(QrScannerEvent::Scanned);
-                                on_scan.call(decoded);
+                        let mut scanner = scanner;
+                        spawn(async move {
+                            match crate::native_media_auth::scan_qr_from_file_or_clipboard_async().await {
+                                Ok(decoded) => {
+                                    scanner.send(QrScannerEvent::Scanned);
+                                    on_scan.call(decoded);
+                                }
+                                Err(err) => {
+                                    scanner.send(QrScannerEvent::Fail { error: err });
+                                }
                             }
-                            Err(err) => {
-                                scanner.send(QrScannerEvent::Fail { error: err });
-                            }
-                        }
+                        });
                     },
                     button::Label { "Scan image / clipboard" }
                 }

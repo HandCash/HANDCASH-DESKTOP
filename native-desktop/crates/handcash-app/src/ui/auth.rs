@@ -638,18 +638,25 @@ pub fn AuthFlow(
                                                     tone: "success",
                                                 }));
                                             }
-                                        } else if let Some(path) = crate::platform::pick_file(
-                                            Some("HandCash History Backup"),
-                                            &["brc39", "json"],
-                                        ) {
-                                            let bytes = match std::fs::read(&path) {
-                                                Ok(bytes) => bytes,
-                                                Err(e) => {
-                                                    toast.set(Some(ToastNotice { title: "Couldn’t read backup".into(), body: Some(e.to_string()), tone: "error" }));
+                                        } else {
+                                            let svc_hist = Arc::clone(&svc_hist);
+                                            let p_next = p_next.clone();
+                                            spawn(async move {
+                                                let Some(path) = crate::platform::pick_file_async(
+                                                    Some("HandCash History Backup"),
+                                                    &["brc39", "json"],
+                                                )
+                                                .await
+                                                else {
                                                     return;
-                                                }
-                                            };
-                                            {
+                                                };
+                                                let bytes = match std::fs::read(&path) {
+                                                    Ok(bytes) => bytes,
+                                                    Err(e) => {
+                                                        toast.set(Some(ToastNotice { title: "Couldn’t read backup".into(), body: Some(e.to_string()), tone: "error" }));
+                                                        return;
+                                                    }
+                                                };
                                                 match svc_hist.restore_brc39_backup_bytes(&bytes, None) {
                                                     Ok(msg) => {
                                                         snapshot.set(svc_hist.read_snapshot());
@@ -668,8 +675,11 @@ pub fn AuthFlow(
                                                         return;
                                                     }
                                                 }
-                                            }
-                                        } else {
+                                                let mut next = p_next;
+                                                next.balance_sats = snapshot.read().balance.displayed_sats;
+                                                next.step = OnboardStep::Protect;
+                                                pending_onboard.set(Some(next));
+                                            });
                                             return;
                                         }
                                         let mut next = p_next.clone();
@@ -2750,22 +2760,26 @@ pub fn KeySliceList(
                                                     let content = format!(
                                                         "# {destination}\n# integrity {integrity_save}\n# {issued_save}\n{share_save}\n"
                                                     );
-                                                    if let Some(path) = crate::platform::save_file(
-                                                        &fname,
-                                                        None,
-                                                        &[],
-                                                    ) {
-                                                        if std::fs::write(&path, content).is_ok() {
-                                                            let mut next = saved_indices.read().clone();
-                                                            next.insert(index);
-                                                            saved_indices.set(next);
-                                                            toast.set(Some(ToastNotice {
-                                                                title: format!("Slice {} saved", index + 1),
-                                                                body: Some(path.display().to_string()),
-                                                                tone: "success",
-                                                            }));
+                                                    spawn(async move {
+                                                        if let Some(path) = crate::platform::save_file_async(
+                                                            &fname,
+                                                            None,
+                                                            &[],
+                                                        )
+                                                        .await
+                                                        {
+                                                            if std::fs::write(&path, content).is_ok() {
+                                                                let mut next = saved_indices.read().clone();
+                                                                next.insert(index);
+                                                                saved_indices.set(next);
+                                                                toast.set(Some(ToastNotice {
+                                                                    title: format!("Slice {} saved", index + 1),
+                                                                    body: Some(path.display().to_string()),
+                                                                    tone: "success",
+                                                                }));
+                                                            }
                                                         }
-                                                    }
+                                                    });
                                                 },
                                                 button::Label { "Save file" }
                                             }

@@ -587,8 +587,12 @@ pub fn ChatComposer(
                     onclick: move |_| { crate::sound::click();
                         if let Some(cb) = on_attach {
                             cb.call(());
-                        } else if let Ok(Some(att)) = crate::p2p_chat_calls::pick_chat_attachment() {
-                            on_draft_change.call(format!("[file: {} ({} B)]", att.filename, att.size_bytes));
+                        } else {
+                            spawn(async move {
+                                if let Ok(Some(att)) = crate::p2p_chat_calls::pick_chat_attachment_async().await {
+                                    on_draft_change.call(format!("[file: {} ({} B)]", att.filename, att.size_bytes));
+                                }
+                            });
                         }
                     },
                     AttachFileIcon { size: 18 }

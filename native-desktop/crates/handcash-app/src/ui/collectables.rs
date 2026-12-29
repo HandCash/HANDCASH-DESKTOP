@@ -2393,7 +2393,7 @@ pub(crate) fn save_image(art_url: String, name: String, mut toast: Signal<Option
     let ext = image_extension(&mime);
     let file_name = format!("{}.{ext}", safe_file_stem(&name));
     spawn(async move {
-        let Some(path) = crate::platform::save_file_async(&file_name, "Image", &[ext]).await
+        let Some(path) = crate::platform::save_file_async(&file_name, Some("Image"), &[ext]).await
         else {
             return;
         };
