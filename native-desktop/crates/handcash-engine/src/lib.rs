@@ -39,7 +39,7 @@ pub use bills::{
 };
 pub use engine::{
     ActivateAccountResult, BeefVerifyResult, EngineError, HydratedSourcesResult,
-    RebroadcastResult, WalletEngine,
+    RebroadcastResult, RevertInvalidTxResult, WalletEngine,
 };
 pub use handle_market::{
     buy_handle, complete_handle_purchase, display_handle, normalize_handle_name,

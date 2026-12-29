@@ -42,6 +42,21 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
+pub enum RevertInvalidTxResult {
+    Reverted {
+        txid: String,
+        reason: String,
+        restored_inputs: usize,
+        quarantined_outputs: usize,
+    },
+    Refused {
+        txid: String,
+        reason: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
 pub enum RebroadcastResult {
     Accepted {
         txid: String,
@@ -732,6 +747,152 @@ impl WalletEngine {
             .await
             .map_err(EngineError::InvalidParam)?
             .map_err(EngineError::Storage)
+    }
+
+    /// Revert a transaction ONLY when local cryptographic validation proves the transaction
+    /// (or an unproven ancestor in its BEEF) is invalid. Strictly refuses to revert any
+    /// signed, valid transaction even if a node rejected it, as well as mined, seen, or
+    /// double-spent transactions (respecting `no-manual-reclaim-signed-tx`).
+    pub async fn revert_invalid_tx_now(
+        &self,
+        account_id: &str,
+        generation: u64,
+        txid: &str,
+    ) -> Result<RevertInvalidTxResult, EngineError> {
+        let needle = txid.trim().to_ascii_lowercase();
+        if needle.len() != 64 || !needle.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Ok(RevertInvalidTxResult::Refused {
+                txid: needle,
+                reason: "Invalid transaction ID.".into(),
+            });
+        }
+        let ctx = self.fenced_context(account_id, generation)?;
+        if ctx
+            .store
+            .find_seen_or_mined_descendant(&needle)
+            .ok()
+            .flatten()
+            .is_some()
+        {
+            return Ok(RevertInvalidTxResult::Refused {
+                txid: needle,
+                reason: "Cannot revert: a descendant transaction is already seen or mined on the network.".into(),
+            });
+        }
+        let Some((kind, bytes)) = ctx
+            .store
+            .get_tx_source_bytes_capped(&needle, crate::send::MAX_SPEND_BEEF_BYTES)
+            .map_err(EngineError::Storage)?
+        else {
+            return Ok(RevertInvalidTxResult::Refused {
+                txid: needle,
+                reason: "Cannot verify invalidity: signed transaction payload is not stored locally.".into(),
+            });
+        };
+        let mut beef = if kind == "beef" {
+            match handcash_bitcoin::beef::Beef::from_bytes(&bytes) {
+                Ok(b) => b,
+                Err(e) => {
+                    let reason = format!("Malformed stored BEEF payload: {e}");
+                    let (restored_inputs, quarantined_outputs) = ctx
+                        .store
+                        .revert_verifiably_invalid_tx(&needle, &reason, now_ms())
+                        .map_err(EngineError::Storage)?;
+                    ctx.projector.mark_dirty(
+                        account_id,
+                        generation,
+                        DirtySlices {
+                            balance: true,
+                            items: true,
+                            activity: true,
+                            sync: true,
+                        },
+                        ctx.store.balance_summary().ok(),
+                    );
+                    return Ok(RevertInvalidTxResult::Reverted {
+                        txid: needle,
+                        reason,
+                        restored_inputs,
+                        quarantined_outputs,
+                    });
+                }
+            }
+        } else {
+            let mut b = handcash_bitcoin::beef::Beef::default();
+            if let Err(e) = b.merge_raw_tx(&bytes) {
+                let reason = format!("Malformed stored raw transaction: {e}");
+                let (restored_inputs, quarantined_outputs) = ctx
+                    .store
+                    .revert_verifiably_invalid_tx(&needle, &reason, now_ms())
+                    .map_err(EngineError::Storage)?;
+                ctx.projector.mark_dirty(
+                    account_id,
+                    generation,
+                    DirtySlices {
+                        balance: true,
+                        items: true,
+                        activity: true,
+                        sync: true,
+                    },
+                    ctx.store.balance_summary().ok(),
+                );
+                return Ok(RevertInvalidTxResult::Reverted {
+                    txid: needle,
+                    reason,
+                    restored_inputs,
+                    quarantined_outputs,
+                });
+            }
+            b
+        };
+        beef.link_matching_bumps();
+        crate::spend_pipeline::upgrade_beef_from_local_store(
+            &ctx.store,
+            &mut beef,
+            std::slice::from_ref(&needle),
+        );
+        match crate::spend_pipeline::validate_beef_unproven_txs(
+            &ctx.store,
+            &beef,
+            std::slice::from_ref(&needle),
+        ) {
+            Ok(()) => Ok(RevertInvalidTxResult::Refused {
+                txid: needle,
+                reason: "Refused to revert: this transaction is signed and cryptographically valid. Valid signed transactions cannot be reverted even if a node rejected them.".into(),
+            }),
+            Err(verr) => {
+                let reason = verr.to_string();
+                let (restored_inputs, quarantined_outputs) = match ctx
+                    .store
+                    .revert_verifiably_invalid_tx(&needle, &reason, now_ms())
+                {
+                    Ok(stats) => stats,
+                    Err(e) => {
+                        return Ok(RevertInvalidTxResult::Refused {
+                            txid: needle,
+                            reason: e.to_string(),
+                        });
+                    }
+                };
+                ctx.projector.mark_dirty(
+                    account_id,
+                    generation,
+                    DirtySlices {
+                        balance: true,
+                        items: true,
+                        activity: true,
+                        sync: true,
+                    },
+                    ctx.store.balance_summary().ok(),
+                );
+                Ok(RevertInvalidTxResult::Reverted {
+                    txid: needle,
+                    reason,
+                    restored_inputs,
+                    quarantined_outputs,
+                })
+            }
+        }
     }
 
     /// Re-submit an already-signed transaction's original BEEF through the broadcaster

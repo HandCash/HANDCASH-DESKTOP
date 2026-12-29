@@ -4052,6 +4052,128 @@ impl AccountStore {
         })
     }
 
+    /// Revert a transaction ONLY after the caller has cryptographically verified locally
+    /// that the transaction (or an unproven ancestor) is invalid (never for a signed valid tx,
+    /// nor for mined/seen/double-spent rows). Marks the tx `proven_rejected`, fails queued
+    /// outbox rows, quarantines any unconfirmed outputs created by this tx, and restores its
+    /// sealed inputs via [`Self::restore_sealed_input_in_tx`].
+    ///
+    /// Returns `(restored_inputs, quarantined_outputs)`.
+    pub fn revert_verifiably_invalid_tx(
+        &self,
+        txid: &str,
+        validation_reason: &str,
+        now_ms: i64,
+    ) -> Result<(usize, usize), StorageError> {
+        let tx_needle = txid.trim().to_ascii_lowercase();
+        let reason_trimmed = validation_reason.trim();
+        if reason_trimmed.is_empty() {
+            return Err(StorageError::InvalidInput(
+                "revert_verifiably_invalid_tx requires a concrete validation failure reason".into(),
+            ));
+        }
+        let truncated_reason: String = reason_trimmed.chars().take(240).collect();
+        self.with_writer(|conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let row: Option<(String, Option<i64>, Option<String>, Option<String>)> = tx
+                .query_row(
+                    "SELECT lower(status), block_height, upper(COALESCE(arc_status, '')), conflict_txid
+                     FROM transactions
+                     WHERE lower(txid) = ?1",
+                    [&tx_needle],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .optional()?;
+            let Some((st, block_height, arc_opt, conflict_opt)) = row else {
+                return Err(StorageError::Conflict(format!(
+                    "transaction {tx_needle} not found"
+                )));
+            };
+            let arc_up = arc_opt.unwrap_or_default();
+            if st == "mined"
+                || block_height.is_some_and(|h| h > 0)
+                || matches!(arc_up.as_str(), "MINED" | "IMMUTABLE")
+            {
+                return Err(StorageError::Conflict(
+                    "Cannot revert a mined transaction.".into(),
+                ));
+            }
+            if st == "seen"
+                || matches!(
+                    arc_up.as_str(),
+                    "SEEN_ON_NETWORK" | "SEEN_MULTIPLE_NODES" | "ACCEPTED_BY_NETWORK"
+                )
+            {
+                return Err(StorageError::Conflict(
+                    "Cannot revert a transaction already seen on the network.".into(),
+                ));
+            }
+            if st == "invalidated" || conflict_opt.is_some() {
+                return Err(StorageError::Conflict(
+                    "Cannot manually revert a double-spent transaction; it is voided automatically.".into(),
+                ));
+            }
+            tx.execute(
+                "UPDATE transactions
+                 SET status = 'proven_rejected',
+                     arc_status = 'REJECTED',
+                     failure_reason = ?1,
+                     updated_at_ms = ?2
+                 WHERE lower(txid) = ?3",
+                params![truncated_reason, now_ms, tx_needle],
+            )?;
+            tx.execute(
+                "UPDATE activity_view
+                 SET status = CASE WHEN status = 'mined' THEN 'mined' ELSE 'proven_rejected' END
+                 WHERE lower(txid) = ?1",
+                params![tx_needle],
+            )?;
+            tx.execute(
+                "UPDATE outbox
+                 SET status = 'failed', last_error = ?1, last_tried_at_ms = ?2, updated_at_ms = ?2
+                 WHERE lower(txid) = ?3 AND status = 'queued'",
+                params![truncated_reason, now_ms, tx_needle],
+            )?;
+            tx.execute("DELETE FROM proof_requests WHERE lower(txid) = ?1", [&tx_needle])?;
+            let quarantined_outputs = tx.execute(
+                "UPDATE utxos
+                 SET state = 'quarantined',
+                     lock_owner = NULL,
+                     lock_expires_at_ms = NULL,
+                     updated_at_ms = ?1
+                 WHERE lower(txid) = ?2
+                   AND state IN ('unconfirmed_change', 'spendable', 'reserved', 'reorg_orphaned')",
+                params![now_ms, tx_needle],
+            )?;
+            let spent_by_this: Vec<String> = {
+                let mut stmt = tx.prepare(
+                    "SELECT outpoint FROM utxos WHERE lower(spent_by_txid) = ?1 AND state = 'spent'",
+                )?;
+                let mut rows = Vec::new();
+                for r in stmt.query_map([&tx_needle], |r| r.get::<_, String>(0))? {
+                    rows.push(r?);
+                }
+                rows
+            };
+            let mut restored_inputs = 0usize;
+            for op in &spent_by_this {
+                let op_low = op.to_ascii_lowercase();
+                restored_inputs += Self::restore_sealed_input_in_tx(&tx, &op_low, now_ms)?;
+            }
+            let fact_body = serde_json::json!({
+                "txid": tx_needle,
+                "status": "proven_rejected",
+                "reason": truncated_reason,
+                "restoredInputs": restored_inputs,
+                "quarantinedOutputs": quarantined_outputs,
+            })
+            .to_string();
+            insert_fact_in_tx(&tx, "tx_reverted_invalid", &tx_needle, &fact_body, now_ms)?;
+            tx.commit()?;
+            Ok((restored_inputs, quarantined_outputs))
+        })
+    }
+
     fn restore_sealed_input_in_tx(
         tx: &rusqlite::Transaction<'_>,
         op_low: &str,
@@ -5237,6 +5359,7 @@ pub fn is_definite_permanent_consensus_rejection(reason: &str) -> bool {
         "invalid_script",
         "invalid_signature",
         "sig_verify_failed",
+        "unlocking script",
         "payload is not beef",
         "beef has no subject transaction",
     ]
@@ -5255,6 +5378,89 @@ mod tests {
             .unwrap()
             .as_nanos();
         std::env::temp_dir().join(format!("hc-storage-{name}-{nanos}.sqlite3"))
+    }
+
+    #[test]
+    fn revert_verifiably_invalid_tx_restores_inputs_and_refuses_mined_seen_or_double_spent() {
+        let path = temp_db("revert-invalid");
+        let store = AccountStore::open(&path, 2).unwrap();
+        let now = 1_700_000_000_000i64;
+        let parent_txid = "11".repeat(32);
+        let child_txid = "22".repeat(32);
+        let parent_op = format!("{parent_txid}.0");
+        let change_op = format!("{child_txid}.0");
+        store.with_writer(|conn| {
+            conn.execute(
+                "INSERT INTO transactions (txid, status, is_outgoing, satoshis, fee_sats, description, block_height, created_at_ms, updated_at_ms)
+                 VALUES (?1, 'mined', 0, 1000, 0, 'parent', 900000, ?2, ?2)",
+                params![parent_txid, now],
+            )?;
+            conn.execute(
+                "INSERT INTO utxos (outpoint, txid, vout, satoshis, basket, state, spent_by_txid, is_change, created_at_ms, updated_at_ms)
+                 VALUES (?1, ?2, 0, 1000, 'default', 'spent', ?3, 0, ?4, ?4)",
+                params![parent_op, parent_txid, child_txid, now],
+            )?;
+            conn.execute(
+                "INSERT INTO transactions (txid, status, is_outgoing, satoshis, fee_sats, description, created_at_ms, updated_at_ms)
+                 VALUES (?1, 'queued', 1, -10, 10, 'Burn invalid', ?2, ?2)",
+                params![child_txid, now],
+            )?;
+            conn.execute(
+                "INSERT INTO utxos (outpoint, txid, vout, satoshis, basket, state, is_change, created_at_ms, updated_at_ms)
+                 VALUES (?1, ?2, 0, 990, 'default', 'unconfirmed_change', 1, ?3, ?3)",
+                params![change_op, child_txid, now],
+            )?;
+            conn.execute(
+                "INSERT INTO outbox (id, kind, txid, payload_blob_hash, status, attempts, next_retry_at_ms, created_at_ms, updated_at_ms)
+                 VALUES (?1, 'broadcast', ?2, 'deadbeef', 'queued', 3, ?3, ?3, ?3)",
+                params![format!("broadcast:{child_txid}"), child_txid, now],
+            )?;
+            Ok(())
+        }).unwrap();
+
+        let (restored, quarantined) = store
+            .revert_verifiably_invalid_tx(&child_txid, "input 0 failed local P2PKH signature verification", now + 1)
+            .unwrap();
+        assert_eq!(restored, 1);
+        assert_eq!(quarantined, 1);
+        let parent_state: String = store
+            .with_reader(|c| c.query_row("SELECT state FROM utxos WHERE outpoint = ?1", [&parent_op], |r| r.get(0)))
+            .unwrap();
+        assert_eq!(parent_state, "spendable");
+        let change_state: String = store
+            .with_reader(|c| c.query_row("SELECT state FROM utxos WHERE outpoint = ?1", [&change_op], |r| r.get(0)))
+            .unwrap();
+        assert_eq!(change_state, "quarantined");
+
+        let err = store.revert_verifiably_invalid_tx(&parent_txid, "bad script", now + 2).unwrap_err();
+        assert!(err.to_string().contains("mined"), "unexpected error: {err}");
+
+        let seen_txid = "33".repeat(32);
+        store.with_writer(|conn| {
+            conn.execute(
+                "INSERT INTO transactions (txid, status, arc_status, is_outgoing, satoshis, fee_sats, description, created_at_ms, updated_at_ms)
+                 VALUES (?1, 'seen', 'SEEN_ON_NETWORK', 1, -10, 10, 'seen', ?2, ?2)",
+                params![seen_txid, now],
+            )?;
+            Ok(())
+        }).unwrap();
+        let err = store.revert_verifiably_invalid_tx(&seen_txid, "bad script", now + 3).unwrap_err();
+        assert!(err.to_string().contains("seen"), "unexpected error: {err}");
+
+        let ds_txid = "44".repeat(32);
+        store.with_writer(|conn| {
+            conn.execute(
+                "INSERT INTO transactions (txid, status, arc_status, is_outgoing, satoshis, fee_sats, description, created_at_ms, updated_at_ms)
+                 VALUES (?1, 'invalidated', 'DOUBLE_SPEND_ATTEMPTED', 1, -10, 10, 'ds', ?2, ?2)",
+                params![ds_txid, now],
+            )?;
+            Ok(())
+        }).unwrap();
+        let err = store.revert_verifiably_invalid_tx(&ds_txid, "bad script", now + 4).unwrap_err();
+        assert!(err.to_string().contains("double-spent"), "unexpected error: {err}");
+
+        assert!(is_definite_permanent_consensus_rejection("Transaction unlocking scripts are invalid"));
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]
