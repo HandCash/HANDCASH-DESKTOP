@@ -3979,13 +3979,28 @@ impl AppServices {
     /// Switch the active BRC-208 vault sub-account on this device.
     /// Fails closed if `target_index` is listed as held on another device (BRC-249).
     pub fn switch_vault_account(&self, target_index: u32) -> Result<SessionSummary, String> {
-        let mut guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
-        let active = guard
-            .as_mut()
-            .ok_or_else(|| "Unlock the vault before switching wallets.".to_string())?;
-        let master_ik = active.vault.record.identity_key.clone();
-        let chain = active.vault.record.chain.clone();
-        let handle = active.vault.record.handle.clone();
+        let (master_ik, chain, handle, root_address, has_mnemonic, derivation, acc_key, bill_root) = {
+            let guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
+            let active = guard
+                .as_ref()
+                .ok_or_else(|| "Unlock the vault before switching wallets.".to_string())?;
+            let acc_key = active
+                .vault
+                .master
+                .account_private_key(target_index)
+                .map_err(|e| e.to_string())?;
+            let bill_root = active.vault.master.unexposed_bill_root(target_index).ok();
+            (
+                active.vault.record.identity_key.clone(),
+                active.vault.record.chain.clone(),
+                active.vault.record.handle.clone(),
+                active.vault.record.address.clone(),
+                active.vault.mnemonic.is_some(),
+                active.summary.derivation.clone(),
+                acc_key,
+                bill_root,
+            )
+        };
         let testnet = chain != "main";
 
         // BRC-249 guard (HC-S30-05): fail closed on missing/corrupt vault-accounts store
@@ -4037,14 +4052,9 @@ impl AppServices {
             }
         }
 
-        let acc_key = active
-            .vault
-            .master
-            .account_private_key(target_index)
-            .map_err(|e| e.to_string())?;
         let active_ik = acc_key.public_key_hex().map_err(|e| e.to_string())?;
         let address = if target_index == 0 {
-            active.vault.record.address.clone()
+            root_address
         } else {
             acc_key.p2pkh_address(testnet).map_err(|e| e.to_string())?
         };
@@ -4055,7 +4065,7 @@ impl AppServices {
             .engine
             .activate_account(&account_id)
             .map_err(|e| e.to_string())?;
-        if let Ok(bill_root) = active.vault.master.unexposed_bill_root(target_index) {
+        if let Some(bill_root) = bill_root {
             let _ = self.engine.set_active_keys(
                 &account_id,
                 activated.generation,
@@ -4127,13 +4137,21 @@ impl AppServices {
             account_index: target_index,
             toolbox_db_name,
             generation: activated.generation,
-            has_mnemonic: active.vault.mnemonic.is_some(),
-            derivation: active.summary.derivation.clone(),
+            has_mnemonic,
+            derivation,
         };
         let migrated_root = deriver.root_key().clone();
-        active.deriver = deriver;
-        active.summary = summary.clone();
-        drop(guard);
+        {
+            let mut guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
+            let active = guard
+                .as_mut()
+                .ok_or_else(|| "Vault was locked while switching wallets.".to_string())?;
+            if active.vault.record.identity_key != master_ik {
+                return Err("Vault changed while switching wallets.".to_string());
+            }
+            active.deriver = deriver;
+            active.summary = summary.clone();
+        }
         let _ = self.migrate_legacy_plaintext_issuer_keys(&summary, &migrated_root);
         self.brc100.set_account_context(Some(format!(
             "{}:{}:{}:{}",

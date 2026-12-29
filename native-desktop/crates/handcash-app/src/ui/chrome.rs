@@ -875,21 +875,25 @@ pub fn WalletAccountMenu(
                                                             menu_chart.send(WalletAccountMenuEvent::Toggle);
                                                         }
                                                         if !held_here || idx == signing_index {
+                                                            let svc_persist = Arc::clone(&svc_switch);
+                                                            let viewed_next = if held_here { None } else { Some(idx) };
+                                                            svc_switch
+                                                                .engine
+                                                                .runtime_handle()
+                                                                .spawn_blocking(move || {
+                                                                    svc_persist.set_persisted_viewed_account_index(viewed_next);
+                                                                });
                                                             if !held_here {
-                                                                svc_switch.set_persisted_viewed_account_index(Some(idx));
                                                                 crate::native_services::spawn_fetch_viewed_account_readonly_snapshot(
                                                                     &svc_switch,
                                                                     idx,
                                                                     true,
                                                                 );
-                                                            } else {
-                                                                svc_switch.set_persisted_viewed_account_index(None);
-                                                                if let Some(cur) = svc_switch.current_session_summary() {
-                                                                    svc_switch.spawn_post_switch_reconcile(cur.account_id, cur.generation);
-                                                                }
+                                                            } else if let Some(cur) = svc_switch.current_session_summary() {
+                                                                svc_switch.spawn_post_switch_reconcile(cur.account_id, cur.generation);
                                                             }
                                                             menu_chart.send(WalletAccountMenuEvent::View {
-                                                                account_index: if held_here { None } else { Some(idx) },
+                                                                account_index: viewed_next,
                                                             });
                                                             nav_child.set(None);
                                                             open_menu.set(None);
