@@ -13,11 +13,12 @@
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
-use handcash_platform::{DeviceAuth, DeviceAuthStatus, KeychainSealer};
+use handcash_platform::{Clipboard, DeviceAuth, DeviceAuthStatus, FileDialogs, KeychainSealer};
 use handcash_shell::seal::{register_seal_key_provider, SealKeyProvider, SEALED_PREFIX};
 use rand::rngs::OsRng;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
 use std::sync::Arc;
 use zeroize::Zeroizing;
 
@@ -211,6 +212,107 @@ impl DeviceAuth for AndroidDeviceAuth {
     }
 }
 
+/// Low-level Android clipboard bridge implemented by JNI on device and mocks in unit tests.
+pub trait ClipboardBackend: Send + Sync {
+    fn set_text(&self, text: &str) -> Result<(), String>;
+    fn get_text(&self) -> Result<String, String>;
+}
+
+/// `Clipboard` implementation delegating to Android `ClipboardManager` via JNI.
+pub struct AndroidClipboard {
+    backend: Arc<dyn ClipboardBackend>,
+}
+
+impl AndroidClipboard {
+    pub fn new(backend: Arc<dyn ClipboardBackend>) -> Self {
+        Self { backend }
+    }
+}
+
+impl Clipboard for AndroidClipboard {
+    fn copy_text(&self, text: &str) -> Result<(), String> {
+        self.backend.set_text(text)
+    }
+
+    fn read_text(&self) -> Result<String, String> {
+        self.backend.get_text()
+    }
+}
+
+/// Low-level Android soft-keyboard bridge implemented by JNI on device and mocks in unit tests.
+pub trait SoftKeyboardBackend: Send + Sync {
+    fn show(&self, input_type: &str, multiline: bool);
+    fn hide(&self);
+}
+
+/// `aeon_native::SoftKeyboardProvider` delegating to Android `InputMethodManager` via JNI.
+pub struct AndroidSoftKeyboard {
+    backend: Arc<dyn SoftKeyboardBackend>,
+}
+
+impl AndroidSoftKeyboard {
+    pub fn new(backend: Arc<dyn SoftKeyboardBackend>) -> Self {
+        Self { backend }
+    }
+}
+
+fn input_type_hint_str(hint: aeon_native::InputTypeHint) -> &'static str {
+    match hint {
+        aeon_native::InputTypeHint::Text => "text",
+        aeon_native::InputTypeHint::Password => "password",
+        aeon_native::InputTypeHint::Number => "number",
+        aeon_native::InputTypeHint::Decimal => "decimal",
+        aeon_native::InputTypeHint::Email => "email",
+        aeon_native::InputTypeHint::Uri => "uri",
+        aeon_native::InputTypeHint::Tel => "tel",
+        aeon_native::InputTypeHint::Search => "search",
+        aeon_native::InputTypeHint::Multiline => "multiline",
+    }
+}
+
+impl aeon_native::SoftKeyboardProvider for AndroidSoftKeyboard {
+    fn show(&self, request: aeon_native::SoftKeyboardRequest) {
+        self.backend
+            .show(input_type_hint_str(request.input_type), request.multiline);
+    }
+
+    fn hide(&self) {
+        self.backend.hide();
+    }
+}
+
+/// Low-level Android SAF file-picker bridge implemented by JNI on device and mocks in unit tests.
+pub trait FilePickerBackend: Send + Sync {
+    fn pick_file(&self, filter_name: Option<&str>, extensions: &[&str]) -> Option<PathBuf>;
+}
+
+/// `FileDialogs` implementation delegating `pick_file` to Android SAF `ACTION_OPEN_DOCUMENT`.
+/// `save_file` returns `None` until an explicit write-back API exists for `content://` URIs.
+pub struct AndroidFileDialogs {
+    backend: Arc<dyn FilePickerBackend>,
+}
+
+impl AndroidFileDialogs {
+    pub fn new(backend: Arc<dyn FilePickerBackend>) -> Self {
+        Self { backend }
+    }
+}
+
+impl FileDialogs for AndroidFileDialogs {
+    fn pick_file(&self, filter_name: Option<&str>, extensions: &[&str]) -> Option<PathBuf> {
+        self.backend.pick_file(filter_name, extensions)
+    }
+
+    fn save_file(
+        &self,
+        _default_name: &str,
+        _filter_name: Option<&str>,
+        _extensions: &[&str],
+    ) -> Option<PathBuf> {
+        None
+    }
+}
+
 #[cfg(target_os = "android")]
 pub mod jni_bridge {
     use super::*;
@@ -384,6 +486,153 @@ pub mod jni_bridge {
             Ok(())
         }
     }
+
+    /// Calls `clipboardSetText(String)` and `clipboardGetText()` on `HandCashActivity`.
+    pub struct JniClipboardBackend {
+        vm: JavaVM,
+        host_ref: GlobalRef,
+    }
+
+    impl JniClipboardBackend {
+        pub fn new(vm: JavaVM, host_ref: GlobalRef) -> Self {
+            Self { vm, host_ref }
+        }
+    }
+
+    impl ClipboardBackend for JniClipboardBackend {
+        fn set_text(&self, text: &str) -> Result<(), String> {
+            let mut env = self
+                .vm
+                .attach_current_thread()
+                .map_err(|e| format!("JNI attach failed: {e}"))?;
+            let jtext = env
+                .new_string(text)
+                .map_err(|e| format!("clipboardSetText string alloc failed: {e}"))?;
+            let val = env
+                .call_method(
+                    self.host_ref.as_obj(),
+                    "clipboardSetText",
+                    "(Ljava/lang/String;)Z",
+                    &[JValue::Object(&jtext)],
+                )
+                .map_err(|e| format!("clipboardSetText JNI call failed: {e}"))?;
+            if val.z().unwrap_or(false) {
+                Ok(())
+            } else {
+                Err("Android clipboard write failed".into())
+            }
+        }
+
+        fn get_text(&self) -> Result<String, String> {
+            let mut env = self
+                .vm
+                .attach_current_thread()
+                .map_err(|e| format!("JNI attach failed: {e}"))?;
+            let val = env
+                .call_method(
+                    self.host_ref.as_obj(),
+                    "clipboardGetText",
+                    "()Ljava/lang/String;",
+                    &[],
+                )
+                .map_err(|e| format!("clipboardGetText JNI call failed: {e}"))?;
+            let obj = val
+                .l()
+                .map_err(|e| format!("clipboardGetText return error: {e}"))?;
+            if obj.is_null() {
+                return Ok(String::new());
+            }
+            let s: String = env
+                .get_string(&obj.into())
+                .map_err(|e| format!("clipboardGetText string read failed: {e}"))?
+                .into();
+            Ok(s)
+        }
+    }
+
+    /// Calls `showSoftInput(String, boolean)` and `hideSoftInput()` on `HandCashActivity`.
+    pub struct JniSoftKeyboardBackend {
+        vm: JavaVM,
+        host_ref: GlobalRef,
+    }
+
+    impl JniSoftKeyboardBackend {
+        pub fn new(vm: JavaVM, host_ref: GlobalRef) -> Self {
+            Self { vm, host_ref }
+        }
+    }
+
+    impl SoftKeyboardBackend for JniSoftKeyboardBackend {
+        fn show(&self, input_type: &str, multiline: bool) {
+            let Ok(mut env) = self.vm.attach_current_thread() else {
+                return;
+            };
+            let Ok(jtype) = env.new_string(input_type) else {
+                return;
+            };
+            let _ = env.call_method(
+                self.host_ref.as_obj(),
+                "showSoftInput",
+                "(Ljava/lang/String;Z)V",
+                &[JValue::Object(&jtype), JValue::Bool(if multiline { 1 } else { 0 })],
+            );
+        }
+
+        fn hide(&self) {
+            let Ok(mut env) = self.vm.attach_current_thread() else {
+                return;
+            };
+            let _ = env.call_method(self.host_ref.as_obj(), "hideSoftInput", "()V", &[]);
+        }
+    }
+
+    /// Calls `pickFile(String, String[])` on `HandCashActivity` (SAF `ACTION_OPEN_DOCUMENT`).
+    pub struct JniFilePickerBackend {
+        vm: JavaVM,
+        host_ref: GlobalRef,
+    }
+
+    impl JniFilePickerBackend {
+        pub fn new(vm: JavaVM, host_ref: GlobalRef) -> Self {
+            Self { vm, host_ref }
+        }
+    }
+
+    impl FilePickerBackend for JniFilePickerBackend {
+        fn pick_file(&self, filter_name: Option<&str>, extensions: &[&str]) -> Option<PathBuf> {
+            let mut env = self.vm.attach_current_thread().ok()?;
+            let jfilter = match filter_name {
+                Some(name) => env.new_string(name).ok()?.into(),
+                None => jni::objects::JObject::null(),
+            };
+            let string_class = env.find_class("java/lang/String").ok()?;
+            let jexts = env
+                .new_object_array(extensions.len() as i32, string_class, jni::objects::JObject::null())
+                .ok()?;
+            for (i, ext) in extensions.iter().enumerate() {
+                let s = env.new_string(*ext).ok()?;
+                env.set_object_array_element(&jexts, i as i32, s).ok()?;
+            }
+            let val = env
+                .call_method(
+                    self.host_ref.as_obj(),
+                    "pickFile",
+                    "(Ljava/lang/String;[Ljava/lang/String;)Ljava/lang/String;",
+                    &[JValue::Object(&jfilter), JValue::Object(&jexts.into())],
+                )
+                .ok()?;
+            let obj = val.l().ok()?;
+            if obj.is_null() {
+                return None;
+            }
+            let path_str: String = env.get_string(&obj.into()).ok()?.into();
+            if path_str.is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(path_str))
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -553,5 +802,68 @@ mod tests {
         let bad_auth = AndroidDeviceAuth::new(bad_backend);
         assert_eq!(bad_auth.status().biometry_label.as_deref(), Some("Device unlock"));
         assert!(bad_auth.unlock("Unlock").is_err());
+    }
+
+    #[test]
+    fn android_clipboard_keyboard_and_file_picker_adapters() {
+        use aeon_native::{InputTypeHint, SoftKeyboardProvider, SoftKeyboardRequest};
+        use handcash_platform::Clipboard;
+
+        struct MockClip(Mutex<String>);
+        impl ClipboardBackend for MockClip {
+            fn set_text(&self, text: &str) -> Result<(), String> {
+                *self.0.lock().unwrap() = text.to_string();
+                Ok(())
+            }
+            fn get_text(&self) -> Result<String, String> {
+                Ok(self.0.lock().unwrap().clone())
+            }
+        }
+
+        let clip = AndroidClipboard::new(Arc::new(MockClip(Mutex::new(String::new()))));
+        clip.copy_text("1BoatSLRHtKNngkdXEeobR76b53LETtpyT").expect("copy");
+        assert_eq!(
+            clip.read_text().expect("read"),
+            "1BoatSLRHtKNngkdXEeobR76b53LETtpyT"
+        );
+        clip.copy_text("").expect("clear");
+        assert_eq!(clip.read_text().expect("read empty"), "");
+
+        struct MockKb(Mutex<Vec<String>>);
+        impl SoftKeyboardBackend for MockKb {
+            fn show(&self, input_type: &str, multiline: bool) {
+                self.0.lock().unwrap().push(format!("show:{input_type}:{multiline}"));
+            }
+            fn hide(&self) {
+                self.0.lock().unwrap().push("hide".to_string());
+            }
+        }
+
+        let kb_log = Arc::new(MockKb(Mutex::new(Vec::new())));
+        let kb = AndroidSoftKeyboard::new(kb_log.clone());
+        kb.show(SoftKeyboardRequest {
+            target: aeon_native::NodeId::default(),
+            input_type: InputTypeHint::Decimal,
+            cursor_rect: None,
+            multiline: false,
+        });
+        kb.hide();
+        assert_eq!(
+            *kb_log.0.lock().unwrap(),
+            vec!["show:decimal:false", "hide"]
+        );
+
+        struct MockPicker;
+        impl FilePickerBackend for MockPicker {
+            fn pick_file(&self, _filter_name: Option<&str>, extensions: &[&str]) -> Option<PathBuf> {
+                extensions.first().map(|e| PathBuf::from(format!("/cache/test.{e}")))
+            }
+        }
+        let dialogs = AndroidFileDialogs::new(Arc::new(MockPicker));
+        assert_eq!(
+            dialogs.pick_file(Some("Images"), &["png"]),
+            Some(PathBuf::from("/cache/test.png"))
+        );
+        assert_eq!(dialogs.save_file("out.png", Some("Images"), &["png"]), None);
     }
 }

@@ -140,6 +140,31 @@ pub trait Clipboard: Send + Sync {
     fn read_text(&self) -> Result<String, String>;
 }
 
+fn clipboard_slot() -> &'static RwLock<Option<Arc<dyn Clipboard>>> {
+    static SLOT: OnceLock<RwLock<Option<Arc<dyn Clipboard>>>> = OnceLock::new();
+    SLOT.get_or_init(|| RwLock::new(None))
+}
+
+/// Register the host platform's concrete [`Clipboard`] adapter (e.g. Android `ClipboardManager`
+/// or iOS `UIPasteboard`) so shared app layers can read and write the system clipboard.
+pub fn register_clipboard(clipboard: Arc<dyn Clipboard>) {
+    if let Ok(mut guard) = clipboard_slot().write() {
+        *guard = Some(clipboard);
+    }
+}
+
+/// Clear any registered [`Clipboard`] adapter (primarily for unit tests).
+pub fn clear_registered_clipboard() {
+    if let Ok(mut guard) = clipboard_slot().write() {
+        *guard = None;
+    }
+}
+
+/// Return the registered [`Clipboard`] adapter, if the host shell wired one.
+pub fn registered_clipboard() -> Option<Arc<dyn Clipboard>> {
+    clipboard_slot().read().ok().and_then(|g| g.clone())
+}
+
 /// Opening external URLs in the system browser.
 pub trait ExternalLauncher: Send + Sync {
     fn open_url(&self, url: &str) -> Result<(), String>;
@@ -154,6 +179,31 @@ pub trait FileDialogs: Send + Sync {
         filter_name: Option<&str>,
         extensions: &[&str],
     ) -> Option<PathBuf>;
+}
+
+fn file_dialogs_slot() -> &'static RwLock<Option<Arc<dyn FileDialogs>>> {
+    static SLOT: OnceLock<RwLock<Option<Arc<dyn FileDialogs>>>> = OnceLock::new();
+    SLOT.get_or_init(|| RwLock::new(None))
+}
+
+/// Register the host platform's concrete [`FileDialogs`] adapter (e.g. Android SAF
+/// `ACTION_OPEN_DOCUMENT` picker) so shared app layers can open native file pickers.
+pub fn register_file_dialogs(dialogs: Arc<dyn FileDialogs>) {
+    if let Ok(mut guard) = file_dialogs_slot().write() {
+        *guard = Some(dialogs);
+    }
+}
+
+/// Clear any registered [`FileDialogs`] adapter (primarily for unit tests).
+pub fn clear_registered_file_dialogs() {
+    if let Ok(mut guard) = file_dialogs_slot().write() {
+        *guard = None;
+    }
+}
+
+/// Return the registered [`FileDialogs`] adapter, if the host shell wired one.
+pub fn registered_file_dialogs() -> Option<Arc<dyn FileDialogs>> {
+    file_dialogs_slot().read().ok().and_then(|g| g.clone())
 }
 
 /// Mobile/OS native share sheet and photo library saving.
@@ -333,5 +383,48 @@ mod tests {
         assert!(host.share_and_media.save_image(&[], "image/png", "a.png").is_err());
         assert!(!host.qr_scanner.is_available());
         assert!(host.qr_scanner.scan_qr().is_err());
+    }
+
+    #[test]
+    fn register_clipboard_and_file_dialogs_round_trip() {
+        struct MemClip;
+        impl Clipboard for MemClip {
+            fn copy_text(&self, _text: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn read_text(&self) -> Result<String, String> {
+                Ok("pasted".into())
+            }
+        }
+        struct MemDialogs;
+        impl FileDialogs for MemDialogs {
+            fn pick_file(&self, _filter_name: Option<&str>, _extensions: &[&str]) -> Option<PathBuf> {
+                Some(PathBuf::from("/tmp/picked.bin"))
+            }
+            fn save_file(
+                &self,
+                _default_name: &str,
+                _filter_name: Option<&str>,
+                _extensions: &[&str],
+            ) -> Option<PathBuf> {
+                None
+            }
+        }
+        clear_registered_clipboard();
+        clear_registered_file_dialogs();
+        assert!(registered_clipboard().is_none());
+        assert!(registered_file_dialogs().is_none());
+        register_clipboard(Arc::new(MemClip));
+        register_file_dialogs(Arc::new(MemDialogs));
+        assert_eq!(
+            registered_clipboard().unwrap().read_text().unwrap(),
+            "pasted"
+        );
+        assert_eq!(
+            registered_file_dialogs().unwrap().pick_file(None, &[]),
+            Some(PathBuf::from("/tmp/picked.bin"))
+        );
+        clear_registered_clipboard();
+        clear_registered_file_dialogs();
     }
 }

@@ -10,8 +10,8 @@
 
 pub mod android_adapters;
 
-use android_adapters::{AndroidDeviceAuth, AndroidKeychainSealer};
-use handcash_platform::{AppPaths, DeviceAuth, KeychainSealer, PlatformHost};
+use android_adapters::{AndroidClipboard, AndroidDeviceAuth, AndroidFileDialogs, AndroidKeychainSealer, AndroidSoftKeyboard};
+use handcash_platform::{AppPaths, Clipboard, DeviceAuth, FileDialogs, KeychainSealer, PlatformHost};
 use handcash_shell::paths::{set_mobile_paths, MobilePathOverrides};
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock, RwLock};
@@ -259,8 +259,14 @@ mod android_entry {
     ) {
         let Ok(seal_vm) = env.get_java_vm() else { return };
         let Ok(auth_vm) = env.get_java_vm() else { return };
+        let Ok(clip_vm) = env.get_java_vm() else { return };
+        let Ok(kb_vm) = env.get_java_vm() else { return };
+        let Ok(pick_vm) = env.get_java_vm() else { return };
         let Ok(seal_ref) = env.new_global_ref(&host_obj) else { return };
         let Ok(auth_ref) = env.new_global_ref(&host_obj) else { return };
+        let Ok(clip_ref) = env.new_global_ref(&host_obj) else { return };
+        let Ok(kb_ref) = env.new_global_ref(&host_obj) else { return };
+        let Ok(pick_ref) = env.new_global_ref(&host_obj) else { return };
 
         let sealer = Arc::new(AndroidKeychainSealer::new(Arc::new(
             android_adapters::jni_bridge::JniSealKeyProvider::new(seal_vm, seal_ref),
@@ -268,11 +274,31 @@ mod android_entry {
         let device_auth = Arc::new(AndroidDeviceAuth::new(Arc::new(
             android_adapters::jni_bridge::JniDeviceAuthBackend::new(auth_vm, auth_ref),
         )));
+        let clipboard = Arc::new(AndroidClipboard::new(Arc::new(
+            android_adapters::jni_bridge::JniClipboardBackend::new(clip_vm, clip_ref),
+        )));
+        let soft_keyboard = Arc::new(AndroidSoftKeyboard::new(Arc::new(
+            android_adapters::jni_bridge::JniSoftKeyboardBackend::new(kb_vm, kb_ref),
+        )));
+        let file_dialogs = Arc::new(AndroidFileDialogs::new(Arc::new(
+            android_adapters::jni_bridge::JniFilePickerBackend::new(pick_vm, pick_ref),
+        )));
         sealer.register_with_shell_seal();
         handcash_platform::register_device_auth(device_auth.clone() as Arc<dyn DeviceAuth>);
+        handcash_platform::register_clipboard(clipboard.clone() as Arc<dyn Clipboard>);
+        handcash_platform::register_file_dialogs(file_dialogs.clone() as Arc<dyn FileDialogs>);
+        aeon_native::set_clipboard_provider(Arc::new(
+            handcash_app::platform::PlatformClipboardProvider,
+        ));
+        aeon_native::set_soft_keyboard_provider(soft_keyboard);
 
         if let Some(paths) = injected_android_paths() {
-            let _ = install_android_host(paths, sealer, device_auth);
+            let mut host = install_android_host(paths, sealer, device_auth);
+            host.clipboard = clipboard as Arc<dyn Clipboard>;
+            host.file_dialogs = file_dialogs as Arc<dyn FileDialogs>;
+            if let Ok(mut guard) = platform_host_slot().write() {
+                *guard = Some(host);
+            }
         }
     }
 

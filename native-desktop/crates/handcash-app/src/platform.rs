@@ -595,7 +595,9 @@ pub fn copy_to_clipboard(text: &str) -> Result<(), String> {
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     {
-        let _ = text;
+        if let Some(cb) = handcash_platform::registered_clipboard() {
+            return cb.copy_text(text);
+        }
         Err("Clipboard is not available on this platform".into())
     }
 }
@@ -664,6 +666,9 @@ pub fn read_clipboard_text() -> Result<String, String> {
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     {
+        if let Some(cb) = handcash_platform::registered_clipboard() {
+            return cb.read_text();
+        }
         Err("Clipboard is not available on this platform".into())
     }
 }
@@ -723,8 +728,7 @@ pub fn pick_file(filter_name: Option<&str>, extensions: &[&str]) -> Option<PathB
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     {
-        let _ = (filter_name, extensions);
-        None
+        handcash_platform::registered_file_dialogs()?.pick_file(filter_name, extensions)
     }
 }
 
@@ -746,8 +750,11 @@ pub fn save_file(
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     {
-        let _ = (default_name, filter_name, extensions);
-        None
+        handcash_platform::registered_file_dialogs()?.save_file(
+            default_name,
+            filter_name,
+            extensions,
+        )
     }
 }
 
@@ -769,8 +776,16 @@ pub async fn pick_file_async(filter_name: Option<&str>, extensions: &[&str]) -> 
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     {
-        let _ = (filter_name, extensions);
-        None
+        let dialogs = handcash_platform::registered_file_dialogs()?;
+        let owned_filter = filter_name.map(str::to_string);
+        let owned_exts: Vec<String> = extensions.iter().map(|s| (*s).to_string()).collect();
+        tokio::task::spawn_blocking(move || {
+            let ext_refs: Vec<&str> = owned_exts.iter().map(String::as_str).collect();
+            dialogs.pick_file(owned_filter.as_deref(), &ext_refs)
+        })
+        .await
+        .ok()
+        .flatten()
     }
 }
 
@@ -795,8 +810,17 @@ pub async fn save_file_async(
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     {
-        let _ = (default_name, filter_name, extensions);
-        None
+        let dialogs = handcash_platform::registered_file_dialogs()?;
+        let owned_name = default_name.to_string();
+        let owned_filter = filter_name.map(str::to_string);
+        let owned_exts: Vec<String> = extensions.iter().map(|s| (*s).to_string()).collect();
+        tokio::task::spawn_blocking(move || {
+            let ext_refs: Vec<&str> = owned_exts.iter().map(String::as_str).collect();
+            dialogs.save_file(&owned_name, owned_filter.as_deref(), &ext_refs)
+        })
+        .await
+        .ok()
+        .flatten()
     }
 }
 
