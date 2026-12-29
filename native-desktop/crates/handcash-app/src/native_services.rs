@@ -1905,6 +1905,9 @@ pub async fn recompose_wallet(services: &AppServices) -> Result<String, String> 
             );
         }
     }
+    if !services.is_network_disabled() {
+        let _ = crate::messagebox::flush_pending_brc29_payment_notices(services).await;
+    }
     let (_, _) = tokio::join!(
         crate::messagebox::poll_active_account_brc29_inbox(services),
         crate::messagebox::poll_active_account_bnt_inbox(services),

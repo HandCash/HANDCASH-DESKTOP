@@ -506,6 +506,28 @@ impl Beef {
             return Err(BitcoinError::SpvFailed("AtomicBEEF subject mismatch".into()));
         }
         let pruned = original.atomic_subgraph(&subject)?;
+        // A recipient cannot fill gaps from the sender's local history.
+        // Check the whole selected graph, stopping at matching BUMPs. An
+        // unproven coinbase has a null outpoint, not a missing dependency.
+        for entry in pruned.txs.values() {
+            let Some(tx) = entry.tx.as_ref().filter(|_| !entry.is_txid_only) else {
+                return Err(BitcoinError::SpvFailed("incomplete atomic ancestry".into()));
+            };
+            if entry.bump_index.is_some() {
+                continue;
+            }
+            for input in &tx.inputs {
+                if tx.inputs.len() == 1
+                    && input.prev_vout == u32::MAX
+                    && input.prev_txid.bytes().all(|b| b == b'0')
+                {
+                    continue;
+                }
+                if !pruned.txs.contains_key(&input.prev_txid) {
+                    return Err(BitcoinError::SpvFailed("missing atomic ancestor".into()));
+                }
+            }
+        }
         // The projection only removes entries. Equal counts therefore mean
         // that all transactions and BUMPs already belong to this subject.
         if original.atomic_txid.is_some()
@@ -1677,6 +1699,16 @@ mod tests {
         beef.link_matching_bumps();
         let atomic_bytes = beef.to_atomic_bytes(&gc_txid).unwrap();
         let atomic = Beef::from_bytes(&atomic_bytes).unwrap();
+
+        // Notice conversion must stop at a matching BUMP and preserve complete
+        // bytes. A detached grandparent cannot be recovered from the wire.
+        assert_eq!(Beef::normalize_atomic_bytes(&gc_txid, atomic_bytes.clone()).unwrap(), atomic_bytes);
+        let mut detached = atomic.clone();
+        detached.txs.remove(&coinbase_txid);
+        assert!(Beef::normalize_atomic_bytes(&gc_txid, detached.to_bytes().unwrap()).is_err());
+        detached.bumps.push(make_bump_for(&child, 1));
+        detached.link_matching_bumps();
+        assert!(Beef::normalize_atomic_bytes(&gc_txid, detached.to_bytes().unwrap()).is_ok());
 
         // 1. Valid AtomicBEEF passes unified verify_beef_spv.
         let verified = verify_beef_spv(&atomic, None, &chain).unwrap();

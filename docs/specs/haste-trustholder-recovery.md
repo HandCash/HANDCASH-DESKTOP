@@ -1,6 +1,6 @@
 # Keyless 2-Service Email Recovery (HandCash + Haste Arcade)
 
-Status: **Design spec only (no implementation yet).** Defines the keyless, OS-agnostic `2-of-2` BRC-140 recovery path over BRC-154 using the existing `handcash` and `haste` trustholder slots, with **Email #1 (HandCash)** and **Email #2 (Haste Arcade, verified different MX domain)**.
+Status: **Design spec only (no implementation yet).** Defines the keyless, OS-agnostic, **strictly `2-of-2`** BRC-140 recovery path over BRC-154 using the existing `handcash` and `haste` trustholder slots, with user-managed **arrays of verified recovery emails** on each operator (no domain or MX provider overlap across HandCash and Haste).
 
 This spec narrows the broader dual-enclave memo in [enclave-recovery.md](../enclave-recovery.md) and the audit in [tiered-wallet-backup-recovery-audit.md](../tiered-wallet-backup-recovery-audit.md) to the HandCash + Haste Arcade email-only pair. It does **not** replace device-to-device sign-in (`scan_login`), BRC-157 phrases, manual BRC-140 slices, or BRC-39 encrypted history backups.
 
@@ -48,13 +48,15 @@ Before enabling either operator in production, separate the two deployments comp
 | Operator signing & HMAC keys | HandCash operator keypair + `ACCOUNT_HMAC_KEY` | Haste Arcade operator keypair + `ACCOUNT_HMAC_KEY` |
 | Stored secret | At most **1** BRC-140 share (`S1`) | At most **1** BRC-140 share (`S2`) |
 
-- Replace today's unsalted `accountIdForEmail` (`sha256Hex("${operator}:${email}").slice(0, 32)` in `BRC-CLOUD/src/worker.js:239`) with an **operator-secret HMAC-SHA256** of the normalized email address.
-- Enforce a hard `PRIMARY KEY (account_hmac)` invariant: storing a new share rotates/overwrites rather than accumulating multiple shares per account.
+- Replace today's unsalted `accountIdForEmail` (`sha256Hex("${operator}:${email}").slice(0, 32)` in `BRC-CLOUD/src/worker.js:239`) with an **operator-secret HMAC-SHA256** lookup.
+- Key the share row by `PRIMARY KEY (account_id)` (1 account slot per enrolled vault) and attach a child `recovery_emails` table holding the operator's verified email array (`email_hmac`, sealed address for alerts, `domain_hash`, `mx_buckets`, `verified_at`, `is_primary`). Storing a new share rotates/overwrites in place rather than accumulating multiple shares per account.
 - Store zero balance, address, transaction, or wallet-identity metadata.
 
-## 4. Email #1 + Email #2 (Verified Different MX Domain)
+## 4. Recovery Email Arrays (Verified Non-Overlapping MX Domains)
 
-A single compromised inbox must never unlock both operators. At enrollment and again at release start, both operators enforce **MX-level provider separation** without HandCash or Haste learning the other's raw email address.
+Each operator holds a **user-managed array of verified recovery emails** (`emails_1` on HandCash, `emails_2` on Haste Arcade) instead of a single address. Any verified email in an operator's list can satisfy OTP for **that** operator (convenience if one inbox is lost); **all** verified emails on both operators receive alerts whenever a recovery or email-list change occurs.
+
+A single compromised inbox or provider must never unlock both operators. At enrollment, on every email add/rotate, and again at release start, both operators enforce **set-level MX provider separation** across the full union of each side's email domains (`union(domain_hashes_1) ∩ union(domain_hashes_2) == ∅` and `union(mx_buckets_1) ∩ union(mx_buckets_2) == ∅`) without either operator learning the other's raw email addresses.
 
 ### 4.1 Canonical MX provider bucketing
 
@@ -77,15 +79,22 @@ Each operator resolves the email domain's `MX` records via DNS-over-HTTPS (e.g.,
 
 Example: `alice@gmail.com` and `alice@acme.io` where `acme.io` uses Google Workspace both map to `{google}` and are **rejected**. `alice@gmail.com` (`{google}`) and `alice@proton.me` (`{proton}`) are disjoint and **allowed**.
 
-### 4.2 Privacy-preserving cross-check attestation
+### 4.2 Privacy-preserving cross-check attestation (set-level)
 
-1. User verifies **Email #1** on HandCash via OTP (`issueEmailOtp` / `verifyEmailOtp`).
-2. HandCash resolves Email #1's MX bucket set (`bucket_1`) and returns a short-lived signed attestation (TTL 15 min) bound to `authorityPubKeyHash`:
-   - `{ v: 1, operator: "handcash", authorityPubKeyHash, emailDomainHash, mxBuckets: [...], checkedAt, exp, sig }`
-   - Raw Email #1 is **not** included in the attestation sent to Haste.
-3. Client submits Email #2 and HandCash's signed attestation to Haste Arcade.
-4. Haste verifies HandCash's signature (pinned operator pubkey), checks expiry and `authorityPubKeyHash`, independently resolves Email #2's MX bucket set (`bucket_2`), and **rejects (`409 mx-provider-overlap`)** if `emailDomainHash` matches or `bucket_1 ∩ bucket_2 != ∅`.
-5. Haste stores `peer_mx_buckets` (bucket names only, never Email #1) and `peer_email_domain_hash` to recheck at release time.
+1. User verifies one or more recovery emails on HandCash via OTP (`issueEmailOtp` / `verifyEmailOtp`).
+2. HandCash resolves the union of MX buckets across its verified list (`buckets_1`) and domain hashes (`domainHashes_1`), returning a short-lived signed attestation (TTL 15 min) bound to `authorityPubKeyHash`:
+   - `{ v: 1, operator: "handcash", authorityPubKeyHash, emailDomainHashes: [...], mxBuckets: [...], checkedAt, exp, sig }`
+   - Raw email addresses are **never** included in the attestation sent to Haste.
+3. Client submits Haste's recovery email(s) and HandCash's signed attestation to Haste Arcade.
+4. Haste verifies HandCash's signature (pinned operator pubkey), checks expiry and `authorityPubKeyHash`, independently resolves the union of its own MX buckets (`buckets_2`) and domain hashes (`domainHashes_2`), and **rejects (`409 mx-provider-overlap`)** if either intersection is non-empty.
+5. Each operator stores the peer's latest `peer_mx_buckets` and `peer_email_domain_hashes` (never raw peer emails) to recheck on future email additions and at release time.
+
+### 4.2a User-managed email list rules
+
+- Users can **list, add, and remove** recovery emails independently on HandCash and Haste from Settings.
+- **Add:** requires OTP verification of the new email + signed device request + fresh peer MX attestation; rejects duplicate normalized emails, rejects any overlap with the peer's domains/MX buckets (`409 mx-provider-overlap`), and alerts all existing verified emails and active devices.
+- **Remove:** requires signed device request; refuses removing the **last** verified email while a share is enrolled (`409 last-recovery-email` — delete the share first to opt out); alerts all remaining emails, the removed email, and active devices.
+- **Security note:** adding more emails to one operator improves resilience against losing an inbox, while allowing any single inbox in that operator's array to start OTP recovery on that side — mitigated by the 7-day wait, all-inbox alerts, active-device cancel, and the disjoint peer operator.
 
 ### 4.3 Release-time MX recheck & forwarding caveat
 
@@ -105,7 +114,10 @@ Legacy `GET/PUT/DELETE /share` routes remain **disabled (`410`)** and are replac
 | `POST /share/enroll` | Session + signed body | Stores 1 BRC-140 share (`threshold >= 2`) sealed at rest; binds `authority_pub_key_hash`, `integrity`, `peer_mx_buckets`, `peer_email_domain_hash`; enforces `PRIMARY KEY (account_hmac)` |
 | `POST /share/rotate` | Session + signed body | Replaces existing share in place (same account slot, increments `epoch`); rejects lowering `threshold < 2` |
 | `POST /share/delete` | Session + signed body | Deletes stored share and invalidates pending releases (used when migrating away or to 0-operator split) |
-| `POST /share/retrieve/start` | OTP + signed body with ephemeral `pk_rec` | Rechecks MX separation; records `release_requests` row (`state = 'waiting'`, `release_at = now + 7d`); alerts all active devices + both email addresses with single-use cancel token |
+| `GET /emails` | Signed active-device request (or OTP session) | Lists this operator's verified recovery emails (masked or full for owner) plus current MX bucket set and peer-overlap status |
+| `POST /emails/add` | OTP (new email) + signed body + peer MX attestation | Adds a verified email to this operator's array if disjoint from peer's domains/MX buckets; alerts existing emails + active devices |
+| `POST /emails/remove` | Signed active-device request (or OTP session) | Removes a recovery email if at least 1 verified email remains while enrolled; alerts remaining emails, removed email, and active devices |
+| `POST /share/retrieve/start` | OTP (any verified email in operator's array) + signed body with ephemeral `pk_rec` | Rechecks full-set MX separation; records `release_requests` row (`state = 'waiting'`, `release_at = now + 7d`); alerts all active devices + **all** verified emails on both operators with single-use cancel tokens |
 | `POST /share/retrieve/cancel` | Signed active-device request **or** email cancel token | Transitions `waiting|ready → cancelled`; invalidates `pk_rec` |
 | `POST /share/retrieve/device-returned` | Signed active-device presence | Resets wait or cancels pending release when an existing device checks in (`device-returned`) |
 | `POST /share/retrieve/claim` | Signed body bound to `pk_rec` | Only when `state = 'waiting'` and `now >= release_at` and not cancelled and no device returned; atomically `UPDATE ... SET state = 'claimed' WHERE state = 'waiting'`, returns share **sealed to `pk_rec`** |
@@ -134,8 +146,8 @@ idle → otpVerified → waiting (7d) → ready (now >= release_at) → claimed 
 ## 6. Key Split & Client Recovery Flow (`HANDCASH-DESKTOP` / Mobile)
 
 1. **Enrollment (zero user-held secrets):**
-   - Device generates 256-bit `root_key` locally and calls `create_brc140_shares(root_key, 2, 2)` (`handcash-primitives/src/brc140.rs`) → `(S1, S2)`. (Optional future hardening: `create_brc140_shares(root_key, 2, 3)` with `S3` in the OS keychain or a second device.)
-   - User verifies Email #1 with HandCash (`S1`) and Email #2 with Haste Arcade (`S2`).
+   - Device generates 256-bit `root_key` locally and calls `create_brc140_shares(root_key, 2, 2)` (`handcash-primitives/src/brc140.rs`) → `(S1, S2)`. This path stays strictly **`2-of-2`** (no hidden 3rd OS-keychain slice); users who want local/self-managed copies use normal backups (BRC-157 phrase, manual BRC-140 slices, emergency key, `.brc39`).
+   - User verifies one or more HandCash recovery emails (`S1`) and one or more non-overlapping Haste Arcade recovery emails (`S2`).
    - Client verifies both enrollment ACKs before reporting recovery as active; raw shares are zeroized from memory.
 2. **Recovery (all devices lost):**
    - New device requests release from HandCash (Email #1 OTP + fresh `pk_rec_1`) and Haste Arcade (Email #2 OTP + fresh `pk_rec_2`).
@@ -160,10 +172,10 @@ Both models below share the **exact same** BRC-140/BRC-154 wire format and Email
 
 1. **Deployment model (decided):** **Option B — separate dual enclaves** (HandCash and Haste each run their own enclave on separate cloud accounts/providers, sharing only the reproducibly built BSV-fingerprinted image).
 2. **Legal / custody clearance:** External counsel review confirming whether HandCash + Haste Arcade jointly holding `2-of-2` (plain or enclaved) is acceptable non-custodial operation in target jurisdictions.
-3. **Wait & `device-returned` policy:** Confirm 7-day default wait, whether users can opt into a longer wait at enrollment, and whether `device-returned` resets the timer or hard-cancels the release.
+3. **Wait & `device-returned` policy (baseline verified in `BRC-CLOUD`):** `src/trustholder.mjs` has no cancellation policy today (only a `lifecycle` status block). In `workers/brc250-google`, `RELEASE_WAIT_MS` is 7 days, signed `POST /v1/login/refuse` sets terminal `state = 'refused'`, and pre-retirement `device-returned` (removed in `57e43b9`) cleared `release_at = NULL` and reset `state = 'open'` whenever an active device was seen within 7 days. Confirm whether the new enclave service should **hard-cancel** or **reset the 7-day timer** on `device-returned`, and whether users can opt into a longer wait at enrollment.
 4. **Alerts when HandCash is down:** Should Haste Arcade rely on email only, or also run an independent BRC-33 messagebox endpoint to reach active devices?
-5. **Legacy `brc250-google` & `ENABLE_LEGACY_TRUSTHOLDERS`:** Sunset timeline for `brc250-google` users, and confirm the legacy `ENABLE_LEGACY_TRUSTHOLDERS` flag stays `false` permanently (new routes live under a versioned flag/prefix or explicit v2 capability).
-6. **Optional 3rd slice:** Keep Day-1 strictly `2-of-2` email-only, or silently store an optional `S3` in the local OS keychain (making the split `2-of-3` for single-wipe recovery)?
+5. **Service lifetime & legacy flags:** This service is cheap enough to run indefinitely (no planned sunset). Confirm legacy `ENABLE_LEGACY_TRUSTHOLDERS` stays `false` permanently and `brc250-google` stays retired (`410`), with new routes under a versioned v2 prefix/capability.
+6. **Optional 3rd slice (decided):** Keep strictly **`2-of-2`** (no hidden 3rd OS-keychain slice); users who want local copies back up their keys normally (phrase / manual slices / `.brc39`).
 7. **Keyless fallback caveat:** Accept that if both email providers are permanently lost (or both operators shut down with no device left), keyless recovery cannot succeed — Layer 2 `.brc39` / optional phrase or manual slices remain available.
 
 ## 9. Verification & Acceptance Criteria (for Implementation)
@@ -173,4 +185,5 @@ Both models below share the **exact same** BRC-140/BRC-154 wire format and Email
 - **OTP & auth hardening:** Fails closed when mail credentials are missing outside isolated dev; max 5 attempts; single-use consumption; 3/10m rate limit; signature skew and `used_nonces` replay rejection.
 - **No plaintext release:** Legacy `GET/PUT/DELETE /share` returns `410`; `retrieve/claim` requires `now >= release_at`, refuses cancelled/expired/`device-returned` requests, executes atomically once, and returns only `pk_rec`-sealed ciphertext.
 - **Alerts & cancel:** Both email addresses and every registered active device receive alerts at `retrieve/start`; cancel link and signed active-device cancel both transition to `cancelled` and block `claim`.
-- **1-share invariant & blind metadata:** `PRIMARY KEY (account_hmac)` rejects accumulating two shares; payloads contain zero balance, address, or transaction fields.
+- **1-share invariant & blind metadata:** `PRIMARY KEY (account_id)` rejects accumulating two shares; payloads contain zero balance, address, or transaction fields.
+- **Multi-email management:** Adding/removing recovery emails verifies OTP, refuses cross-operator domain or MX-bucket overlap across the full union of both arrays, refuses deleting the last verified email while enrolled, and alerts all existing/removed emails plus active devices.
