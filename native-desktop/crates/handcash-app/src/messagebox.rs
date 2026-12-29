@@ -2189,15 +2189,10 @@ pub fn list_brc29_payment_notices(
     list
 }
 
-/// Recover the original subject from stored or fetched BEEF. A raw transaction alone
-/// cannot be used as the proof for PeerPay. A plain BEEF may include unrelated subjects.
-fn notice_atomic_beef(txid: &str, bytes: Vec<u8>) -> Option<Vec<u8>> {
-    let beef = handcash_bitcoin::beef::Beef::from_bytes(&bytes).ok()?;
-    let atomic = match beef.atomic_txid.as_deref() {
-        Some(id) if id == txid && beef.find_tx(txid).is_some() => bytes,
-        Some(_) => return None,
-        None => beef.to_atomic_bytes(txid).ok()?,
-    };
+/// Select the original payment and its ancestry before applying the inline limit.
+/// A raw transaction or an envelope declaring another subject cannot supply the proof.
+pub(crate) fn notice_atomic_beef(txid: &str, bytes: Vec<u8>) -> Option<Vec<u8>> {
+    let atomic = handcash_bitcoin::beef::Beef::normalize_atomic_bytes(txid, bytes).ok()?;
     (atomic.len() <= MAX_INLINE_BEEF_BYTES).then_some(atomic)
 }
 
@@ -6316,6 +6311,79 @@ mod tests {
         assert_eq!(ch.settled_status(false), Some("delivered"));
         ch.inbox = false;
         assert_eq!(ch.settled_status(true), None);
+    }
+
+    #[test]
+    fn notice_recovery_prunes_only_unrelated_history_and_keeps_valid_bytes() {
+        use handcash_bitcoin::beef::{Beef, ATOMIC_BEEF_PREFIX, BEEF_V1_MAGIC};
+        use handcash_bitcoin::tx::{Transaction, TxInput, TxOutput};
+
+        let parent = Transaction {
+            version: 1,
+            inputs: vec![],
+            outputs: vec![TxOutput { satoshis: 10, locking_script: vec![0x51] }],
+            lock_time: 0,
+        };
+        let payment = Transaction {
+            version: 1,
+            inputs: vec![TxInput {
+                prev_txid: parent.txid_hex().unwrap(),
+                prev_vout: 0,
+                unlocking_script: vec![],
+                sequence: u32::MAX,
+            }],
+            outputs: vec![TxOutput { satoshis: 9, locking_script: vec![0x51] }],
+            lock_time: 0,
+        };
+        let txid = payment.txid_hex().unwrap();
+        let mut graph = Beef::default();
+        let parent_id = graph.merge_raw_tx(&parent.to_bytes().unwrap()).unwrap();
+        graph.merge_raw_tx(&payment.to_bytes().unwrap()).unwrap();
+        let exact = graph.to_atomic_bytes(&txid).unwrap();
+        let mut header = ATOMIC_BEEF_PREFIX.to_vec();
+        header.extend(payment.txid_internal_bytes().unwrap());
+
+        // A v1 envelope would change if we unnecessarily serialized it as v2.
+        let mut v1 = header.clone();
+        v1.extend(BEEF_V1_MAGIC);
+        v1.extend([0, 2]); // No BUMPs, two transactions.
+        for tx in [&parent, &payment] {
+            v1.extend(tx.to_bytes().unwrap());
+            v1.push(0);
+        }
+        assert_eq!(notice_atomic_beef(&txid, v1.clone()), Some(v1.clone()));
+        let mut duplicate = header.clone();
+        duplicate.extend(BEEF_V1_MAGIC);
+        duplicate.extend([0, 2]); // Two entries for one transaction.
+        for _ in 0..2 {
+            duplicate.extend(payment.to_bytes().unwrap());
+            duplicate.push(0);
+        }
+
+        let mut missing = header.clone();
+        missing.extend(BEEF_V1_MAGIC);
+        missing.extend([0, 1]);
+        missing.extend(parent.to_bytes().unwrap());
+        missing.push(0);
+
+        // The oversized historical envelope still contains a small usable proof.
+        let other = Transaction {
+            outputs: vec![TxOutput { satoshis: 1, locking_script: vec![0x51; MAX_INLINE_BEEF_BYTES] }],
+            ..parent
+        };
+        let other_id = graph.merge_raw_tx(&other.to_bytes().unwrap()).unwrap();
+        let mut historical = header;
+        historical.extend(graph.to_bytes().unwrap());
+        assert!(historical.len() > MAX_INLINE_BEEF_BYTES);
+        assert_eq!(notice_atomic_beef(&txid, historical.clone()), Some(exact.clone()));
+        assert_eq!(notice_atomic_beef(&txid, graph.to_bytes().unwrap()), Some(exact));
+        assert!(notice_atomic_beef(&parent_id, historical.clone()).is_none());
+        assert!(notice_atomic_beef(&other_id, graph.to_bytes().unwrap()).is_none());
+        assert!(notice_atomic_beef(&txid, duplicate).is_none());
+        assert!(notice_atomic_beef(&txid, missing).is_none());
+        assert!(notice_atomic_beef(&txid, v1[..v1.len() - 1].to_vec()).is_none());
+        historical.push(0);
+        assert!(notice_atomic_beef(&txid, historical).is_none());
     }
 
     #[test]

@@ -41,6 +41,10 @@ fn txid_raw(txid_hex: &str) -> Result<[u8; 32], BitcoinError> {
 
 impl Beef {
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, BitcoinError> {
+        Self::parse(bytes, false)
+    }
+
+    fn parse(bytes: &[u8], reject_duplicates: bool) -> Result<Self, BitcoinError> {
         let mut r = Reader::new(bytes);
         let mut atomic_txid = None;
 
@@ -155,6 +159,12 @@ impl Beef {
 
         if r.remaining() > 0 {
             return Err(BitcoinError::TrailingBytes(r.remaining()));
+        }
+
+        // A map alone cannot distinguish repeated wire entries. Keep the
+        // historical merge behavior for callers outside notice conversion.
+        if reject_duplicates && txs.len() != n_txs {
+            return Err(BitcoinError::SpvFailed("duplicate transaction in BEEF".into()));
         }
 
         Ok(Self {
@@ -484,10 +494,34 @@ impl Beef {
     pub fn to_atomic_bytes(&self, subject_txid: &str) -> Result<Vec<u8>, BitcoinError> {
         let subject = subject_txid.trim().to_ascii_lowercase();
         let pruned = self.atomic_subgraph(&subject)?;
+        pruned.encode_atomic(&subject)
+    }
+
+    /// Prepare a stored BEEF for an exact subject without changing an already
+    /// atomic envelope. This selects the proof graph only and does not verify SPV.
+    pub fn normalize_atomic_bytes(subject_txid: &str, bytes: Vec<u8>) -> Result<Vec<u8>, BitcoinError> {
+        let subject = normalize_txid(subject_txid)?;
+        let original = Self::parse(&bytes, true)?;
+        if original.atomic_txid.as_ref().is_some_and(|id| id != &subject) {
+            return Err(BitcoinError::SpvFailed("AtomicBEEF subject mismatch".into()));
+        }
+        let pruned = original.atomic_subgraph(&subject)?;
+        // The projection only removes entries. Equal counts therefore mean
+        // that all transactions and BUMPs already belong to this subject.
+        if original.atomic_txid.is_some()
+            && pruned.txs.len() == original.txs.len()
+            && pruned.bumps.len() == original.bumps.len()
+        {
+            return Ok(bytes);
+        }
+        pruned.encode_atomic(&subject)
+    }
+
+    fn encode_atomic(&self, subject: &str) -> Result<Vec<u8>, BitcoinError> {
         let mut out = Vec::new();
         out.extend_from_slice(&ATOMIC_BEEF_PREFIX);
-        out.extend_from_slice(&reverse_32(txid_raw(&subject)?));
-        out.extend_from_slice(&pruned.to_bytes()?);
+        out.extend_from_slice(&reverse_32(txid_raw(subject)?));
+        out.extend_from_slice(&self.to_bytes()?);
         Ok(out)
     }
 
