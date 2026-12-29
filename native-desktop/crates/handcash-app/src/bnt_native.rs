@@ -5550,18 +5550,27 @@ fn deliver_bnt_transfer_to_peer_box(
     }
     let mut txs_ef: Vec<String> = Vec::new();
     let mut deploys_ef: Vec<String> = Vec::new();
+    let deploy_tid_low = deploy.txid.to_ascii_lowercase();
+    let mut seen_ef: HashSet<String> = HashSet::new();
+    let mut deploy_included = false;
     if let Ok(beef) = handcash_bitcoin::beef::Beef::from_bytes(atomic_beef) {
-        let mut seen_ef: HashSet<String> = HashSet::new();
         if let Ok(ef) = beef.ef_bytes_for(subject_txid) {
             txs_ef.push(encode_hex(&ef));
             seen_ef.insert(subject_txid.to_ascii_lowercase());
         }
         if let Ok(def) = beef.ef_bytes_for(&deploy.txid) {
             deploys_ef.push(encode_hex(&def));
-            seen_ef.insert(deploy.txid.to_ascii_lowercase());
+            seen_ef.insert(deploy_tid_low.clone());
+            deploy_included = true;
+        } else if let Some(dtx) = beef.find_tx(&deploy.txid) {
+            if let Ok(raw) = dtx.to_bytes() {
+                deploys_ef.push(encode_hex(&raw));
+                seen_ef.insert(deploy_tid_low.clone());
+                deploy_included = true;
+            }
         }
-        // Include all intermediate ancestor EF transactions so recipients can verify full BRC-255 ancestry (`HC-S18-11`).
-        for tid in beef.txs.keys() {
+        // Include all intermediate ancestor EF/raw transactions so recipients can verify full BRC-255 ancestry (`HC-S18-11`).
+        for (tid, entry) in &beef.txs {
             let low = tid.to_ascii_lowercase();
             if seen_ef.contains(&low) {
                 continue;
@@ -5569,10 +5578,15 @@ fn deliver_bnt_transfer_to_peer_box(
             if let Ok(ef) = beef.ef_bytes_for(&low) {
                 txs_ef.push(encode_hex(&ef));
                 seen_ef.insert(low);
+            } else if let Some(ref atx) = entry.tx {
+                if let Ok(raw) = atx.to_bytes() {
+                    txs_ef.push(encode_hex(&raw));
+                    seen_ef.insert(low);
+                }
             }
         }
     }
-    if deploys_ef.is_empty() {
+    if !deploy_included {
         if let Ok(Some((kind, bytes))) = services.engine.get_tx_source_bytes(
             &summary.account_id,
             summary.generation,
@@ -5582,7 +5596,34 @@ fn deliver_bnt_transfer_to_peer_box(
                 if let Ok(dbeef) = handcash_bitcoin::beef::Beef::from_bytes(&bytes) {
                     if let Ok(def) = dbeef.ef_bytes_for(&deploy.txid) {
                         deploys_ef.push(encode_hex(&def));
+                        seen_ef.insert(deploy_tid_low.clone());
+                    } else if let Some(dtx) = dbeef.find_tx(&deploy.txid) {
+                        if let Ok(raw) = dtx.to_bytes() {
+                            deploys_ef.push(encode_hex(&raw));
+                            seen_ef.insert(deploy_tid_low.clone());
+                        }
                     }
+                    // Include the deploy tx's parent transactions so the recipient's
+                    // `verify_deploy_signed_by_issuer` can inspect the issuer input prevout.
+                    for (tid, entry) in &dbeef.txs {
+                        let low = tid.to_ascii_lowercase();
+                        if seen_ef.contains(&low) {
+                            continue;
+                        }
+                        if let Ok(ef) = dbeef.ef_bytes_for(&low) {
+                            txs_ef.push(encode_hex(&ef));
+                            seen_ef.insert(low);
+                        } else if let Some(ref ptx) = entry.tx {
+                            if let Ok(raw) = ptx.to_bytes() {
+                                txs_ef.push(encode_hex(&raw));
+                                seen_ef.insert(low);
+                            }
+                        }
+                    }
+                }
+            } else if let Ok(dtx) = handcash_bitcoin::tx::Transaction::from_bytes(&bytes) {
+                if let Ok(raw) = dtx.to_bytes() {
+                    deploys_ef.push(encode_hex(&raw));
                 }
             }
         }
@@ -7353,7 +7394,9 @@ fn ingest_inbound_bnt_transfer_wire_inner(
                     let Ok(raw) = decode_hex(hex_str.trim()) else {
                         continue;
                     };
-                    if let Ok(tx) = handcash_bitcoin::tx::Transaction::from_ef_bytes(&raw) {
+                    let parsed_tx = handcash_bitcoin::tx::Transaction::from_ef_bytes(&raw)
+                        .or_else(|_| handcash_bitcoin::tx::Transaction::from_bytes(&raw));
+                    if let Ok(tx) = parsed_tx {
                         if let Ok(tid) = tx.txid_hex() {
                             txs_by_id.entry(tid).or_insert(tx);
                         }
@@ -7381,6 +7424,82 @@ fn ingest_inbound_bnt_transfer_wire_inner(
             } else if let Ok(tx) = handcash_bitcoin::tx::Transaction::from_bytes(&bytes) {
                 if let Ok(tid) = tx.txid_hex() {
                     txs_by_id.entry(tid).or_insert(tx);
+                }
+            }
+        }
+    }
+    // If a mined deploy tx was pruned above a BUMP in the sender's BEEF delivery,
+    // hydrate it (and any missing issuer-input parent txs) from chain providers.
+    // All hashes remain pinned by the SPV-verified ancestry walk and issuer signature check.
+    if !txs_by_id.contains_key(deploy_txid) && !services.is_network_disabled() {
+        if let Ok(Some((kind, bytes))) = services.engine.block_on(
+            services.engine.fetch_tx_bytes_for_ingest(
+                &summary.account_id,
+                summary.generation,
+                deploy_txid,
+            ),
+        ) {
+            match kind {
+                handcash_net::TxSourceKind::Beef => {
+                    if let Ok(dbeef) = handcash_bitcoin::beef::Beef::from_bytes(&bytes) {
+                        for entry in dbeef.txs.into_values() {
+                            if let Some(tx) = entry.tx {
+                                if let Ok(tid) = tx.txid_hex() {
+                                    txs_by_id.entry(tid).or_insert(tx);
+                                }
+                            }
+                        }
+                    }
+                }
+                handcash_net::TxSourceKind::RawTx => {
+                    if let Ok(tx) = handcash_bitcoin::tx::Transaction::from_bytes(&bytes) {
+                        if let Ok(tid) = tx.txid_hex() {
+                            txs_by_id.entry(tid).or_insert(tx);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let missing_deploy_parents: Vec<String> = txs_by_id
+        .get(deploy_txid)
+        .filter(|_| !services.is_network_disabled())
+        .map(|deploy_tx_ref| {
+            deploy_tx_ref
+                .inputs
+                .iter()
+                .map(|inp| inp.prev_txid.trim().to_ascii_lowercase())
+                .filter(|pid| pid.len() == 64 && !txs_by_id.contains_key(pid))
+                .take(4)
+                .collect()
+        })
+        .unwrap_or_default();
+    for pid in missing_deploy_parents {
+        if let Ok(Some((kind, bytes))) = services.engine.block_on(
+            services.engine.fetch_tx_bytes_for_ingest(
+                &summary.account_id,
+                summary.generation,
+                &pid,
+            ),
+        ) {
+            match kind {
+                handcash_net::TxSourceKind::Beef => {
+                    if let Ok(pbeef) = handcash_bitcoin::beef::Beef::from_bytes(&bytes) {
+                        for entry in pbeef.txs.into_values() {
+                            if let Some(tx) = entry.tx {
+                                if let Ok(tid) = tx.txid_hex() {
+                                    txs_by_id.entry(tid).or_insert(tx);
+                                }
+                            }
+                        }
+                    }
+                }
+                handcash_net::TxSourceKind::RawTx => {
+                    if let Ok(tx) = handcash_bitcoin::tx::Transaction::from_bytes(&bytes) {
+                        if let Ok(tid) = tx.txid_hex() {
+                            txs_by_id.entry(tid).or_insert(tx);
+                        }
+                    }
                 }
             }
         }
