@@ -1533,15 +1533,24 @@ pub(crate) async fn send_message_status(
     message_box: &str,
     body: &str,
 ) -> Option<u16> {
-    let body_bytes = serde_json::to_vec(&json!({
+    let body_bytes = match serde_json::to_vec(&json!({
         "message": {
             "recipient": recipient.trim().to_ascii_lowercase(),
             "messageBox": message_box,
             "body": body,
         }
-    }))
-    .ok()?;
-    let (status, _) = post_messagebox_authenticated(
+    })) {
+        Ok(b) => b,
+        Err(e) => {
+            log::warn!(
+                "[messagebox] sendMessage serialize failed (box={message_box}, body_bytes={}): {e}",
+                body.len()
+            );
+            return None;
+        }
+    };
+    let req_len = body_bytes.len();
+    let (status, resp_body) = match post_messagebox_authenticated(
         client,
         base_url,
         "sendMessage",
@@ -1550,7 +1559,22 @@ pub(crate) async fn send_message_status(
         body_bytes,
     )
     .await
-    .ok()?;
+    {
+        Ok(res) => res,
+        Err(e) => {
+            log::warn!(
+                "[messagebox] sendMessage transport/auth failed (box={message_box}, req_bytes={req_len}): {e}"
+            );
+            return None;
+        }
+    };
+    if !(200..300).contains(&status) {
+        let preview = String::from_utf8_lossy(&resp_body);
+        let preview: String = preview.chars().take(300).collect();
+        log::warn!(
+            "[messagebox] sendMessage rejected (HTTP {status}, box={message_box}, req_bytes={req_len}): {preview}"
+        );
+    }
     Some(status)
 }
 
@@ -2209,6 +2233,33 @@ fn persist_asset_notice_map(
     }
 }
 
+fn compact_oversized_asset_wire_body(raw: &str, max_bytes: usize) -> Option<String> {
+    let mut val = serde_json::from_str::<Value>(raw).ok()?;
+    let proof = val.get_mut("proof").and_then(Value::as_object_mut)?;
+    if let Some(deploys) = proof.get_mut("deploys").and_then(Value::as_array_mut) {
+        deploys.clear();
+    }
+    let after_deploys = val.to_string();
+    if after_deploys.len() <= max_bytes {
+        return Some(after_deploys);
+    }
+    if let Some(txs) = proof.get_mut("txs").and_then(Value::as_array_mut) {
+        if txs.len() > 1 {
+            txs.truncate(1);
+        }
+        let after_ancestors = val.to_string();
+        if after_ancestors.len() <= max_bytes {
+            return Some(after_ancestors);
+        }
+        txs.clear();
+        let after_txs = val.to_string();
+        if after_txs.len() <= max_bytes {
+            return Some(after_txs);
+        }
+    }
+    None
+}
+
 pub fn upsert_asset_notice(
     services: &AppServices,
     chain: &str,
@@ -2219,7 +2270,22 @@ pub fn upsert_asset_notice(
     notice.recipient_identity_key = notice.recipient_identity_key.trim().to_ascii_lowercase();
     if let Some(ref wb) = notice.wire_body {
         if wb.len() > MAX_ASSET_WIRE_BODY_BYTES {
-            notice.wire_body = None;
+            if let Some(compacted) = compact_oversized_asset_wire_body(wb, MAX_ASSET_WIRE_BODY_BYTES) {
+                log::info!(
+                    "[messagebox] compacted oversized asset notice wire_body for {} ({} -> {} bytes)",
+                    &notice.txid[..notice.txid.len().min(12)],
+                    wb.len(),
+                    compacted.len()
+                );
+                notice.wire_body = Some(compacted);
+            } else {
+                log::warn!(
+                    "[messagebox] asset notice wire_body for {} exceeds {MAX_ASSET_WIRE_BODY_BYTES} bytes ({} bytes) and could not be compacted; dropping oversized body",
+                    &notice.txid[..notice.txid.len().min(12)],
+                    wb.len()
+                );
+                notice.wire_body = None;
+            }
         }
     }
     let mut map = load_asset_notice_map(services, chain, own_ik);
@@ -2231,6 +2297,9 @@ pub fn upsert_asset_notice(
         }
         if notice.delivered_at_ms.is_none() {
             notice.delivered_at_ms = existing.delivered_at_ms;
+        }
+        if notice.wire_body.is_none() && existing.wire_body.is_some() {
+            notice.wire_body = existing.wire_body.clone();
         }
         notice.auto_resent_after_delivery =
             notice.auto_resent_after_delivery || existing.auto_resent_after_delivery;
@@ -9107,6 +9176,88 @@ mod tests {
             last_error: None,
         };
         assert_eq!(row.status_label(), "Received by recipient");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn upsert_asset_notice_compacts_oversized_bnt_proof_and_preserves_existing_wire_body() {
+        let dir = temp_dir("asset-notice-wire-body");
+        let svc = AppServices::open_in(dir.clone(), false).unwrap();
+        let own_ik = "02".to_string() + &"11".repeat(32);
+        let peer_ik = "03".to_string() + &"22".repeat(32);
+        let txid = "44".repeat(32);
+
+        let oversized_wire = json!({
+            "v": 1,
+            "t": "transfer",
+            "asset": "ab".repeat(20),
+            "beef": "AQID",
+            "proof": {
+                "v": 1,
+                "subject": txid,
+                "txs": ["bb".repeat(100)],
+                "deploys": ["aa".repeat(200_000)],
+            },
+        })
+        .to_string();
+        assert!(oversized_wire.len() > MAX_ASSET_WIRE_BODY_BYTES);
+
+        upsert_asset_notice(
+            &svc,
+            "main",
+            &own_ik,
+            StoredAssetNotice {
+                txid: txid.clone(),
+                kind: "bnt".into(),
+                box_name: BNT_BOX.into(),
+                recipient_identity_key: peer_ik.clone(),
+                messagebox: None,
+                label: "Candy Cane (BNT)".into(),
+                status: "pending".into(),
+                created_at_ms: 1_000,
+                delivered_at_ms: None,
+                recipient_acked_at_ms: None,
+                attempts: 0,
+                next_retry_at_ms: None,
+                last_error: None,
+                auto_resent_after_delivery: false,
+                wire_body: Some(oversized_wire),
+            },
+        );
+        let stored = load_asset_notice(&svc, "main", &own_ik, &txid).unwrap();
+        let compacted = stored.wire_body.expect("compacted wire_body must remain retryable");
+        assert!(compacted.len() <= MAX_ASSET_WIRE_BODY_BYTES);
+        let parsed: Value = serde_json::from_str(&compacted).unwrap();
+        assert_eq!(parsed["proof"]["deploys"].as_array().unwrap().len(), 0);
+        assert_eq!(parsed["proof"]["txs"].as_array().unwrap().len(), 1);
+        assert_eq!(parsed["beef"].as_str().unwrap(), "AQID");
+
+        // Upserting an uncompactable oversized body must preserve the existing valid wire_body.
+        let uncompactable = "x".repeat(MAX_ASSET_WIRE_BODY_BYTES + 10_000);
+        upsert_asset_notice(
+            &svc,
+            "main",
+            &own_ik,
+            StoredAssetNotice {
+                txid: txid.clone(),
+                kind: "bnt".into(),
+                box_name: BNT_BOX.into(),
+                recipient_identity_key: peer_ik,
+                messagebox: None,
+                label: "Candy Cane (BNT)".into(),
+                status: "pending".into(),
+                created_at_ms: 2_000,
+                delivered_at_ms: None,
+                recipient_acked_at_ms: None,
+                attempts: 1,
+                next_retry_at_ms: None,
+                last_error: Some("messagebox delivery failed".into()),
+                auto_resent_after_delivery: false,
+                wire_body: Some(uncompactable),
+            },
+        );
+        let after = load_asset_notice(&svc, "main", &own_ik, &txid).unwrap();
+        assert_eq!(after.wire_body.as_deref(), Some(compacted.as_str()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

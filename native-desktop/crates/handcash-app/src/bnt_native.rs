@@ -5706,6 +5706,107 @@ fn crawl_bnt_ancestry_into(
     beef.link_matching_bumps();
 }
 
+/// Build a BNT transfer wire JSON string guaranteed to stay within `max_wire_bytes`
+/// (leaving headroom under `messagebox::MAX_ASSET_WIRE_BODY_BYTES = 240_000`) by
+/// progressively shedding oversized `proof.deploys`, non-subject `proof.txs`, and
+/// falling back from `full_atomic_beef` to the compact `atomic_beef`.
+/// Omitting optional `proof.deploys` / `proof.txs` is safe because recipients
+/// crawl missing BNT/IPT ancestry from local storage and the network on ingest.
+#[allow(clippy::too_many_arguments)]
+fn build_bounded_bnt_transfer_wire(
+    asset_id: &str,
+    deploy_txid: &str,
+    deploy_vout: u32,
+    sender_ik: &str,
+    prefix: &str,
+    suffix: &str,
+    subject_txid: &str,
+    txs_ef: Vec<String>,
+    deploys_ef: Vec<String>,
+    full_atomic_beef: Option<&[u8]>,
+    atomic_beef: &[u8],
+    max_wire_bytes: usize,
+) -> String {
+    let mut wire = json!({
+        "v": 1,
+        "t": "transfer",
+        "asset": asset_id,
+        "deploy": format!("{deploy_txid}_{deploy_vout}"),
+        "senderIdentityKey": sender_ik.to_ascii_lowercase(),
+        "outputs": [{
+            "vout": 0,
+            "derivationPrefix": prefix,
+            "derivationSuffix": suffix,
+        }],
+        "proof": {
+            "v": 1,
+            "subject": subject_txid,
+            "txs": txs_ef,
+            "deploys": deploys_ef,
+        },
+    });
+    let chosen_beef = full_atomic_beef
+        .filter(|b| !b.is_empty() && b.len() <= max_wire_bytes)
+        .or_else(|| (!atomic_beef.is_empty() && atomic_beef.len() <= max_wire_bytes).then_some(atomic_beef));
+    if let Some(b) = chosen_beef {
+        wire["beef"] = Value::String(BASE64.encode(b));
+    }
+    let mut wire_str = wire.to_string();
+    if wire_str.len() <= max_wire_bytes {
+        return wire_str;
+    }
+    // Step 1: drop oversized deploy EF/raw entries first; recipients can crawl deploy from chain.
+    if let Some(deploys) = wire
+        .get_mut("proof")
+        .and_then(|p| p.get_mut("deploys"))
+        .and_then(Value::as_array_mut)
+    {
+        deploys.clear();
+        wire_str = wire.to_string();
+        if wire_str.len() <= max_wire_bytes {
+            log::info!(
+                "[bnt] omitted oversized proof.deploys for {} to stay within {max_wire_bytes} bytes (final={} bytes)",
+                &subject_txid[..subject_txid.len().min(12)],
+                wire_str.len()
+            );
+            return wire_str;
+        }
+    }
+    // Step 2: if full_atomic_beef pushed the serialized JSON over budget, fall back to compact atomic_beef.
+    if full_atomic_beef.is_some() && !atomic_beef.is_empty() && atomic_beef.len() < full_atomic_beef.unwrap().len() {
+        let compact_b64 = BASE64.encode(atomic_beef);
+        wire["beef"] = Value::String(compact_b64);
+        wire_str = wire.to_string();
+        if wire_str.len() <= max_wire_bytes {
+            return wire_str;
+        }
+    }
+    // Step 3: trim non-subject ancestor entries from proof.txs (keeping subject EF if it fits).
+    if let Some(txs) = wire
+        .get_mut("proof")
+        .and_then(|p| p.get_mut("txs"))
+        .and_then(Value::as_array_mut)
+    {
+        if txs.len() > 1 {
+            txs.truncate(1);
+            wire_str = wire.to_string();
+            if wire_str.len() <= max_wire_bytes {
+                return wire_str;
+            }
+        }
+        txs.clear();
+        wire_str = wire.to_string();
+        if wire_str.len() <= max_wire_bytes {
+            return wire_str;
+        }
+    }
+    // Step 4: last resort — omit beef only if the compact atomic_beef itself cannot fit.
+    if let Some(obj) = wire.as_object_mut() {
+        obj.remove("beef");
+    }
+    wire.to_string()
+}
+
 /// Best-effort BRC-33 messagebox delivery of a BNT transfer wire message (`BNT_BOX = "bnt"`).
 /// Wire-compatible with both Rust `ingest_inbound_bnt_transfer_wire` and TS `ingestTransfer`.
 #[allow(clippy::too_many_arguments)]
@@ -5823,33 +5924,20 @@ fn deliver_bnt_transfer_to_peer_box(
             }
         }
     }
-    let mut wire = json!({
-        "v": 1,
-        "t": "transfer",
-        "asset": asset_id,
-        "deploy": format!("{}_{}", deploy.txid, deploy.vout),
-        "senderIdentityKey": summary.identity_key.to_ascii_lowercase(),
-        "outputs": [{
-            "vout": 0,
-            "derivationPrefix": prefix,
-            "derivationSuffix": suffix,
-        }],
-        "proof": {
-            "v": 1,
-            "subject": subject_txid,
-            "txs": txs_ef,
-            "deploys": deploys_ef,
-        },
-    });
-    if let Some(fb) = full_atomic_beef
-        .as_ref()
-        .filter(|b| !b.is_empty() && b.len() <= MAX_WIRE_BEEF_BYTES)
-    {
-        wire["beef"] = Value::String(BASE64.encode(fb));
-    } else if !atomic_beef.is_empty() && atomic_beef.len() <= MAX_WIRE_BEEF_BYTES {
-        wire["beef"] = Value::String(BASE64.encode(atomic_beef));
-    }
-    let wire_str = wire.to_string();
+    let wire_str = build_bounded_bnt_transfer_wire(
+        asset_id,
+        &deploy.txid,
+        deploy.vout,
+        &summary.identity_key,
+        prefix,
+        suffix,
+        subject_txid,
+        txs_ef,
+        deploys_ef,
+        full_atomic_beef.as_deref(),
+        atomic_beef,
+        MAX_WIRE_BEEF_BYTES,
+    );
     let label = deploy
         .fields
         .sym
@@ -16014,5 +16102,101 @@ pub(crate) mod tests {
         assert!(dst_beef.find_tx(&txid).is_some());
         assert_eq!(dst_beef.bumps.len(), 1);
         assert_eq!(dst_beef.bumps[0].block_height, 900_000);
+    }
+
+    #[test]
+    fn build_bounded_bnt_transfer_wire_sheds_oversized_deploy_and_keeps_beef() {
+        let asset = "ab".repeat(20);
+        let deploy = "11".repeat(32);
+        let subject = "22".repeat(32);
+        let sender = format!("02{}", "33".repeat(32));
+        let small_beef = vec![0x01u8; 1_891];
+        let big_deploy_hex = "aa".repeat(242_562);
+        let small_tx_hex = "bb".repeat(374);
+
+        let wire_str = build_bounded_bnt_transfer_wire(
+            &asset,
+            &deploy,
+            0,
+            &sender,
+            "pfx",
+            "sfx",
+            &subject,
+            vec![small_tx_hex.clone()],
+            vec![big_deploy_hex],
+            Some(&vec![0x02u8; 245_000]),
+            &small_beef,
+            220_000,
+        );
+        assert!(wire_str.len() <= 220_000, "wire_str exceeded cap: {}", wire_str.len());
+        let parsed: Value = serde_json::from_str(&wire_str).unwrap();
+        assert_eq!(parsed["proof"]["deploys"].as_array().unwrap().len(), 0);
+        assert_eq!(parsed["proof"]["txs"].as_array().unwrap().len(), 1);
+        assert_eq!(parsed["proof"]["txs"][0].as_str().unwrap(), small_tx_hex);
+        assert_eq!(parsed["beef"].as_str().unwrap(), BASE64.encode(&small_beef));
+    }
+
+    #[test]
+    fn build_bounded_bnt_transfer_wire_preserves_small_deploy_and_ancestors() {
+        let asset = "ab".repeat(20);
+        let deploy = "11".repeat(32);
+        let subject = "22".repeat(32);
+        let sender = format!("02{}", "33".repeat(32));
+        let full_beef = vec![0x05u8; 1_200];
+        let small_beef = vec![0x01u8; 500];
+        let tx1 = "bb".repeat(120);
+        let tx2 = "cc".repeat(120);
+        let dep_hex = "dd".repeat(200);
+
+        let wire_str = build_bounded_bnt_transfer_wire(
+            &asset,
+            &deploy,
+            0,
+            &sender,
+            "pfx",
+            "sfx",
+            &subject,
+            vec![tx1.clone(), tx2.clone()],
+            vec![dep_hex.clone()],
+            Some(&full_beef),
+            &small_beef,
+            220_000,
+        );
+        let parsed: Value = serde_json::from_str(&wire_str).unwrap();
+        assert_eq!(parsed["proof"]["deploys"].as_array().unwrap().len(), 1);
+        assert_eq!(parsed["proof"]["deploys"][0].as_str().unwrap(), dep_hex);
+        assert_eq!(parsed["proof"]["txs"].as_array().unwrap().len(), 2);
+        assert_eq!(parsed["beef"].as_str().unwrap(), BASE64.encode(&full_beef));
+    }
+
+    #[test]
+    fn build_bounded_bnt_transfer_wire_trims_non_subject_ancestors_when_needed() {
+        let asset = "ab".repeat(20);
+        let deploy = "11".repeat(32);
+        let subject = "22".repeat(32);
+        let sender = format!("02{}", "33".repeat(32));
+        let small_beef = vec![0x01u8; 1_000];
+        let subject_hex = "bb".repeat(200);
+        let huge_ancestor_hex = "cc".repeat(150_000);
+
+        let wire_str = build_bounded_bnt_transfer_wire(
+            &asset,
+            &deploy,
+            0,
+            &sender,
+            "pfx",
+            "sfx",
+            &subject,
+            vec![subject_hex.clone(), huge_ancestor_hex],
+            vec![],
+            Some(&small_beef),
+            &small_beef,
+            220_000,
+        );
+        assert!(wire_str.len() <= 220_000);
+        let parsed: Value = serde_json::from_str(&wire_str).unwrap();
+        assert_eq!(parsed["proof"]["txs"].as_array().unwrap().len(), 1);
+        assert_eq!(parsed["proof"]["txs"][0].as_str().unwrap(), subject_hex);
+        assert_eq!(parsed["beef"].as_str().unwrap(), BASE64.encode(&small_beef));
     }
 }
