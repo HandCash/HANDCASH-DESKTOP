@@ -3924,11 +3924,15 @@ impl AppServices {
 
     /// List all BRC-208 vault sub-accounts from `handcash.vault-accounts.v1:<masterIdentityKey>`.
     pub fn list_vault_accounts(&self) -> Vec<VaultAccountRow> {
-        let guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(active) = guard.as_ref() else {
+        let Some(master_ik) = self
+            .session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|active| active.vault.record.identity_key.clone())
+        else {
             return Vec::new();
         };
-        let master_ik = active.vault.record.identity_key.clone();
         let key = format!("{VAULT_ACCOUNTS_PREFIX}{master_ik}");
         let mut rows = Vec::new();
         if let Some(raw) = self.durable.get(&key) {
@@ -5799,24 +5803,28 @@ impl AppServices {
         };
 
         // 2. Read from AccountStore when it owns live state or when no legacy ToolboxDb exists.
+        //    Use direct synchronous WAL reads here (never `engine.block_on`) because `read_snapshot`
+        //    already runs on the blocking pool; nested `block_on` spawns an OS thread per page/blob
+        //    and queues back into the same blocking pool, starving consecutive account switches.
         if engine_has_state || !loaded_from_toolbox {
-            if let Ok(bal) = self.engine.block_on(
-                self.engine
-                    .read_balance(&summary.account_id, summary.generation),
-            ) {
+            if let Ok(bal) = self
+                .engine
+                .read_balance_sync(&summary.account_id, summary.generation)
+            {
                 snap.balance = bal.into();
             }
             let mut all_items = Vec::new();
             let mut item_cursor: Option<(i64, String)> = None;
             let mut total_items = 0u64;
             for _ in 0..200 {
-                match self.engine.block_on(self.engine.read_items_page(
+                let cur = item_cursor.as_ref().map(|(k, op)| (*k, op.as_str()));
+                match self.engine.read_items_page_cursor_sync(
                     &summary.account_id,
                     summary.generation,
-                    "1sat".to_string(),
-                    item_cursor.clone(),
+                    "1sat",
+                    cur,
                     100,
-                )) {
+                ) {
                     Ok(page) => {
                         total_items = page.total;
                         all_items.extend(page.items);
@@ -5858,12 +5866,13 @@ impl AppServices {
             let mut cursor: Option<(i64, String)> = None;
             let mut total_activity = 0u64;
             for _ in 0..pages_to_load {
-                match self.engine.block_on(self.engine.read_activity_page(
+                let cur = cursor.as_ref().map(|(ts, id)| (*ts, id.as_str()));
+                match self.engine.read_activity_page_sync(
                     &summary.account_id,
                     summary.generation,
-                    cursor.clone(),
+                    cur,
                     100,
-                )) {
+                ) {
                     Ok(page) => {
                         total_activity = page.total;
                         all_activity.extend(page.rows);
@@ -8787,7 +8796,7 @@ impl AppServices {
         }
         let resolved: Option<Arc<str>> = self
             .engine
-            .block_on(self.engine.read_blob(account_id, generation, hash.to_string()))
+            .read_blob_sync(account_id, generation, hash)
             .ok()
             .flatten()
             .and_then(|bytes| decode_engine_art_blob(&bytes, mime_hint))

@@ -936,7 +936,11 @@ pub fn WalletAccountMenu(
                                                                     menu_chart.send(WalletAccountMenuEvent::Switched);
                                                                     svc_bg.spawn_post_switch_reconcile(expected_id, expected_gen);
                                                                 }
-                                                                Ok(None) => {}
+                                                                Ok(None) => {
+                                                                    if matches!(menu_chart.state(), WalletAccountMenuState::Switching) {
+                                                                        menu_chart.send(WalletAccountMenuEvent::Switched);
+                                                                    }
+                                                                }
                                                                 Err(e) => {
                                                                     menu_chart.send(WalletAccountMenuEvent::Fail { error: e.clone() });
                                                                     toast.set(Some(ToastNotice {
@@ -999,22 +1003,42 @@ pub fn WalletAccountMenu(
                                                                     if seq_check.get() != my_seq {
                                                                         return;
                                                                     }
-                                                                    if let Ok(Some((next_profile, fast_snap))) = switch_res {
-                                                                        let sats = fast_snap.balance.displayed_sats;
-                                                                        let expected_id = next_profile.account_id.clone();
-                                                                        let expected_gen = next_profile.generation;
-                                                                        snapshot.set(fast_snap);
-                                                                        app_machine.send(AppEvent::AccountSwitched {
-                                                                            profile: session_to_wallet_profile(&next_profile),
-                                                                            balance_sats: sats,
-                                                                        });
-                                                                        if menu_chart.context().viewed_account_index.is_some() {
-                                                                            if matches!(menu_chart.state(), WalletAccountMenuState::Closed) {
-                                                                                menu_chart.send(WalletAccountMenuEvent::Toggle);
+                                                                    match switch_res {
+                                                                        Ok(Some((next_profile, fast_snap))) => {
+                                                                            let sats = fast_snap.balance.displayed_sats;
+                                                                            let expected_id = next_profile.account_id.clone();
+                                                                            let expected_gen = next_profile.generation;
+                                                                            snapshot.set(fast_snap);
+                                                                            app_machine.send(AppEvent::AccountSwitched {
+                                                                                profile: session_to_wallet_profile(&next_profile),
+                                                                                balance_sats: sats,
+                                                                            });
+                                                                            if matches!(menu_chart.state(), WalletAccountMenuState::Switching) {
+                                                                                menu_chart.send(WalletAccountMenuEvent::Switched);
                                                                             }
-                                                                            menu_chart.send(WalletAccountMenuEvent::View { account_index: None });
+                                                                            if menu_chart.context().viewed_account_index.is_some() {
+                                                                                if matches!(menu_chart.state(), WalletAccountMenuState::Closed) {
+                                                                                    menu_chart.send(WalletAccountMenuEvent::Toggle);
+                                                                                }
+                                                                                menu_chart.send(WalletAccountMenuEvent::View { account_index: None });
+                                                                            }
+                                                                            svc_bg.spawn_post_switch_reconcile(expected_id, expected_gen);
                                                                         }
-                                                                        svc_bg.spawn_post_switch_reconcile(expected_id, expected_gen);
+                                                                        Ok(None) => {
+                                                                            if matches!(menu_chart.state(), WalletAccountMenuState::Switching) {
+                                                                                menu_chart.send(WalletAccountMenuEvent::Switched);
+                                                                            }
+                                                                        }
+                                                                        Err(e) => {
+                                                                            if matches!(menu_chart.state(), WalletAccountMenuState::Switching) {
+                                                                                menu_chart.send(WalletAccountMenuEvent::Fail { error: e.clone() });
+                                                                            }
+                                                                            toast.set(Some(ToastNotice {
+                                                                                title: "Switch wallet".into(),
+                                                                                body: Some(e),
+                                                                                tone: "error",
+                                                                            }));
+                                                                        }
                                                                     }
                                                                 });
                                                             }

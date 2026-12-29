@@ -624,6 +624,46 @@ impl WalletEngine {
             .map_err(EngineError::Storage)
     }
 
+    /// Direct synchronous WAL read for a cursor-paged basket slice without Tokio `block_on`.
+    pub fn read_items_page_cursor_sync(
+        &self,
+        account_id: &str,
+        generation: u64,
+        basket: &str,
+        cursor: Option<(i64, &str)>,
+        limit: usize,
+    ) -> Result<ItemCardPage, EngineError> {
+        let store = self.fenced_store(account_id, generation)?;
+        store
+            .read_items_page(basket, cursor, limit)
+            .map_err(EngineError::Storage)
+    }
+
+    /// Direct synchronous WAL read for a cursor-paged Activity slice without Tokio `block_on`.
+    pub fn read_activity_page_sync(
+        &self,
+        account_id: &str,
+        generation: u64,
+        cursor: Option<(i64, &str)>,
+        limit: usize,
+    ) -> Result<ActivityPage, EngineError> {
+        let store = self.fenced_store(account_id, generation)?;
+        store
+            .read_activity_page(cursor, limit)
+            .map_err(EngineError::Storage)
+    }
+
+    /// Direct synchronous WAL read for one content-addressed blob without Tokio `block_on`.
+    pub fn read_blob_sync(
+        &self,
+        account_id: &str,
+        generation: u64,
+        sha256_hex: &str,
+    ) -> Result<Option<Vec<u8>>, EngineError> {
+        let store = self.fenced_store(account_id, generation)?;
+        store.get_blob(sha256_hex).map_err(EngineError::Storage)
+    }
+
     /// Lane 1 interactive WAL read: cursor-paged item cards (clamped <= 100 rows, <1 ms).
     pub async fn read_items_page(
         &self,
