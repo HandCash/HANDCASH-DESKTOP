@@ -5350,11 +5350,11 @@ mod tests {
         assert_eq!(restored, 1);
         assert_eq!(quarantined, 1);
         let parent_state: String = store
-            .with_reader(|c| c.query_row("SELECT state FROM utxos WHERE outpoint = ?1", [&parent_op], |r| r.get(0)))
+            .with_reader(|c| Ok(c.query_row("SELECT state FROM utxos WHERE outpoint = ?1", [&parent_op], |r| r.get(0))?))
             .unwrap();
         assert_eq!(parent_state, "spendable");
         let change_state: String = store
-            .with_reader(|c| c.query_row("SELECT state FROM utxos WHERE outpoint = ?1", [&change_op], |r| r.get(0)))
+            .with_reader(|c| Ok(c.query_row("SELECT state FROM utxos WHERE outpoint = ?1", [&change_op], |r| r.get(0))?))
             .unwrap();
         assert_eq!(change_state, "quarantined");
 
