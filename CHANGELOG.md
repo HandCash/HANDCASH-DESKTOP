@@ -1,14 +1,29 @@
 # Changelog
 
-## [2.2.7] - 2026-12-28
-
-### Changed
-
-- **Structural refactors:** Deduplicated `now_ms()` across `account_metadata`, `device_peer`, `legacy_import`, `messagebox`, `notes`, `scan_login`, `sound`, `vault_rotation`, `brc100_native`, and `handcash-demo` onto `state::now_ms()`. Shared `BRC104_AUTH_VERSION` between `dev_keys` and `messagebox`.
-- **Notes deletion & error surfacing:** Routed native Notes deletion through an inline confirmation state (`RequestDeleteNote` -> `ConfirmDeleteNote` / `CancelDeleteNote`) and surfaced parse, migration, and locked-session errors via `OpenedNotes.error`.
+## [2.3.1] - 2026-12-29
 
 ### Fixed
 
+- **BRC-29 / Candy Cane incoming delivery & tx recovery:** Merged `b91eab4a` (`messagebox.rs`, `native_services.rs`), adding owed-journal notice collection, automatic sender-side BRC-29 payment notice retry/flush on `recompose_wallet`, 413 provenance-stripping fallback for item notices, BRC-29 metadata export, and BRC-29 derived output recovery in `recover_from_tx_async`.
+
+## [2.3.0] - 2026-12-29
+
+### Changed
+
+- **Dependencies & rendering:** Switched to published `aeon-native 0.3.16` from crates.io, patched `aeon-dioxus 0.6.0` with synchronous `cleanup_layer` fix, and guarded `eval` with Taffy removal fixes.
+- **Structural refactors:** Deduplicated `now_ms()` across `account_metadata`, `device_peer`, `legacy_import`, `messagebox`, `notes`, `scan_login`, `sound`, `vault_rotation`, `brc100_native`, and `handcash-demo` onto `state::now_ms()`. Shared `BRC104_AUTH_VERSION` between `dev_keys` and `messagebox`.
+- **Notes deletion & error surfacing:** Routed native Notes deletion through an inline confirmation state (`RequestDeleteNote` -> `ConfirmDeleteNote` / `CancelDeleteNote`) and surfaced parse, migration, and locked-session errors via `OpenedNotes.error`.
+
+### Added
+
+- **Android adapters & specs:** Wired Android clipboard, soft keyboard, and file picker adapters (`handcash-mobile-app`), and added the Haste & Trustholders Recovery spec (`docs/specs/haste-trustholder-recovery.md`).
+
+### Fixed
+
+- **BNT token delivery & avatar PFP:** Fixed BNT token delivery (`bnt_native.rs`) and cached avatar PFP regression (`account_metadata.rs`, `state.rs`, `ui/artwork.rs`, `ui/chrome.rs`, `ui/panels.rs`).
+- **Account switching, freezes & file picker:** Fixed freezes on account selection, account switching lag regression, non-blocking native file picker, and Desktop/Android boot sync with canonical metadata keys and profile sync.
+- **Onboarding, recovery & UI polish:** Fixed recovery backup screen, onboarding and migration clarity, macOS signing & Keychain prompts, and removed the balance sync hairline bar, activity updating banner, and empty sparkline placeholder.
+- **Cooperative holding & audits:** Audited cooperative account holding, profile loading, device sync, and release readiness.
 - **Memory & background polling leaks:** Bounded global caches (`app_identity_auth::remembered_app_names` at 256, `messagebox::LAST_CARD_REQUESTED` at 256, `LAST_PUSHED_BUNDLE_HASH` at 64, and `MESSAGEBOX_PEER_MODES` at 128), added a `Drop` shutdown flag to stop both `ensure_patch_watcher` background tasks on app close (and skipped the redundant immediate tick on unlock), and cached opened notes in `HandCashTreeApp` instead of re-reading and decrypting them on every frame.
 
 ## [2.2.6] - 2026-12-28

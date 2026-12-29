@@ -1036,9 +1036,16 @@ pub fn IdentityPanel(
     let _ = *rev.read();
 
     let details = services.load_identity_details(&profile);
-    let current_prof = snap.own_profile.clone().or_else(|| {
-        services.account_profile_for(&profile.chain, profile.account_index, &profile.identity_key)
-    });
+    let cached_prof = services.account_profile_for(&profile.chain, profile.account_index, &profile.identity_key);
+    let current_prof = match snap.own_profile.clone() {
+        Some(mut prof) => {
+            if prof.image_data_url.as_deref().is_none_or(|u| u.trim().is_empty()) {
+                prof.image_data_url = cached_prof.and_then(|c| c.image_data_url);
+            }
+            Some(prof)
+        }
+        None => cached_prof,
+    };
     let cards = services.build_identity_cards(&profile);
     let qr_src = crate::scan_login::render_qr_svg_data_uri(&profile.identity_key);
     let qr_pixels = crate::scan_login::render_qr_image_attr(&profile.identity_key, 112);

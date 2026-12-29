@@ -2228,8 +2228,293 @@ pub fn list_brc29_payment_notices(
     list
 }
 
-/// Re-deliver a stored outbound BRC-29 payment notice (even if previously marked `delivered`)
-/// so a recipient who missed the original inbox message can receive the remittance + AtomicBEEF.
+#[derive(Debug, Clone)]
+struct JournalOwedOutput {
+    txid: String,
+    vout: u32,
+    satoshis: u64,
+    payee: String,
+    prefix: String,
+    suffix: String,
+    beef_bytes: Option<Vec<u8>>,
+}
+
+fn collect_owed_journal_outputs(
+    services: &AppServices,
+    chain: &str,
+    sender_ik: &str,
+) -> Vec<JournalOwedOutput> {
+    let mut out = Vec::new();
+    for entry in crate::native_services::notice_journal_entries(services, chain, sender_ik) {
+        if entry.get("k").and_then(Value::as_str) != Some("owed") {
+            continue;
+        }
+        let Some(op) = entry.get("op").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some((raw_txid, raw_vout)) = op.split_once('.') else {
+            continue;
+        };
+        let txid = raw_txid.trim().to_ascii_lowercase();
+        let Ok(vout) = raw_vout.trim().parse::<u32>() else {
+            continue;
+        };
+        let Some(payee) = entry
+            .get("payee")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let Some(prefix) = entry
+            .get("prefix")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let Some(suffix) = entry
+            .get("suffix")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let satoshis = entry.get("sats").and_then(Value::as_u64).unwrap_or(0);
+        let beef_bytes = entry
+            .get("beef")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|b64| base64::engine::general_purpose::STANDARD.decode(b64).ok())
+            .filter(|b| !b.is_empty());
+        out.push(JournalOwedOutput {
+            txid,
+            vout,
+            satoshis,
+            payee,
+            prefix: prefix.to_string(),
+            suffix: suffix.to_string(),
+            beef_bytes,
+        });
+    }
+    out
+}
+
+fn collect_owed_journal_outputs_for_txid(
+    services: &AppServices,
+    chain: &str,
+    sender_ik: &str,
+    txid: &str,
+) -> Vec<JournalOwedOutput> {
+    let target = txid.trim().to_ascii_lowercase();
+    collect_owed_journal_outputs(services, chain, sender_ik)
+        .into_iter()
+        .filter(|e| e.txid == target)
+        .collect()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Brc29RecoveryOutput {
+    pub vout: Option<u32>,
+    pub derivation_prefix: String,
+    pub derivation_suffix: String,
+    pub origin: Option<String>,
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Brc29RecoverySpec {
+    pub txid: String,
+    pub sender_identity_key: String,
+    pub outputs: Vec<Brc29RecoveryOutput>,
+    pub memo: Option<String>,
+    pub beef_bytes: Option<Vec<u8>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecoverTxInput {
+    Txid(String),
+    Brc29(Brc29RecoverySpec),
+}
+
+/// Parse user input for "Recover from transaction": accepts either a 64-hex txid/URL
+/// or a BRC-29 derivation metadata payload (exported recovery JSON, HandCash wire body,
+/// or PeerPay JSON with `senderIdentityKey`).
+pub fn parse_brc29_recovery_input(raw: &str) -> Result<RecoverTxInput, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Enter a transaction ID or BRC-29 recovery JSON.".into());
+    }
+    if trimmed.starts_with(WIRE_MESSAGE_PREFIX) {
+        if let Some(item_tx) = parse_inbound_brc29_item(trimmed) {
+            let sender_ik = item_tx
+                .sender_identity_key
+                .ok_or_else(|| "BRC-29 item recovery payload is missing senderIdentityKey.".to_string())?;
+            let outputs = item_tx
+                .outputs
+                .into_iter()
+                .map(|o| Brc29RecoveryOutput {
+                    vout: Some(o.vout),
+                    derivation_prefix: o.derivation_prefix,
+                    derivation_suffix: o.derivation_suffix,
+                    origin: (!o.origin.trim().is_empty()).then_some(o.origin),
+                    name: (!o.name.trim().is_empty()).then_some(o.name),
+                })
+                .collect();
+            return Ok(RecoverTxInput::Brc29(Brc29RecoverySpec {
+                txid: item_tx.txid,
+                sender_identity_key: sender_ik,
+                outputs,
+                memo: None,
+                beef_bytes: item_tx.beef_bytes,
+            }));
+        }
+    }
+    if trimmed.starts_with('{') {
+        let val: Value = serde_json::from_str(trimmed)
+            .map_err(|e| format!("Invalid BRC-29 recovery JSON: {e}"))?;
+        let raw_txid = val
+            .get("txid")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "BRC-29 recovery JSON is missing txid.".to_string())?;
+        let txid = handcash_bitcoin::recover::parse_recover_txid(raw_txid)?;
+        let sender_raw = val
+            .get("senderIdentityKey")
+            .or_else(|| val.get("sender"))
+            .or_else(|| {
+                val.get("asset")
+                    .and_then(|a| a.get("remittance"))
+                    .and_then(|r| r.get("senderIdentityKey"))
+            })
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "BRC-29 recovery JSON is missing senderIdentityKey.".to_string())?;
+        let sender_identity_key = if sender_raw.eq_ignore_ascii_case("self") {
+            "self".to_string()
+        } else {
+            normalize_issuer_identity_key(sender_raw)
+                .ok_or_else(|| "BRC-29 recovery JSON has an invalid senderIdentityKey.".to_string())?
+        };
+        let mut outputs: Vec<Brc29RecoveryOutput> = Vec::new();
+        if let Some(arr) = val.get("outputs").and_then(Value::as_array) {
+            for entry in arr {
+                let prefix = entry
+                    .get("derivationPrefix")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let suffix = entry
+                    .get("derivationSuffix")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if let (Some(p), Some(s)) = (prefix, suffix) {
+                    let vout = entry
+                        .get("vout")
+                        .or_else(|| entry.get("outputIndex"))
+                        .and_then(Value::as_u64)
+                        .and_then(|v| u32::try_from(v).ok());
+                    let origin = entry
+                        .get("origin")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty())
+                        .map(ToString::to_string);
+                    let name = entry
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty())
+                        .map(ToString::to_string);
+                    outputs.push(Brc29RecoveryOutput {
+                        vout,
+                        derivation_prefix: p.to_string(),
+                        derivation_suffix: s.to_string(),
+                        origin,
+                        name,
+                    });
+                }
+            }
+        }
+        if outputs.is_empty() {
+            let prefix = val
+                .get("derivationPrefix")
+                .or_else(|| val.get("brc29").and_then(|b| b.get("derivationPrefix")))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let suffix = val
+                .get("derivationSuffix")
+                .or_else(|| val.get("brc29").and_then(|b| b.get("derivationSuffix")))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let (Some(p), Some(s)) = (prefix, suffix) {
+                let vout = val
+                    .get("outputIndex")
+                    .or_else(|| val.get("vout"))
+                    .or_else(|| val.get("brc29").and_then(|b| b.get("outputIndex")))
+                    .and_then(Value::as_u64)
+                    .and_then(|v| u32::try_from(v).ok());
+                let origin = val
+                    .get("origin")
+                    .or_else(|| val.get("itemOrigin"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .map(ToString::to_string);
+                let name = val
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .map(ToString::to_string);
+                outputs.push(Brc29RecoveryOutput {
+                    vout,
+                    derivation_prefix: p.to_string(),
+                    derivation_suffix: s.to_string(),
+                    origin,
+                    name,
+                });
+            }
+        }
+        if outputs.is_empty() {
+            return Err("BRC-29 recovery JSON is missing derivationPrefix/derivationSuffix.".into());
+        }
+        let memo = val
+            .get("memo")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let beef_bytes = val
+            .get("beefB64")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|b64| base64::engine::general_purpose::STANDARD.decode(b64).ok())
+            .filter(|b| !b.is_empty());
+        return Ok(RecoverTxInput::Brc29(Brc29RecoverySpec {
+            txid,
+            sender_identity_key,
+            outputs,
+            memo,
+            beef_bytes,
+        }));
+    }
+    Ok(RecoverTxInput::Txid(
+        handcash_bitcoin::recover::parse_recover_txid(trimmed)?,
+    ))
+}
+
+/// Re-deliver a stored outbound BRC-29 payment or collectable item notice (even if previously
+/// marked `delivered`, or reconstructed from an unsettled `owed` notice journal entry) so a
+/// recipient who missed the original inbox message can receive the remittance + AtomicBEEF.
 pub async fn resend_brc29_payment_notice(
     services: &AppServices,
     raw_txid: &str,
@@ -2248,10 +2533,6 @@ pub async fn resend_brc29_payment_notice(
             .ok_or_else(|| "Unlock the wallet first.".to_string())?;
         (active.summary.clone(), active.deriver.clone())
     };
-    let notice = load_brc29_payment_notice(services, &summary.chain, &summary.identity_key, &txid)
-        .ok_or_else(|| {
-            "No outbound BRC-29 payment notice found for this transaction in the active account.".to_string()
-        })?;
     if let Ok(map) = services
         .engine
         .read_tx_lifecycle_map_for_account(&summary.account_id, std::slice::from_ref(&txid))
@@ -2283,23 +2564,160 @@ pub async fn resend_brc29_payment_notice(
             }
         }
     }
-    let ok = deliver_brc29_payment_notice(
-        services,
-        deriver.root_key(),
-        &summary.chain,
-        &summary.identity_key,
-        &notice,
-        atomic_beef.as_deref(),
-    )
-    .await;
-    if !ok {
-        return Err("Failed to deliver payment notice to recipient messagebox (network or auth error).".into());
-    }
     let short_tx = &txid[..12];
-    Ok(format!(
-        "Resent BRC-29 payment notice for {short_tx}… ({} sats).",
-        notice.satoshis
-    ))
+    if let Some(notice) = load_brc29_payment_notice(services, &summary.chain, &summary.identity_key, &txid) {
+        let ok = deliver_brc29_payment_notice_with_options(
+            services,
+            deriver.root_key(),
+            &summary.chain,
+            &summary.identity_key,
+            &notice,
+            atomic_beef.as_deref(),
+            true,
+        )
+        .await;
+        if !ok {
+            return Err("Failed to deliver payment notice to recipient messagebox (network or auth error).".into());
+        }
+        crate::native_services::settle_journal_notice(
+            services,
+            &summary.chain,
+            &summary.identity_key,
+            &notice.txid,
+            notice.output_index,
+        );
+        clear_brc29_retry_backoff(&summary.chain, &summary.identity_key, "pay", &txid);
+        return Ok(format!(
+            "Resent BRC-29 payment notice for {short_tx}… ({} sats).",
+            notice.satoshis
+        ));
+    }
+    if let Some(item_notice) = load_brc29_item_notice(services, &summary.chain, &summary.identity_key, &txid) {
+        let ok = deliver_brc29_item_notice(
+            services,
+            deriver.root_key(),
+            &summary.chain,
+            &summary.identity_key,
+            &item_notice,
+            atomic_beef.as_deref(),
+        )
+        .await;
+        if !ok {
+            return Err("Failed to deliver collectable notice to recipient messagebox (network or auth error).".into());
+        }
+        for item_out in &item_notice.items {
+            crate::native_services::settle_journal_notice(
+                services,
+                &summary.chain,
+                &summary.identity_key,
+                &item_notice.txid,
+                item_out.vout,
+            );
+        }
+        clear_brc29_retry_backoff(&summary.chain, &summary.identity_key, "item", &txid);
+        return Ok(format!(
+            "Resent BRC-29 collectable notice for {short_tx}… ({} item(s)).",
+            item_notice.items.len()
+        ));
+    }
+    let journal_entries =
+        collect_owed_journal_outputs_for_txid(services, &summary.chain, &summary.identity_key, &txid);
+    if !journal_entries.is_empty() {
+        if journal_entries.iter().all(|e| e.satoshis == 1) {
+            let payee = journal_entries[0].payee.clone();
+            let items: Vec<StoredPeerItemOutput> = journal_entries
+                .iter()
+                .map(|e| StoredPeerItemOutput {
+                    vout: e.vout,
+                    name: "Collectable".into(),
+                    origin: format!("{txid}_{}", e.vout),
+                    derivation_prefix: e.prefix.clone(),
+                    derivation_suffix: e.suffix.clone(),
+                    collection_id: None,
+                    provenance: None,
+                })
+                .collect();
+            let item_notice = StoredPeerItemNotice {
+                txid: txid.clone(),
+                recipient_identity_key: payee,
+                messagebox: None,
+                items,
+                status: "pending".into(),
+                created_at_ms: now_ms(),
+                delivered_at_ms: None,
+            };
+            let ok = deliver_brc29_item_notice(
+                services,
+                deriver.root_key(),
+                &summary.chain,
+                &summary.identity_key,
+                &item_notice,
+                atomic_beef.as_deref(),
+            )
+            .await;
+            if !ok {
+                return Err("Failed to deliver collectable notice to recipient messagebox (network or auth error).".into());
+            }
+            save_brc29_item_notice(services, &summary.chain, &summary.identity_key, item_notice.clone());
+            mark_brc29_item_notice_status(services, &summary.chain, &summary.identity_key, &txid, "delivered");
+            for item_out in &item_notice.items {
+                crate::native_services::settle_journal_notice(
+                    services,
+                    &summary.chain,
+                    &summary.identity_key,
+                    &txid,
+                    item_out.vout,
+                );
+            }
+            clear_brc29_retry_backoff(&summary.chain, &summary.identity_key, "journal-item", &txid);
+            return Ok(format!(
+                "Resent BRC-29 collectable notice for {short_tx}… ({} item(s)).",
+                item_notice.items.len()
+            ));
+        } else if let Some(first) = journal_entries.first() {
+            let notice = StoredPeerBrc29Notice {
+                txid: txid.clone(),
+                output_index: first.vout,
+                satoshis: first.satoshis,
+                recipient_identity_key: first.payee.clone(),
+                derivation_prefix: first.prefix.clone(),
+                derivation_suffix: first.suffix.clone(),
+                messagebox: None,
+                memo: String::new(),
+                status: "pending".into(),
+                created_at_ms: now_ms(),
+                delivered_at_ms: None,
+            };
+            let ok = deliver_brc29_payment_notice_with_options(
+                services,
+                deriver.root_key(),
+                &summary.chain,
+                &summary.identity_key,
+                &notice,
+                atomic_beef.as_deref(),
+                true,
+            )
+            .await;
+            if !ok {
+                return Err("Failed to deliver payment notice to recipient messagebox (network or auth error).".into());
+            }
+            save_brc29_payment_notice(services, &summary.chain, &summary.identity_key, notice.clone());
+            mark_brc29_payment_notice_status(services, &summary.chain, &summary.identity_key, &txid, "delivered");
+            crate::native_services::settle_journal_notice(
+                services,
+                &summary.chain,
+                &summary.identity_key,
+                &txid,
+                first.vout,
+            );
+            clear_brc29_retry_backoff(&summary.chain, &summary.identity_key, "journal-pay", &txid);
+            return Ok(format!(
+                "Resent BRC-29 payment notice for {short_tx}… ({} sats).",
+                notice.satoshis
+            ));
+        }
+    }
+    Err("No outbound BRC-29 payment or collectable notice found for this transaction in the active account.".to_string())
 }
 
 /// Targeted same-vault BRC-29 recovery for a specific `txid`: scans sibling accounts' local
@@ -2363,6 +2781,89 @@ pub async fn ingest_same_vault_brc29_notice_by_txid(
                 }
             }
         }
+        if let Some(item_notice) = load_brc29_item_notice(services, &summary.chain, &sibling_ik, &target_txid) {
+            if item_notice.recipient_identity_key.trim().eq_ignore_ascii_case(&active_ik) {
+                let rejected = services
+                    .engine
+                    .read_tx_lifecycle_map_for_account(&sibling_account_id, std::slice::from_ref(&target_txid))
+                    .ok()
+                    .and_then(|map| map.get(&target_txid).cloned())
+                    .is_some_and(|lc| handcash_net::is_permanent_rejection_reason(&lc.status, lc.failure_reason.as_deref()));
+                if !rejected {
+                    let beef_bytes = services
+                        .engine
+                        .get_tx_source_bytes_for_account(&sibling_account_id, &target_txid)
+                        .ok()
+                        .flatten()
+                        .map(|(_, b)| b)
+                        .filter(|b| !b.is_empty())
+                        .or_else(|| journal_beef_for_txid(services, &summary.chain, &sibling_ik, &target_txid));
+                    let transfer = InboundBrc29ItemTransfer {
+                        txid: target_txid.clone(),
+                        sender_identity_key: Some(sibling_ik.clone()),
+                        outputs: item_notice
+                            .items
+                            .iter()
+                            .map(|it| InboundBrc29ItemOutput {
+                                vout: it.vout,
+                                name: it.name.clone(),
+                                origin: it.origin.clone(),
+                                derivation_prefix: it.derivation_prefix.clone(),
+                                derivation_suffix: it.derivation_suffix.clone(),
+                            })
+                            .collect(),
+                        beef_bytes,
+                    };
+                    if let Ok(added) = ingest_inbound_brc29_item(services, &summary, &deriver, &sibling_ik, &transfer, true).await {
+                        ingested += added;
+                    }
+                }
+            }
+        }
+        for owed in collect_owed_journal_outputs_for_txid(services, &summary.chain, &sibling_ik, &target_txid) {
+            if !owed.payee.eq_ignore_ascii_case(&active_ik) {
+                continue;
+            }
+            let beef_bytes = owed.beef_bytes.or_else(|| {
+                services
+                    .engine
+                    .get_tx_source_bytes_for_account(&sibling_account_id, &target_txid)
+                    .ok()
+                    .flatten()
+                    .map(|(_, b)| b)
+                    .filter(|b| !b.is_empty())
+            });
+            if owed.satoshis == 1 {
+                let transfer = InboundBrc29ItemTransfer {
+                    txid: target_txid.clone(),
+                    sender_identity_key: Some(sibling_ik.clone()),
+                    outputs: vec![InboundBrc29ItemOutput {
+                        vout: owed.vout,
+                        name: "Collectable".into(),
+                        origin: format!("{target_txid}_{}", owed.vout),
+                        derivation_prefix: owed.prefix,
+                        derivation_suffix: owed.suffix,
+                    }],
+                    beef_bytes,
+                };
+                if let Ok(added) = ingest_inbound_brc29_item(services, &summary, &deriver, &sibling_ik, &transfer, true).await {
+                    ingested += added;
+                }
+            } else if owed.satoshis > 1 {
+                let payment = InboundBrc29Payment {
+                    txid: target_txid.clone(),
+                    satoshis: Some(owed.satoshis),
+                    derivation_prefix: owed.prefix,
+                    derivation_suffix: owed.suffix,
+                    output_index: owed.vout,
+                    beef_bytes,
+                    memo: None,
+                };
+                if let Ok(true) = ingest_inbound_brc29_payment(services, &summary, &deriver, &sibling_ik, &payment, true).await {
+                    ingested += 1;
+                }
+            }
+        }
     }
     if ingested > 0 {
         if let Ok(bal) = services.engine.read_balance(&summary.account_id, summary.generation).await {
@@ -2383,56 +2884,161 @@ impl AppServices {
         list_brc29_payment_notices(self, &summary.chain, &summary.identity_key)
     }
 
-    /// Re-deliver an already-sent BRC-29 payment notice (derivation prefix/suffix + AtomicBEEF)
-    /// to the recipient's BRC-33 messagebox inbox.
+    /// Export non-secret BRC-29 derivation metadata for an outbound payment or collectable
+    /// transaction so the recipient can paste it into "Recover from transaction" if P2P
+    /// messagebox delivery was missed.
+    pub fn export_brc29_notice_metadata(&self, raw_txid: &str) -> Result<String, String> {
+        let txid = handcash_bitcoin::recover::parse_recover_txid(raw_txid)?;
+        let summary = self
+            .current_session_summary()
+            .ok_or_else(|| "Unlock the wallet first.".to_string())?;
+        let own_ik = summary.identity_key.trim().to_ascii_lowercase();
+        if let Some(notice) = load_brc29_payment_notice(self, &summary.chain, &own_ik, &txid) {
+            let mut doc = json!({
+                "v": 1,
+                "txid": txid,
+                "senderIdentityKey": own_ik,
+                "outputs": [{
+                    "vout": notice.output_index,
+                    "satoshis": notice.satoshis,
+                    "derivationPrefix": notice.derivation_prefix,
+                    "derivationSuffix": notice.derivation_suffix,
+                }],
+            });
+            if !notice.memo.trim().is_empty() {
+                doc["memo"] = Value::String(notice.memo);
+            }
+            return serde_json::to_string(&doc).map_err(|e| e.to_string());
+        }
+        if let Some(item_notice) = load_brc29_item_notice(self, &summary.chain, &own_ik, &txid) {
+            let outputs: Vec<Value> = item_notice
+                .items
+                .iter()
+                .map(|it| {
+                    json!({
+                        "vout": it.vout,
+                        "satoshis": 1,
+                        "derivationPrefix": it.derivation_prefix,
+                        "derivationSuffix": it.derivation_suffix,
+                        "origin": it.origin,
+                        "name": it.name,
+                    })
+                })
+                .collect();
+            let doc = json!({
+                "v": 1,
+                "txid": txid,
+                "senderIdentityKey": own_ik,
+                "outputs": outputs,
+            });
+            return serde_json::to_string(&doc).map_err(|e| e.to_string());
+        }
+        let owed = collect_owed_journal_outputs_for_txid(self, &summary.chain, &own_ik, &txid);
+        if !owed.is_empty() {
+            let outputs: Vec<Value> = owed
+                .iter()
+                .map(|e| {
+                    let mut obj = json!({
+                        "vout": e.vout,
+                        "satoshis": e.satoshis,
+                        "derivationPrefix": e.prefix,
+                        "derivationSuffix": e.suffix,
+                    });
+                    if e.satoshis == 1 {
+                        obj["origin"] = Value::String(format!("{txid}_{}", e.vout));
+                        obj["name"] = Value::String("Collectable".into());
+                    }
+                    obj
+                })
+                .collect();
+            let doc = json!({
+                "v": 1,
+                "txid": txid,
+                "senderIdentityKey": own_ik,
+                "outputs": outputs,
+            });
+            return serde_json::to_string(&doc).map_err(|e| e.to_string());
+        }
+        Err("No outbound BRC-29 payment or collectable metadata found for this transaction.".into())
+    }
+
+    /// Re-deliver an already-sent BRC-29 payment or collectable notice (derivation prefix/suffix +
+    /// AtomicBEEF) to the recipient's BRC-33 messagebox inbox.
     pub async fn resend_brc29_payment_notice_async(&self, raw_txid: &str) -> Result<String, String> {
         resend_brc29_payment_notice(self, raw_txid).await
     }
 
     /// Full transaction recovery for the active locally held account:
-    /// 1. Checks same-vault sibling BRC-29 notices for `raw_txid` (read-only on siblings).
-    /// 2. Scans `raw_txid` on-chain for BSV funding outputs (>1 sat) paying either the legacy
-    ///    root P2PKH address or any issued rotating BSV receive address (`[2, "bsv receive address"]`).
-    /// 3. Claims any 1-sat outputs on the root address into the `1sat` basket + BRC-150 pass.
-    /// 4. Returns clear guidance when no output matches (e.g. external BRC-29 requiring sender resend).
-    pub async fn recover_from_tx_async(&self, raw_txid: &str) -> Result<String, String> {
-        let txid = handcash_bitcoin::recover::parse_recover_txid(raw_txid)?;
-        let summary = self
-            .current_session_summary()
-            .ok_or_else(|| "Unlock the wallet first.".to_string())?;
+    /// 1. Accepts either a plain 64-hex txid OR a pasted BRC-29 recovery JSON / wire payload.
+    /// 2. When BRC-29 derivation metadata is provided, derives the expected BRC-29 P2PKH key(s),
+    ///    matches outputs on the transaction (even when `vout` is omitted), and recovers both
+    ///    1-sat collectables (`1sat` basket) and BSV payments.
+    /// 3. For a plain txid, polls the BRC-29 inbox (when online), checks same-vault sibling
+    ///    notices (payments, items, and owed journal entries), scans root + rotating BSV receive
+    ///    addresses, and claims 1-sat root outputs.
+    pub async fn recover_from_tx_async(&self, raw_input: &str) -> Result<String, String> {
+        let parsed_input = parse_brc29_recovery_input(raw_input)?;
+        let (summary, deriver) = {
+            let guard = self.session.lock().map_err(|_| "Session lock error".to_string())?;
+            let active = guard
+                .as_ref()
+                .ok_or_else(|| "Unlock the wallet first.".to_string())?;
+            (active.summary.clone(), active.deriver.clone())
+        };
         if let Some(refusal) = self.active_account_spend_refusal() {
             return Err(refusal);
         }
 
+        let (txid, explicit_brc29) = match parsed_input {
+            RecoverTxInput::Txid(t) => (t, None),
+            RecoverTxInput::Brc29(spec) => (spec.txid.clone(), Some(spec)),
+        };
+
         let mut parts: Vec<String> = Vec::new();
 
-        // 1. Check same-vault sibling BRC-29 notices first.
+        // 1. If a plain txid was entered while online, poll BRC-29 inbox first in case the sender
+        //    just resent the notice, then check same-vault sibling BRC-29 notices.
+        if explicit_brc29.is_none() && !self.is_network_disabled() {
+            let inbox_added = poll_active_account_brc29_inbox(self).await;
+            if inbox_added > 0 {
+                parts.push(format!("{inbox_added} BRC-29 inbox item/payment(s)"));
+            }
+        }
         let brc29_ingested = ingest_same_vault_brc29_notice_by_txid(self, &txid)
             .await
             .unwrap_or(0);
         if brc29_ingested > 0 {
-            parts.push(format!("{brc29_ingested} same-vault BRC-29 payment(s)"));
+            parts.push(format!("{brc29_ingested} same-vault BRC-29 output(s)"));
         }
 
-        // 2. Fetch transaction bytes (local store first, then rate-limited chain fetchers).
-        let hydrated = self
-            .engine
-            .hydrate_input_txids(&summary.account_id, summary.generation, vec![txid.clone()], true)
-            .await
-            .map_err(|e| e.to_string())?;
-        let Some(entry) = hydrated.found.get(&txid) else {
+        // 2. Fetch transaction bytes (explicit BEEF first, then local store / chain fetchers).
+        let fetched = if let Some(beef) = explicit_brc29.as_ref().and_then(|s| s.beef_bytes.clone()) {
+            Some((handcash_net::TxSourceKind::Beef, beef))
+        } else {
+            let hydrated = self
+                .engine
+                .hydrate_input_txids(&summary.account_id, summary.generation, vec![txid.clone()], true)
+                .await
+                .map_err(|e| e.to_string())?;
+            if let Some(entry) = hydrated.found.get(&txid) {
+                let raw_bytes = base64::engine::general_purpose::STANDARD
+                    .decode(&entry.bytes_base64)
+                    .map_err(|e| e.to_string())?;
+                let kind = if entry.kind == "beef" {
+                    handcash_net::TxSourceKind::Beef
+                } else {
+                    handcash_net::TxSourceKind::RawTx
+                };
+                Some((kind, raw_bytes))
+            } else {
+                None
+            }
+        };
+        let Some((source_kind, raw_bytes)) = fetched else {
             if !parts.is_empty() {
-                return Ok(format!("Recovered {}.", parts.join(", ")));
+                return Ok(format!("Recovered {}.", parts.join(" · ")));
             }
             return Err("Transaction not found on chain.".into());
-        };
-        let raw_bytes = base64::engine::general_purpose::STANDARD
-            .decode(&entry.bytes_base64)
-            .map_err(|e| e.to_string())?;
-        let source_kind = if entry.kind == "beef" {
-            handcash_net::TxSourceKind::Beef
-        } else {
-            handcash_net::TxSourceKind::RawTx
         };
         let tx = if source_kind == handcash_net::TxSourceKind::Beef {
             handcash_bitcoin::beef::Beef::from_bytes(&raw_bytes)
@@ -2446,6 +3052,168 @@ impl AppServices {
         };
         if tx.txid_hex().map_err(|e| e.to_string())? != txid {
             return Err("Fetched transaction does not match the txid.".into());
+        }
+
+        // 2b. When explicit BRC-29 derivation metadata was supplied, derive each expected P2PKH
+        //     locking script and match against the transaction outputs (supporting both 1-sat
+        //     collectables and >1-sat BSV payments, with or without an explicit vout).
+        if let Some(spec) = explicit_brc29 {
+            let own_ik = summary.identity_key.trim().to_ascii_lowercase();
+            let is_self = spec.sender_identity_key.eq_ignore_ascii_case("self")
+                || spec.sender_identity_key.eq_ignore_ascii_case(&own_ik);
+            let sender_key_for_ingest = if is_self {
+                own_ik.clone()
+            } else {
+                spec.sender_identity_key.clone()
+            };
+            let counterparty = if is_self {
+                Counterparty::SelfParty
+            } else {
+                Counterparty::PublicKeyHex(sender_key_for_ingest.clone())
+            };
+            let mut brc29_matched = 0usize;
+            let mut brc29_pay_imported = 0usize;
+            let mut brc29_pay_sats = 0u64;
+            let mut brc29_items_to_ingest: Vec<InboundBrc29ItemOutput> = Vec::new();
+
+            for req in &spec.outputs {
+                let key_id = format!("{} {}", req.derivation_prefix, req.derivation_suffix);
+                let derived_pub = deriver
+                    .derive_public_key(
+                        handcash_engine::send::BRC29_PROTOCOL,
+                        &key_id,
+                        counterparty.clone(),
+                        true,
+                    )
+                    .map_err(|e| format!("BRC-29 key derivation failed: {e}"))?;
+                let expected_script =
+                    handcash_bitcoin::signer::p2pkh_locking_script_from_pubkey(&derived_pub);
+                let matched_vout = req
+                    .vout
+                    .and_then(|idx| {
+                        tx.outputs
+                            .get(idx as usize)
+                            .filter(|o| o.locking_script == expected_script)
+                            .map(|_| idx)
+                    })
+                    .or_else(|| {
+                        tx.outputs
+                            .iter()
+                            .position(|o| o.locking_script == expected_script)
+                            .map(|idx| idx as u32)
+                    });
+                let Some(vout) = matched_vout else {
+                    continue;
+                };
+                brc29_matched += 1;
+                let out = &tx.outputs[vout as usize];
+                if out.satoshis == 1 {
+                    brc29_items_to_ingest.push(InboundBrc29ItemOutput {
+                        vout,
+                        name: req
+                            .name
+                            .clone()
+                            .unwrap_or_else(|| "Collectable".into()),
+                        origin: req
+                            .origin
+                            .clone()
+                            .unwrap_or_else(|| format!("{txid}_{vout}")),
+                        derivation_prefix: req.derivation_prefix.clone(),
+                        derivation_suffix: req.derivation_suffix.clone(),
+                    });
+                } else if out.satoshis > 1 {
+                    let payment = InboundBrc29Payment {
+                        txid: txid.clone(),
+                        satoshis: Some(out.satoshis),
+                        derivation_prefix: req.derivation_prefix.clone(),
+                        derivation_suffix: req.derivation_suffix.clone(),
+                        output_index: vout,
+                        beef_bytes: Some(raw_bytes.clone()),
+                        memo: spec.memo.clone(),
+                    };
+                    match ingest_inbound_brc29_payment(
+                        self,
+                        &summary,
+                        &deriver,
+                        &sender_key_for_ingest,
+                        &payment,
+                        true,
+                    )
+                    .await
+                    {
+                        Ok(true) => {
+                            brc29_pay_imported += 1;
+                            brc29_pay_sats = brc29_pay_sats.saturating_add(out.satoshis);
+                        }
+                        Ok(false) => {}
+                        Err(e) => {
+                            self.host_log.append(
+                                "warn",
+                                "recover-tx",
+                                &format!("BRC-29 payment recovery failed for {}:{vout}: {e}", &txid[..12]),
+                            );
+                            return Err(format!("BRC-29 payment recovery failed: {e}"));
+                        }
+                    }
+                }
+            }
+
+            let mut brc29_items_imported = 0usize;
+            if !brc29_items_to_ingest.is_empty() {
+                let transfer = InboundBrc29ItemTransfer {
+                    txid: txid.clone(),
+                    sender_identity_key: Some(sender_key_for_ingest.clone()),
+                    outputs: brc29_items_to_ingest,
+                    beef_bytes: Some(raw_bytes.clone()),
+                };
+                match ingest_inbound_brc29_item(
+                    self,
+                    &summary,
+                    &deriver,
+                    &sender_key_for_ingest,
+                    &transfer,
+                    true,
+                )
+                .await
+                {
+                    Ok(added) => {
+                        brc29_items_imported += added;
+                    }
+                    Err(e) => {
+                        self.host_log.append(
+                            "warn",
+                            "recover-tx",
+                            &format!("BRC-29 collectable recovery failed for {}: {e}", &txid[..12]),
+                        );
+                        return Err(format!("BRC-29 collectable recovery failed: {e}"));
+                    }
+                }
+            }
+
+            if brc29_pay_imported > 0 || brc29_items_imported > 0 {
+                if let Ok(bal) = self
+                    .engine
+                    .read_balance(&summary.account_id, summary.generation)
+                    .await
+                {
+                    self.persist_last_trusted_balance(&summary, bal.displayed_sats);
+                }
+                self.mark_history_backup_dirty();
+                self.bump_patch();
+                if brc29_pay_imported > 0 {
+                    parts.push(format!(
+                        "{brc29_pay_imported} BRC-29 BSV output(s) (+{brc29_pay_sats} sats)"
+                    ));
+                }
+                if brc29_items_imported > 0 {
+                    parts.push(format!("{brc29_items_imported} BRC-29 collectable(s)"));
+                }
+                return Ok(format!("Recovered {}.", parts.join(" · ")));
+            }
+            if brc29_matched > 0 {
+                return Ok("This wallet already holds the matching BRC-29 output(s) from this transaction.".into());
+            }
+            return Err("BRC-29 derivation metadata did not match any output in this transaction for the active account.".into());
         }
 
         // 3. Collect all own BSV receive targets: root legacy P2PKH + issued rotating receive addresses.
@@ -2549,7 +3317,13 @@ impl AppServices {
                 "This wallet already holds the matching BSV output(s) from this transaction.".into(),
             );
         }
-        Ok("Transaction found on chain, but no output matches this account's receive addresses or local sibling notices. If this was a peer BRC-29 payment, ask the sender to resend the payment notice (a txid alone cannot derive a BRC-29 key).".into())
+        if load_brc29_payment_notice(self, &summary.chain, &summary.identity_key, &txid).is_some()
+            || load_brc29_item_notice(self, &summary.chain, &summary.identity_key, &txid).is_some()
+            || !collect_owed_journal_outputs_for_txid(self, &summary.chain, &summary.identity_key, &txid).is_empty()
+        {
+            return Ok("This account is the sender of this BRC-29 transaction. Use Resend notice (or sync) to re-deliver the derivation metadata to the recipient, or export its recovery JSON for them.".into());
+        }
+        Ok("Transaction found on chain, but no output matches this account's receive addresses or local sibling notices. If this was a peer BRC-29 payment or collectable, ask the sender to open/sync their wallet to auto-resend, or paste their BRC-29 recovery JSON here.".into())
     }
 }
 
@@ -2948,24 +3722,23 @@ pub fn parse_ls_messagebox_host(body: &Value) -> Option<String> {
     None
 }
 
-async fn resolve_peer_messagebox_base(
+async fn resolve_peer_messagebox_base_for_recipient(
     services: &AppServices,
     client: &reqwest::Client,
-    notice: &StoredPeerBrc29Notice,
+    explicit_messagebox: Option<&str>,
+    recipient_identity_key: &str,
     fallback: &str,
 ) -> String {
-    if notice
-        .messagebox
-        .as_deref()
+    if explicit_messagebox
         .map(str::trim)
         .is_some_and(|s| handcash_shell::bridge_protocol::is_allowed_https_or_loopback_url(s))
     {
-        return normalize_peer_messagebox_base(notice.messagebox.as_deref(), fallback);
+        return normalize_peer_messagebox_base(explicit_messagebox, fallback);
     }
     if !services.is_network_disabled() {
         let payload = json!({
             "service": "ls_messagebox",
-            "query": { "identityKey": notice.recipient_identity_key },
+            "query": { "identityKey": recipient_identity_key },
         });
         if let Ok(resp) = client
             .post(DEFAULT_LS_MESSAGEBOX_LOOKUP_URL)
@@ -2986,9 +3759,84 @@ async fn resolve_peer_messagebox_base(
     fallback.to_string()
 }
 
+#[derive(Debug, Clone, Copy)]
+struct Brc29RetryState {
+    attempts: u32,
+    next_retry_after_ms: i64,
+}
+
+static BRC29_FLUSH_BACKOFF: OnceLock<Mutex<HashMap<String, Brc29RetryState>>> = OnceLock::new();
+
+fn brc29_retry_key(chain: &str, own_ik: &str, kind: &str, txid: &str) -> String {
+    format!(
+        "{}:{}:{}:{}",
+        chain.trim().to_ascii_lowercase(),
+        own_ik.trim().to_ascii_lowercase(),
+        kind,
+        txid.trim().to_ascii_lowercase()
+    )
+}
+
+fn brc29_retry_backoff_ms(attempts: u32) -> i64 {
+    match attempts {
+        0 | 1 => 30_000,
+        2 => 60_000,
+        3 => 120_000,
+        4 => 300_000,
+        5 => 900_000,
+        _ => 1_800_000,
+    }
+}
+
+fn brc29_retry_due(chain: &str, own_ik: &str, kind: &str, txid: &str, now: i64) -> bool {
+    let key = brc29_retry_key(chain, own_ik, kind, txid);
+    let map = BRC29_FLUSH_BACKOFF.get_or_init(|| Mutex::new(HashMap::new()));
+    map.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .map(|s| now >= s.next_retry_after_ms)
+        .unwrap_or(true)
+}
+
+fn record_brc29_retry_failure(chain: &str, own_ik: &str, kind: &str, txid: &str, now: i64) -> (u32, i64) {
+    let key = brc29_retry_key(chain, own_ik, kind, txid);
+    let map = BRC29_FLUSH_BACKOFF.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    let next_attempts = guard.get(&key).map(|s| s.attempts.saturating_add(1)).unwrap_or(1);
+    let delay = brc29_retry_backoff_ms(next_attempts);
+    guard.insert(
+        key,
+        Brc29RetryState {
+            attempts: next_attempts,
+            next_retry_after_ms: now.saturating_add(delay),
+        },
+    );
+    (next_attempts, delay)
+}
+
+fn clear_brc29_retry_backoff(chain: &str, own_ik: &str, kind: &str, txid: &str) {
+    let key = brc29_retry_key(chain, own_ik, kind, txid);
+    let map = BRC29_FLUSH_BACKOFF.get_or_init(|| Mutex::new(HashMap::new()));
+    map.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+}
+
+#[cfg(test)]
+fn clear_all_brc29_retry_backoff_for_tests() {
+    if let Some(map) = BRC29_FLUSH_BACKOFF.get() {
+        map.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+}
+
+fn url_host_label(url: &str) -> String {
+    handcash_shell::bridge_protocol::parse_strict_https_or_loopback_url(url)
+        .and_then(|u| u.host_str().map(ToString::to_string))
+        .unwrap_or_else(|| "unknown".into())
+}
+
 /// Seal and deliver a BRC-29 payment notice to the recipient's BRC-33 `inbox`
 /// and (independently, encrypted) to standard PeerPay `payment_inbox` (#69).
-/// Retries `inbox` without inline BEEF if the peer's box returns HTTP 413.
+/// Retries `inbox` without inline BEEF if the peer's box returns HTTP 413, and falls back
+/// to the default BRC-CLOUD messagebox if a peer-specific messagebox host fails.
 /// Tracks both channels separately so neither gates the other and failures are logged and retried.
 pub async fn deliver_brc29_payment_notice(
     services: &AppServices,
@@ -2997,6 +3845,27 @@ pub async fn deliver_brc29_payment_notice(
     own_ik: &str,
     notice: &StoredPeerBrc29Notice,
     atomic_beef: Option<&[u8]>,
+) -> bool {
+    deliver_brc29_payment_notice_with_options(
+        services,
+        sender_root,
+        chain,
+        own_ik,
+        notice,
+        atomic_beef,
+        false,
+    )
+    .await
+}
+
+pub async fn deliver_brc29_payment_notice_with_options(
+    services: &AppServices,
+    sender_root: &SecretKeyBytes,
+    chain: &str,
+    own_ik: &str,
+    notice: &StoredPeerBrc29Notice,
+    atomic_beef: Option<&[u8]>,
+    force_resend: bool,
 ) -> bool {
     if services.is_network_disabled() {
         return false;
@@ -3008,12 +3877,22 @@ pub async fn deliver_brc29_payment_notice(
         return false;
     };
     let fallback = default_messagebox_base(services);
-    let base_url = resolve_peer_messagebox_base(services, &client, notice, &fallback).await;
-    let host = handcash_shell::bridge_protocol::parse_strict_https_or_loopback_url(&base_url)
-        .and_then(|u| u.host_str().map(ToString::to_string))
-        .unwrap_or_else(|| "unknown".into());
+    let base_url = resolve_peer_messagebox_base_for_recipient(
+        services,
+        &client,
+        notice.messagebox.as_deref(),
+        &notice.recipient_identity_key,
+        &fallback,
+    )
+    .await;
+    let host = url_host_label(&base_url);
+    let short_tx = &notice.txid[..notice.txid.len().min(12)];
 
-    let mut ch = load_notice_channel(services, chain, own_ik, &notice.txid);
+    let mut ch = if force_resend {
+        NoticeChannelDelivery::default()
+    } else {
+        load_notice_channel(services, chain, own_ik, &notice.txid)
+    };
 
     // 1. HandCash BRC-33 `inbox` channel.
     if !ch.inbox {
@@ -3054,9 +3933,59 @@ pub async fn deliver_brc29_payment_notice(
                     .await;
                 }
             }
+            let mut used_host = host.clone();
+            if !code.is_some_and(|c| (200..300).contains(&c)) && base_url != fallback {
+                let fb_host = url_host_label(&fallback);
+                let detail = code
+                    .map(|c| format!("HTTP {c}"))
+                    .unwrap_or_else(|| "network/DNS error".into());
+                services.host_log.append(
+                    "warn",
+                    "brc29-notice",
+                    &format!(
+                        "payment notice {short_tx} failed on peer box {host} ({detail}); retrying fallback {fb_host}"
+                    ),
+                );
+                code = send_message_status_inner(
+                    &client,
+                    &fallback,
+                    sender_root,
+                    &notice.recipient_identity_key,
+                    "inbox",
+                    &sealed,
+                    Some(notice),
+                )
+                .await;
+                if code == Some(413) && atomic_beef.is_some() {
+                    let lean_wire = build_brc29_payment_wire_body(notice, None);
+                    if let Ok(lean_sealed) = seal_peer_message(
+                        sender_root,
+                        &notice.recipient_identity_key,
+                        &lean_wire,
+                        &iso_utc_from_ms(now_ms()),
+                    ) {
+                        code = send_message_status_inner(
+                            &client,
+                            &fallback,
+                            sender_root,
+                            &notice.recipient_identity_key,
+                            "inbox",
+                            &lean_sealed,
+                            Some(notice),
+                        )
+                        .await;
+                    }
+                }
+                used_host = fb_host;
+            }
             if code.is_some_and(|c| (200..300).contains(&c)) {
                 ch.inbox = true;
                 save_notice_channel(services, chain, own_ik, &notice.txid, &ch);
+                services.host_log.append(
+                    "info",
+                    "brc29-notice",
+                    &format!("payment notice {short_tx} delivered to inbox via {used_host}"),
+                );
             } else {
                 let detail = code
                     .map(|c| format!("HTTP {c}"))
@@ -3064,14 +3993,14 @@ pub async fn deliver_brc29_payment_notice(
                 services.host_log.append(
                     "warn",
                     "brc29-notice",
-                    &format!("payment notice delivery failed ({detail}) via {host}"),
+                    &format!("payment notice {short_tx} delivery failed ({detail}) via {used_host}"),
                 );
             }
         } else {
             services.host_log.append(
                 "warn",
                 "brc29-notice",
-                &format!("payment notice sealing failed for inbox via {host}"),
+                &format!("payment notice {short_tx} sealing failed for inbox via {host}"),
             );
         }
     }
@@ -3087,7 +4016,7 @@ pub async fn deliver_brc29_payment_notice(
             peerpay_body.as_deref().unwrap_or_default(),
         ) {
             Some(sealed_peerpay) => {
-                let pp_code = send_message_status_inner(
+                let mut pp_code = send_message_status_inner(
                     &client,
                     &base_url,
                     sender_root,
@@ -3097,6 +4026,20 @@ pub async fn deliver_brc29_payment_notice(
                     Some(notice),
                 )
                 .await;
+                let mut used_host = host.clone();
+                if !pp_code.is_some_and(|c| (200..300).contains(&c)) && base_url != fallback {
+                    pp_code = send_message_status_inner(
+                        &client,
+                        &fallback,
+                        sender_root,
+                        &notice.recipient_identity_key,
+                        "payment_inbox",
+                        &sealed_peerpay,
+                        Some(notice),
+                    )
+                    .await;
+                    used_host = url_host_label(&fallback);
+                }
                 if pp_code.is_some_and(|c| (200..300).contains(&c)) {
                     ch.payment_inbox = true;
                     save_notice_channel(services, chain, own_ik, &notice.txid, &ch);
@@ -3107,7 +4050,7 @@ pub async fn deliver_brc29_payment_notice(
                     services.host_log.append(
                         "warn",
                         "brc29-notice",
-                        &format!("PeerPay payment_inbox delivery failed ({detail}) via {host}"),
+                        &format!("PeerPay payment_inbox {short_tx} delivery failed ({detail}) via {used_host}"),
                     );
                 }
             }
@@ -3115,7 +4058,7 @@ pub async fn deliver_brc29_payment_notice(
                 services.host_log.append(
                     "warn",
                     "brc29-notice",
-                    &format!("PeerPay payment_inbox encryption failed via {host}"),
+                    &format!("PeerPay payment_inbox {short_tx} encryption failed via {host}"),
                 );
             }
         }
@@ -3157,10 +4100,18 @@ fn journal_beef_for_txid(
         })
 }
 
-/// Retry any pending outbound BRC-29 payment and item notices across all locally held
-/// accounts in the unlocked vault (never touching accounts held elsewhere per BRC-249),
-/// voiding notices whose transaction is now permanently rejected or invalidated.
+/// Retry any pending or unconfirmed outbound BRC-29 payment and item notices across all locally
+/// held accounts in the unlocked vault (never touching accounts held elsewhere per BRC-249),
+/// including existing historical sends whose delivery was never confirmed (`delivered_at_ms`
+/// missing or `notice_journal` still `owed`), with per-notice exponential backoff and logging.
 pub async fn flush_pending_brc29_payment_notices(services: &AppServices) -> usize {
+    flush_pending_brc29_payment_notices_with_options(services, false).await
+}
+
+pub async fn flush_pending_brc29_payment_notices_with_options(
+    services: &AppServices,
+    force_retry: bool,
+) -> usize {
     if services.is_network_disabled() {
         return 0;
     }
@@ -3205,31 +4156,84 @@ pub async fn flush_pending_brc29_payment_notices(services: &AppServices) -> usiz
         }
         (chain, list)
     };
+    let now = now_ms();
     let mut delivered = 0usize;
     for (account_id, account_ik, root) in held_accounts {
-        let pending: Vec<StoredPeerBrc29Notice> = load_notice_map(services, &chain, &account_ik)
-            .into_values()
-            .filter(|n| n.status == "pending")
+        let owed_entries = collect_owed_journal_outputs(services, &chain, &account_ik);
+        let owed_ops: HashSet<String> = owed_entries
+            .iter()
+            .map(|e| format!("{}.{}", e.txid, e.vout))
             .collect();
+
+        let pending: Vec<(StoredPeerBrc29Notice, bool)> =
+            load_notice_map(services, &chain, &account_ik)
+                .into_values()
+                .filter_map(|n| {
+                    if n.status == "void" {
+                        return None;
+                    }
+                    let op = format!("{}.{}", n.txid.trim().to_ascii_lowercase(), n.output_index);
+                    let unconfirmed_historical =
+                        n.status != "pending" && (n.delivered_at_ms.is_none() || owed_ops.contains(&op));
+                    if n.status == "pending" || unconfirmed_historical {
+                        Some((n, unconfirmed_historical))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
         let pending_items: Vec<StoredPeerItemNotice> =
             load_item_notice_map(services, &chain, &account_ik)
                 .into_values()
-                .filter(|n| n.status == "pending")
+                .filter(|n| {
+                    if n.status == "void" {
+                        return false;
+                    }
+                    let any_owed = n.items.iter().any(|it| {
+                        owed_ops.contains(&format!("{}.{}", n.txid.trim().to_ascii_lowercase(), it.vout))
+                    });
+                    n.status == "pending" || n.delivered_at_ms.is_none() || any_owed
+                })
                 .collect();
-        if pending.is_empty() && pending_items.is_empty() {
+
+        // Group any remaining unsettled `owed` journal entries whose txid is not in either map.
+        let mut covered_txids: HashSet<String> = HashSet::new();
+        for (n, _) in &pending {
+            covered_txids.insert(n.txid.trim().to_ascii_lowercase());
+        }
+        for n in &pending_items {
+            covered_txids.insert(n.txid.trim().to_ascii_lowercase());
+        }
+        let mut orphan_journal_by_txid: std::collections::BTreeMap<String, Vec<JournalOwedOutput>> =
+            std::collections::BTreeMap::new();
+        for e in owed_entries {
+            if !covered_txids.contains(&e.txid) {
+                orphan_journal_by_txid
+                    .entry(e.txid.clone())
+                    .or_default()
+                    .push(e);
+            }
+        }
+
+        if pending.is_empty() && pending_items.is_empty() && orphan_journal_by_txid.is_empty() {
             continue;
         }
-        let mut txids: Vec<String> = pending.iter().map(|n| n.txid.clone()).collect();
+        let mut txids: Vec<String> = pending.iter().map(|(n, _)| n.txid.clone()).collect();
         for n in &pending_items {
             if !txids.contains(&n.txid) {
                 txids.push(n.txid.clone());
+            }
+        }
+        for txid in orphan_journal_by_txid.keys() {
+            if !txids.contains(txid) {
+                txids.push(txid.clone());
             }
         }
         let lifecycle = services
             .engine
             .read_tx_lifecycle_map_for_account(&account_id, &txids)
             .unwrap_or_default();
-        for notice in pending {
+        for (notice, force_resend) in pending {
             if let Some(lc) = lifecycle.get(&notice.txid) {
                 if handcash_net::is_permanent_rejection_reason(
                     &lc.status,
@@ -3249,8 +4253,12 @@ pub async fn flush_pending_brc29_payment_notices(services: &AppServices) -> usiz
                         &notice.txid,
                         notice.output_index,
                     );
+                    clear_brc29_retry_backoff(&chain, &account_ik, "pay", &notice.txid);
                     continue;
                 }
+            }
+            if !force_retry && !brc29_retry_due(&chain, &account_ik, "pay", &notice.txid, now) {
+                continue;
             }
             let beef = services
                 .engine
@@ -3260,13 +4268,14 @@ pub async fn flush_pending_brc29_payment_notices(services: &AppServices) -> usiz
                 .filter(|(k, _)| k == "beef")
                 .map(|(_, b)| b)
                 .or_else(|| journal_beef_for_txid(services, &chain, &account_ik, &notice.txid));
-            if deliver_brc29_payment_notice(
+            if deliver_brc29_payment_notice_with_options(
                 services,
                 &root,
                 &chain,
                 &account_ik,
                 &notice,
                 beef.as_deref(),
+                force_resend,
             )
             .await
             {
@@ -3277,7 +4286,20 @@ pub async fn flush_pending_brc29_payment_notices(services: &AppServices) -> usiz
                     &notice.txid,
                     notice.output_index,
                 );
+                clear_brc29_retry_backoff(&chain, &account_ik, "pay", &notice.txid);
                 delivered += 1;
+            } else {
+                let (attempts, delay_ms) =
+                    record_brc29_retry_failure(&chain, &account_ik, "pay", &notice.txid, now);
+                services.host_log.append(
+                    "warn",
+                    "brc29-notice",
+                    &format!(
+                        "payment notice {} retry #{attempts} deferred; next attempt in {}s",
+                        &notice.txid[..notice.txid.len().min(12)],
+                        delay_ms / 1000
+                    ),
+                );
             }
         }
         for notice in pending_items {
@@ -3293,8 +4315,21 @@ pub async fn flush_pending_brc29_payment_notices(services: &AppServices) -> usiz
                         &notice.txid,
                         "void",
                     );
+                    for item_out in &notice.items {
+                        crate::native_services::settle_journal_notice(
+                            services,
+                            &chain,
+                            &account_ik,
+                            &notice.txid,
+                            item_out.vout,
+                        );
+                    }
+                    clear_brc29_retry_backoff(&chain, &account_ik, "item", &notice.txid);
                     continue;
                 }
+            }
+            if !force_retry && !brc29_retry_due(&chain, &account_ik, "item", &notice.txid, now) {
+                continue;
             }
             let beef = services
                 .engine
@@ -3302,7 +4337,8 @@ pub async fn flush_pending_brc29_payment_notices(services: &AppServices) -> usiz
                 .ok()
                 .flatten()
                 .filter(|(k, _)| k == "beef")
-                .map(|(_, b)| b);
+                .map(|(_, b)| b)
+                .or_else(|| journal_beef_for_txid(services, &chain, &account_ik, &notice.txid));
             if deliver_brc29_item_notice(
                 services,
                 &root,
@@ -3313,7 +4349,177 @@ pub async fn flush_pending_brc29_payment_notices(services: &AppServices) -> usiz
             )
             .await
             {
+                for item_out in &notice.items {
+                    crate::native_services::settle_journal_notice(
+                        services,
+                        &chain,
+                        &account_ik,
+                        &notice.txid,
+                        item_out.vout,
+                    );
+                }
+                clear_brc29_retry_backoff(&chain, &account_ik, "item", &notice.txid);
                 delivered += 1;
+            } else {
+                let (attempts, delay_ms) =
+                    record_brc29_retry_failure(&chain, &account_ik, "item", &notice.txid, now);
+                services.host_log.append(
+                    "warn",
+                    "brc29-notice",
+                    &format!(
+                        "item notice {} retry #{attempts} deferred; next attempt in {}s",
+                        &notice.txid[..notice.txid.len().min(12)],
+                        delay_ms / 1000
+                    ),
+                );
+            }
+        }
+        for (txid, entries) in orphan_journal_by_txid {
+            if let Some(lc) = lifecycle.get(&txid) {
+                if handcash_net::is_permanent_rejection_reason(
+                    &lc.status,
+                    lc.failure_reason.as_deref(),
+                ) {
+                    for e in &entries {
+                        crate::native_services::settle_journal_notice(
+                            services,
+                            &chain,
+                            &account_ik,
+                            &txid,
+                            e.vout,
+                        );
+                    }
+                    clear_brc29_retry_backoff(&chain, &account_ik, "journal", &txid);
+                    continue;
+                }
+            }
+            if !force_retry && !brc29_retry_due(&chain, &account_ik, "journal", &txid, now) {
+                continue;
+            }
+            let beef = services
+                .engine
+                .get_tx_source_bytes_for_account(&account_id, &txid)
+                .ok()
+                .flatten()
+                .filter(|(k, _)| k == "beef")
+                .map(|(_, b)| b)
+                .or_else(|| entries.iter().find_map(|e| e.beef_bytes.clone()));
+            let is_items = entries.iter().all(|e| e.satoshis == 1);
+            if is_items {
+                let payee = entries[0].payee.clone();
+                let items: Vec<StoredPeerItemOutput> = entries
+                    .iter()
+                    .map(|e| StoredPeerItemOutput {
+                        vout: e.vout,
+                        name: "Collectable".into(),
+                        origin: format!("{txid}_{}", e.vout),
+                        derivation_prefix: e.prefix.clone(),
+                        derivation_suffix: e.suffix.clone(),
+                        collection_id: None,
+                        provenance: None,
+                    })
+                    .collect();
+                let notice = StoredPeerItemNotice {
+                    txid: txid.clone(),
+                    recipient_identity_key: payee,
+                    messagebox: None,
+                    items,
+                    status: "pending".into(),
+                    created_at_ms: now,
+                    delivered_at_ms: None,
+                };
+                if deliver_brc29_item_notice(
+                    services,
+                    &root,
+                    &chain,
+                    &account_ik,
+                    &notice,
+                    beef.as_deref(),
+                )
+                .await
+                {
+                    save_brc29_item_notice(services, &chain, &account_ik, notice);
+                    mark_brc29_item_notice_status(services, &chain, &account_ik, &txid, "delivered");
+                    for e in &entries {
+                        crate::native_services::settle_journal_notice(
+                            services,
+                            &chain,
+                            &account_ik,
+                            &txid,
+                            e.vout,
+                        );
+                    }
+                    clear_brc29_retry_backoff(&chain, &account_ik, "journal", &txid);
+                    delivered += 1;
+                } else {
+                    let (attempts, delay_ms) =
+                        record_brc29_retry_failure(&chain, &account_ik, "journal", &txid, now);
+                    services.host_log.append(
+                        "warn",
+                        "brc29-notice",
+                        &format!(
+                            "journal item notice {} retry #{attempts} deferred; next attempt in {}s",
+                            &txid[..txid.len().min(12)],
+                            delay_ms / 1000
+                        ),
+                    );
+                }
+            } else {
+                let mut all_ok = true;
+                for e in &entries {
+                    let notice = StoredPeerBrc29Notice {
+                        txid: txid.clone(),
+                        output_index: e.vout,
+                        satoshis: e.satoshis,
+                        recipient_identity_key: e.payee.clone(),
+                        derivation_prefix: e.prefix.clone(),
+                        derivation_suffix: e.suffix.clone(),
+                        messagebox: None,
+                        memo: String::new(),
+                        status: "pending".into(),
+                        created_at_ms: now,
+                        delivered_at_ms: None,
+                    };
+                    if deliver_brc29_payment_notice_with_options(
+                        services,
+                        &root,
+                        &chain,
+                        &account_ik,
+                        &notice,
+                        beef.as_deref(),
+                        true,
+                    )
+                    .await
+                    {
+                        save_brc29_payment_notice(services, &chain, &account_ik, notice);
+                        mark_brc29_payment_notice_status(services, &chain, &account_ik, &txid, "delivered");
+                        crate::native_services::settle_journal_notice(
+                            services,
+                            &chain,
+                            &account_ik,
+                            &txid,
+                            e.vout,
+                        );
+                        delivered += 1;
+                    } else {
+                        all_ok = false;
+                    }
+                }
+                if all_ok {
+                    clear_brc29_retry_backoff(&chain, &account_ik, "journal", &txid);
+                } else {
+                    let (attempts, delay_ms) =
+                        record_brc29_retry_failure(&chain, &account_ik, "journal", &txid, now);
+                    services.host_log.append(
+                        "warn",
+                        "brc29-notice",
+                        &format!(
+                            "journal payment notice {} retry #{attempts} deferred; next attempt in {}s",
+                            &txid[..txid.len().min(12)],
+                            delay_ms / 1000
+                        ),
+                    );
+                }
             }
         }
     }
@@ -4149,7 +5355,16 @@ async fn poll_active_account_brc29_inbox_inner(
                             ack_ids.push(id);
                         }
                     }
-                    Err(_) => {
+                    Err(e) => {
+                        services.host_log.append(
+                            "warn",
+                            "brc29-ingest",
+                            &format!(
+                                "inbox item {} deferred for a{}: {e}",
+                                &item_tx.txid[..item_tx.txid.len().min(12)],
+                                summary.account_index
+                            ),
+                        );
                         // Keep un-ACKed so transient network/fetch issues retry on the next tick.
                     }
                 }
@@ -4806,6 +6021,15 @@ pub fn build_brc29_item_wire_body(
     sender_ik: &str,
     atomic_beef: Option<&[u8]>,
 ) -> String {
+    build_brc29_item_wire_body_with_options(notice, sender_ik, atomic_beef, true)
+}
+
+pub fn build_brc29_item_wire_body_with_options(
+    notice: &StoredPeerItemNotice,
+    sender_ik: &str,
+    atomic_beef: Option<&[u8]>,
+    include_provenance: bool,
+) -> String {
     let first = notice.items.first();
     let label = if notice.items.len() > 1 {
         format!("{} collectables", notice.items.len())
@@ -4873,13 +6097,15 @@ pub fn build_brc29_item_wire_body(
                 "derivationPrefix": it.derivation_prefix,
                 "derivationSuffix": it.derivation_suffix,
             });
-            if let Some(ref prov) = it.provenance {
-                obj["provenance"] = prov.clone();
+            if include_provenance {
+                if let Some(ref prov) = it.provenance {
+                    obj["provenance"] = prov.clone();
+                }
             }
             obj
         })
         .collect();
-    if notice.items.len() == 1 {
+    if include_provenance && notice.items.len() == 1 {
         if let Some(ref prov) = notice.items[0].provenance {
             meta.insert("provenance".into(), prov.clone());
         }
@@ -5064,8 +6290,77 @@ pub fn parse_inbound_brc29_item(inner: &str) -> Option<InboundBrc29ItemTransfer>
     })
 }
 
+async fn send_brc29_item_to_base(
+    client: &reqwest::Client,
+    base_url: &str,
+    sender_root: &SecretKeyBytes,
+    own_ik: &str,
+    notice: &StoredPeerItemNotice,
+    atomic_beef: Option<&[u8]>,
+) -> Result<Option<u16>, String> {
+    let wire = build_brc29_item_wire_body_with_options(notice, own_ik, atomic_beef, true);
+    let sealed = seal_peer_message(
+        sender_root,
+        &notice.recipient_identity_key,
+        &wire,
+        &iso_utc_from_ms(now_ms()),
+    )
+    .map_err(|e| format!("sealing failed: {e}"))?;
+    let mut code = send_message_status(
+        client,
+        base_url,
+        sender_root,
+        &notice.recipient_identity_key,
+        "inbox",
+        &sealed,
+    )
+    .await;
+    if code == Some(413) && atomic_beef.is_some() {
+        let lean_wire = build_brc29_item_wire_body_with_options(notice, own_ik, None, true);
+        if let Ok(lean_sealed) = seal_peer_message(
+            sender_root,
+            &notice.recipient_identity_key,
+            &lean_wire,
+            &iso_utc_from_ms(now_ms()),
+        ) {
+            code = send_message_status(
+                client,
+                base_url,
+                sender_root,
+                &notice.recipient_identity_key,
+                "inbox",
+                &lean_sealed,
+            )
+            .await;
+        }
+    }
+    let has_provenance = notice.items.iter().any(|it| it.provenance.is_some());
+    if code == Some(413) && has_provenance {
+        let minimal_wire = build_brc29_item_wire_body_with_options(notice, own_ik, None, false);
+        if let Ok(minimal_sealed) = seal_peer_message(
+            sender_root,
+            &notice.recipient_identity_key,
+            &minimal_wire,
+            &iso_utc_from_ms(now_ms()),
+        ) {
+            code = send_message_status(
+                client,
+                base_url,
+                sender_root,
+                &notice.recipient_identity_key,
+                "inbox",
+                &minimal_sealed,
+            )
+            .await;
+        }
+    }
+    Ok(code)
+}
+
 /// Seal and deliver a BRC-29 collectable transfer notice to the recipient's BRC-33 `inbox`.
-/// Retries without inline BEEF if the peer's box returns HTTP 413.
+/// Resolves the peer's messagebox via `ls_messagebox` if omitted, strips inline BEEF and then
+/// BRC-150 provenance on HTTP 413 so BRC-29 derivation metadata still arrives, falls back to
+/// the default BRC-CLOUD messagebox if a peer-specific box fails, and logs all outcomes.
 pub async fn deliver_brc29_item_notice(
     services: &AppServices,
     sender_root: &SecretKeyBytes,
@@ -5077,55 +6372,83 @@ pub async fn deliver_brc29_item_notice(
     if services.is_network_disabled() {
         return false;
     }
-    let fallback = default_messagebox_base(services);
-    let base_url = normalize_peer_messagebox_base(notice.messagebox.as_deref(), &fallback);
     let Ok(client) = reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
         .build()
     else {
         return false;
     };
-    let wire = build_brc29_item_wire_body(notice, own_ik, atomic_beef);
-    let Ok(sealed) = seal_peer_message(
-        sender_root,
-        &notice.recipient_identity_key,
-        &wire,
-        &iso_utc_from_ms(now_ms()),
-    ) else {
-        return false;
-    };
-    let mut code = send_message_status(
+    let fallback = default_messagebox_base(services);
+    let base_url = resolve_peer_messagebox_base_for_recipient(
+        services,
         &client,
-        &base_url,
-        sender_root,
+        notice.messagebox.as_deref(),
         &notice.recipient_identity_key,
-        "inbox",
-        &sealed,
+        &fallback,
     )
     .await;
-    if code == Some(413) && atomic_beef.is_some() {
-        let lean_wire = build_brc29_item_wire_body(notice, own_ik, None);
-        if let Ok(lean_sealed) = seal_peer_message(
-            sender_root,
-            &notice.recipient_identity_key,
-            &lean_wire,
-            &iso_utc_from_ms(now_ms()),
-        ) {
-            code = send_message_status(
-                &client,
-                &base_url,
-                sender_root,
-                &notice.recipient_identity_key,
-                "inbox",
-                &lean_sealed,
-            )
-            .await;
+    let host = url_host_label(&base_url);
+    let short_tx = &notice.txid[..notice.txid.len().min(12)];
+
+    let mut used_host = host.clone();
+    let mut code = match send_brc29_item_to_base(&client, &base_url, sender_root, own_ik, notice, atomic_beef).await {
+        Ok(c) => c,
+        Err(err) => {
+            services.host_log.append(
+                "warn",
+                "brc29-notice",
+                &format!("item notice {short_tx} {err} via {host}"),
+            );
+            return false;
+        }
+    };
+    if !code.is_some_and(|c| (200..300).contains(&c)) && base_url != fallback {
+        let fb_host = url_host_label(&fallback);
+        let detail = code
+            .map(|c| format!("HTTP {c}"))
+            .unwrap_or_else(|| "network/DNS error".into());
+        services.host_log.append(
+            "warn",
+            "brc29-notice",
+            &format!(
+                "item notice {short_tx} failed on peer box {host} ({detail}); retrying fallback {fb_host}"
+            ),
+        );
+        match send_brc29_item_to_base(&client, &fallback, sender_root, own_ik, notice, atomic_beef).await {
+            Ok(c) => {
+                code = c;
+                used_host = fb_host;
+            }
+            Err(err) => {
+                services.host_log.append(
+                    "warn",
+                    "brc29-notice",
+                    &format!("item notice {short_tx} fallback {err} via {fb_host}"),
+                );
+                return false;
+            }
         }
     }
     if code.is_some_and(|c| (200..300).contains(&c)) {
         mark_brc29_item_notice_status(services, chain, own_ik, &notice.txid, "delivered");
+        services.host_log.append(
+            "info",
+            "brc29-notice",
+            &format!(
+                "item notice {short_tx} ({} item(s)) delivered to inbox via {used_host}",
+                notice.items.len()
+            ),
+        );
         return true;
     }
+    let detail = code
+        .map(|c| format!("HTTP {c}"))
+        .unwrap_or_else(|| "network/DNS error".into());
+    services.host_log.append(
+        "warn",
+        "brc29-notice",
+        &format!("item notice {short_tx} delivery failed ({detail}) via {used_host}"),
+    );
     false
 }
 
@@ -6486,5 +7809,557 @@ mod tests {
         assert!(list_quarantined_bnt_messages(&svc, &profile).is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn brc29_item_delivery_retries_413_stripping_provenance_and_falls_back_to_default_box() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir_a = temp_dir("item-413-a");
+        let dir_b = temp_dir("item-413-b");
+        let svc_a = AppServices::open_in(dir_a.clone(), false).unwrap();
+        let svc_b = AppServices::open_in(dir_b.clone(), false).unwrap();
+        let sum_a = svc_a
+            .create_vault("bukake", "Pass1234!", "main")
+            .unwrap()
+            .0;
+        let sum_b = svc_b
+            .create_vault("gerard", "Pass1234!", "main")
+            .unwrap()
+            .0;
+        let root_a = svc_a
+            .session
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .deriver
+            .root_key()
+            .clone();
+        let root_b = svc_b
+            .session
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .deriver
+            .root_key()
+            .clone();
+
+        let txid = "4f896aed".to_string() + &"aa".repeat(28);
+        let huge_prov = json!({ "version": 2, "beefB64": "A".repeat(12_000) });
+        let notice = StoredPeerItemNotice {
+            txid: txid.clone(),
+            recipient_identity_key: sum_b.identity_key.clone(),
+            // Deliberately point peer messagebox at an unreachable loopback port so fallback is exercised.
+            messagebox: Some("http://127.0.0.1:9".into()),
+            items: vec![StoredPeerItemOutput {
+                vout: 0,
+                name: "Candy Cane".into(),
+                origin: format!("{txid}_0"),
+                derivation_prefix: "pfx-candy".into(),
+                derivation_suffix: "sfx-candy".into(),
+                collection_id: None,
+                provenance: Some(huge_prov),
+            }],
+            status: "pending".into(),
+            created_at_ms: now_ms(),
+            delivered_at_ms: None,
+        };
+        save_brc29_item_notice(&svc_a, &sum_a.chain, &sum_a.identity_key, notice.clone());
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let received_bodies: std::sync::Arc<Mutex<Vec<String>>> =
+                std::sync::Arc::new(Mutex::new(Vec::new()));
+            let rx_clone = std::sync::Arc::clone(&received_bodies);
+            let server = tokio::spawn(async move {
+                while let Ok((mut sock, _)) = listener.accept().await {
+                    let rx = std::sync::Arc::clone(&rx_clone);
+                    tokio::spawn(async move {
+                        let mut buf = vec![0u8; 256 * 1024];
+                        let mut total = 0usize;
+                        while let Ok(n) = sock.read(&mut buf[total..]).await {
+                            if n == 0 {
+                                break;
+                            }
+                            total += n;
+                            if let Some(hdr_end) = buf[..total].windows(4).position(|w| w == b"\r\n\r\n") {
+                                let hdr = String::from_utf8_lossy(&buf[..hdr_end]);
+                                let cl: usize = hdr
+                                    .lines()
+                                    .find_map(|l| {
+                                        let (k, v) = l.split_once(':')?;
+                                        k.trim().eq_ignore_ascii_case("content-length").then(|| v.trim().parse().ok()).flatten()
+                                    })
+                                    .unwrap_or(0);
+                                if total >= hdr_end + 4 + cl {
+                                    break;
+                                }
+                            }
+                        }
+                        let req = String::from_utf8_lossy(&buf[..total]);
+                        let first_line = req.lines().next().unwrap_or("");
+                        let body_str = req.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
+                        // Ignore BRC-104 auth probes (/.well-known/auth) and only record /sendMessage calls.
+                        let (status, resp_body) = if !first_line.contains("/sendMessage") {
+                            ("404 Not Found", json!({ "error": "not-found" }).to_string())
+                        } else if body_str.len() > 4000 {
+                            // Reject payloads > 4000 bytes with HTTP 413 (simulates strict box limit when BEEF or provenance is inline).
+                            ("413 Payload Too Large", json!({ "error": "too large" }).to_string())
+                        } else {
+                            rx.lock().unwrap().push(body_str.to_string());
+                            ("200 OK", json!({ "status": "success", "messageId": "m-ok" }).to_string())
+                        };
+                        let http = format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                            resp_body.len()
+                        );
+                        let _ = sock.write_all(http.as_bytes()).await;
+                    });
+                }
+            });
+
+            let base = format!("http://127.0.0.1:{port}");
+            let _ = svc_a.durable.set(WALLET_CONFIG_KEY, &json!({ "historyBaseUrl": base }).to_string(), false);
+            let fake_beef = vec![0xABu8; 6_000];
+            let ok = deliver_brc29_item_notice(
+                &svc_a,
+                &root_a,
+                &sum_a.chain,
+                &sum_a.identity_key,
+                &notice,
+                Some(&fake_beef),
+            )
+            .await;
+            assert!(ok, "item notice must recover via default box fallback + 413 provenance strip");
+            let stored = load_brc29_item_notice(&svc_a, &sum_a.chain, &sum_a.identity_key, &txid).unwrap();
+            assert_eq!(stored.status, "delivered");
+            assert!(stored.delivered_at_ms.is_some());
+
+            let bodies = received_bodies.lock().unwrap();
+            assert_eq!(bodies.len(), 1);
+            let req_val: Value = serde_json::from_str(&bodies[0]).unwrap();
+            let sealed_body = req_val
+                .pointer("/message/body")
+                .or_else(|| req_val.get("body"))
+                .and_then(Value::as_str)
+                .unwrap();
+            let (plain, _) = open_peer_message(&root_b, sealed_body, Some(&sum_a.identity_key)).unwrap();
+            let parsed = parse_inbound_brc29_item(&plain).expect("minimal derivation-only item wire parses");
+            assert_eq!(parsed.txid, txid);
+            assert_eq!(parsed.outputs.len(), 1);
+            assert_eq!(parsed.outputs[0].derivation_prefix, "pfx-candy");
+            assert_eq!(parsed.outputs[0].derivation_suffix, "sfx-candy");
+            assert_eq!(parsed.outputs[0].name, "Candy Cane");
+            server.abort();
+        });
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
+    }
+
+    #[test]
+    fn brc29_auto_flush_retries_historical_unconfirmed_and_owed_journal_with_backoff_and_idempotency() {
+        use handcash_bitcoin::beef::Beef;
+        use handcash_bitcoin::signer::p2pkh_locking_script_from_pubkey;
+        use handcash_bitcoin::tx::{Transaction, TxInput, TxOutput};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        clear_all_brc29_retry_backoff_for_tests();
+        let dir_a = temp_dir("autoflush-a");
+        let dir_b = temp_dir("autoflush-b");
+        let svc_a = AppServices::open_in(dir_a.clone(), false).unwrap();
+        let svc_b = AppServices::open_in(dir_b.clone(), false).unwrap();
+        let sum_a = svc_a
+            .create_vault("bukake", "Pass1234!", "main")
+            .unwrap()
+            .0;
+        let sum_b = svc_b
+            .create_vault("gerard", "Pass1234!", "main")
+            .unwrap()
+            .0;
+        let deriver_a = svc_a.session.lock().unwrap().as_ref().unwrap().deriver.clone();
+
+        // Build a valid 1-sat BRC-29 Candy Cane transfer from $bukake -> $gerard.
+        let prefix = "hist-pfx-1";
+        let suffix = "hist-sfx-1";
+        let key_id = format!("{prefix} {suffix}");
+        let recip_pub = deriver_a
+            .derive_public_key(
+                handcash_engine::send::BRC29_PROTOCOL,
+                &key_id,
+                Counterparty::PublicKeyHex(sum_b.identity_key.clone()),
+                false,
+            )
+            .unwrap();
+        // Build a synthetic SPV-valid 1-sat BRC-29 Candy Cane transfer anchored on genesis.
+        let genesis_hex = concat!(
+            "01000000010000000000000000000000000000000000000000000000000000000000000000ffffffff4d",
+            "04ffff001d0104455468652054696d65732030332f4a616e2f32303039204368616e63656c6c6f72206f6e206272696e6b206f66207365636f6e64206261696c6f757420666f722062616e6b73",
+            "ffffffff0100f2052a0100000043",
+            "4104678afdb0fe5548271967f1a67130b7105cd6a828e03909a67962e0ea1f61deb649f6bc3f4cef38c4f35504e51ec112de5c384df7ba0b8d578a4c702b6bf11d5fac00000000"
+        );
+        let genesis_raw = handcash_primitives::encoding::decode_hex(genesis_hex).unwrap();
+        let genesis_tx = Transaction::from_bytes(&genesis_raw).unwrap();
+        let genesis_txid = genesis_tx.txid_hex().unwrap();
+        let genesis_bump = handcash_bitcoin::bump::Bump {
+            block_height: 0,
+            path: vec![vec![handcash_bitcoin::bump::BumpLeaf {
+                offset: 0,
+                hash: Some(genesis_tx.txid_internal_bytes().unwrap()),
+                txid: true,
+                duplicate: false,
+            }]],
+        };
+        let tx = Transaction {
+            version: 1,
+            inputs: vec![TxInput {
+                prev_txid: genesis_txid,
+                prev_vout: 0,
+                unlocking_script: vec![0x51],
+                sequence: 0xffff_ffff,
+            }],
+            outputs: vec![TxOutput {
+                satoshis: 1,
+                locking_script: p2pkh_locking_script_from_pubkey(&recip_pub),
+            }],
+            lock_time: 0,
+        };
+        let mut beef = Beef::default();
+        beef.merge_raw_tx(&genesis_raw).unwrap();
+        beef.bumps.push(genesis_bump);
+        let txid = beef.merge_raw_tx(&tx.to_bytes().unwrap()).unwrap();
+        beef.link_matching_bumps();
+        let beef_bytes = beef.to_atomic_bytes(&txid).unwrap();
+        let beef_b64 = base64::engine::general_purpose::STANDARD.encode(&beef_bytes);
+
+        // Simulate historical state: item notice marked `delivered` WITHOUT `delivered_at_ms`
+        // AND still `owed` in notice_journal (e.g. previous version dropped or never confirmed delivery).
+        let hist_notice = StoredPeerItemNotice {
+            txid: txid.clone(),
+            recipient_identity_key: sum_b.identity_key.clone(),
+            messagebox: None,
+            items: vec![StoredPeerItemOutput {
+                vout: 0,
+                name: "Candy Cane".into(),
+                origin: format!("{txid}_0"),
+                derivation_prefix: prefix.into(),
+                derivation_suffix: suffix.into(),
+                collection_id: None,
+                provenance: None,
+            }],
+            status: "delivered".into(),
+            created_at_ms: 1_700_000_000_000,
+            delivered_at_ms: None,
+        };
+        save_brc29_item_notice(&svc_a, &sum_a.chain, &sum_a.identity_key, hist_notice);
+        assert!(crate::native_services::journal_owed_notice(
+            &svc_a,
+            &sum_a.chain,
+            &sum_a.identity_key,
+            &txid,
+            0,
+            1,
+            &sum_b.identity_key,
+            prefix,
+            suffix,
+            Some(&beef_b64),
+        ));
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let fail_mode = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+            let send_attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let inbox: std::sync::Arc<Mutex<Vec<Value>>> = std::sync::Arc::new(Mutex::new(Vec::new()));
+
+            let fm_c = std::sync::Arc::clone(&fail_mode);
+            let sa_c = std::sync::Arc::clone(&send_attempts);
+            let in_c = std::sync::Arc::clone(&inbox);
+            let sender_ik_c = sum_a.identity_key.clone();
+            let server = tokio::spawn(async move {
+                while let Ok((mut sock, _)) = listener.accept().await {
+                    let fm = std::sync::Arc::clone(&fm_c);
+                    let sa = std::sync::Arc::clone(&sa_c);
+                    let inbox = std::sync::Arc::clone(&in_c);
+                    let sender_ik = sender_ik_c.clone();
+                    tokio::spawn(async move {
+                        let mut buf = vec![0u8; 128 * 1024];
+                        let mut total = 0usize;
+                        while let Ok(n) = sock.read(&mut buf[total..]).await {
+                            if n == 0 {
+                                break;
+                            }
+                            total += n;
+                            if let Some(hdr_end) = buf[..total].windows(4).position(|w| w == b"\r\n\r\n") {
+                                let hdr = String::from_utf8_lossy(&buf[..hdr_end]);
+                                let cl: usize = hdr
+                                    .lines()
+                                    .find_map(|l| {
+                                        let (k, v) = l.split_once(':')?;
+                                        k.trim().eq_ignore_ascii_case("content-length").then(|| v.trim().parse().ok()).flatten()
+                                    })
+                                    .unwrap_or(0);
+                                if total >= hdr_end + 4 + cl {
+                                    break;
+                                }
+                            }
+                        }
+                        let req = String::from_utf8_lossy(&buf[..total]);
+                        let first_line = req.lines().next().unwrap_or("");
+                        let body_str = req.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
+                        let (status, resp_body) = if first_line.contains("/v1/messagebox/sendMessage") {
+                            sa.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            if fm.load(std::sync::atomic::Ordering::SeqCst) {
+                                ("503 Service Unavailable", json!({ "error": "down" }).to_string())
+                            } else {
+                                let parsed: Value = serde_json::from_str(body_str).unwrap_or(Value::Null);
+                                let body = parsed
+                                    .pointer("/message/body")
+                                    .or_else(|| parsed.get("body"))
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .to_string();
+                                inbox.lock().unwrap().push(json!({
+                                    "messageId": "msg-candy-1",
+                                    "sender": sender_ik,
+                                    "body": body,
+                                }));
+                                ("200 OK", json!({ "status": "success", "messageId": "msg-candy-1" }).to_string())
+                            }
+                        } else if first_line.contains("/v1/messagebox/listMessages") {
+                            let g = inbox.lock().unwrap();
+                            ("200 OK", json!({ "status": "success", "messages": *g }).to_string())
+                        } else if first_line.contains("/v1/messagebox/acknowledgeMessage") {
+                            inbox.lock().unwrap().clear();
+                            ("200 OK", json!({ "status": "success" }).to_string())
+                        } else {
+                            ("404 Not Found", json!({ "error": "not-found" }).to_string())
+                        };
+                        let http = format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                            resp_body.len()
+                        );
+                        let _ = sock.write_all(http.as_bytes()).await;
+                    });
+                }
+            });
+
+            let base = format!("http://127.0.0.1:{port}");
+            let _ = svc_a.durable.set(WALLET_CONFIG_KEY, &json!({ "historyBaseUrl": base }).to_string(), false);
+            let _ = svc_b.durable.set(WALLET_CONFIG_KEY, &json!({ "historyBaseUrl": base }).to_string(), false);
+
+            // 1. First flush fails (503) -> records backoff.
+            assert_eq!(flush_pending_brc29_payment_notices(&svc_a).await, 0);
+            assert_eq!(send_attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+            // 2. Immediate second flush respects backoff -> 0 additional HTTP calls.
+            assert_eq!(flush_pending_brc29_payment_notices(&svc_a).await, 0);
+            assert_eq!(send_attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+            // 3. Server recovers + startup/backoff expiry -> auto-delivers and settles journal.
+            fail_mode.store(false, std::sync::atomic::Ordering::SeqCst);
+            clear_all_brc29_retry_backoff_for_tests();
+            assert_eq!(flush_pending_brc29_payment_notices(&svc_a).await, 1);
+            assert_eq!(send_attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
+            assert!(crate::native_services::notice_journal_settled(&svc_a, &sum_a.chain, &sum_a.identity_key, &txid, 0));
+            let updated = load_brc29_item_notice(&svc_a, &sum_a.chain, &sum_a.identity_key, &txid).unwrap();
+            assert_eq!(updated.status, "delivered");
+            assert!(updated.delivered_at_ms.is_some());
+
+            // 4. Subsequent flush is idempotent -> 0 extra sends.
+            assert_eq!(flush_pending_brc29_payment_notices(&svc_a).await, 0);
+            assert_eq!(send_attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+            // 5. Recipient ($gerard) polls inbox and receives Candy Cane in the `1sat` basket!
+            let ingested = poll_active_account_brc29_inbox_inner(&svc_b, false, false).await;
+            assert_eq!(ingested, 1);
+            let snap_b = svc_b.read_snapshot();
+            assert!(snap_b.items.iter().any(|it| it.outpoint == format!("{txid}.0") && it.name == "Candy Cane"));
+
+            server.abort();
+        });
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
+    }
+
+    #[test]
+    fn recover_from_tx_with_exported_brc29_metadata_recovers_1sat_collectable_and_bsv_payment() {
+        use handcash_bitcoin::beef::Beef;
+        use handcash_bitcoin::signer::p2pkh_locking_script_from_pubkey;
+        use handcash_bitcoin::tx::{Transaction, TxInput, TxOutput};
+
+        let dir_a = temp_dir("rec-brc29-a");
+        let dir_b = temp_dir("rec-brc29-b");
+        let dir_c = temp_dir("rec-brc29-c");
+        let svc_a = AppServices::open_in(dir_a.clone(), false).unwrap();
+        let svc_b = AppServices::open_in(dir_b.clone(), false).unwrap();
+        let svc_c = AppServices::open_in(dir_c.clone(), false).unwrap();
+        let sum_a = svc_a.create_vault("bukake", "Pass1234!", "main").unwrap().0;
+        let sum_b = svc_b.create_vault("gerard", "Pass1234!", "main").unwrap().0;
+        let _sum_c = svc_c.create_vault("other", "Pass1234!", "main").unwrap().0;
+        let deriver_a = svc_a.session.lock().unwrap().as_ref().unwrap().deriver.clone();
+
+        // 1. Build 1-sat BRC-29 Candy Cane tx on vout 1 (with unrelated change on vout 0).
+        let item_pfx = "candy-pfx";
+        let item_sfx = "candy-sfx";
+        let item_pub = deriver_a
+            .derive_public_key(
+                handcash_engine::send::BRC29_PROTOCOL,
+                &format!("{item_pfx} {item_sfx}"),
+                Counterparty::PublicKeyHex(sum_b.identity_key.clone()),
+                false,
+            )
+            .unwrap();
+        // Anchor both synthetic txs on genesis so SPV validation passes.
+        let genesis_hex = concat!(
+            "01000000010000000000000000000000000000000000000000000000000000000000000000ffffffff4d",
+            "04ffff001d0104455468652054696d65732030332f4a616e2f32303039204368616e63656c6c6f72206f6e206272696e6b206f66207365636f6e64206261696c6f757420666f722062616e6b73",
+            "ffffffff0100f2052a0100000043",
+            "4104678afdb0fe5548271967f1a67130b7105cd6a828e03909a67962e0ea1f61deb649f6bc3f4cef38c4f35504e51ec112de5c384df7ba0b8d578a4c702b6bf11d5fac00000000"
+        );
+        let genesis_raw = handcash_primitives::encoding::decode_hex(genesis_hex).unwrap();
+        let genesis_tx = Transaction::from_bytes(&genesis_raw).unwrap();
+        let genesis_txid = genesis_tx.txid_hex().unwrap();
+        let make_genesis_bump = || handcash_bitcoin::bump::Bump {
+            block_height: 0,
+            path: vec![vec![handcash_bitcoin::bump::BumpLeaf {
+                offset: 0,
+                hash: Some(genesis_tx.txid_internal_bytes().unwrap()),
+                txid: true,
+                duplicate: false,
+            }]],
+        };
+        let item_tx = Transaction {
+            version: 1,
+            inputs: vec![TxInput {
+                prev_txid: genesis_txid.clone(),
+                prev_vout: 0,
+                unlocking_script: vec![0x51],
+                sequence: 0xffff_ffff,
+            }],
+            outputs: vec![
+                TxOutput {
+                    satoshis: 5000,
+                    locking_script: vec![0x6a, 0x01, 0x00],
+                },
+                TxOutput {
+                    satoshis: 1,
+                    locking_script: p2pkh_locking_script_from_pubkey(&item_pub),
+                },
+            ],
+            lock_time: 0,
+        };
+        let mut item_beef_obj = Beef::default();
+        item_beef_obj.merge_raw_tx(&genesis_raw).unwrap();
+        item_beef_obj.bumps.push(make_genesis_bump());
+        let item_txid = item_beef_obj.merge_raw_tx(&item_tx.to_bytes().unwrap()).unwrap();
+        item_beef_obj.link_matching_bumps();
+        let item_beef = item_beef_obj.to_atomic_bytes(&item_txid).unwrap();
+
+        save_brc29_item_notice(
+            &svc_a,
+            &sum_a.chain,
+            &sum_a.identity_key,
+            StoredPeerItemNotice {
+                txid: item_txid.clone(),
+                recipient_identity_key: sum_b.identity_key.clone(),
+                messagebox: None,
+                items: vec![StoredPeerItemOutput {
+                    vout: 1,
+                    name: "Candy Cane".into(),
+                    origin: format!("{item_txid}_1"),
+                    derivation_prefix: item_pfx.into(),
+                    derivation_suffix: item_sfx.into(),
+                    collection_id: None,
+                    provenance: None,
+                }],
+                status: "pending".into(),
+                created_at_ms: now_ms(),
+                delivered_at_ms: None,
+            },
+        );
+
+        // Sender exports non-secret BRC-29 recovery JSON.
+        let exported_item_json = svc_a.export_brc29_notice_metadata(&item_txid).unwrap();
+
+        // 2. Build a >1-sat BRC-29 BSV payment tx, and test recovery with `vout` omitted (derived-key scan).
+        let pay_pfx = "pay-pfx";
+        let pay_sfx = "pay-sfx";
+        let pay_pub = deriver_a
+            .derive_public_key(
+                handcash_engine::send::BRC29_PROTOCOL,
+                &format!("{pay_pfx} {pay_sfx}"),
+                Counterparty::PublicKeyHex(sum_b.identity_key.clone()),
+                false,
+            )
+            .unwrap();
+        let pay_tx = Transaction {
+            version: 1,
+            inputs: vec![TxInput {
+                prev_txid: genesis_txid,
+                prev_vout: 0,
+                unlocking_script: vec![0x51],
+                sequence: 0xffff_ffff,
+            }],
+            outputs: vec![
+                TxOutput {
+                    satoshis: 999,
+                    locking_script: vec![0x6a, 0x01, 0x01],
+                },
+                TxOutput {
+                    satoshis: 12_345,
+                    locking_script: p2pkh_locking_script_from_pubkey(&pay_pub),
+                },
+            ],
+            lock_time: 0,
+        };
+        let mut pay_beef_obj = Beef::default();
+        pay_beef_obj.merge_raw_tx(&genesis_raw).unwrap();
+        pay_beef_obj.bumps.push(make_genesis_bump());
+        let pay_txid = pay_beef_obj.merge_raw_tx(&pay_tx.to_bytes().unwrap()).unwrap();
+        pay_beef_obj.link_matching_bumps();
+        let pay_beef = pay_beef_obj.to_atomic_bytes(&pay_txid).unwrap();
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            // Stage tx bytes locally on recipient (simulating chain fetch without live network).
+            svc_b.engine.upsert_tx_blob(&sum_b.account_id, sum_b.generation, item_txid.clone(), "beef".into(), item_beef.clone()).await.unwrap();
+            svc_b.engine.upsert_tx_blob(&sum_b.account_id, sum_b.generation, pay_txid.clone(), "beef".into(), pay_beef.clone()).await.unwrap();
+
+            // Recipient recovers Candy Cane collectable using exported BRC-29 JSON!
+            let msg = svc_b.recover_from_tx_async(&exported_item_json).await.unwrap();
+            assert!(msg.contains("1 BRC-29 collectable(s)"), "unexpected msg: {msg}");
+            let snap_b = svc_b.read_snapshot();
+            assert!(snap_b.items.iter().any(|it| it.outpoint == format!("{item_txid}.1") && it.name == "Candy Cane"));
+
+            // Re-running is idempotent.
+            let again = svc_b.recover_from_tx_async(&exported_item_json).await.unwrap();
+            assert!(again.contains("already holds"), "unexpected msg: {again}");
+
+            // Recipient recovers BRC-29 BSV payment even when `vout` is omitted (derived-key scan across all outputs).
+            let pay_meta_no_vout = json!({
+                "txid": pay_txid,
+                "senderIdentityKey": sum_a.identity_key,
+                "derivationPrefix": pay_pfx,
+                "derivationSuffix": pay_sfx,
+            })
+            .to_string();
+            let pay_msg = svc_b.recover_from_tx_async(&pay_meta_no_vout).await.unwrap();
+            assert!(pay_msg.contains("+12345 sats"), "unexpected pay msg: {pay_msg}");
+            let bal = svc_b.engine.read_balance(&sum_b.account_id, sum_b.generation).await.unwrap();
+            assert_eq!(bal.spendable_sats, 12_345);
+
+            // Wrong recipient fails closed.
+            let sum_c = svc_c.current_session_summary().unwrap();
+            svc_c.engine.upsert_tx_blob(&sum_c.account_id, sum_c.generation, item_txid.clone(), "beef".into(), item_beef).await.unwrap();
+            let err = svc_c.recover_from_tx_async(&exported_item_json).await.unwrap_err();
+            assert!(err.contains("did not match any output"), "unexpected err: {err}");
+        });
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
+        let _ = std::fs::remove_dir_all(&dir_c);
     }
 }

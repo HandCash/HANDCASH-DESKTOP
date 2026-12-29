@@ -183,7 +183,7 @@ The wallet trusts the resolver's answer only as far as these checks go:
 In addition to HandCash's sealed `handcash-message:` envelope on box `inbox`, HandCash Desktop polls and sends standard `@bsv/message-box-client` (`PeerPayClient`) notices on box `payment_inbox`:
 
 - **Box name**: `payment_inbox`
-- **Message ID**: Both payment channels supply `message.messageId`. The ID binds the sender, recipient, transaction ID, output index and box. Each box has a distinct ID that survives fresh encryption, resends and the smaller `inbox` retry after HTTP 413. A duplicate response alone does not confirm delivery.
+- **Message ID**: Both payment channels supply `message.messageId`. The ID binds the sender, recipient, transaction ID, output index and box. Each box has a distinct ID that survives fresh encryption, fallback to another relay, resends and the smaller `inbox` retry after HTTP 413. A duplicate response alone does not confirm delivery.
 - **Body**: JSON payment token with `customInstructions: { derivationPrefix, derivationSuffix }` (top-level `derivationPrefix`/`derivationSuffix` also accepted), `transaction` (Atomic BEEF base64 or byte array), `amount` (satoshis), optional `outputIndex` (default `0`), and optional `note`.
 - **Encryption**: On receive, HandCash accepts both plaintext JSON, HandCash BRC-169/BRC-78 envelopes, and standard `{"encryptedMessage": "<base64>"}` envelopes encrypted under BRC-2 protocol `[1, "messagebox"]`, keyID `"1"`, counterparty = sender identity key.
 - **Manual fallback**: `brc29:` settlement URIs remain supported when no shared messagebox host is reachable.
