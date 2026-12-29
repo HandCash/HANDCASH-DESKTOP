@@ -15793,4 +15793,226 @@ pub(crate) mod tests {
         services.lock();
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn crawl_bnt_ancestry_into_hydrates_bnt_and_ipt_hops_and_stops_at_funding() {
+        let (dir, services, summary, deriver) = seed_test_funding_wallet("bnt-ipt-crawl-hops");
+        let holder_pub = deriver.root_key().public_key_compressed().unwrap();
+
+        for mode in [BntMode::Open, BntMode::Countersign] {
+            let fields = BntDeployFields {
+                mode,
+                kind: BntKind::Token,
+                iss: vec![summary.identity_key.to_ascii_lowercase()],
+                m: 1,
+                bcn: if mode == BntMode::Countersign {
+                    Some(format!("{}_0", if mode == BntMode::Countersign { "11" } else { "22" }.repeat(32)))
+                } else {
+                    None
+                },
+                rel: None,
+                relk: None,
+                k: None,
+                sil: if mode == BntMode::Countersign { Some(144) } else { None },
+                auth: false,
+                max: None,
+                size: None,
+                sym: Some(if mode == BntMode::Countersign { "CIPT" } else { "OBNT" }.into()),
+                name: None,
+                dec: Some(0),
+                icon: None,
+                ctype: None,
+                c: None,
+                csha: None,
+                clen: None,
+                col: None,
+                hdl: None,
+            };
+
+            // Unrelated funding grandparent -> funding parent chain (must NOT be crawled past parent).
+            let tag_byte = if mode == BntMode::Countersign { 0xa1u8 } else { 0xb1u8 };
+            let fund_grandparent = handcash_bitcoin::tx::Transaction {
+                version: 1,
+                inputs: vec![handcash_bitcoin::tx::TxInput {
+                    prev_txid: format!("{:02x}", tag_byte).repeat(32),
+                    prev_vout: 0,
+                    unlocking_script: vec![0x51],
+                    sequence: 0xffff_ffff,
+                }],
+                outputs: vec![handcash_bitcoin::tx::TxOutput {
+                    satoshis: 1000,
+                    locking_script: vec![0x51],
+                }],
+                lock_time: 0,
+            };
+            let fund_gp_raw = fund_grandparent.to_bytes().unwrap();
+            let fund_gp_txid = fund_grandparent.txid_hex().unwrap();
+            let fund_parent = handcash_bitcoin::tx::Transaction {
+                version: 1,
+                inputs: vec![handcash_bitcoin::tx::TxInput {
+                    prev_txid: fund_gp_txid.clone(),
+                    prev_vout: 0,
+                    unlocking_script: vec![0x51],
+                    sequence: 0xffff_ffff,
+                }],
+                outputs: vec![handcash_bitcoin::tx::TxOutput {
+                    satoshis: 900,
+                    locking_script: vec![0x51],
+                }],
+                lock_time: 0,
+            };
+            let fund_p_raw = fund_parent.to_bytes().unwrap();
+            let fund_p_txid = fund_parent.txid_hex().unwrap();
+
+            // Deploy tx spending an issuer input parent.
+            let deploy_script = bnt_deploy_lock(100, &fields, &holder_pub).unwrap();
+            let deploy_tx = handcash_bitcoin::tx::Transaction {
+                version: 1,
+                inputs: vec![handcash_bitcoin::tx::TxInput {
+                    prev_txid: fund_p_txid.clone(),
+                    prev_vout: 0,
+                    unlocking_script: vec![0x51],
+                    sequence: 0xffff_ffff,
+                }],
+                outputs: vec![handcash_bitcoin::tx::TxOutput {
+                    satoshis: 1,
+                    locking_script: deploy_script,
+                }],
+                lock_time: 0,
+            };
+            let deploy_raw = deploy_tx.to_bytes().unwrap();
+            let deploy_txid = deploy_tx.txid_hex().unwrap();
+            let asset_id = bnt_asset_id(&deploy_txid, 0).unwrap();
+            let held_script = bnt_held_lock(&asset_id, 100, &fields, &holder_pub).unwrap();
+
+            // hop1 spends deploy + unrelated funding parent.
+            let hop1_tx = handcash_bitcoin::tx::Transaction {
+                version: 1,
+                inputs: vec![
+                    handcash_bitcoin::tx::TxInput {
+                        prev_txid: deploy_txid.clone(),
+                        prev_vout: 0,
+                        unlocking_script: vec![0x51],
+                        sequence: 0xffff_ffff,
+                    },
+                    handcash_bitcoin::tx::TxInput {
+                        prev_txid: fund_p_txid.clone(),
+                        prev_vout: 0,
+                        unlocking_script: vec![0x51],
+                        sequence: 0xffff_ffff,
+                    },
+                ],
+                outputs: vec![handcash_bitcoin::tx::TxOutput {
+                    satoshis: 1,
+                    locking_script: held_script.clone(),
+                }],
+                lock_time: 0,
+            };
+            let hop1_raw = hop1_tx.to_bytes().unwrap();
+            let hop1_txid = hop1_tx.txid_hex().unwrap();
+
+            // subject spends hop1.
+            let subject_tx = handcash_bitcoin::tx::Transaction {
+                version: 1,
+                inputs: vec![handcash_bitcoin::tx::TxInput {
+                    prev_txid: hop1_txid.clone(),
+                    prev_vout: 0,
+                    unlocking_script: vec![0x51],
+                    sequence: 0xffff_ffff,
+                }],
+                outputs: vec![handcash_bitcoin::tx::TxOutput {
+                    satoshis: 1,
+                    locking_script: held_script,
+                }],
+                lock_time: 0,
+            };
+            let subject_raw = subject_tx.to_bytes().unwrap();
+            let subject_txid = subject_tx.txid_hex().unwrap();
+
+            // Seed ancestors in SQLite (simulating local store without subject BEEF containing them).
+            for (tid, raw) in [
+                (&fund_gp_txid, &fund_gp_raw),
+                (&fund_p_txid, &fund_p_raw),
+                (&deploy_txid, &deploy_raw),
+                (&hop1_txid, &hop1_raw),
+            ] {
+                services
+                    .engine
+                    .block_on(services.engine.upsert_tx_blob(
+                        &summary.account_id,
+                        summary.generation,
+                        tid.clone(),
+                        "raw_tx".into(),
+                        raw.clone(),
+                    ))
+                    .unwrap();
+            }
+
+            let mut beef = handcash_bitcoin::beef::Beef::default();
+            let _ = beef.merge_raw_tx(&subject_raw);
+            let mut txs_by_id = std::collections::HashMap::new();
+            txs_by_id.insert(subject_txid.clone(), subject_tx);
+
+            crawl_bnt_ancestry_into(
+                &services,
+                &summary,
+                &subject_txid,
+                &deploy_txid,
+                &asset_id,
+                &mut txs_by_id,
+                &mut beef,
+            );
+
+            assert!(txs_by_id.contains_key(&hop1_txid), "mode={mode:?} must crawl intermediate hop1");
+            assert!(txs_by_id.contains_key(&deploy_txid), "mode={mode:?} must crawl deploy tx");
+            assert!(beef.find_tx(&hop1_txid).is_some(), "mode={mode:?} beef must include hop1");
+            assert!(beef.find_tx(&deploy_txid).is_some(), "mode={mode:?} beef must include deploy");
+            assert!(!txs_by_id.contains_key(&fund_gp_txid), "mode={mode:?} must stop at non-asset funding parent");
+        }
+
+        services.lock();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merge_source_into_bnt_history_preserves_bumps_and_populates_map() {
+        let tx = handcash_bitcoin::tx::Transaction {
+            version: 1,
+            inputs: vec![handcash_bitcoin::tx::TxInput {
+                prev_txid: "cc".repeat(32),
+                prev_vout: 0,
+                unlocking_script: vec![0x51],
+                sequence: 0xffff_ffff,
+            }],
+            outputs: vec![handcash_bitcoin::tx::TxOutput {
+                satoshis: 1,
+                locking_script: vec![0x51],
+            }],
+            lock_time: 0,
+        };
+        let raw = tx.to_bytes().unwrap();
+        let txid = tx.txid_hex().unwrap();
+        let mut src_beef = handcash_bitcoin::beef::Beef::default();
+        src_beef.merge_raw_tx(&raw).unwrap();
+        let txid_le = handcash_bitcoin::reverse_32(decode_hex(&txid).unwrap().try_into().unwrap());
+        src_beef.bumps.push(handcash_bitcoin::bump::Bump {
+            block_height: 900_000,
+            path: vec![vec![handcash_bitcoin::bump::BumpLeaf {
+                offset: 0,
+                hash: Some(txid_le),
+                txid: true,
+                duplicate: false,
+            }]],
+        });
+        src_beef.link_matching_bumps();
+        let src_bytes = src_beef.to_bytes().unwrap();
+
+        let mut dst_beef = handcash_bitcoin::beef::Beef::default();
+        let mut txs_by_id = std::collections::HashMap::new();
+        assert!(merge_source_into_bnt_history(true, &src_bytes, &mut txs_by_id, &mut dst_beef));
+        assert!(txs_by_id.contains_key(&txid));
+        assert!(dst_beef.find_tx(&txid).is_some());
+        assert_eq!(dst_beef.bumps.len(), 1);
+        assert_eq!(dst_beef.bumps[0].block_height, 900_000);
+    }
 }
