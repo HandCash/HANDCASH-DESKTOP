@@ -900,7 +900,7 @@ pub fn WalletAccountMenu(
                                                             return;
                                                         }
                                                         menu_chart.send(WalletAccountMenuEvent::Choose { account_index: idx });
-                                                        let my_seq = switch_seq_row.get().wrapping_add(1);
+                                                        let my_seq = svc_switch.begin_switch_request();
                                                         switch_seq_row.set(my_seq);
                                                         let seq_check = std::rc::Rc::clone(&switch_seq_row);
                                                         let svc_bg = Arc::clone(&svc_switch);
@@ -912,9 +912,11 @@ pub fn WalletAccountMenu(
                                                                 .engine
                                                                 .runtime_handle()
                                                                 .spawn_blocking(move || {
-                                                                    let next_profile = svc_act.switch_vault_account(idx)?;
+                                                                    let Some(next_profile) = svc_act.switch_vault_account_if_latest(idx, my_seq)? else {
+                                                                        return Ok::<_, String>(None);
+                                                                    };
                                                                     let fast_snap = svc_act.fast_switch_snapshot(&next_profile);
-                                                                    Ok::<_, String>((next_profile, fast_snap))
+                                                                    Ok::<_, String>(Some((next_profile, fast_snap)))
                                                                 })
                                                                 .await
                                                                 .unwrap_or_else(|e| Err(format!("Switch wallet task failed: {e}")));
@@ -922,7 +924,7 @@ pub fn WalletAccountMenu(
                                                                 return;
                                                             }
                                                             match switch_res {
-                                                                Ok((next_profile, fast_snap)) => {
+                                                                Ok(Some((next_profile, fast_snap))) => {
                                                                     let sats = fast_snap.balance.displayed_sats;
                                                                     let expected_id = next_profile.account_id.clone();
                                                                     let expected_gen = next_profile.generation;
@@ -934,6 +936,7 @@ pub fn WalletAccountMenu(
                                                                     menu_chart.send(WalletAccountMenuEvent::Switched);
                                                                     svc_bg.spawn_post_switch_reconcile(expected_id, expected_gen);
                                                                 }
+                                                                Ok(None) => {}
                                                                 Err(e) => {
                                                                     menu_chart.send(WalletAccountMenuEvent::Fail { error: e.clone() });
                                                                     toast.set(Some(ToastNotice {
@@ -975,7 +978,7 @@ pub fn WalletAccountMenu(
                                                             }
                                                             open_menu.set(None);
                                                             if !selected {
-                                                                let my_seq = switch_seq_edit.get().wrapping_add(1);
+                                                                let my_seq = svc_edit.begin_switch_request();
                                                                 switch_seq_edit.set(my_seq);
                                                                 let seq_check = std::rc::Rc::clone(&switch_seq_edit);
                                                                 let svc_bg = Arc::clone(&svc_edit);
@@ -985,16 +988,18 @@ pub fn WalletAccountMenu(
                                                                         .engine
                                                                         .runtime_handle()
                                                                         .spawn_blocking(move || {
-                                                                            let next_profile = svc_act.switch_vault_account(idx)?;
+                                                                            let Some(next_profile) = svc_act.switch_vault_account_if_latest(idx, my_seq)? else {
+                                                                                return Ok::<_, String>(None);
+                                                                            };
                                                                             let fast_snap = svc_act.fast_switch_snapshot(&next_profile);
-                                                                            Ok::<_, String>((next_profile, fast_snap))
+                                                                            Ok::<_, String>(Some((next_profile, fast_snap)))
                                                                         })
                                                                         .await
                                                                         .unwrap_or_else(|e| Err(format!("Switch wallet task failed: {e}")));
                                                                     if seq_check.get() != my_seq {
                                                                         return;
                                                                     }
-                                                                    if let Ok((next_profile, fast_snap)) = switch_res {
+                                                                    if let Ok(Some((next_profile, fast_snap))) = switch_res {
                                                                         let sats = fast_snap.balance.displayed_sats;
                                                                         let expected_id = next_profile.account_id.clone();
                                                                         let expected_gen = next_profile.generation;

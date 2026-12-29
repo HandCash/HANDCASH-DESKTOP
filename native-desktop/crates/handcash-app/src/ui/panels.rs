@@ -1463,22 +1463,33 @@ pub fn PublicIdentitiesPanel(
                                     onclick: move |_| { crate::sound::click();
                                         more_open.set(false);
                                         let next_signs = !signs;
-                                        match svc_toggle_sign.set_signs_issuance(&prof_toggle, next_signs) {
-                                            Ok(()) => {
-                                                let n = *rev.read() + 1;
-                                                rev.set(n);
-                                                toast.set(Some(ToastNotice {
-                                                    title: if next_signs {
-                                                        "New mints are signed by your identity key".into()
-                                                    } else {
-                                                        "New mints will be unsigned".into()
-                                                    },
-                                                    body: None,
-                                                    tone: "success",
-                                                }));
+                                        let svc_bg = Arc::clone(&svc_toggle_sign);
+                                        let prof_bg = prof_toggle.clone();
+                                        spawn(async move {
+                                            let svc_work = Arc::clone(&svc_bg);
+                                            let res = svc_bg
+                                                .engine
+                                                .runtime_handle()
+                                                .spawn_blocking(move || svc_work.set_signs_issuance(&prof_bg, next_signs))
+                                                .await
+                                                .unwrap_or_else(|e| Err(format!("Update signing setting failed: {e}")));
+                                            match res {
+                                                Ok(()) => {
+                                                    let n = *rev.read() + 1;
+                                                    rev.set(n);
+                                                    toast.set(Some(ToastNotice {
+                                                        title: if next_signs {
+                                                            "New mints are signed by your identity key".into()
+                                                        } else {
+                                                            "New mints will be unsigned".into()
+                                                        },
+                                                        body: None,
+                                                        tone: "success",
+                                                    }));
+                                                }
+                                                Err(e) => status_err.set(Some(e)),
                                             }
-                                            Err(e) => status_err.set(Some(e)),
-                                        }
+                                        });
                                     },
                                     if signs { "Issue new mints unsigned" } else { "Sign new mints" }
                                 }
@@ -1669,12 +1680,24 @@ pub fn PublicIdentitiesPanel(
                                                             role: "menuitem",
                                                             onclick: move |_| { crate::sound::click();
                                                                 row_menu_key.set(None);
-                                                                if let Err(e) = svc_row_iss.select_public_identity_issuer(&prof_row_iss, &ik_issuer) {
-                                                                    status_err.set(Some(e));
-                                                                } else {
-                                                                    let n = *rev.read() + 1;
-                                                                    rev.set(n);
-                                                                }
+                                                                let svc_bg = Arc::clone(&svc_row_iss);
+                                                                let prof_bg = prof_row_iss.clone();
+                                                                let ik_bg = ik_issuer.clone();
+                                                                spawn(async move {
+                                                                    let svc_work = Arc::clone(&svc_bg);
+                                                                    let res = svc_bg
+                                                                        .engine
+                                                                        .runtime_handle()
+                                                                        .spawn_blocking(move || svc_work.select_public_identity_issuer(&prof_bg, &ik_bg))
+                                                                        .await
+                                                                        .unwrap_or_else(|e| Err(format!("Select issuer failed: {e}")));
+                                                                    if let Err(e) = res {
+                                                                        status_err.set(Some(e));
+                                                                    } else {
+                                                                        let n = *rev.read() + 1;
+                                                                        rev.set(n);
+                                                                    }
+                                                                });
                                                             },
                                                             "Use as issuer"
                                                         }
@@ -1686,17 +1709,29 @@ pub fn PublicIdentitiesPanel(
                                                             role: "menuitem",
                                                             onclick: move |_| { crate::sound::click();
                                                                 row_menu_key.set(None);
-                                                                if let Err(e) = svc_row_pres.present_public_identity(&prof_row_pres, &ik_present) {
-                                                                    status_err.set(Some(e));
-                                                                } else {
-                                                                    let n = *rev.read() + 1;
-                                                                    rev.set(n);
-                                                                    toast.set(Some(ToastNotice {
-                                                                        title: "Profile shared with contacts".into(),
-                                                                        body: None,
-                                                                        tone: "success",
-                                                                    }));
-                                                                }
+                                                                let svc_bg = Arc::clone(&svc_row_pres);
+                                                                let prof_bg = prof_row_pres.clone();
+                                                                let ik_bg = ik_present.clone();
+                                                                spawn(async move {
+                                                                    let svc_work = Arc::clone(&svc_bg);
+                                                                    let res = svc_bg
+                                                                        .engine
+                                                                        .runtime_handle()
+                                                                        .spawn_blocking(move || svc_work.present_public_identity(&prof_bg, &ik_bg))
+                                                                        .await
+                                                                        .unwrap_or_else(|e| Err(format!("Share profile failed: {e}")));
+                                                                    if let Err(e) = res {
+                                                                        status_err.set(Some(e));
+                                                                    } else {
+                                                                        let n = *rev.read() + 1;
+                                                                        rev.set(n);
+                                                                        toast.set(Some(ToastNotice {
+                                                                            title: "Profile shared with contacts".into(),
+                                                                            body: None,
+                                                                            tone: "success",
+                                                                        }));
+                                                                    }
+                                                                });
                                                             },
                                                             "Share this one instead"
                                                         }
@@ -1758,18 +1793,30 @@ pub fn PublicIdentitiesPanel(
                                                             role: "menuitem",
                                                             onclick: move |_| { crate::sound::click();
                                                                 row_menu_key.set(None);
-                                                                match svc_row_rm.remove_imported_public_identity(&prof_row_rm, &ik_remove) {
-                                                                    Ok(()) => {
-                                                                        let n = *rev.read() + 1;
-                                                                        rev.set(n);
-                                                                        toast.set(Some(ToastNotice {
-                                                                            title: "Signer removed".into(),
-                                                                            body: None,
-                                                                            tone: "info",
-                                                                        }));
+                                                                let svc_bg = Arc::clone(&svc_row_rm);
+                                                                let prof_bg = prof_row_rm.clone();
+                                                                let ik_bg = ik_remove.clone();
+                                                                spawn(async move {
+                                                                    let svc_work = Arc::clone(&svc_bg);
+                                                                    let res = svc_bg
+                                                                        .engine
+                                                                        .runtime_handle()
+                                                                        .spawn_blocking(move || svc_work.remove_imported_public_identity(&prof_bg, &ik_bg))
+                                                                        .await
+                                                                        .unwrap_or_else(|e| Err(format!("Remove signer failed: {e}")));
+                                                                    match res {
+                                                                        Ok(()) => {
+                                                                            let n = *rev.read() + 1;
+                                                                            rev.set(n);
+                                                                            toast.set(Some(ToastNotice {
+                                                                                title: "Signer removed".into(),
+                                                                                body: None,
+                                                                                tone: "info",
+                                                                            }));
+                                                                        }
+                                                                        Err(e) => status_err.set(Some(e)),
                                                                     }
-                                                                    Err(e) => status_err.set(Some(e)),
-                                                                }
+                                                                });
                                                             },
                                                             "Remove signer"
                                                         }
@@ -1803,20 +1850,31 @@ pub fn PublicIdentitiesPanel(
                             onclick: move |_| { crate::sound::click();
                                 status_err.set(None);
                                 let raw = import_key_input.read().clone();
-                                match svc_import_key.import_issuer_private_key(&prof_import, &raw) {
-                                    Ok(_) => {
-                                        import_key_input.set(String::new());
-                                        pub_chart.send(PublicIdentitiesEvent::Close);
-                                        let n = *rev.read() + 1;
-                                        rev.set(n);
-                                        toast.set(Some(ToastNotice {
-                                            title: "Signing key imported".into(),
-                                            body: None,
-                                            tone: "success",
-                                        }));
+                                let svc_bg = Arc::clone(&svc_import_key);
+                                let prof_bg = prof_import.clone();
+                                spawn(async move {
+                                    let svc_work = Arc::clone(&svc_bg);
+                                    let res = svc_bg
+                                        .engine
+                                        .runtime_handle()
+                                        .spawn_blocking(move || svc_work.import_issuer_private_key(&prof_bg, &raw))
+                                        .await
+                                        .unwrap_or_else(|e| Err(format!("Import signing key failed: {e}")));
+                                    match res {
+                                        Ok(_) => {
+                                            import_key_input.set(String::new());
+                                            pub_chart.send(PublicIdentitiesEvent::Close);
+                                            let n = *rev.read() + 1;
+                                            rev.set(n);
+                                            toast.set(Some(ToastNotice {
+                                                title: "Signing key imported".into(),
+                                                body: None,
+                                                tone: "success",
+                                            }));
+                                        }
+                                        Err(e) => status_err.set(Some(e)),
                                     }
-                                    Err(e) => status_err.set(Some(e)),
-                                }
+                                });
                             },
                             button::Label { "Import" }
                         }
@@ -1960,25 +2018,38 @@ pub fn PublicIdentitiesPanel(
                                         let b = snap_ctx.fields.description;
                                         let img = snap_ctx.image.as_ref().map(issuer_image_to_data_url);
                                         pub_chart.send(PublicIdentitiesEvent::Save);
-                                        match svc_save_prof.save_public_identity_profile(
-                                            &prof_save,
-                                            &tik,
-                                            &n,
-                                            &b,
-                                            img.as_deref(),
-                                        ) {
-                                            Ok(()) => {
-                                                pub_chart.send(PublicIdentitiesEvent::SaveDone);
-                                                let next = *rev.read() + 1;
-                                                rev.set(next);
-                                                toast.set(Some(ToastNotice {
-                                                    title: "Profile saved".into(),
-                                                    body: None,
-                                                    tone: "success",
-                                                }));
+                                        let svc_bg = Arc::clone(&svc_save_prof);
+                                        let prof_bg = prof_save.clone();
+                                        spawn(async move {
+                                            let svc_work = Arc::clone(&svc_bg);
+                                            let save_res = svc_bg
+                                                .engine
+                                                .runtime_handle()
+                                                .spawn_blocking(move || {
+                                                    svc_work.save_public_identity_profile(
+                                                        &prof_bg,
+                                                        &tik,
+                                                        &n,
+                                                        &b,
+                                                        img.as_deref(),
+                                                    )
+                                                })
+                                                .await
+                                                .unwrap_or_else(|e| Err(format!("Save profile task failed: {e}")));
+                                            match save_res {
+                                                Ok(()) => {
+                                                    pub_chart.send(PublicIdentitiesEvent::SaveDone);
+                                                    let next = *rev.read() + 1;
+                                                    rev.set(next);
+                                                    toast.set(Some(ToastNotice {
+                                                        title: "Profile saved".into(),
+                                                        body: None,
+                                                        tone: "success",
+                                                    }));
+                                                }
+                                                Err(e) => pub_chart.send(PublicIdentitiesEvent::SaveError { error: e }),
                                             }
-                                            Err(e) => pub_chart.send(PublicIdentitiesEvent::SaveError { error: e }),
-                                        }
+                                        });
                                     },
                                     button::Label { if saving { "Saving…" } else { "Save" } }
                                 }

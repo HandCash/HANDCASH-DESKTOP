@@ -2345,6 +2345,12 @@ pub struct AppServices {
     pub host_log: Arc<HostLog>,
     pub scan_login: Arc<crate::scan_login::ScanLoginManager>,
     pub session: Mutex<Option<ActiveSession>>,
+    /// Serializes `switch_vault_account` calls so back-to-back switches cannot interleave
+    /// engine activation, durable `activeIndex`, and `session.summary`. Never held while
+    /// locking `session` on read paths.
+    switch_lock: Mutex<()>,
+    /// Monotonic latest-switch-wins sequence for UI-initiated vault account switches.
+    switch_target_seq: std::sync::atomic::AtomicU64,
     /// In-memory session cache of resolved item art (`origin_key -> Some(data_uri) | None` for misses).
     item_art_mem: Mutex<HashMap<String, Option<Arc<str>>>>,
     /// In-memory session cache of immutable per-outpoint toolbox hydration (`(outpoint, art_blob_hash)`).
@@ -2521,6 +2527,8 @@ impl AppServices {
             host_log,
             scan_login: Arc::new(crate::scan_login::ScanLoginManager::new()),
             session: Mutex::new(None),
+            switch_lock: Mutex::new(()),
+            switch_target_seq: std::sync::atomic::AtomicU64::new(0),
             item_art_mem: Mutex::new(HashMap::new()),
             toolbox_item_cache: Mutex::new(HashMap::new()),
             engine_blob_art_cache: Mutex::new(HashMap::new()),
@@ -3976,9 +3984,40 @@ impl AppServices {
         rows
     }
 
+    /// Reserve a monotonic switch sequence for latest-switch-wins UI serialization.
+    pub fn begin_switch_request(&self) -> u64 {
+        self.switch_target_seq
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            .wrapping_add(1)
+    }
+
+    /// Switch the active BRC-208 vault sub-account on this device only if `request_seq`
+    /// is still the latest requested switch. Returns `Ok(None)` when superseded by a newer switch.
+    pub fn switch_vault_account_if_latest(
+        &self,
+        target_index: u32,
+        request_seq: u64,
+    ) -> Result<Option<SessionSummary>, String> {
+        let _switch_guard = self.switch_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if self
+            .switch_target_seq
+            .load(std::sync::atomic::Ordering::Acquire)
+            != request_seq
+        {
+            return Ok(None);
+        }
+        self.switch_vault_account_locked(target_index).map(Some)
+    }
+
     /// Switch the active BRC-208 vault sub-account on this device.
     /// Fails closed if `target_index` is listed as held on another device (BRC-249).
     pub fn switch_vault_account(&self, target_index: u32) -> Result<SessionSummary, String> {
+        let _ = self.begin_switch_request();
+        let _switch_guard = self.switch_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.switch_vault_account_locked(target_index)
+    }
+
+    fn switch_vault_account_locked(&self, target_index: u32) -> Result<SessionSummary, String> {
         let (master_ik, chain, handle, root_address, has_mnemonic, derivation, acc_key, bill_root) = {
             let guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
             let active = guard
