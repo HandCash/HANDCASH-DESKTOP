@@ -1521,6 +1521,40 @@ pub(crate) async fn list_messages(
     val.get("messages").and_then(Value::as_array).cloned()
 }
 
+fn send_message_request(
+    root: &SecretKeyBytes,
+    recipient: &str,
+    message_box: &str,
+    body: &str,
+    payment: Option<&StoredPeerBrc29Notice>,
+) -> Option<Vec<u8>> {
+    let recipient = recipient.trim().to_ascii_lowercase();
+    let mut message = json!({
+        "recipient": recipient,
+        "messageBox": message_box,
+        "body": body,
+    });
+    if let Some(notice) = payment {
+        // Both channels cover one output. Keep their IDs distinct, but reuse
+        // each ID when re-sealing, resending, or dropping inline BEEF on 413.
+        let txid = notice.txid.trim().to_ascii_lowercase();
+        if txid.len() != 64 || !txid.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let key = serde_json::to_vec(&(
+            "peerpay-notice-v1",
+            root.public_key_hex().ok()?,
+            recipient,
+            txid,
+            notice.output_index,
+            message_box,
+        ))
+        .ok()?;
+        message["messageId"] = json!(encode_hex(&sha256(&key)));
+    }
+    serde_json::to_vec(&json!({ "message": message })).ok()
+}
+
 pub(crate) async fn send_message_status(
     client: &reqwest::Client,
     base_url: &str,
@@ -1529,14 +1563,19 @@ pub(crate) async fn send_message_status(
     message_box: &str,
     body: &str,
 ) -> Option<u16> {
-    let body_bytes = serde_json::to_vec(&json!({
-        "message": {
-            "recipient": recipient.trim().to_ascii_lowercase(),
-            "messageBox": message_box,
-            "body": body,
-        }
-    }))
-    .ok()?;
+    send_message_status_inner(client, base_url, root, recipient, message_box, body, None).await
+}
+
+async fn send_message_status_inner(
+    client: &reqwest::Client,
+    base_url: &str,
+    root: &SecretKeyBytes,
+    recipient: &str,
+    message_box: &str,
+    body: &str,
+    payment: Option<&StoredPeerBrc29Notice>,
+) -> Option<u16> {
+    let body_bytes = send_message_request(root, recipient, message_box, body, payment)?;
     let (status, _) = post_messagebox_authenticated(
         client,
         base_url,
@@ -3864,13 +3903,14 @@ pub async fn deliver_brc29_payment_notice_with_options(
             &wire,
             &iso_utc_from_ms(now_ms()),
         ) {
-            let mut code = send_message_status(
+            let mut code = send_message_status_inner(
                 &client,
                 &base_url,
                 sender_root,
                 &notice.recipient_identity_key,
                 "inbox",
                 &sealed,
+                Some(notice),
             )
             .await;
             if code == Some(413) && atomic_beef.is_some() {
@@ -3881,13 +3921,14 @@ pub async fn deliver_brc29_payment_notice_with_options(
                     &lean_wire,
                     &iso_utc_from_ms(now_ms()),
                 ) {
-                    code = send_message_status(
+                    code = send_message_status_inner(
                         &client,
                         &base_url,
                         sender_root,
                         &notice.recipient_identity_key,
                         "inbox",
                         &lean_sealed,
+                        Some(notice),
                     )
                     .await;
                 }
@@ -3905,13 +3946,14 @@ pub async fn deliver_brc29_payment_notice_with_options(
                         "payment notice {short_tx} failed on peer box {host} ({detail}); retrying fallback {fb_host}"
                     ),
                 );
-                code = send_message_status(
+                code = send_message_status_inner(
                     &client,
                     &fallback,
                     sender_root,
                     &notice.recipient_identity_key,
                     "inbox",
                     &sealed,
+                    Some(notice),
                 )
                 .await;
                 if code == Some(413) && atomic_beef.is_some() {
@@ -3922,13 +3964,14 @@ pub async fn deliver_brc29_payment_notice_with_options(
                         &lean_wire,
                         &iso_utc_from_ms(now_ms()),
                     ) {
-                        code = send_message_status(
+                        code = send_message_status_inner(
                             &client,
                             &fallback,
                             sender_root,
                             &notice.recipient_identity_key,
                             "inbox",
                             &lean_sealed,
+                            Some(notice),
                         )
                         .await;
                     }
@@ -3973,24 +4016,26 @@ pub async fn deliver_brc29_payment_notice_with_options(
             peerpay_body.as_deref().unwrap_or_default(),
         ) {
             Some(sealed_peerpay) => {
-                let mut pp_code = send_message_status(
+                let mut pp_code = send_message_status_inner(
                     &client,
                     &base_url,
                     sender_root,
                     &notice.recipient_identity_key,
                     "payment_inbox",
                     &sealed_peerpay,
+                    Some(notice),
                 )
                 .await;
                 let mut used_host = host.clone();
                 if !pp_code.is_some_and(|c| (200..300).contains(&c)) && base_url != fallback {
-                    pp_code = send_message_status(
+                    pp_code = send_message_status_inner(
                         &client,
                         &fallback,
                         sender_root,
                         &notice.recipient_identity_key,
                         "payment_inbox",
                         &sealed_peerpay,
+                        Some(notice),
                     )
                     .await;
                     used_host = url_host_label(&fallback);
@@ -6643,6 +6688,62 @@ mod tests {
             .unwrap()
             .as_nanos();
         std::env::temp_dir().join(format!("hc-mb-{tag}-{nanos}"))
+    }
+
+    #[test]
+    fn payment_message_ids_survive_resealing_and_distinguish_channels_and_outputs() {
+        let sender = SecretKeyBytes::random();
+        let mut notice = StoredPeerBrc29Notice {
+            txid: "ab".repeat(32),
+            output_index: 1,
+            satoshis: 29,
+            recipient_identity_key: SecretKeyBytes::random().public_key_hex().unwrap(),
+            derivation_prefix: "prefix".into(),
+            derivation_suffix: "suffix".into(),
+            messagebox: None,
+            memo: String::new(),
+            status: "pending".into(),
+            created_at_ms: 0,
+            delivered_at_ms: None,
+        };
+        let request = |root, n: &StoredPeerBrc29Notice, channel, body| {
+            let bytes =
+                send_message_request(root, &n.recipient_identity_key, channel, body, Some(n)).unwrap();
+            serde_json::from_slice::<Value>(&bytes).unwrap()["message"].clone()
+        };
+        let primary = request(&sender, &notice, "inbox", "sealed");
+        let id = primary["messageId"].as_str().unwrap();
+        assert_eq!(id.len(), 64);
+        assert!(id.bytes().all(|b| b.is_ascii_hexdigit()));
+        let recipient = notice.recipient_identity_key.clone();
+        notice.recipient_identity_key.make_ascii_uppercase();
+        notice.txid.make_ascii_uppercase();
+        let retry = request(&sender, &notice, "inbox", "lean");
+        assert_eq!(retry["messageId"], id);
+        assert_eq!(retry["body"], "lean");
+        assert_eq!(retry["recipient"], recipient);
+
+        let peer = request(&sender, &notice, "payment_inbox", "encrypted");
+        assert_eq!(peer["messageBox"], "payment_inbox");
+        assert_ne!(peer["messageId"].as_str().unwrap(), id);
+        let retry = request(&sender, &notice, "payment_inbox", "re-encrypted");
+        assert_eq!(peer["messageId"], retry["messageId"]);
+        let other = SecretKeyBytes::random();
+        assert_ne!(request(&other, &notice, "inbox", "")["messageId"], id);
+        notice.output_index = 0;
+        assert_ne!(request(&sender, &notice, "inbox", "")["messageId"], id);
+        notice.output_index = 1;
+        notice.txid = "cd".repeat(32);
+        assert_ne!(request(&sender, &notice, "inbox", "")["messageId"], id);
+        notice.txid = "ab".repeat(32);
+        notice.recipient_identity_key = other.public_key_hex().unwrap();
+        assert_ne!(request(&sender, &notice, "inbox", "")["messageId"], id);
+
+        let bytes = send_message_request(&sender, &recipient, "inbox", "chat", None).unwrap();
+        let plain: Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(plain["message"].get("messageId").is_none());
+        notice.txid.clear();
+        assert!(send_message_request(&sender, &recipient, "inbox", "sealed", Some(&notice)).is_none());
     }
 
     #[test]
