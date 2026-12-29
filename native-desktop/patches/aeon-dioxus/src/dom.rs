@@ -98,6 +98,16 @@ pub fn nearest_range_thumb(value: f64, values: [f64; 2]) -> RangeThumb {
     }
 }
 
+/// Return the active [`dioxus_document::Document`] context if running inside a
+/// live Dioxus runtime backed by a DOM/WebView document (returns `None` under
+/// `aeon-native`, `dioxus-ssr`, or outside a runtime).
+pub(crate) fn try_document() -> Option<std::rc::Rc<dyn dioxus_document::Document>> {
+    if dioxus::core::Runtime::try_current().is_none() {
+        return None;
+    }
+    dioxus::core::try_consume_context::<std::rc::Rc<dyn dioxus_document::Document>>()
+}
+
 /// Run a registered JS cleanup hook on `window.__aeonCleanups[key]` if present.
 ///
 /// Runs synchronously without `spawn(...)` so calling it from `use_drop` never
@@ -105,12 +115,7 @@ pub fn nearest_range_thumb(value: f64, values: [f64; 2]) -> RangeThumb {
 /// and no-ops cleanly under non-WebView renderers (`aeon-native`, `dioxus-ssr`)
 /// where no `dioxus_document::Document` context is registered.
 pub fn cleanup_layer(key: &str) {
-    if dioxus::core::Runtime::try_current().is_none() {
-        return;
-    }
-    let Some(doc) =
-        dioxus::core::try_consume_context::<std::rc::Rc<dyn dioxus_document::Document>>()
-    else {
+    let Some(doc) = try_document() else {
         return;
     };
     let eval = doc.eval(
@@ -126,29 +131,33 @@ pub fn cleanup_layer(key: &str) {
     let _ = eval.send(key);
 }
 
-/// Programmatically focus a DOM element by its `id` (no-op in SSR).
+/// Programmatically focus a DOM element by its `id` (no-op in SSR / native).
 pub fn focus_element_by_id(id: &str) {
-    let id = id.to_string();
-    spawn(async move {
-        let eval = dioxus_document::eval(
-            r#"
-            const id = await dioxus.recv();
-            if (typeof document !== 'undefined') {
-                const el = document.getElementById(id);
-                if (el && typeof el.focus === 'function') {
-                    el.focus();
-                }
+    let Some(doc) = try_document() else {
+        return;
+    };
+    let eval = doc.eval(
+        r#"
+        const id = await dioxus.recv();
+        if (typeof document !== 'undefined') {
+            const el = document.getElementById(id);
+            if (el && typeof el.focus === 'function') {
+                el.focus();
             }
-            "#,
-        );
-        let _ = eval.send(id);
-    });
+        }
+        "#
+        .to_string(),
+    );
+    let _ = eval.send(id);
 }
 
 /// Copy `text` to the system clipboard via `navigator.clipboard.writeText`.
-/// Returns `false` in SSR or when clipboard access is unavailable/denied.
+/// Returns `false` in SSR / native or when clipboard access is unavailable/denied.
 pub async fn copy_to_clipboard(text: String) -> bool {
-    let eval = dioxus_document::eval(
+    let Some(doc) = try_document() else {
+        return false;
+    };
+    let eval = doc.eval(
         r#"
         const text = await dioxus.recv();
         try {
@@ -158,7 +167,8 @@ pub async fn copy_to_clipboard(text: String) -> bool {
             }
         } catch (_) {}
         return false;
-        "#,
+        "#
+        .to_string(),
     );
     if eval.send(text).is_err() {
         return false;
@@ -168,12 +178,16 @@ pub async fn copy_to_clipboard(text: String) -> bool {
 
 /// Sleep for `ms` milliseconds on interactive Web/Desktop runtimes (no-op if eval unsupported).
 pub async fn sleep_ms(ms: u64) {
-    let eval = dioxus_document::eval(
+    let Some(doc) = try_document() else {
+        return;
+    };
+    let eval = doc.eval(
         r#"
         const ms = await dioxus.recv();
         await new Promise((resolve) => setTimeout(resolve, ms));
         return true;
-        "#,
+        "#
+        .to_string(),
     );
     if eval.send(ms).is_ok() {
         let _ = eval.join::<bool>().await;
@@ -202,8 +216,11 @@ pub fn use_focus_trap(container_id: String, active: bool, on_escape: Callback<()
                 cleanup_layer(&key);
                 return;
             }
+            let Some(doc) = try_document() else {
+                return;
+            };
             spawn(async move {
-                let mut eval = dioxus_document::eval(
+                let mut eval = doc.eval(
                     r#"
                     const [key, containerId] = await dioxus.recv();
                     if (typeof document === 'undefined') return;
@@ -279,7 +296,8 @@ pub fn use_focus_trap(container_id: String, active: bool, on_escape: Callback<()
                             prevFocus.focus();
                         }
                     };
-                    "#,
+                    "#
+                    .to_string(),
                 );
                 if eval.send((key, container_id)).is_err() {
                     return;
@@ -314,8 +332,11 @@ pub fn use_dismissable_layer(
             cleanup_layer(&key);
             return;
         }
+        let Some(doc) = try_document() else {
+            return;
+        };
         spawn(async move {
-            let mut eval = dioxus_document::eval(
+            let mut eval = doc.eval(
                 r#"
                 const [key, rootId] = await dioxus.recv();
                 if (typeof document === 'undefined') return;
@@ -340,7 +361,8 @@ pub fn use_dismissable_layer(
                     document.removeEventListener('pointerdown', onPointerDown, true);
                     document.removeEventListener('keydown', onKeyDown, true);
                 };
-                "#,
+                "#
+                .to_string(),
             );
             if eval.send((key, root_id)).is_err() {
                 return;
@@ -360,23 +382,24 @@ pub fn use_dismissable_layer(
     });
 }
 
-/// Programmatically click a DOM element by its `id` (no-op in SSR).
+/// Programmatically click a DOM element by its `id` (no-op in SSR / native).
 pub fn click_element_by_id(id: &str) {
-    let id = id.to_string();
-    spawn(async move {
-        let eval = dioxus_document::eval(
-            r#"
-            const id = await dioxus.recv();
-            if (typeof document !== 'undefined') {
-                const el = document.getElementById(id);
-                if (el && typeof el.click === 'function') {
-                    el.click();
-                }
+    let Some(doc) = try_document() else {
+        return;
+    };
+    let eval = doc.eval(
+        r#"
+        const id = await dioxus.recv();
+        if (typeof document !== 'undefined') {
+            const el = document.getElementById(id);
+            if (el && typeof el.click === 'function') {
+                el.click();
             }
-            "#,
-        );
-        let _ = eval.send(id);
-    });
+        }
+        "#
+        .to_string(),
+    );
+    let _ = eval.send(id);
 }
 
 /// Preferred placement for an anchored floating surface.
@@ -412,8 +435,11 @@ pub fn use_scroll_observer(viewport_id: String, on_metrics: Callback<aeon_core::
 
     use_effect(use_reactive((&viewport_id,), move |(viewport_id,)| {
         let key = format!("scroll:{viewport_id}");
+        let Some(doc) = try_document() else {
+            return;
+        };
         spawn(async move {
-            let mut eval = dioxus_document::eval(
+            let mut eval = doc.eval(
                 r#"
                 const [key, viewportId] = await dioxus.recv();
                 if (typeof window === 'undefined' || typeof document === 'undefined') return;
@@ -453,7 +479,8 @@ pub fn use_scroll_observer(viewport_id: String, on_metrics: Callback<aeon_core::
                 };
                 queueMicrotask(bind);
                 requestAnimationFrame(emit);
-                "#,
+                "#
+                .to_string(),
             );
             if eval.send((key, viewport_id)).is_err() {
                 return;
@@ -497,8 +524,11 @@ pub fn use_layout_mode_observer(
                 cleanup_layer(&key);
                 return;
             }
+            let Some(doc) = try_document() else {
+                return;
+            };
             spawn(async move {
-                let mut eval = dioxus_document::eval(
+                let mut eval = doc.eval(
                     r#"
                     const [key, query] = await dioxus.recv();
                     if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
@@ -524,7 +554,8 @@ pub fn use_layout_mode_observer(
                             mql.removeListener(onChange);
                         }
                     };
-                    "#,
+                    "#
+                    .to_string(),
                 );
                 if eval.send((key, query)).is_err() {
                     return;
@@ -619,10 +650,12 @@ pub fn use_anchor_position_with_insets(
                 cleanup_layer(&key);
                 return;
             }
-            spawn(async move {
-                let eval = dioxus_document::eval(
-                    r#"
-                    const [key, triggerId, posId, matchWidth, placement, minInsets] = await dioxus.recv();
+            let Some(doc) = try_document() else {
+                return;
+            };
+            let eval = doc.eval(
+                r#"
+                const [key, triggerId, posId, matchWidth, placement, minInsets] = await dioxus.recv();
                     if (typeof window === 'undefined' || typeof document === 'undefined') return;
                     window.__aeonCleanups = window.__aeonCleanups || {};
                     if (window.__aeonCleanups[key]) {
@@ -706,7 +739,8 @@ pub fn use_anchor_position_with_insets(
                         window.removeEventListener('resize', update);
                         window.removeEventListener('scroll', update, true);
                     };
-                    "#,
+                    "#
+                    .to_string(),
                 );
                 let _ = eval.send((
                     key,
@@ -716,7 +750,6 @@ pub fn use_anchor_position_with_insets(
                     placement_str,
                     inset_tuple,
                 ));
-            });
         },
     ));
 
@@ -742,8 +775,11 @@ pub fn use_window_pointer_drag(
             cleanup_layer(&key);
             return;
         }
+        let Some(doc) = try_document() else {
+            return;
+        };
         spawn(async move {
-            let mut eval = dioxus_document::eval(
+            let mut eval = doc.eval(
                 r#"
                 const [key] = await dioxus.recv();
                 if (typeof window === 'undefined') return;
@@ -765,7 +801,8 @@ pub fn use_window_pointer_drag(
                     window.removeEventListener('pointerup', onUp);
                     window.removeEventListener('pointercancel', onUp);
                 };
-                "#,
+                "#
+                .to_string(),
             );
             if eval.send((key,)).is_err() {
                 return;
@@ -797,12 +834,10 @@ pub const NATIVE_POPUPS_JS: &str = include_str!("native_popups.js");
 /// Idempotent per window (`window.__aeonNativePopupsInstalled`) and a safe no-op under SSR or
 /// outside a live Dioxus runtime.
 pub fn install_native_popups() {
-    if dioxus::core::Runtime::try_current().is_none() {
+    let Some(doc) = try_document() else {
         return;
-    }
-    spawn(async move {
-        let _ = dioxus_document::eval(NATIVE_POPUPS_JS);
-    });
+    };
+    let _ = doc.eval(NATIVE_POPUPS_JS.to_string());
 }
 
 #[cfg(test)]

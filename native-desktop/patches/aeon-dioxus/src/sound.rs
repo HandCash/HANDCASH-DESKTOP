@@ -28,13 +28,11 @@ pub fn configure_sounds(settings: SoundSettings) {
     let clamped = settings.clamped();
     *SETTINGS.write().unwrap_or_else(|e| e.into_inner()) = clamped;
     #[cfg(not(all(target_os = "linux", not(target_arch = "wasm32"))))]
-    if dioxus::core::Runtime::try_current().is_some() {
+    if let Some(doc) = crate::dom::try_document() {
         let enabled = clamped.enabled;
         let volume = f64::from(clamped.volume);
-        dioxus::prelude::spawn(async move {
-            let eval = dioxus_document::eval(CONFIGURE_JS);
-            let _ = eval.send((enabled, volume));
-        });
+        let eval = doc.eval(CONFIGURE_JS.to_string());
+        let _ = eval.send((enabled, volume));
     }
 }
 
@@ -314,18 +312,19 @@ mod web_audio {
             .collect();
         let sound_key = name.as_str().to_string();
         let volume = f64::from(volume);
-        dioxus::prelude::spawn(async move {
-            let eval = dioxus_document::eval(PLAY_JS);
-            let _ = eval.send((
-                sound_key,
-                volume,
-                tones,
-                SOUND_ATTACK_SECS,
-                SOUND_LOWPASS_HZ,
-                SOUND_FLOOR,
-                SOUND_REPEAT_GAP_SECS,
-            ));
-        });
+        let Some(doc) = crate::dom::try_document() else {
+            return;
+        };
+        let eval = doc.eval(PLAY_JS.to_string());
+        let _ = eval.send((
+            sound_key,
+            volume,
+            tones,
+            SOUND_ATTACK_SECS,
+            SOUND_LOWPASS_HZ,
+            SOUND_FLOOR,
+            SOUND_REPEAT_GAP_SECS,
+        ));
     }
 
     const PLAY_JS: &str = r#"

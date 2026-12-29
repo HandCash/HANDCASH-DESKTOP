@@ -179,3 +179,4 @@ strip = true
 [patch.crates-io]
 yeslogic-fontconfig-sys = { path = "patches/yeslogic-fontconfig-sys" }
 aeon-dioxus = { path = "patches/aeon-dioxus" }
+aeon-native = { path = "patches/aeon-native" }
