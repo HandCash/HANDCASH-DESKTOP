@@ -3918,6 +3918,26 @@ mod tests {
             &[],
             Some(0),
         ));
+        assert!(should_mark_rejection_terminal(
+            &store,
+            &txid,
+            "Transaction unlocking scripts are invalid",
+            None,
+            &[],
+            Some(0),
+        ));
+        let anc_unlock = format!(
+            "ancestor {} rejected by arcade: Transaction unlocking scripts are invalid",
+            "bb".repeat(32)
+        );
+        assert!(should_mark_rejection_terminal(
+            &store,
+            &txid,
+            &anc_unlock,
+            None,
+            &[],
+            Some(0),
+        ));
         // Policy/fee rejection never terminates into a split-brain state; it slows to capped backoff.
         assert!(!should_mark_rejection_terminal(
             &store,

@@ -5182,27 +5182,9 @@ fn map_activity_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ActivityRow> {
     })
 }
 
-/// Explicit double-spend reason classifier (HC-S12-01): rejects loose `"conflict"` / `"double"`
-/// substrings so unrelated HTTP 409 or policy errors never void a valid spend.
-pub fn is_explicit_double_spend_reason(reason: &str) -> bool {
-    let low = reason.trim().to_ascii_lowercase();
-    if low.is_empty() {
-        return false;
-    }
-    [
-        "double_spend_attempted",
-        "double spend",
-        "double-spend",
-        "doublespend",
-        "utxo_spent",
-        "txn-mempool-conflict",
-        "already spent",
-        "already-spent",
-        "bad-txns-inputs-spent",
-    ]
-    .iter()
-    .any(|code| low.contains(code))
-}
+pub use handcash_primitives::rejection::{
+    is_definite_permanent_consensus_rejection, is_explicit_double_spend_reason,
+};
 
 fn propagate_seen_to_ancestors_in_tx(
     tx: &rusqlite::Transaction<'_>,
@@ -5309,62 +5291,6 @@ fn propagate_seen_to_ancestors_in_tx(
         promoted += 1;
     }
     Ok(promoted)
-}
-
-/// Definite pre-broadcast or permanent consensus/script rejection (non-double-spend)
-/// whose transaction can never confirm on chain (HC-S11-03, HC-S06-04).
-pub fn is_definite_permanent_consensus_rejection(reason: &str) -> bool {
-    let low = reason.trim().to_ascii_lowercase();
-    if low.is_empty() || is_explicit_double_spend_reason(&low) {
-        return false;
-    }
-    if low.contains("blocked by rejected ancestor")
-        || low.contains("service_unavailable")
-        || low.contains("node is syncing")
-        || low.contains("temporarily")
-        || low.contains("timeout")
-        || low.contains("timed out")
-        || low.contains("tx_policy")
-        || low.contains("insufficient-fee")
-        || low.contains("insufficient fee")
-        || low.contains("transaction fee is too low")
-        || low.contains("fee is too low")
-        || low.contains("fee too low")
-        || low.contains("mempool min fee not met")
-        || low.contains("min relay fee not met")
-        || low.contains("too-low-fee")
-        || low.contains("absurdly-low-fee")
-        || low.contains("minfee")
-    {
-        return false;
-    }
-    [
-        "tx_invalid",
-        "malformed",
-        "failed to parse transaction",
-        "tx-decode-failed",
-        "script failed",
-        "op_equalverify",
-        "mandatory-script-verify",
-        "non-mandatory-script-verify",
-        "bad-txns-vout-negative",
-        "bad-txns-vout-toolarge",
-        "bad-txns-vin-empty",
-        "bad-txns-vout-empty",
-        "bad-txns-oversize",
-        "bad-txns-in-belowout",
-        "bad-txns-nonfinal",
-        "pre_broadcast_rejected",
-        "pre-broadcast",
-        "invalid_script",
-        "invalid_signature",
-        "sig_verify_failed",
-        "unlocking script",
-        "payload is not beef",
-        "beef has no subject transaction",
-    ]
-    .iter()
-    .any(|marker| low.contains(marker))
 }
 
 #[cfg(test)]
