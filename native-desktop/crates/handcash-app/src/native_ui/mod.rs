@@ -1598,9 +1598,9 @@ impl HandCashTreeApp {
                     self.settings_sub.resend_busy = false;
                     self.settings_sub.resend_status = Some(summary.clone());
                     self.toast = Some(ToastNotice {
-                        title: "Payment notice resent".into(),
+                        title: "Payment notice".into(),
                         body: Some(summary),
-                        tone: "success",
+                        tone: "info",
                     });
                 }
                 SwapAsyncEvent::ResendNoticeFailed(err) => {
@@ -7647,9 +7647,9 @@ mod tests {
                 derivation_suffix: "s1".into(),
                 messagebox: None,
                 memo: String::new(),
-                status: "delivered".into(),
+                status: "inbox_only".into(),
                 created_at_ms: 1_797_092_524_701,
-                delivered_at_ms: Some(1_797_164_647_395),
+                delivered_at_ms: None,
             },
         );
         let mut host = AeonTreeHost::new(HandCashTreeApp::with_services(svc.clone()), 1120.0, 760.0);
@@ -7660,7 +7660,8 @@ mod tests {
 
         assert!(tree_contains_text(&host, "Recover transaction"));
         assert!(!tree_contains_text(&host, "Validate txid"));
-        assert!(tree_contains_text(&host, "Resend sent BRC-29 payment notice"));
+        assert!(tree_contains_text(&host, "Payment notices"));
+        assert!(tree_contains_text(&host, "HandCash inbox only"));
         assert!(tree_contains_text(&host, "1390821 sats"));
         assert!(tree_contains_text(&host, "Resend notice"));
 
