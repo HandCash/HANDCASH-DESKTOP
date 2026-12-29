@@ -3239,7 +3239,7 @@ pub fn project_setting_subpage(
             let btn_id = btn.finish();
             actions.on_click(btn_id, TreeAction::CheckRecoverTx);
 
-            let notices = vm.services.list_outbound_brc29_notices();
+            let notices = vm.services.list_outbound_asset_notices();
             if !notices.is_empty() {
                 builder
                     .h3(panel)
@@ -3247,11 +3247,11 @@ pub fn project_setting_subpage(
                     .text("Resend sent BRC-29 payment notice");
                 builder
                     .p(panel)
-                    .text("Re-delivers the BRC-29 derivation info and transaction proof to the recipient's messagebox so they can receive a missed payment.");
+                    .text("Re-delivers the transfer derivation info and proof to the recipient's messagebox so they can receive a missed payment, item, token, or coin notice.");
                 if let Some(ref msg) = vm.settings_sub.resend_status {
                     builder.p(panel).text(msg.clone());
                 }
-                for notice in notices.into_iter().take(8) {
+                for notice in notices.into_iter().take(12) {
                     let row = builder
                         .div(panel)
                         .inline_style("display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 0;")
@@ -3262,8 +3262,8 @@ pub fn project_setting_subpage(
                         notice.txid.clone()
                     };
                     builder.span(row).text(format!(
-                        "{} sats · {} · {}",
-                        notice.satoshis, short_tx, notice.status
+                        "{} · {} · {}",
+                        notice.label, short_tx, notice.status_label()
                     ));
                     let mut resend_btn = builder
                         .button(row)

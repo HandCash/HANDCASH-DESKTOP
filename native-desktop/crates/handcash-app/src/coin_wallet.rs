@@ -924,6 +924,28 @@ pub async fn send_coin_payment_async(
             "rawTx": raw_hex,
         })
         .to_string();
+        crate::messagebox::upsert_asset_notice(
+            services,
+            &summary.chain,
+            &summary.identity_key,
+            crate::messagebox::StoredAssetNotice {
+                txid: final_txid.to_ascii_lowercase(),
+                kind: "coin".into(),
+                box_name: COIN_PAYMENT_BOX.into(),
+                recipient_identity_key: peer_ik.to_ascii_lowercase(),
+                messagebox: None,
+                label: format!("{} {}", format_coin_units(coin, amount_units as u128), coin.code()),
+                status: "pending".into(),
+                created_at_ms: now_ms(),
+                delivered_at_ms: None,
+                recipient_acked_at_ms: None,
+                attempts: 0,
+                next_retry_at_ms: None,
+                last_error: None,
+                auto_resent_after_delivery: false,
+                wire_body: Some(notice_body.clone()),
+            },
+        );
         let notified = if let Ok(sealed) = seal_peer_message(&root, peer_ik, &notice_body) {
             let base = default_messagebox_base(services);
             if let Ok(http) = reqwest::Client::builder()
@@ -937,6 +959,24 @@ pub async fn send_coin_payment_async(
         } else {
             false
         };
+        if notified {
+            crate::messagebox::record_asset_notice_delivered(
+                services,
+                &summary.chain,
+                &summary.identity_key,
+                &final_txid,
+                false,
+            );
+        } else {
+            let _ = crate::messagebox::record_asset_notice_failure(
+                services,
+                &summary.chain,
+                &summary.identity_key,
+                &final_txid,
+                "messagebox delivery failed",
+                now_ms(),
+            );
+        }
         to_meta = Some(StoredCoinPaymentTo {
             identity_key: peer_ik.to_ascii_lowercase(),
             key_id: "1".into(),
@@ -1102,6 +1142,15 @@ pub async fn poll_coin_payment_box(
             }
             Ok(())
         });
+        let sender_opt = m
+            .get("sender")
+            .and_then(Value::as_str)
+            .or_else(|| m.get("identityKey").and_then(Value::as_str))
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| s.len() == 66);
+        if let Some(ref sender_ik) = sender_opt {
+            let _ = crate::messagebox::send_delivery_receipt(services, &root, sender_ik, txid, "coin").await;
+        }
         if !msg_id.is_empty() {
             ack_ids.push(msg_id);
         }

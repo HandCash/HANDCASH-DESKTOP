@@ -33,6 +33,10 @@ pub const IPT_BOX: &str = "ipt";
 pub const WIRE_MESSAGE_PREFIX: &str = "handcash-message:";
 const BRC29_NOTICES_KEY_PREFIX: &str = "handcash.brc29.notices.v1";
 const BRC29_ITEM_NOTICES_KEY_PREFIX: &str = "handcash.brc29.item-notices.v1";
+const ASSET_NOTICES_KEY_PREFIX: &str = "handcash.asset-notices.v1";
+const DELIVERY_RECEIPT_TYPE: &str = "receipt";
+const UNACKED_AUTO_RESEND_DELAY_MS: i64 = 24 * 60 * 60 * 1000;
+const MAX_ASSET_WIRE_BODY_BYTES: usize = 240_000;
 const MAX_INLINE_BEEF_BYTES: usize = 160_000;
 const WALLET_CONFIG_KEY: &str = "handcash.brc100.walletConfig.v1";
 const PEER_ENVELOPE_VERSION: &str = "1.0";
@@ -2051,6 +2055,444 @@ pub struct StoredPeerBrc29Notice {
     pub delivered_at_ms: Option<i64>,
 }
 
+/// Unified durable delivery, retry backoff, and recipient ACK metadata across all
+/// asset classes (`bsv`, `1sat`, `bnt`, `ipt`, `coin`). Keeps legacy BRC-29 notice
+/// stores backwards-compatible while unifying retry/ACK/UI state in one place.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoredAssetNotice {
+    pub txid: String,
+    pub kind: String,
+    pub box_name: String,
+    pub recipient_identity_key: String,
+    #[serde(default)]
+    pub messagebox: Option<String>,
+    #[serde(default)]
+    pub label: String,
+    pub status: String, // "pending" | "delivered" | "acked" | "void"
+    pub created_at_ms: i64,
+    #[serde(default)]
+    pub delivered_at_ms: Option<i64>,
+    #[serde(default)]
+    pub recipient_acked_at_ms: Option<i64>,
+    #[serde(default)]
+    pub attempts: u32,
+    #[serde(default)]
+    pub next_retry_at_ms: Option<i64>,
+    #[serde(default)]
+    pub last_error: Option<String>,
+    #[serde(default)]
+    pub auto_resent_after_delivery: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wire_body: Option<String>,
+}
+
+/// UI-facing summary of an outbound notice for both Transaction Details and Recover UI.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutboundNoticeRow {
+    pub txid: String,
+    pub kind: String,
+    pub label: String,
+    pub status: String, // "pending" | "delivered" | "acked" | "void"
+    pub created_at_ms: i64,
+    pub delivered_at_ms: Option<i64>,
+    pub recipient_acked_at_ms: Option<i64>,
+    pub attempts: u32,
+    pub last_error: Option<String>,
+}
+
+impl OutboundNoticeRow {
+    pub fn is_acked(&self) -> bool {
+        self.recipient_acked_at_ms.is_some() || self.status == "acked"
+    }
+
+    pub fn is_void(&self) -> bool {
+        self.status == "void"
+    }
+
+    pub fn status_label(&self) -> String {
+        if self.is_void() {
+            return "Cancelled".into();
+        }
+        if self.is_acked() {
+            return "Received by recipient".into();
+        }
+        if self.delivered_at_ms.is_some() || self.status == "delivered" {
+            return "Sent · waiting for recipient".into();
+        }
+        if let Some(ref err) = self.last_error {
+            if !err.trim().is_empty() {
+                return format!("Queued · retry pending ({err})");
+            }
+        }
+        "Queued · retrying automatically".into()
+    }
+}
+
+fn asset_notices_storage_key(chain: &str, own_ik: &str) -> String {
+    format!(
+        "{ASSET_NOTICES_KEY_PREFIX}:{}:{}",
+        chain.trim().to_ascii_lowercase(),
+        own_ik.trim().to_ascii_lowercase()
+    )
+}
+
+pub(crate) fn load_asset_notice_map(
+    services: &AppServices,
+    chain: &str,
+    own_ik: &str,
+) -> HashMap<String, StoredAssetNotice> {
+    let key = asset_notices_storage_key(chain, own_ik);
+    services
+        .durable
+        .get(&key)
+        .and_then(|raw| serde_json::from_str::<HashMap<String, StoredAssetNotice>>(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn persist_asset_notice_map(
+    services: &AppServices,
+    chain: &str,
+    own_ik: &str,
+    map: &HashMap<String, StoredAssetNotice>,
+) {
+    let key = asset_notices_storage_key(chain, own_ik);
+    if let Ok(raw) = serde_json::to_string(map) {
+        let _ = services.durable.set(&key, &raw, false);
+    }
+}
+
+pub fn upsert_asset_notice(
+    services: &AppServices,
+    chain: &str,
+    own_ik: &str,
+    mut notice: StoredAssetNotice,
+) {
+    notice.txid = notice.txid.trim().to_ascii_lowercase();
+    notice.recipient_identity_key = notice.recipient_identity_key.trim().to_ascii_lowercase();
+    if let Some(ref wb) = notice.wire_body {
+        if wb.len() > MAX_ASSET_WIRE_BODY_BYTES {
+            notice.wire_body = None;
+        }
+    }
+    let mut map = load_asset_notice_map(services, chain, own_ik);
+    if let Some(existing) = map.get(&notice.txid) {
+        // Never regress a recipient ACK or lose retry history.
+        if existing.recipient_acked_at_ms.is_some() {
+            notice.recipient_acked_at_ms = existing.recipient_acked_at_ms;
+            notice.status = "acked".into();
+        }
+        if notice.delivered_at_ms.is_none() {
+            notice.delivered_at_ms = existing.delivered_at_ms;
+        }
+        notice.auto_resent_after_delivery =
+            notice.auto_resent_after_delivery || existing.auto_resent_after_delivery;
+    }
+    map.insert(notice.txid.clone(), notice);
+    persist_asset_notice_map(services, chain, own_ik, &map);
+}
+
+pub fn load_asset_notice(
+    services: &AppServices,
+    chain: &str,
+    own_ik: &str,
+    txid: &str,
+) -> Option<StoredAssetNotice> {
+    let needle = txid.trim().to_ascii_lowercase();
+    load_asset_notice_map(services, chain, own_ik).remove(&needle)
+}
+
+pub fn record_asset_notice_delivered(
+    services: &AppServices,
+    chain: &str,
+    own_ik: &str,
+    txid: &str,
+    mark_auto_resent: bool,
+) {
+    let needle = txid.trim().to_ascii_lowercase();
+    let now = now_ms();
+    let mut map = load_asset_notice_map(services, chain, own_ik);
+    if let Some(entry) = map.get_mut(&needle) {
+        if entry.status != "acked" && entry.status != "void" {
+            entry.status = "delivered".into();
+        }
+        if entry.delivered_at_ms.is_none() {
+            entry.delivered_at_ms = Some(now);
+        }
+        if mark_auto_resent {
+            entry.auto_resent_after_delivery = true;
+        }
+        entry.next_retry_at_ms = None;
+        entry.last_error = None;
+        persist_asset_notice_map(services, chain, own_ik, &map);
+    }
+}
+
+pub fn record_asset_notice_failure(
+    services: &AppServices,
+    chain: &str,
+    own_ik: &str,
+    txid: &str,
+    err: &str,
+    now: i64,
+) -> (u32, i64) {
+    let needle = txid.trim().to_ascii_lowercase();
+    let mut map = load_asset_notice_map(services, chain, own_ik);
+    if let Some(entry) = map.get_mut(&needle) {
+        let next_attempts = entry.attempts.saturating_add(1);
+        let delay = brc29_retry_backoff_ms(next_attempts);
+        entry.attempts = next_attempts;
+        entry.next_retry_at_ms = Some(now.saturating_add(delay));
+        entry.last_error = Some(err.chars().take(120).collect());
+        persist_asset_notice_map(services, chain, own_ik, &map);
+        return (next_attempts, delay);
+    }
+    (1, brc29_retry_backoff_ms(1))
+}
+
+pub fn record_asset_notice_void(
+    services: &AppServices,
+    chain: &str,
+    own_ik: &str,
+    txid: &str,
+) {
+    let needle = txid.trim().to_ascii_lowercase();
+    let mut map = load_asset_notice_map(services, chain, own_ik);
+    if let Some(entry) = map.get_mut(&needle) {
+        entry.status = "void".into();
+        entry.next_retry_at_ms = None;
+        persist_asset_notice_map(services, chain, own_ik, &map);
+    }
+}
+
+pub fn record_asset_notice_acked(
+    services: &AppServices,
+    chain: &str,
+    own_ik: &str,
+    txid: &str,
+    sender_ik: &str,
+) -> bool {
+    let needle = txid.trim().to_ascii_lowercase();
+    let sender_low = sender_ik.trim().to_ascii_lowercase();
+    let now = now_ms();
+    let mut matched_recipient = false;
+    let mut map = load_asset_notice_map(services, chain, own_ik);
+    if let Some(entry) = map.get_mut(&needle) {
+        if entry.recipient_identity_key.eq_ignore_ascii_case(&sender_low) {
+            entry.recipient_acked_at_ms = Some(now);
+            entry.status = "acked".into();
+            entry.next_retry_at_ms = None;
+            entry.last_error = None;
+            if entry.delivered_at_ms.is_none() {
+                entry.delivered_at_ms = Some(now);
+            }
+            matched_recipient = true;
+            persist_asset_notice_map(services, chain, own_ik, &map);
+        }
+    }
+    if !matched_recipient {
+        // Backfill meta row for legacy BSV/1Sat notices sent before asset-notices.v1 existed.
+        if let Some(pay) = load_brc29_payment_notice(services, chain, own_ik, &needle) {
+            if pay.recipient_identity_key.eq_ignore_ascii_case(&sender_low) {
+                upsert_asset_notice(
+                    services,
+                    chain,
+                    own_ik,
+                    StoredAssetNotice {
+                        txid: needle.clone(),
+                        kind: "bsv".into(),
+                        box_name: "inbox".into(),
+                        recipient_identity_key: pay.recipient_identity_key.clone(),
+                        messagebox: pay.messagebox.clone(),
+                        label: format!("{} sats", pay.satoshis),
+                        status: "acked".into(),
+                        created_at_ms: pay.created_at_ms,
+                        delivered_at_ms: pay.delivered_at_ms.or(Some(now)),
+                        recipient_acked_at_ms: Some(now),
+                        attempts: 0,
+                        next_retry_at_ms: None,
+                        last_error: None,
+                        auto_resent_after_delivery: false,
+                        wire_body: None,
+                    },
+                );
+                matched_recipient = true;
+            }
+        } else if let Some(item) = load_brc29_item_notice(services, chain, own_ik, &needle) {
+            if item.recipient_identity_key.eq_ignore_ascii_case(&sender_low) {
+                let label = item
+                    .items
+                    .first()
+                    .map(|it| format!("{} (1Sat)", it.name))
+                    .unwrap_or_else(|| "Collectable (1Sat)".into());
+                upsert_asset_notice(
+                    services,
+                    chain,
+                    own_ik,
+                    StoredAssetNotice {
+                        txid: needle.clone(),
+                        kind: "1sat".into(),
+                        box_name: "inbox".into(),
+                        recipient_identity_key: item.recipient_identity_key.clone(),
+                        messagebox: item.messagebox.clone(),
+                        label,
+                        status: "acked".into(),
+                        created_at_ms: item.created_at_ms,
+                        delivered_at_ms: item.delivered_at_ms.or(Some(now)),
+                        recipient_acked_at_ms: Some(now),
+                        attempts: 0,
+                        next_retry_at_ms: None,
+                        last_error: None,
+                        auto_resent_after_delivery: false,
+                        wire_body: None,
+                    },
+                );
+                matched_recipient = true;
+            }
+        }
+    }
+    matched_recipient
+}
+
+/// Send an authenticated encrypted delivery receipt to the sender's `inbox`
+/// (never `bnt`, so legacy BNT pollers never quarantine unknown receipt shapes).
+pub(crate) async fn send_delivery_receipt(
+    services: &AppServices,
+    root: &SecretKeyBytes,
+    recipient_ik: &str,
+    txid: &str,
+    kind: &str,
+) -> bool {
+    if services.is_network_disabled() {
+        return false;
+    }
+    let peer = recipient_ik.trim().to_ascii_lowercase();
+    let tx_low = txid.trim().to_ascii_lowercase();
+    if peer.len() != 66 || tx_low.len() != 64 {
+        return false;
+    }
+    let wire = json!({
+        "v": 1,
+        "t": DELIVERY_RECEIPT_TYPE,
+        "txid": tx_low,
+        "kind": kind,
+    })
+    .to_string();
+    let Ok(sealed) = seal_peer_message(root, &peer, &wire, &iso_utc_from_ms(now_ms())) else {
+        return false;
+    };
+    let Ok(client) = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+    else {
+        return false;
+    };
+    let fallback = default_messagebox_base(services);
+    let base_url = resolve_peer_messagebox_base_for_recipient(services, &client, None, &peer, &fallback).await;
+    let sent = send_message(&client, &base_url, root, &peer, "inbox", &sealed).await;
+    if !sent && base_url != fallback {
+        return send_message(&client, &fallback, root, &peer, "inbox", &sealed).await;
+    }
+    sent
+}
+
+fn parse_delivery_receipt(inner: &str) -> Option<(String, String)> {
+    let val: Value = serde_json::from_str(inner.trim()).ok()?;
+    if val.get("t").and_then(Value::as_str) != Some(DELIVERY_RECEIPT_TYPE) {
+        return None;
+    }
+    let txid = val
+        .get("txid")
+        .and_then(Value::as_str)?
+        .trim()
+        .to_ascii_lowercase();
+    if txid.len() != 64 || !txid.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let kind = val
+        .get("kind")
+        .and_then(Value::as_str)
+        .unwrap_or("bsv")
+        .trim()
+        .to_ascii_lowercase();
+    Some((txid, kind))
+}
+
+/// Deliver a stored `bnt`, `ipt`, or `coin` outbound notice with peer messagebox lookup,
+/// fallback host retry, and durable status/backoff updates.
+pub async fn deliver_stored_asset_notice(
+    services: &AppServices,
+    sender_root: &SecretKeyBytes,
+    chain: &str,
+    own_ik: &str,
+    notice: &StoredAssetNotice,
+    mark_auto_resent: bool,
+) -> bool {
+    if services.is_network_disabled() {
+        return false;
+    }
+    let Some(ref wire) = notice.wire_body else {
+        return false;
+    };
+    let Ok(sealed) = seal_peer_message(
+        sender_root,
+        &notice.recipient_identity_key,
+        wire,
+        &iso_utc_from_ms(now_ms()),
+    ) else {
+        record_asset_notice_failure(services, chain, own_ik, &notice.txid, "seal failed", now_ms());
+        return false;
+    };
+    let Ok(client) = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+    else {
+        return false;
+    };
+    let fallback = default_messagebox_base(services);
+    let base_url = resolve_peer_messagebox_base_for_recipient(
+        services,
+        &client,
+        notice.messagebox.as_deref(),
+        &notice.recipient_identity_key,
+        &fallback,
+    )
+    .await;
+    let mut ok = send_message(
+        &client,
+        &base_url,
+        sender_root,
+        &notice.recipient_identity_key,
+        &notice.box_name,
+        &sealed,
+    )
+    .await;
+    if !ok && base_url != fallback {
+        ok = send_message(
+            &client,
+            &fallback,
+            sender_root,
+            &notice.recipient_identity_key,
+            &notice.box_name,
+            &sealed,
+        )
+        .await;
+    }
+    if ok {
+        record_asset_notice_delivered(services, chain, own_ik, &notice.txid, mark_auto_resent);
+        return true;
+    }
+    record_asset_notice_failure(
+        services,
+        chain,
+        own_ik,
+        &notice.txid,
+        "messagebox delivery failed",
+        now_ms(),
+    );
+    false
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InboundBrc29Payment {
     pub txid: String,
@@ -2102,12 +2544,37 @@ pub fn save_brc29_payment_notice(
     mut notice: StoredPeerBrc29Notice,
 ) {
     notice.txid = notice.txid.trim().to_ascii_lowercase();
+    let txid_saved = notice.txid.clone();
     let recipient_ik = notice.recipient_identity_key.trim().to_ascii_lowercase();
     let mut map = load_notice_map(services, chain, own_ik);
     map.insert(notice.txid.clone(), notice);
     persist_notice_map(services, chain, own_ik, &map);
     if !recipient_ik.is_empty() {
         crate::native_services::invalidate_viewed_readonly_snapshot_cache(chain, &recipient_ik);
+    }
+    if let Some(saved) = map.get(&txid_saved) {
+        upsert_asset_notice(
+            services,
+            chain,
+            own_ik,
+            StoredAssetNotice {
+                txid: saved.txid.clone(),
+                kind: "bsv".into(),
+                box_name: "inbox".into(),
+                recipient_identity_key: saved.recipient_identity_key.clone(),
+                messagebox: saved.messagebox.clone(),
+                label: format!("{} sats", saved.satoshis),
+                status: saved.status.clone(),
+                created_at_ms: saved.created_at_ms,
+                delivered_at_ms: saved.delivered_at_ms,
+                recipient_acked_at_ms: None,
+                attempts: 0,
+                next_retry_at_ms: None,
+                last_error: None,
+                auto_resent_after_delivery: false,
+                wire_body: None,
+            },
+        );
     }
 }
 
@@ -2197,6 +2664,7 @@ struct JournalOwedOutput {
     payee: String,
     prefix: String,
     suffix: String,
+    asset_kind: Option<String>,
     beef_bytes: Option<Vec<u8>>,
 }
 
@@ -2245,6 +2713,11 @@ fn collect_owed_journal_outputs(
             continue;
         };
         let satoshis = entry.get("sats").and_then(Value::as_u64).unwrap_or(0);
+        let asset_kind = entry
+            .get("assetKind")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
         let beef_bytes = entry
             .get("beef")
             .and_then(Value::as_str)
@@ -2259,6 +2732,7 @@ fn collect_owed_journal_outputs(
             payee,
             prefix: prefix.to_string(),
             suffix: suffix.to_string(),
+            asset_kind,
             beef_bytes,
         });
     }
@@ -2581,10 +3055,37 @@ pub async fn resend_brc29_payment_notice(
             item_notice.items.len()
         ));
     }
+    if let Some(asset_notice) = load_asset_notice(services, &summary.chain, &summary.identity_key, &txid) {
+        if asset_notice.wire_body.is_some() {
+            let ok = deliver_stored_asset_notice(
+                services,
+                deriver.root_key(),
+                &summary.chain,
+                &summary.identity_key,
+                &asset_notice,
+                true,
+            )
+            .await;
+            if !ok {
+                return Err(format!(
+                    "Failed to deliver {} notice to recipient messagebox (network or auth error).",
+                    asset_notice.kind.to_ascii_uppercase()
+                ));
+            }
+            return Ok(format!(
+                "Resent {} notice for {short_tx}… ({}).",
+                asset_notice.kind.to_ascii_uppercase(),
+                asset_notice.label
+            ));
+        }
+    }
     let journal_entries =
         collect_owed_journal_outputs_for_txid(services, &summary.chain, &summary.identity_key, &txid);
     if !journal_entries.is_empty() {
-        if journal_entries.iter().all(|e| e.satoshis == 1) {
+        let is_items = journal_entries
+            .iter()
+            .all(|e| e.asset_kind.as_deref() == Some("1sat") || (e.asset_kind.is_none() && e.satoshis == 1));
+        if is_items {
             let payee = journal_entries[0].payee.clone();
             let items: Vec<StoredPeerItemOutput> = journal_entries
                 .iter()
@@ -2843,6 +3344,76 @@ impl AppServices {
             return Vec::new();
         };
         list_brc29_payment_notices(self, &summary.chain, &summary.identity_key)
+    }
+
+    /// List all outbound asset notices (BSV, 1Sat items, BNT, IPT, Coin) newest first,
+    /// merging unified `asset-notices.v1` with any legacy BRC-29 payment/item rows.
+    pub fn list_outbound_asset_notices(&self) -> Vec<OutboundNoticeRow> {
+        let Some(summary) = self.current_session_summary() else {
+            return Vec::new();
+        };
+        let mut by_tx: HashMap<String, OutboundNoticeRow> = HashMap::new();
+        for n in load_asset_notice_map(self, &summary.chain, &summary.identity_key).into_values() {
+            by_tx.insert(
+                n.txid.clone(),
+                OutboundNoticeRow {
+                    txid: n.txid,
+                    kind: n.kind,
+                    label: n.label,
+                    status: n.status,
+                    created_at_ms: n.created_at_ms,
+                    delivered_at_ms: n.delivered_at_ms,
+                    recipient_acked_at_ms: n.recipient_acked_at_ms,
+                    attempts: n.attempts,
+                    last_error: n.last_error,
+                },
+            );
+        }
+        for pay in list_brc29_payment_notices(self, &summary.chain, &summary.identity_key) {
+            by_tx.entry(pay.txid.clone()).or_insert_with(|| OutboundNoticeRow {
+                txid: pay.txid,
+                kind: "bsv".into(),
+                label: format!("{} sats", pay.satoshis),
+                status: pay.status,
+                created_at_ms: pay.created_at_ms,
+                delivered_at_ms: pay.delivered_at_ms,
+                recipient_acked_at_ms: None,
+                attempts: 0,
+                last_error: None,
+            });
+        }
+        for item in load_item_notice_map(self, &summary.chain, &summary.identity_key).into_values() {
+            let label = item
+                .items
+                .first()
+                .map(|it| format!("{} (1Sat)", it.name))
+                .unwrap_or_else(|| "Collectable (1Sat)".into());
+            by_tx.entry(item.txid.clone()).or_insert_with(|| OutboundNoticeRow {
+                txid: item.txid,
+                kind: "1sat".into(),
+                label,
+                status: item.status,
+                created_at_ms: item.created_at_ms,
+                delivered_at_ms: item.delivered_at_ms,
+                recipient_acked_at_ms: None,
+                attempts: 0,
+                last_error: None,
+            });
+        }
+        let mut rows: Vec<OutboundNoticeRow> = by_tx.into_values().collect();
+        rows.sort_by(|a, b| b.created_at_ms.cmp(&a.created_at_ms));
+        rows
+    }
+
+    /// Lookup delivery/ACK status for a single outgoing transaction ID.
+    pub fn outbound_notice_status_for_tx(&self, raw_txid: &str) -> Option<OutboundNoticeRow> {
+        let needle = raw_txid.trim().to_ascii_lowercase();
+        if needle.len() != 64 {
+            return None;
+        }
+        self.list_outbound_asset_notices()
+            .into_iter()
+            .find(|row| row.txid == needle)
     }
 
     /// Export non-secret BRC-29 derivation metadata for an outbound payment or collectable
@@ -3301,6 +3872,9 @@ pub fn mark_brc29_payment_notice_status(
         entry.status = status.to_string();
         if status == "delivered" {
             entry.delivered_at_ms = Some(now_ms());
+            record_asset_notice_delivered(services, chain, own_ik, &needle, false);
+        } else if status == "void" {
+            record_asset_notice_void(services, chain, own_ik, &needle);
         }
         persist_notice_map(services, chain, own_ik, &map);
     }
@@ -4120,6 +4694,7 @@ pub async fn flush_pending_brc29_payment_notices_with_options(
             .map(|e| format!("{}.{}", e.txid, e.vout))
             .collect();
 
+        let asset_meta_map = load_asset_notice_map(services, &chain, &account_ik);
         let pending: Vec<(StoredPeerBrc29Notice, bool)> =
             load_notice_map(services, &chain, &account_ik)
                 .into_values()
@@ -4127,11 +4702,19 @@ pub async fn flush_pending_brc29_payment_notices_with_options(
                     if n.status == "void" {
                         return None;
                     }
-                    let op = format!("{}.{}", n.txid.trim().to_ascii_lowercase(), n.output_index);
+                    let tx_low = n.txid.trim().to_ascii_lowercase();
+                    let meta = asset_meta_map.get(&tx_low);
+                    if meta.is_some_and(|m| m.recipient_acked_at_ms.is_some() || m.status == "acked") {
+                        return None;
+                    }
+                    let op = format!("{tx_low}.{}", n.output_index);
                     let unconfirmed_historical =
                         n.status != "pending" && (n.delivered_at_ms.is_none() || owed_ops.contains(&op));
-                    if n.status == "pending" || unconfirmed_historical {
-                        Some((n, unconfirmed_historical))
+                    let unacked_24h = n.delivered_at_ms.is_some_and(|d| {
+                        now.saturating_sub(d) >= UNACKED_AUTO_RESEND_DELAY_MS
+                    }) && !meta.is_some_and(|m| m.auto_resent_after_delivery);
+                    if n.status == "pending" || unconfirmed_historical || unacked_24h {
+                        Some((n, unconfirmed_historical || unacked_24h))
                     } else {
                         None
                     }
@@ -4144,12 +4727,61 @@ pub async fn flush_pending_brc29_payment_notices_with_options(
                     if n.status == "void" {
                         return false;
                     }
+                    let tx_low = n.txid.trim().to_ascii_lowercase();
+                    let meta = asset_meta_map.get(&tx_low);
+                    if meta.is_some_and(|m| m.recipient_acked_at_ms.is_some() || m.status == "acked") {
+                        return false;
+                    }
                     let any_owed = n.items.iter().any(|it| {
-                        owed_ops.contains(&format!("{}.{}", n.txid.trim().to_ascii_lowercase(), it.vout))
+                        owed_ops.contains(&format!("{tx_low}.{}", it.vout))
                     });
-                    n.status == "pending" || n.delivered_at_ms.is_none() || any_owed
+                    let unacked_24h = n.delivered_at_ms.is_some_and(|d| {
+                        now.saturating_sub(d) >= UNACKED_AUTO_RESEND_DELAY_MS
+                    }) && !meta.is_some_and(|m| m.auto_resent_after_delivery);
+                    n.status == "pending" || n.delivered_at_ms.is_none() || any_owed || unacked_24h
                 })
                 .collect();
+
+        let pending_asset_notices: Vec<(StoredAssetNotice, bool)> =
+            load_asset_notice_map(services, &chain, &account_ik)
+                .into_values()
+                .filter_map(|n| {
+                    if n.wire_body.is_none() || n.status == "void" || n.status == "acked" || n.recipient_acked_at_ms.is_some() {
+                        return None;
+                    }
+                    if n.status == "pending" || n.delivered_at_ms.is_none() {
+                        let due = n.next_retry_at_ms.map(|t| now >= t).unwrap_or(true);
+                        if force_retry || due {
+                            return Some((n, false));
+                        }
+                        return None;
+                    }
+                    // Once HTTP 2xx succeeded without recipient ACK, allow at most ONE gentle
+                    // auto-resend after 24 h so legacy wallets that don't emit receipts aren't spammed.
+                    if !n.auto_resent_after_delivery {
+                        if let Some(del_ms) = n.delivered_at_ms {
+                            if now.saturating_sub(del_ms) >= UNACKED_AUTO_RESEND_DELAY_MS {
+                                return Some((n, true));
+                            }
+                        }
+                    }
+                    None
+                })
+                .collect();
+        for (asset_notice, mark_auto_resent) in pending_asset_notices {
+            if deliver_stored_asset_notice(
+                services,
+                &root,
+                &chain,
+                &account_ik,
+                &asset_notice,
+                mark_auto_resent,
+            )
+            .await
+            {
+                delivered += 1;
+            }
+        }
 
         // Group any remaining unsettled `owed` journal entries whose txid is not in either map.
         let mut covered_txids: HashSet<String> = HashSet::new();
@@ -4241,11 +4873,13 @@ pub async fn flush_pending_brc29_payment_notices_with_options(
                     &notice.txid,
                     notice.output_index,
                 );
+                record_asset_notice_delivered(services, &chain, &account_ik, &notice.txid, force_resend);
                 clear_brc29_retry_backoff(&chain, &account_ik, "pay", &notice.txid);
                 delivered += 1;
             } else {
                 let (attempts, delay_ms) =
                     record_brc29_retry_failure(&chain, &account_ik, "pay", &notice.txid, now);
+                let _ = record_asset_notice_failure(services, &chain, &account_ik, &notice.txid, "messagebox delivery failed", now);
                 services.host_log.append(
                     "warn",
                     "brc29-notice",
@@ -4314,10 +4948,12 @@ pub async fn flush_pending_brc29_payment_notices_with_options(
                     );
                 }
                 clear_brc29_retry_backoff(&chain, &account_ik, "item", &notice.txid);
+                record_asset_notice_delivered(services, &chain, &account_ik, &notice.txid, notice.delivered_at_ms.is_some());
                 delivered += 1;
             } else {
                 let (attempts, delay_ms) =
                     record_brc29_retry_failure(&chain, &account_ik, "item", &notice.txid, now);
+                let _ = record_asset_notice_failure(services, &chain, &account_ik, &notice.txid, "messagebox delivery failed", now);
                 services.host_log.append(
                     "warn",
                     "brc29-notice",
@@ -4359,7 +4995,9 @@ pub async fn flush_pending_brc29_payment_notices_with_options(
                 .filter(|(k, _)| k == "beef")
                 .map(|(_, b)| b)
                 .or_else(|| entries.iter().find_map(|e| e.beef_bytes.clone()));
-            let is_items = entries.iter().all(|e| e.satoshis == 1);
+            let is_items = entries
+                .iter()
+                .all(|e| e.asset_kind.as_deref() == Some("1sat") || (e.asset_kind.is_none() && e.satoshis == 1));
             if is_items {
                 let payee = entries[0].payee.clone();
                 let items: Vec<StoredPeerItemOutput> = entries
@@ -5261,6 +5899,38 @@ async fn poll_active_account_brc29_inbox_inner(
                 }
                 continue;
             }
+            if let Some((acked_txid, _kind)) = parse_delivery_receipt(&inner) {
+                if record_asset_notice_acked(
+                    services,
+                    &summary.chain,
+                    &summary.identity_key,
+                    &acked_txid,
+                    &sender,
+                ) {
+                    // Settle any matching notice_journal outputs for the acked tx.
+                    for entry in collect_owed_journal_outputs_for_txid(
+                        services,
+                        &summary.chain,
+                        &summary.identity_key,
+                        &acked_txid,
+                    ) {
+                        crate::native_services::settle_journal_notice(
+                            services,
+                            &summary.chain,
+                            &summary.identity_key,
+                            &acked_txid,
+                            entry.vout,
+                        );
+                    }
+                    clear_brc29_retry_backoff(&summary.chain, &summary.identity_key, "pay", &acked_txid);
+                    clear_brc29_retry_backoff(&summary.chain, &summary.identity_key, "item", &acked_txid);
+                    services.bump_patch();
+                }
+                if let Some(id) = msg_id {
+                    ack_ids.push(id);
+                }
+                continue;
+            }
             if let Some(payment) = parse_inbound_brc29_payment(&inner) {
                 match ingest_inbound_brc29_payment(services, &summary, &deriver, &sender, &payment, broadcast_unconfirmed)
                     .await
@@ -5269,6 +5939,7 @@ async fn poll_active_account_brc29_inbox_inner(
                         if newly_added {
                             remote_ingested += 1;
                         }
+                        let _ = send_delivery_receipt(services, root, &sender, &payment.txid, "bsv").await;
                         if let Some(id) = msg_id {
                             ack_ids.push(id);
                         }
@@ -5301,6 +5972,7 @@ async fn poll_active_account_brc29_inbox_inner(
                         if newly_added > 0 {
                             remote_ingested += newly_added;
                         }
+                        let _ = send_delivery_receipt(services, root, &sender, &item_tx.txid, "1sat").await;
                         if let Some(id) = msg_id {
                             ack_ids.push(id);
                         }
@@ -5698,6 +6370,19 @@ pub async fn poll_active_account_bnt_inbox(services: &AppServices) -> usize {
                 if newly_added {
                     ingested += 1;
                 }
+                if !is_handle_delivery {
+                    if let Some(txid) = serde_json::from_str::<Value>(&inner)
+                        .ok()
+                        .and_then(|v| {
+                            v.get("proof")
+                                .and_then(|p| p.get("subject"))
+                                .and_then(Value::as_str)
+                                .map(ToString::to_string)
+                        })
+                    {
+                        let _ = send_delivery_receipt(services, root, &sender, &txid, "bnt").await;
+                    }
+                }
                 if let Some(id) = msg_id {
                     remove_quarantined_bnt_message(services, &summary, &id);
                     ack_ids.push(id);
@@ -5937,9 +6622,39 @@ pub fn save_brc29_item_notice(
     mut notice: StoredPeerItemNotice,
 ) {
     notice.txid = notice.txid.trim().to_ascii_lowercase();
+    let txid_saved = notice.txid.clone();
     let mut map = load_item_notice_map(services, chain, own_ik);
     map.insert(notice.txid.clone(), notice);
     persist_item_notice_map(services, chain, own_ik, &map);
+    if let Some(saved) = map.get(&txid_saved) {
+        let label = saved
+            .items
+            .first()
+            .map(|it| format!("{} (1Sat)", it.name))
+            .unwrap_or_else(|| "Collectable (1Sat)".into());
+        upsert_asset_notice(
+            services,
+            chain,
+            own_ik,
+            StoredAssetNotice {
+                txid: saved.txid.clone(),
+                kind: "1sat".into(),
+                box_name: "inbox".into(),
+                recipient_identity_key: saved.recipient_identity_key.clone(),
+                messagebox: saved.messagebox.clone(),
+                label,
+                status: saved.status.clone(),
+                created_at_ms: saved.created_at_ms,
+                delivered_at_ms: saved.delivered_at_ms,
+                recipient_acked_at_ms: None,
+                attempts: 0,
+                next_retry_at_ms: None,
+                last_error: None,
+                auto_resent_after_delivery: false,
+                wire_body: None,
+            },
+        );
+    }
 }
 
 pub fn load_brc29_item_notice(
@@ -5965,6 +6680,9 @@ pub fn mark_brc29_item_notice_status(
         entry.status = status.to_string();
         if status == "delivered" {
             entry.delivered_at_ms = Some(now_ms());
+            record_asset_notice_delivered(services, chain, own_ik, &needle, false);
+        } else if status == "void" {
+            record_asset_notice_void(services, chain, own_ik, &needle);
         }
         persist_item_notice_map(services, chain, own_ik, &map);
     }

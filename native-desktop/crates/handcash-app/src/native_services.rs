@@ -4222,7 +4222,38 @@ pub fn journal_owed_notice(
     suffix: &str,
     atomic_beef_b64: Option<&str>,
 ) -> bool {
-    let op = format!("{}.{vout}", txid.trim().to_ascii_lowercase());
+    journal_owed_notice_typed(
+        services,
+        chain,
+        identity_key,
+        txid,
+        vout,
+        satoshis,
+        payee,
+        prefix,
+        suffix,
+        atomic_beef_b64,
+        None,
+    )
+}
+
+/// Record an owed outbound notice with an explicit asset `kind` (e.g. `"bsv"` or `"1sat"`)
+/// so orphan recovery does not need to guess from `satoshis == 1`.
+#[allow(clippy::too_many_arguments)]
+pub fn journal_owed_notice_typed(
+    services: &AppServices,
+    chain: &str,
+    identity_key: &str,
+    txid: &str,
+    vout: u32,
+    satoshis: u64,
+    payee: &str,
+    prefix: &str,
+    suffix: &str,
+    atomic_beef_b64: Option<&str>,
+    kind: Option<&str>,
+) -> bool {
+    let op = format!("{txid}.{vout}", txid = txid.trim().to_ascii_lowercase());
     let mut obj = serde_json::Map::new();
     obj.insert("k".into(), json!("owed"));
     obj.insert("op".into(), json!(op));
@@ -4230,6 +4261,9 @@ pub fn journal_owed_notice(
     obj.insert("payee".into(), json!(payee));
     obj.insert("prefix".into(), json!(prefix));
     obj.insert("suffix".into(), json!(suffix));
+    if let Some(kind_str) = kind.map(str::trim).filter(|s| !s.is_empty()) {
+        obj.insert("assetKind".into(), json!(kind_str));
+    }
     if let Some(beef) = atomic_beef_b64 {
         if !beef.is_empty() && beef.len() <= 200_000 {
             obj.insert("beef".into(), json!(beef));

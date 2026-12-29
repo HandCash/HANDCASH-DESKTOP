@@ -141,6 +141,7 @@ pub const RUST_STORAGE_REGISTRY: &[RustStorageEntry] = &[
     entry("handcash.ipt.beacons.v1", Account, ChainIngest, Rederivable("BRC-253 on-chain issuer beacons discovered from chain")),
     entry("handcash.brc29.notices.v1", Account, LocalState, Rederivable("Reopened from notice-journal owed entries and SQLite transactions")),
     entry("handcash.brc29.item-notices.v1", Account, LocalState, Rederivable("Rebuilt from 1sat basket remittance and inbound messagebox deliveries")),
+    entry("handcash.asset-notices.v1", Account, LocalState, Rederivable("Outbound BNT/IPT/coin notice queue with durable retry and recipient ACK state")),
     entry("handcash.brc100.originSpendLedger.v1:", Account, LocalState, Rederivable("Rebuilt from SQLite transaction records and app origin spend history")),
     entry("handcash.evidence.certificates.v1", Account, BalanceView, Rederivable("Evidence export projection derived from SQLite certificates")),
     entry("handcash.evidence.holdings.v1", Account, BalanceView, Rederivable("Evidence export projection derived from SQLite UTXOs and items")),

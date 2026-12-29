@@ -1044,18 +1044,47 @@ fn project_child(
                     }
                     if let Some(ref txid) = row.txid {
                         b.p(panel).inline_style("font-size:12px;opacity:0.8;").text(format!("txid: {txid}"));
+                        let outbound_notice = vm.services.outbound_notice_status_for_tx(txid);
+                        if let Some(ref notice_row) = outbound_notice {
+                            if !notice_row.is_void() {
+                                b.p(panel)
+                                    .attr("data-aeon-part", "tx-notice-status")
+                                    .inline_style("font-size:12px;opacity:0.85;margin-top:4px;")
+                                    .text(format!("Delivery: {}", notice_row.status_label()));
+                            }
+                        }
+                        let can_resend_notice = outbound_notice
+                            .as_ref()
+                            .is_some_and(|n| !n.is_void() && !n.is_acked());
                         let can_cpfp = crate::activity_display::activity_can_cpfp(row, meta);
                         let has_cpfp_anchor = can_cpfp && vm.services.can_cpfp_tx(txid);
                         let can_rebroadcast = crate::ui::activity::activity_can_rebroadcast(row, meta);
-                        if can_cpfp || can_rebroadcast {
+                        if can_cpfp || can_rebroadcast || can_resend_notice {
                             let btn_row = b
                                 .div(panel)
                                 .inline_style("display:flex;flex-wrap:wrap;gap:8px;margin-top:8px;")
                                 .finish();
+                            if can_resend_notice {
+                                let mut resend_btn = b
+                                    .button(btn_row)
+                                    .class("btn btn-primary")
+                                    .attr("data-aeon-part", "tx-resend-notice-btn")
+                                    .clickable()
+                                    .text(if vm.settings_sub.resend_busy {
+                                        "Resending…"
+                                    } else {
+                                        "Resend notice"
+                                    });
+                                if vm.settings_sub.resend_busy {
+                                    resend_btn = resend_btn.attr("disabled", "true");
+                                }
+                                let resend_id = resend_btn.finish();
+                                actions.on_click(resend_id, TreeAction::ResendBrc29Notice(txid.clone()));
+                            }
                             if has_cpfp_anchor {
                                 let cpfp_btn = b
                                     .button(btn_row)
-                                    .class("btn btn-primary")
+                                    .class(if can_resend_notice { "btn btn-ghost" } else { "btn btn-primary" })
                                     .attr("data-aeon-part", "tx-cpfp-btn")
                                     .clickable()
                                     .text("Speed up (CPFP)")
@@ -1065,12 +1094,19 @@ fn project_child(
                             if can_rebroadcast {
                                 let retry_btn = b
                                     .button(btn_row)
-                                    .class(if has_cpfp_anchor { "btn btn-ghost" } else { "btn btn-primary" })
+                                    .class(if has_cpfp_anchor || can_resend_notice { "btn btn-ghost" } else { "btn btn-primary" })
                                     .attr("data-aeon-part", "tx-rebroadcast-btn")
                                     .clickable()
                                     .text("Retry broadcast now")
                                     .finish();
                                 actions.on_click(retry_btn, TreeAction::RebroadcastTx(txid.clone()));
+                            }
+                            if can_resend_notice {
+                                if let Some(ref msg) = vm.settings_sub.resend_status {
+                                    b.p(panel)
+                                        .inline_style("font-size:12px;opacity:0.8;margin-top:4px;")
+                                        .text(msg.clone());
+                                }
                             }
                             if can_cpfp && !has_cpfp_anchor {
                                 b.p(panel)

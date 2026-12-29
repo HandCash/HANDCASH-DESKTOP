@@ -5649,16 +5649,53 @@ fn deliver_bnt_transfer_to_peer_box(
     if !atomic_beef.is_empty() && atomic_beef.len() <= 220_000 {
         wire["beef"] = Value::String(BASE64.encode(atomic_beef));
     }
+    let wire_str = wire.to_string();
+    let label = deploy
+        .fields
+        .sym
+        .as_deref()
+        .or(deploy.fields.name.as_deref())
+        .unwrap_or("BNT asset");
+    crate::messagebox::upsert_asset_notice(
+        services,
+        &summary.chain,
+        &summary.identity_key,
+        crate::messagebox::StoredAssetNotice {
+            txid: subject_txid.to_ascii_lowercase(),
+            kind: "bnt".into(),
+            box_name: crate::messagebox::BNT_BOX.into(),
+            recipient_identity_key: recipient_ik.to_ascii_lowercase(),
+            messagebox: None,
+            label: format!("{label} (BNT)"),
+            status: "pending".into(),
+            created_at_ms: now_ms(),
+            delivered_at_ms: None,
+            recipient_acked_at_ms: None,
+            attempts: 0,
+            next_retry_at_ms: None,
+            last_error: None,
+            auto_resent_after_delivery: false,
+            wire_body: Some(wire_str.clone()),
+        },
+    );
     let fallback = crate::messagebox::default_messagebox_base(services);
     let Ok(sealed) = crate::messagebox::seal_peer_message(
         deriver.root_key(),
         recipient_ik,
-        &wire.to_string(),
+        &wire_str,
         &crate::messagebox::iso_utc_from_ms(now_ms()),
     ) else {
+        let _ = crate::messagebox::record_asset_notice_failure(
+            services,
+            &summary.chain,
+            &summary.identity_key,
+            subject_txid,
+            "seal failed",
+            now_ms(),
+        );
         return false;
     };
-    services.engine.runtime_handle().block_on(async {
+    let ok = services.engine.runtime_handle().block_on(async {
         let Ok(client) = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(10))
             .build()
@@ -5674,7 +5711,26 @@ fn deliver_bnt_transfer_to_peer_box(
             &sealed,
         )
         .await
-    })
+    });
+    if ok {
+        crate::messagebox::record_asset_notice_delivered(
+            services,
+            &summary.chain,
+            &summary.identity_key,
+            subject_txid,
+            false,
+        );
+    } else {
+        let _ = crate::messagebox::record_asset_notice_failure(
+            services,
+            &summary.chain,
+            &summary.identity_key,
+            subject_txid,
+            "messagebox delivery failed",
+            now_ms(),
+        );
+    }
+    ok
 }
 
 fn resolve_burn_target(

@@ -9887,7 +9887,7 @@ impl AppServices {
                 );
                 // Journal owed BRC-29 payment notice for displaced-holder handover (`HC-S19-04`).
                 let atomic_beef_b64 = base64::engine::general_purpose::STANDARD.encode(&res.atomic_beef);
-                crate::native_services::journal_owed_notice(
+                crate::native_services::journal_owed_notice_typed(
                     self,
                     &summary.chain,
                     &summary.identity_key,
@@ -9898,6 +9898,7 @@ impl AppServices {
                     &notice.derivation_prefix,
                     &notice.derivation_suffix,
                     Some(&atomic_beef_b64),
+                    Some("bsv"),
                 );
                 if crate::messagebox::deliver_brc29_payment_notice(
                     self,
@@ -10317,7 +10318,7 @@ impl AppServices {
             // Journal owed BRC-29 item transfer notices for displaced-holder handover (`HC-S19-04`).
             let atomic_beef_b64 = base64::engine::general_purpose::STANDARD.encode(&res.atomic_beef);
             for item_out in &notice.items {
-                crate::native_services::journal_owed_notice(
+                crate::native_services::journal_owed_notice_typed(
                     self,
                     &summary.chain,
                     &summary.identity_key,
@@ -10328,6 +10329,7 @@ impl AppServices {
                     &item_out.derivation_prefix,
                     &item_out.derivation_suffix,
                     Some(&atomic_beef_b64),
+                    Some("1sat"),
                 );
             }
             if crate::messagebox::deliver_brc29_item_notice(
