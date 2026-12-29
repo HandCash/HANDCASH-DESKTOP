@@ -7232,6 +7232,7 @@ mod tests {
                 "holding": { "kind": "elsewhere", "seq": 2, "deviceId": "other-device" }
             })
             .to_string(),
+            false,
         );
         let sync_res = ensure_send_allowed_sync(&svc);
         if svc.active_account_spend_refusal().is_some() {
