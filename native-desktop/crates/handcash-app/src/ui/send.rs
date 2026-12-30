@@ -239,7 +239,9 @@ pub fn SendPanel(
         parse_amount_to_units(&raw_amount, coin, current_unit, fiat_code, &fx_rates)
     };
     let held_units = if is_bsv {
-        snap.balance.spendable_sats
+        snap.balance
+            .spendable_sats
+            .saturating_add(snap.balance.pending_change_sats)
     } else {
         snap.held_coins.units(coin).unwrap_or(0)
     };
@@ -340,7 +342,9 @@ pub fn SendPanel(
             .iter()
             .map(|&c| {
                 let u = if c == MarketCoin::Bsv {
-                    snap.balance.spendable_sats
+                    snap.balance
+                        .spendable_sats
+                        .saturating_add(snap.balance.pending_change_sats)
                 } else {
                     snap.held_coins.units(c).unwrap_or(0)
                 };
@@ -363,7 +367,11 @@ pub fn SendPanel(
             value: "bsv".into(),
             name: "Bitcoin SV".into(),
             sym: "BSV".into(),
-            detail: Some(format_bsv(snap.balance.spendable_sats)),
+            detail: Some(format_bsv(
+                snap.balance
+                    .spendable_sats
+                    .saturating_add(snap.balance.pending_change_sats),
+            )),
             disabled: false,
         }]
     };
@@ -540,7 +548,10 @@ pub fn SendPanel(
                                     handcash_engine::send::DEFAULT_SAT_PER_KB,
                                 );
                                 let total = units.saturating_add(fee);
-                                let held = svc_review.read_snapshot().balance.spendable_sats;
+                                let bal = svc_review.read_snapshot().balance;
+                                let held = bal
+                                    .spendable_sats
+                                    .saturating_add(bal.pending_change_sats);
                                 if total > held {
                                     send_chart.send(SendEvent::Review);
                                     send_chart.send(SendEvent::Fail {
