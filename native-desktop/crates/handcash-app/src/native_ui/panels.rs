@@ -430,7 +430,7 @@ pub fn project_collectables_section(
                 "No collectables match that search.".to_string()
             });
     } else {
-        let by_outpoint: HashMap<&str, &&crate::state::ItemCardRow> = filtered
+        let by_outpoint: HashMap<&str, &&handcash_storage::ItemCardRow> = filtered
             .iter()
             .map(|it| (it.outpoint.as_str(), it))
             .collect();
@@ -557,7 +557,7 @@ pub fn project_collectables_section(
                                                         b.section(content)
                                                             .class("collect-nested-collection")
                                                             .children(|b, nsec| {
-                                                                b.h4(nsec)
+                                                                b.h3(nsec)
                                                                     .class("collect-section-title collect-nested-title")
                                                                     .text(col_label);
                                                                 render_item_grid(b, nsec, &col.items, actions);
@@ -568,7 +568,7 @@ pub fn project_collectables_section(
                                                             .class("collect-nested-collection")
                                                             .children(|b, nsec| {
                                                                 if !shelf.collections.is_empty() {
-                                                                    b.h4(nsec)
+                                                                    b.h3(nsec)
                                                                         .class("collect-section-title collect-nested-title")
                                                                         .text("Uncollected");
                                                                 }

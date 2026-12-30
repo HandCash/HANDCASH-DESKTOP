@@ -3316,6 +3316,7 @@ pub async fn resend_brc29_payment_notice(
     }
     let journal_entries =
         collect_owed_journal_outputs_for_txid(services, &summary.chain, &summary.identity_key, &txid);
+    let atomic_beef = item_proof.await;
     if let Some(mut asset_notice) = load_asset_notice(services, &summary.chain, &summary.identity_key, &txid) {
         if asset_notice.wire_body.is_none() && matches!(asset_notice.kind.as_str(), "bnt" | "ipt") {
             if let (Some(ref beef), Some(first)) = (atomic_beef.as_deref(), journal_entries.first()) {
@@ -3463,7 +3464,7 @@ pub async fn resend_brc29_payment_notice(
                 &summary.chain,
                 &summary.identity_key,
                 &item_notice,
-                item_proof.await.as_deref(),
+                atomic_beef.as_deref(),
             )
             .await;
             if !ok {
@@ -5537,7 +5538,7 @@ pub async fn flush_pending_brc29_payment_notices_with_options(
                     &notice.txid,
                     notice.output_index,
                 );
-                record_asset_notice_delivered(services, &chain, &account_ik, &notice.txid, force_resend);
+                record_asset_notice_delivered(services, &chain, &account_ik, &notice.txid, force_retry);
                 clear_brc29_retry_backoff(&chain, &account_ik, "pay", &notice.txid);
                 delivered += 1;
             } else {
