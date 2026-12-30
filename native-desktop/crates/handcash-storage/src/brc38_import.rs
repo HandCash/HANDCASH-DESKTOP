@@ -991,6 +991,7 @@ pub fn import_brc38_json_authenticated(
                                 )
                             ) THEN 'spent'
                             WHEN utxos.state IN ('reserved', 'quarantined', 'double_spent', 'reorg_orphaned') AND excluded.state != 'spent' THEN utxos.state
+                            WHEN utxos.state = 'unconfirmed_change' AND excluded.state = 'spent' AND excluded.spent_by_txid IS NULL THEN utxos.state
                             ELSE excluded.state
                         END,
                         derivation_json = CASE
@@ -1755,6 +1756,76 @@ mod tests {
         assert_eq!(title, "Coffee for Bob");
         assert_eq!(counterparty.as_deref(), Some("$bob"));
         assert_eq!(app_origin.as_deref(), Some("https://app.example"));
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn brc38_merge_protects_unconfirmed_change_without_spent_by() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("hc-brc38-unconf-chg-{nanos}.sqlite3"));
+        let store = AccountStore::open(&path, 2).unwrap();
+        let txid = "88".repeat(32);
+        let spender_txid = "99".repeat(32);
+        let op = format!("{txid}.0");
+
+        // Initial import marks change output on signed tx as unconfirmed_change.
+        let initial_doc = serde_json::json!({
+            "brc": 38,
+            "schema": "brc-38",
+            "tables": {
+                "outputBaskets": [{ "basketId": 1, "name": "default" }],
+                "transactions": [{ "transactionId": 1, "txid": txid, "status": "unproven", "satoshis": 5000 }],
+                "outputs": [{ "outputId": 1, "transactionId": 1, "vout": 0, "satoshis": 5000, "basketId": 1, "spendable": false, "change": true }]
+            }
+        });
+        import_brc38_json(&store, &initial_doc.to_string(), 1_000).unwrap();
+        let st: String = store.with_writer(|conn| {
+            conn.query_row("SELECT state FROM utxos WHERE outpoint = ?1", [&op], |r| r.get(0))
+                .map_err(Into::into)
+        }).unwrap();
+        assert_eq!(st, "unconfirmed_change");
+
+        // A stale/incomplete row with spendable=false and no spentBy must not overwrite to spent.
+        let stale_doc = serde_json::json!({
+            "brc": 38,
+            "schema": "brc-38",
+            "tables": {
+                "outputBaskets": [{ "basketId": 1, "name": "default" }],
+                "transactions": [{ "transactionId": 1, "txid": txid, "status": "completed", "satoshis": 5000 }],
+                "outputs": [{ "outputId": 1, "transactionId": 1, "vout": 0, "satoshis": 5000, "basketId": 1, "spendable": false, "change": true }]
+            }
+        });
+        import_brc38_json(&store, &stale_doc.to_string(), 2_000).unwrap();
+        let st: String = store.with_writer(|conn| {
+            conn.query_row("SELECT state FROM utxos WHERE outpoint = ?1", [&op], |r| r.get(0))
+                .map_err(Into::into)
+        }).unwrap();
+        assert_eq!(st, "unconfirmed_change");
+
+        // A real spend with a valid spent_by_txid must still transition to spent.
+        let spent_doc = serde_json::json!({
+            "brc": 38,
+            "schema": "brc-38",
+            "tables": {
+                "outputBaskets": [{ "basketId": 1, "name": "default" }],
+                "transactions": [
+                    { "transactionId": 1, "txid": txid, "status": "completed", "satoshis": 5000 },
+                    { "transactionId": 2, "txid": spender_txid, "status": "completed", "satoshis": -5000 }
+                ],
+                "outputs": [{ "outputId": 1, "transactionId": 1, "vout": 0, "satoshis": 5000, "basketId": 1, "spendable": false, "change": true, "spentBy": 2 }]
+            }
+        });
+        import_brc38_json(&store, &spent_doc.to_string(), 3_000).unwrap();
+        let (st, sb): (String, Option<String>) = store.with_writer(|conn| {
+            conn.query_row("SELECT state, spent_by_txid FROM utxos WHERE outpoint = ?1", [&op], |r| Ok((r.get(0)?, r.get(1)?)))
+                .map_err(Into::into)
+        }).unwrap();
+        assert_eq!(st, "spent");
+        assert_eq!(sb.as_deref(), Some(spender_txid.as_str()));
 
         let _ = std::fs::remove_file(&path);
     }

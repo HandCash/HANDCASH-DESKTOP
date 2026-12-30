@@ -2086,6 +2086,7 @@ pub fn parse_brc38_readonly_snapshot(json: &str, _chain: &str) -> Result<WalletS
     }
 
     let mut txid_by_row_id: HashMap<i64, String> = HashMap::new();
+    let mut tx_status_by_row_id: HashMap<i64, &'static str> = HashMap::new();
     let mut activity = Vec::new();
     if let Some(rows) = tables.get("transactions").and_then(Value::as_array) {
         for (idx, row) in rows.iter().enumerate() {
@@ -2097,9 +2098,6 @@ pub fn parse_brc38_readonly_snapshot(json: &str, _chain: &str) -> Result<WalletS
             if txid.is_empty() {
                 continue;
             }
-            if row_id > 0 {
-                txid_by_row_id.insert(row_id, txid.clone());
-            }
             let raw_status = row.get("status").and_then(Value::as_str).unwrap_or("unproven");
             let proven = row
                 .get("provenTxId")
@@ -2107,11 +2105,15 @@ pub fn parse_brc38_readonly_snapshot(json: &str, _chain: &str) -> Result<WalletS
                 .is_some_and(|id| proven_ids.contains(&id));
             let status = if proven || raw_status == "completed" {
                 "mined"
-            } else if raw_status == "failed" {
+            } else if raw_status == "failed" || raw_status == "abandoned" {
                 "abandoned"
             } else {
                 "signed"
             };
+            if row_id > 0 {
+                txid_by_row_id.insert(row_id, txid.clone());
+                tx_status_by_row_id.insert(row_id, status);
+            }
             let is_outgoing = row.get("isOutgoing").and_then(Value::as_bool).unwrap_or(false);
             let satoshis = row.get("satoshis").and_then(Value::as_i64).unwrap_or(0);
             let title = row
@@ -2146,6 +2148,7 @@ pub fn parse_brc38_readonly_snapshot(json: &str, _chain: &str) -> Result<WalletS
     activity.truncate(100);
 
     let mut spendable_sats: u64 = 0;
+    let mut pending_change_sats: u64 = 0;
     let mut spendable_utxo_count: u64 = 0;
     let mut items: Vec<ItemCardRow> = Vec::new();
     let mut item_art: HashMap<String, Arc<str>> = HashMap::new();
@@ -2155,11 +2158,25 @@ pub fn parse_brc38_readonly_snapshot(json: &str, _chain: &str) -> Result<WalletS
         for (idx, row) in rows.iter().enumerate() {
             let spendable = row.get("spendable").and_then(Value::as_bool).unwrap_or(false)
                 || row.get("spendable").and_then(Value::as_i64) == Some(1);
-            let spent_by = row.get("spentBy").and_then(Value::as_i64);
-            if !spendable || spent_by.is_some() {
+            let is_change = row.get("change").and_then(Value::as_bool).unwrap_or(false)
+                || row.get("change").and_then(Value::as_i64) == Some(1);
+            let spent_by = row
+                .get("spentBy")
+                .and_then(Value::as_i64)
+                .filter(|&id| id > 0)
+                .filter(|id| tx_status_by_row_id.get(id).copied() != Some("abandoned"));
+            let tx_row_id = row.get("transactionId").and_then(Value::as_i64).unwrap_or(0);
+            let creator_status = tx_status_by_row_id
+                .get(&tx_row_id)
+                .copied()
+                .unwrap_or("mined");
+            let is_pending_change = !spendable
+                && is_change
+                && spent_by.is_none()
+                && creator_status != "abandoned";
+            if (!spendable && !is_pending_change) || spent_by.is_some() {
                 continue;
             }
-            let tx_row_id = row.get("transactionId").and_then(Value::as_i64).unwrap_or(0);
             let Some(txid) = row
                 .get("txid")
                 .and_then(Value::as_str)
@@ -2178,9 +2195,13 @@ pub fn parse_brc38_readonly_snapshot(json: &str, _chain: &str) -> Result<WalletS
                 .unwrap_or_else(|| "default".into());
 
             if basket == "default" {
-                spendable_sats = spendable_sats.saturating_add(sats);
-                spendable_utxo_count += 1;
-            } else if matches!(basket.as_str(), "1sat" | "bntft" | "bntnft") {
+                if spendable {
+                    spendable_sats = spendable_sats.saturating_add(sats);
+                    spendable_utxo_count += 1;
+                } else {
+                    pending_change_sats = pending_change_sats.saturating_add(sats);
+                }
+            } else if spendable && matches!(basket.as_str(), "1sat" | "bntft" | "bntnft") {
                 let outpoint = format!("{txid}.{vout}");
                 let mut origin_outpoint = outpoint.clone();
                 let mut name = format!("{basket} #{}", idx + 1);
@@ -2265,8 +2286,8 @@ pub fn parse_brc38_readonly_snapshot(json: &str, _chain: &str) -> Result<WalletS
     Ok(WalletSnapshot {
         balance: BalanceSummary {
             spendable_sats,
-            pending_change_sats: 0,
-            displayed_sats: spendable_sats,
+            pending_change_sats,
+            displayed_sats: spendable_sats.saturating_add(pending_change_sats),
             spendable_utxo_count,
             item_count: items_total,
             pending_ingestion_sats: 0,
@@ -13149,6 +13170,7 @@ impl AppServices {
                 Ok(())
             },
         );
+        self.schedule_account_metadata_sync();
         Ok(row)
     }
 

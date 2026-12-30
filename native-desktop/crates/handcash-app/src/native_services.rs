@@ -1036,7 +1036,7 @@ async fn upload_brc39_cloud_for_account_with_base(
             remote_exists: remote_non_empty,
             remote_bytes,
             local_looks_empty: local_outputs == 0 && act.total == 0,
-            local_spendable_sats: bal.spendable_sats,
+            local_spendable_sats: bal.displayed_sats,
             local_action_count: act.total,
             remote_spendable_sats: remote_sats,
             remote_action_count: remote_actions,
@@ -1051,7 +1051,7 @@ async fn upload_brc39_cloud_for_account_with_base(
             .unwrap_or_else(|| "Refused thin BRC-39 overwrite.".into()));
     }
     let put_client = shared_http_client()?;
-    let sats_str = bal.spendable_sats.to_string();
+    let sats_str = bal.displayed_sats.to_string();
     let act_str = act.total.to_string();
     let if_match_val = remote_etag.as_deref().unwrap_or("");
     // Bypass Vercel's 4.5 MB proxy payload limit directly to Cloudflare `brc-cloud` when
@@ -1169,7 +1169,7 @@ async fn upload_brc39_cloud_for_account_with_base(
     if !resp.status().is_success() {
         return Err(format!("Cloud backup server returned HTTP {status}"));
     }
-    record_history_backup_upload(services, chain, identity_key, ts, bal.spendable_sats, act.total)?;
+    record_history_backup_upload(services, chain, identity_key, ts, bal.displayed_sats, act.total)?;
     // Also replicate account-meta.json and vault-meta.json alongside wallet.brc39 so Settings
     // backup config, saved imports, accepted coins, and accounts travel with cloud backups.
     let meta_ctx = {
@@ -6799,6 +6799,30 @@ mod tests {
         assert_eq!(snap.balance.spendable_utxo_count, 3);
         assert!(snap.activity.iter().any(|a| a.txid.as_deref() == Some(root_p2pkh_tx.as_str())));
         assert!(snap.activity.iter().any(|a| a.txid.as_deref() == Some(brc29_tx.as_str()) && a.title == "From Wallet 3"));
+    }
+
+    #[test]
+    fn parse_brc38_readonly_snapshot_includes_unspent_change_for_live_txs() {
+        let live_tx = "11".repeat(32);
+        let failed_tx = "22".repeat(32);
+        let brc38 = json!({
+            "tables": {
+                "outputBaskets": [{ "basketId": 1, "name": "default" }],
+                "transactions": [
+                    { "transactionId": 1, "txid": live_tx, "status": "unproven", "isOutgoing": false, "satoshis": 12000 },
+                    { "transactionId": 2, "txid": failed_tx, "status": "failed", "isOutgoing": false, "satoshis": 9000 }
+                ],
+                "outputs": [
+                    { "transactionId": 1, "vout": 0, "basketId": 1, "satoshis": 12000, "spendable": false, "change": true },
+                    { "transactionId": 2, "vout": 0, "basketId": 1, "satoshis": 9000, "spendable": false, "change": true }
+                ]
+            }
+        }).to_string();
+        let snap = crate::state::parse_brc38_readonly_snapshot(&brc38, "main").unwrap();
+        assert_eq!(snap.balance.spendable_sats, 0);
+        assert_eq!(snap.balance.pending_change_sats, 12_000);
+        assert_eq!(snap.balance.displayed_sats, 12_000);
+        assert_eq!(snap.balance.spendable_utxo_count, 0);
     }
 
     #[test]
