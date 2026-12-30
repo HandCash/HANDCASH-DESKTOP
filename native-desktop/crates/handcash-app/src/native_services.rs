@@ -33,6 +33,77 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 // ---------------------------------------------------------------------------
+// Bidirectional cross-device protocol & backup version compatibility guard
+// ---------------------------------------------------------------------------
+
+/// Result of comparing a peer or backup record's protocol/format version
+/// against the range supported by this installation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VersionCompatError {
+    /// The remote peer or backup record is older than `local_min` — the other device must update.
+    RemoteTooOld {
+        remote: u64,
+        local_min: u64,
+    },
+    /// This installation is older than the remote version or the remote's required minimum — this device must update.
+    LocalTooOld {
+        local_max: u64,
+        required: u64,
+    },
+}
+
+impl VersionCompatError {
+    pub const fn error_code(self) -> &'static str {
+        match self {
+            Self::RemoteTooOld { .. } => "peer-outdated",
+            Self::LocalTooOld { .. } => "client-outdated",
+        }
+    }
+
+    pub fn message(self, surface: &str) -> String {
+        match self {
+            Self::RemoteTooOld { remote, local_min } => format!(
+                "Update the other device before proceeding: its {surface} version (v{remote}) is older than the minimum supported version (v{local_min})."
+            ),
+            Self::LocalTooOld { local_max, required } => format!(
+                "Update HandCash on this device before proceeding: the other device or backup requires {surface} v{required}, but this app only supports up to v{local_max}."
+            ),
+        }
+    }
+}
+
+/// Bidirectionally validate a peer/backup record version and optional peer-required
+/// minimum version against `[local_min, local_max]`.
+pub fn check_version_compat(
+    local_min: u64,
+    local_max: u64,
+    remote_version: u64,
+    remote_min_required: Option<u64>,
+) -> Result<(), VersionCompatError> {
+    if remote_version < local_min {
+        return Err(VersionCompatError::RemoteTooOld {
+            remote: remote_version,
+            local_min,
+        });
+    }
+    if remote_version > local_max {
+        return Err(VersionCompatError::LocalTooOld {
+            local_max,
+            required: remote_version,
+        });
+    }
+    if let Some(req) = remote_min_required {
+        if req > local_max {
+            return Err(VersionCompatError::LocalTooOld {
+                local_max,
+                required: req,
+            });
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
 // Support Log Upload (`src/wallet/logShip.ts` parity)
 // ---------------------------------------------------------------------------
 
@@ -4846,9 +4917,8 @@ pub fn open_journal(
     identity_key: &str,
     sealed: &SealedJournal,
 ) -> Result<Vec<serde_json::Value>, String> {
-    if sealed.v != 1 {
-        return Err("unsupported journal version".into());
-    }
+    crate::native_services::check_version_compat(1, 1, sealed.v as u64, None)
+        .map_err(|e| e.message("sync journal"))?;
     if !sealed.identity_key.eq_ignore_ascii_case(identity_key) {
         return Err("journal belongs to another identity".into());
     }

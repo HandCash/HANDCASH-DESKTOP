@@ -1775,7 +1775,9 @@ pub async fn fetch_head_pointer_with_base(
         .json()
         .await
         .map_err(|e| format!("wallet-head parse failed: {e}"))?;
-    if manifest.v != 1 || !manifest.identity_key.eq_ignore_ascii_case(&ik) {
+    crate::native_services::check_version_compat(1, 1, manifest.v as u64, None)
+        .map_err(|e| e.message("wallet head pointer"))?;
+    if !manifest.identity_key.eq_ignore_ascii_case(&ik) {
         return Ok(None);
     }
     Ok(Some((manifest, etag)))
@@ -2108,9 +2110,8 @@ pub fn import_account_metadata(
 ) -> Result<(AccountMetadataDocument, bool), String> {
     let ik = identity_key.trim().to_ascii_lowercase();
     let ch = if chain.trim().eq_ignore_ascii_case("test") { "test" } else { "main" };
-    if incoming.v != 1 {
-        return Err("unsupported account metadata version".into());
-    }
+    crate::native_services::check_version_compat(1, 1, incoming.v as u64, None)
+        .map_err(|e| e.message("account metadata"))?;
     if !incoming.identity_key.trim().eq_ignore_ascii_case(&ik) {
         return Err("account metadata belongs to another identity".into());
     }
@@ -2304,9 +2305,8 @@ pub fn import_vault_metadata(
 ) -> Result<(VaultMetadataDocument, bool), String> {
     let master = master_identity_key.trim().to_ascii_lowercase();
     let ch = if chain.trim().eq_ignore_ascii_case("test") { "test" } else { "main" };
-    if incoming.v != 1 {
-        return Err("unsupported vault metadata version".into());
-    }
+    crate::native_services::check_version_compat(1, 1, incoming.v as u64, None)
+        .map_err(|e| e.message("vault metadata"))?;
     if !incoming.master_identity_key.trim().eq_ignore_ascii_case(&master) {
         return Err("vault metadata belongs to another vault".into());
     }
@@ -2494,9 +2494,8 @@ fn open_payload<T: for<'de> Deserialize<'de>>(
     sealed: &SealedMetadataEnvelope,
 ) -> Result<T, String> {
     let ik = identity_key.trim().to_ascii_lowercase();
-    if sealed.v != 1 && sealed.v != 2 {
-        return Err("unsupported metadata envelope version".into());
-    }
+    crate::native_services::check_version_compat(1, 2, sealed.v as u64, None)
+        .map_err(|e| e.message("metadata envelope"))?;
     if !sealed.identity_key.trim().eq_ignore_ascii_case(&ik) {
         return Err("metadata envelope belongs to another identity".into());
     }
@@ -3749,5 +3748,43 @@ mod tests {
         let mut vault_v2_bad_root = vault_v2;
         vault_v2_bad_root.root = "2".repeat(64);
         assert!(open_vault_metadata(&key, &ik, &vault_v2_bad_root).is_err());
+    }
+
+    #[test]
+    fn metadata_version_guards_are_bidirectional() {
+        let key = SecretKeyBytes::from_bytes([0x66; 32]).unwrap();
+        let ik = key.public_key_hex().unwrap().to_ascii_lowercase();
+        let durable = temp_durable("meta-ver-bidir");
+
+        let mut acc_old = export_account_metadata(&durable, "main", 0, &ik);
+        acc_old.v = 0;
+        let err_old = import_account_metadata(&durable, "main", 0, &ik, &acc_old).unwrap_err();
+        assert!(err_old.contains("Update the other device"), "{err_old}");
+
+        let mut acc_new = export_account_metadata(&durable, "main", 0, &ik);
+        acc_new.v = 2;
+        let err_new = import_account_metadata(&durable, "main", 0, &ik, &acc_new).unwrap_err();
+        assert!(err_new.contains("Update HandCash on this device"), "{err_new}");
+
+        let mut vault_old = export_vault_metadata(&durable, &ik, "main");
+        vault_old.v = 0;
+        let err_v_old = import_vault_metadata(&durable, &ik, "main", &vault_old).unwrap_err();
+        assert!(err_v_old.contains("Update the other device"), "{err_v_old}");
+
+        let mut vault_new = export_vault_metadata(&durable, &ik, "main");
+        vault_new.v = 2;
+        let err_v_new = import_vault_metadata(&durable, &ik, "main", &vault_new).unwrap_err();
+        assert!(err_v_new.contains("Update HandCash on this device"), "{err_v_new}");
+
+        let acc_doc = export_account_metadata(&durable, "main", 0, &ik);
+        let mut env_old = seal_account_metadata(&key, &acc_doc).unwrap();
+        env_old.v = 0;
+        let err_e_old = open_account_metadata(&key, &ik, &env_old).unwrap_err();
+        assert!(err_e_old.contains("Update the other device"), "{err_e_old}");
+
+        let mut env_new = seal_account_metadata(&key, &acc_doc).unwrap();
+        env_new.v = 3;
+        let err_e_new = open_account_metadata(&key, &ik, &env_new).unwrap_err();
+        assert!(err_e_new.contains("Update HandCash on this device"), "{err_e_new}");
     }
 }

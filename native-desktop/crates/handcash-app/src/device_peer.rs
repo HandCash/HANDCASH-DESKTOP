@@ -1170,6 +1170,8 @@ pub fn handle_direct_device_peer_request(
         "/handcash-device/v1/health" => json!({
             "ok": true,
             "service": "handcash-device-peer",
+            "protocolVersion": DEVICE_PEER_PROTOCOL.0,
+            "minProtocolVersion": DEVICE_PEER_PROTOCOL.0,
             "deviceId": device_id,
             "identityKey": summary.identity_key,
             "label": format!("HandCash ({platform})"),
@@ -1211,6 +1213,7 @@ pub fn handle_direct_device_peer_request(
                 .and_then(Value::as_str);
             json!({
                 "v": 3,
+                "minVersion": 1,
                 "deviceId": device_id,
                 "identityKey": summary.identity_key,
                 "address": summary.address,

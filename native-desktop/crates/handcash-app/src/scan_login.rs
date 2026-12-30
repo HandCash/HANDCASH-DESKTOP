@@ -21,6 +21,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::watch;
 
 pub const SCAN_LOGIN_KIND: &str = "handcash-scan-login";
+pub const SCAN_LOGIN_PROTOCOL_VERSION: u64 = 1;
+pub const SCAN_LOGIN_MIN_PROTOCOL_VERSION: u64 = 1;
+pub const VAULT_TRANSFER_VERSION: u64 = 1;
 pub const SCAN_LOGIN_TTL_MS: i64 = 10 * 60_000;
 pub const SCAN_LOGIN_BOX: &str = "scan-login";
 pub const RELAY_POLL_MS: u64 = 1_500;
@@ -409,22 +412,53 @@ pub fn fresh_pairing_code() -> String {
     out
 }
 
-pub fn open_vault_transfer(sealed_b64: &str, login_key: &SecretKeyBytes) -> Result<VaultTransfer, String> {
+#[derive(Debug)]
+enum VaultTransferError {
+    VersionCompat(crate::native_services::VersionCompatError),
+    Invalid(String),
+}
+
+fn open_vault_transfer_checked(
+    sealed_b64: &str,
+    login_key: &SecretKeyBytes,
+) -> Result<VaultTransfer, VaultTransferError> {
     let ct = base64::engine::general_purpose::STANDARD
         .decode(sealed_b64.trim())
-        .map_err(|e| format!("invalid base64: {e}"))?;
-    let plain = brc78_decrypt(&ct, login_key).map_err(|e| format!("decrypt failed: {e}"))?;
-    let transfer: VaultTransfer =
-        serde_json::from_slice(&plain).map_err(|e| format!("invalid vault json: {e}"))?;
-    if transfer.v != 1
-        || transfer.kind != "handcash-brc250-vault"
-        || transfer.master.key_hex.trim().is_empty()
-    {
-        return Err("The approving device sent an invalid vault".into());
+        .map_err(|e| VaultTransferError::Invalid(format!("invalid base64: {e}")))?;
+    let plain = brc78_decrypt(&ct, login_key)
+        .map_err(|e| VaultTransferError::Invalid(format!("decrypt failed: {e}")))?;
+    let raw: Value = serde_json::from_slice(&plain)
+        .map_err(|e| VaultTransferError::Invalid(format!("invalid vault json: {e}")))?;
+    let transfer: VaultTransfer = serde_json::from_value(raw.clone())
+        .map_err(|e| VaultTransferError::Invalid(format!("invalid vault json: {e}")))?;
+    let remote_min_req = raw
+        .get("minVersion")
+        .or_else(|| raw.get("minProtocolVersion"))
+        .and_then(Value::as_u64);
+    crate::native_services::check_version_compat(
+        VAULT_TRANSFER_VERSION,
+        VAULT_TRANSFER_VERSION,
+        transfer.v as u64,
+        remote_min_req,
+    )
+    .map_err(VaultTransferError::VersionCompat)?;
+    if transfer.kind != "handcash-brc250-vault" || transfer.master.key_hex.trim().is_empty() {
+        return Err(VaultTransferError::Invalid(
+            "The approving device sent an invalid vault".into(),
+        ));
     }
     // Validate key format eagerly
-    let _ = transfer.to_vault_master()?;
+    let _ = transfer
+        .to_vault_master()
+        .map_err(VaultTransferError::Invalid)?;
     Ok(transfer)
+}
+
+pub fn open_vault_transfer(sealed_b64: &str, login_key: &SecretKeyBytes) -> Result<VaultTransfer, String> {
+    open_vault_transfer_checked(sealed_b64, login_key).map_err(|err| match err {
+        VaultTransferError::VersionCompat(vc) => vc.message("vault transfer"),
+        VaultTransferError::Invalid(msg) => msg,
+    })
 }
 
 fn reply(status: u16, body: Value) -> BridgeReply {
@@ -510,6 +544,42 @@ pub fn handle_scan_login_request_at(
             {
                 return reply(401, json!({ "error": "bad-proof" }));
             }
+            let peer_proto = body
+                .get("protocolVersion")
+                .or_else(|| body.get("v"))
+                .and_then(Value::as_u64);
+            let peer_min_proto = body
+                .get("minProtocolVersion")
+                .or_else(|| body.get("minVersion"))
+                .and_then(Value::as_u64);
+            if peer_proto.is_some() || peer_min_proto.is_some() {
+                let check_ver = peer_proto.unwrap_or(SCAN_LOGIN_PROTOCOL_VERSION);
+                if let Err(vc) = crate::native_services::check_version_compat(
+                    SCAN_LOGIN_MIN_PROTOCOL_VERSION,
+                    SCAN_LOGIN_PROTOCOL_VERSION,
+                    check_ver,
+                    peer_min_proto,
+                ) {
+                    let msg = vc.message("scan-login");
+                    live.done = true;
+                    released_lease = live.peer_lease.take();
+                    services
+                        .scan_login
+                        .phase_tx
+                        .send_replace(ScanLoginPhase::Error { message: msg.clone() });
+                    drop(guard);
+                    drop(released_lease);
+                    return reply(
+                        426,
+                        json!({
+                            "error": vc.error_code(),
+                            "message": msg,
+                            "supportedVersion": SCAN_LOGIN_PROTOCOL_VERSION,
+                            "minSupportedVersion": SCAN_LOGIN_MIN_PROTOCOL_VERSION,
+                        }),
+                    );
+                }
+            }
             if let Some(ref existing) = live.approver_key {
                 if existing != &approver_key {
                     return reply(409, json!({ "error": "already-paired" }));
@@ -540,6 +610,8 @@ pub fn handle_scan_login_request_at(
                     "label": live.payload.label,
                     "codeLength": PAIRING_CODE_LENGTH,
                     "receiptVersion": 1,
+                    "protocolVersion": SCAN_LOGIN_PROTOCOL_VERSION,
+                    "minProtocolVersion": SCAN_LOGIN_MIN_PROTOCOL_VERSION,
                 }),
             );
         }
@@ -638,9 +710,31 @@ pub fn handle_scan_login_request_at(
             {
                 return reply(401, json!({ "error": "bad-proof" }));
             }
-            let transfer = match open_vault_transfer(sealed, &live.key) {
+            let transfer = match open_vault_transfer_checked(sealed, &live.key) {
                 Ok(t) => t,
-                Err(_) => return reply(400, json!({ "error": "bad-vault" })),
+                Err(VaultTransferError::VersionCompat(vc)) => {
+                    let msg = vc.message("vault transfer");
+                    live.done = true;
+                    released_lease = live.peer_lease.take();
+                    services
+                        .scan_login
+                        .phase_tx
+                        .send_replace(ScanLoginPhase::Error { message: msg.clone() });
+                    drop(guard);
+                    drop(released_lease);
+                    return reply(
+                        426,
+                        json!({
+                            "error": vc.error_code(),
+                            "message": msg,
+                            "supportedVersion": VAULT_TRANSFER_VERSION,
+                            "minSupportedVersion": VAULT_TRANSFER_VERSION,
+                        }),
+                    );
+                }
+                Err(VaultTransferError::Invalid(_)) => {
+                    return reply(400, json!({ "error": "bad-vault" }));
+                }
             };
             if now_ms() >= live.payload.expires_at {
                 live.done = true;
@@ -1316,6 +1410,108 @@ mod tests {
         );
         assert_eq!(resp.status, 404);
         assert!(svc.load_vault_record().is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn scan_login_version_guard_is_bidirectional() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("hc-scan-login-ver-{nanos}"));
+        let svc = AppServices::open_in(dir.clone(), false).unwrap();
+        let approver = SecretKeyBytes::random();
+        let approver_ik = approver.public_key_hex().unwrap().to_ascii_lowercase();
+
+        // 1. Approver older than receiver minimum -> 426 peer-outdated.
+        let (_id, payload, _) = svc
+            .scan_login
+            .start_session(vec!["http://127.0.0.1:3340".into()], "Linux PC".into());
+        let proof = scan_login_proof(&payload.secret, "hello", &approver_ik).unwrap();
+        let r_old_peer = handle_scan_login_request(
+            &svc,
+            "POST",
+            "/handcash-device/v1/scan-login/hello",
+            &json!({
+                "approverKey": approver_ik,
+                "label": "Phone",
+                "proof": proof,
+                "protocolVersion": 0,
+            })
+            .to_string(),
+        );
+        assert_eq!(r_old_peer.status, 426);
+        assert!(r_old_peer.body.contains("peer-outdated"));
+        assert!(r_old_peer.body.contains("Update the other device"));
+
+        // 2. Receiver older than approver required version -> 426 client-outdated.
+        let (_id2, payload2, _) = svc
+            .scan_login
+            .start_session(vec!["http://127.0.0.1:3340".into()], "Linux PC".into());
+        let proof2 = scan_login_proof(&payload2.secret, "hello", &approver_ik).unwrap();
+        let r_old_local = handle_scan_login_request(
+            &svc,
+            "POST",
+            "/handcash-device/v1/scan-login/hello",
+            &json!({
+                "approverKey": approver_ik,
+                "label": "Phone",
+                "proof": proof2,
+                "protocolVersion": 2,
+                "minProtocolVersion": 2,
+            })
+            .to_string(),
+        );
+        assert_eq!(r_old_local.status, 426);
+        assert!(r_old_local.body.contains("client-outdated"));
+        assert!(r_old_local.body.contains("Update HandCash on this device"));
+        match svc.scan_login.current_phase() {
+            ScanLoginPhase::Error { message } => {
+                assert!(message.contains("Update HandCash on this device"));
+            }
+            other => panic!("expected Error phase, got {other:?}"),
+        }
+
+        // 3. Vault transfer version check is bidirectional (v0 and v2).
+        let (_id3, payload3, _) = svc
+            .scan_login
+            .start_session(vec!["http://127.0.0.1:3340".into()], "Linux PC".into());
+        let login_key = {
+            let mut guard = svc.scan_login.inner.lock().unwrap();
+            let live = guard.as_mut().unwrap();
+            live.approver_key = Some(approver_ik.clone());
+            live.confirmed = true;
+            live.key.clone()
+        };
+        let login_pub = login_key.public_key_hex().unwrap().to_ascii_lowercase();
+        let bad_payload = json!({
+            "v": 2,
+            "kind": "handcash-brc250-vault",
+            "master": { "keyHex": SecretKeyBytes::random().to_hex() },
+        });
+        let ct = handcash_primitives::keys::brc78_encrypt(
+            &serde_json::to_vec(&bad_payload).unwrap(),
+            &approver,
+            &login_pub,
+        )
+        .unwrap();
+        let sealed = base64::engine::general_purpose::STANDARD.encode(ct);
+        let v_proof = scan_login_proof(&payload3.secret, "vault", &sha256_hex(&sealed)).unwrap();
+        let r_vault = handle_scan_login_request(
+            &svc,
+            "POST",
+            "/handcash-device/v1/scan-login/vault",
+            &json!({
+                "approverKey": approver_ik,
+                "sealedVault": sealed,
+                "proof": v_proof,
+            })
+            .to_string(),
+        );
+        assert_eq!(r_vault.status, 426);
+        assert!(r_vault.body.contains("client-outdated"));
+        assert!(r_vault.body.contains("Update HandCash on this device"));
         let _ = std::fs::remove_dir_all(dir);
     }
 }

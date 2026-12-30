@@ -13588,6 +13588,7 @@ impl AppServices {
         Some(
             serde_json::json!({
                 "v": 3,
+                "minVersion": 1,
                 "identityKey": sum.identity_key,
                 "address": sum.address,
                 "deviceId": device_id,
@@ -13606,9 +13607,12 @@ impl AppServices {
         let v: Value = serde_json::from_str(raw.trim())
             .map_err(|_| "Pair code must be a HandCash device QR JSON.".to_string())?;
         let ver = v.get("v").and_then(Value::as_u64).unwrap_or(0);
-        if !matches!(ver, 1..=3) {
-            return Err("Unsupported pair payload version.".into());
-        }
+        let min_req = v
+            .get("minVersion")
+            .or_else(|| v.get("minProtocolVersion"))
+            .and_then(Value::as_u64);
+        crate::native_services::check_version_compat(1, 3, ver, min_req)
+            .map_err(|e| e.message("device pairing"))?;
         let ik = v
             .get("identityKey")
             .and_then(Value::as_str)
