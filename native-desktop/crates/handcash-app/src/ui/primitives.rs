@@ -4,7 +4,7 @@
 //! `ProfileIdenticon.tsx`, and `ProfileAvatar.tsx`.
 
 use dioxus::prelude::*;
-use sha2::{Digest, Sha256};
+use sha2::Sha256;
 
 // ---------------------------------------------------------------------------
 // LoadingSpinner

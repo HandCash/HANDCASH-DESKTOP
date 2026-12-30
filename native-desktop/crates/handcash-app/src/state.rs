@@ -226,7 +226,7 @@ pub const ACCOUNT_HYDRATED_PREFIX: &str = "handcash.account-hydrated.v1:";
 /// Persisted hydration state for an account's local BRC-39 history on this device.
 /// Replaces legacy bare timestamp / `pending:` / `empty:` string markers while keeping
 /// the same durable key prefix and lazily migrating old entries on read.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AccountHydrationState {
     NeedsHistory,
@@ -236,7 +236,7 @@ pub enum AccountHydrationState {
     ConfirmedEmpty,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AccountHydrationRecord {
     pub state: AccountHydrationState,

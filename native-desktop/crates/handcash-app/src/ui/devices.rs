@@ -63,7 +63,7 @@ pub fn QrScanner(
                     variant: button::ButtonVariant::Ghost,
                     class: "btn btn-ghost",
                     onclick: move |_| { crate::sound::click();
-                        let mut scanner = scanner;
+                        let scanner = scanner;
                         spawn(async move {
                             match crate::native_media_auth::scan_qr_from_file_or_clipboard_async().await {
                                 Ok(decoded) => {
