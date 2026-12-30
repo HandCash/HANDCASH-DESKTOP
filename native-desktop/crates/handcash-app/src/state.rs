@@ -8317,7 +8317,7 @@ impl AppServices {
                             .ok()
                             .flatten()
                             .filter(|(k, _)| k == "beef")
-                            .map(|(_, b)| b);
+                            .and_then(|(_, bytes)| crate::messagebox::notice_atomic_beef(&notice.txid, bytes));
                         if self.engine.block_on(
                             crate::messagebox::deliver_brc29_payment_notice(
                                 self,
