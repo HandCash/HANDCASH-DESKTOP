@@ -335,6 +335,14 @@ fn osc_sample(kind: OscillatorKind, phase: f64) -> f64 {
 
 /// Synthesize a 44.1 kHz 16-bit mono PCM WAV buffer for `kind`.
 pub fn synthesize_wav(kind: WalletSound) -> Vec<u8> {
+    synthesize_wav_with_gain(kind, 1.0)
+}
+
+/// Synthesize a 44.1 kHz 16-bit mono PCM WAV buffer for `kind` with a linear
+/// `gain_scale` multiplier (clamped to `[-1.0, 1.0]` to avoid clipping).
+/// Mobile hosts pass a boost so subtle desktop tones remain audible on phone speakers.
+pub fn synthesize_wav_with_gain(kind: WalletSound, gain_scale: f64) -> Vec<u8> {
+    let scale = gain_scale.max(0.0);
     let tones = kind.pattern();
     let total_secs = tones
         .iter()
@@ -349,7 +357,7 @@ pub fn synthesize_wav(kind: WalletSound) -> Vec<u8> {
         let end_frame = (start_frame + dur_frames).min(total_frames);
         let attack = ATTACK_SECS.min(tone.duration * 0.5).max(0.001);
         let decay = (tone.duration - attack).max(0.001);
-        let peak = tone.gain.max(ENV_FLOOR);
+        let peak = (tone.gain * scale).min(0.95).max(ENV_FLOOR);
         let tail_fade = 0.002_f64.min(tone.duration * 0.25);
 
         for (i, frame) in (start_frame..end_frame).enumerate() {
@@ -519,6 +527,22 @@ mod tests {
                 .any(|c| i16::from_le_bytes([c[0], c[1]]) != 0);
             assert!(non_zero, "wav should not be silent for {:?}", kind);
         }
+    }
+
+    #[test]
+    fn gain_scale_boosts_mobile_wav_without_clipping() {
+        let peak = |wav: &[u8]| {
+            wav[44..]
+                .chunks_exact(2)
+                .map(|c| i16::from_le_bytes([c[0], c[1]]).unsigned_abs())
+                .max()
+                .unwrap_or(0)
+        };
+        let base = synthesize_wav(WalletSound::Soft);
+        let boosted = synthesize_wav_with_gain(WalletSound::Soft, 6.0);
+        assert_eq!(base.len(), boosted.len());
+        assert!(peak(&boosted) > peak(&base) * 4);
+        assert!(peak(&boosted) < i16::MAX as u16);
     }
 
     #[test]

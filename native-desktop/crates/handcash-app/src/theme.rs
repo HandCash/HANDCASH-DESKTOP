@@ -1745,30 +1745,28 @@ textarea,
   .wallet-nav-bar {{
     display: flex !important;
     flex: 0 0 auto;
-    width: 100%;
-    margin: 0;
-    box-sizing: border-box;
-    background-color: var(--wallet-nav-unselected);
-    border-top: var(--hc-border-w) solid var(--hc-border);
+    width: auto;
+    margin: 0 8px 8px;
   }}
   .wallet-nav-bar-track {{
     display: flex;
     flex-direction: row;
     align-items: stretch;
     width: 100%;
-    min-height: 48px;
-    border-radius: 0;
+    min-height: 56px;
+    border-radius: var(--wallet-nav-pill-radius);
     overflow: hidden;
   }}
   .wallet-nav-bar-track .wallet-nav-tab {{
     flex: 1 1 0;
     min-width: 0;
+    min-height: 52px;
     display: inline-flex;
     flex-direction: column;
     align-items: center;
     justify-content: center;
     gap: 2px;
-    padding: 4px 2px;
+    padding: 6px 2px;
     border: 0;
     font-size: 11px;
     font-weight: 600;

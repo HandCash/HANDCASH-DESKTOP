@@ -674,17 +674,26 @@ pub mod jni_bridge {
                 return;
             };
             let Ok(jslug) = env.new_string(slug) else {
+                if env.exception_check().unwrap_or(false) {
+                    let _ = env.exception_clear();
+                }
                 return;
             };
             let Ok(jwav) = env.byte_array_from_slice(wav_bytes) else {
+                if env.exception_check().unwrap_or(false) {
+                    let _ = env.exception_clear();
+                }
                 return;
             };
-            let _ = env.call_method(
+            let res = env.call_method(
                 self.host_ref.as_obj(),
                 "playSfx",
                 "(Ljava/lang/String;[B)V",
                 &[JValue::Object(&jslug), JValue::Object(&jwav)],
             );
+            if res.is_err() || env.exception_check().unwrap_or(false) {
+                let _ = env.exception_clear();
+            }
         }
     }
 }

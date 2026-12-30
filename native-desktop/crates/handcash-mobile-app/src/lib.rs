@@ -293,9 +293,11 @@ mod android_entry {
         handcash_platform::register_clipboard(clipboard.clone() as Arc<dyn Clipboard>);
         handcash_platform::register_file_dialogs(file_dialogs.clone() as Arc<dyn FileDialogs>);
         handcash_app::sound::register_platform_player(Arc::new(move |kind| {
-            let wav = handcash_app::sound::synthesize_wav(kind);
+            // Boost subtle desktop SFX (-28 dBFS) so SoundPool playback is clearly audible on phone speakers.
+            let wav = handcash_app::sound::synthesize_wav_with_gain(kind, 6.0);
             sound_player.play(kind.slug(), &wav);
         }));
+        log_info("[handcash-mobile] registered Android SoundPool SFX player");
         aeon_native::set_clipboard_provider(Arc::new(
             handcash_app::platform::PlatformClipboardProvider,
         ));
