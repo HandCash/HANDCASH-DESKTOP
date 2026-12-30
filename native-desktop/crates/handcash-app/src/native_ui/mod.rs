@@ -1007,7 +1007,9 @@ impl HandCashTreeApp {
     fn start_unlocked_background_services(&self) {
         if let Some(ref svc) = self.services {
             svc.spawn_holding_service();
-            svc.spawn_poll_brc29_inbox();
+            if svc.has_persisted_local_state() {
+                svc.spawn_poll_brc29_inbox();
+            }
             svc.spawn_recompose_if_empty(false);
         }
     }

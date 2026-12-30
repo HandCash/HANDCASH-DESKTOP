@@ -11590,16 +11590,19 @@ impl AppServices {
         let Some(summary) = self.current_session_summary() else {
             return false;
         };
+        let hydrated_key = format!("{ACCOUNT_HYDRATED_PREFIX}{}", summary.account_id);
+        if let Some(marker) = self.durable.get(&hydrated_key) {
+            if marker.starts_with("pending:") {
+                return false;
+            }
+            if self.brc39_archive.list_identity(&summary.identity_key).is_empty() {
+                return true;
+            }
+        }
         if self
             .engine
             .has_wallet_state(&summary.account_id, summary.generation)
             .unwrap_or(false)
-        {
-            return true;
-        }
-        let hydrated_key = format!("{ACCOUNT_HYDRATED_PREFIX}{}", summary.account_id);
-        if self.durable.get(&hydrated_key).is_some()
-            && self.brc39_archive.list_identity(&summary.identity_key).is_empty()
         {
             return true;
         }
@@ -11610,6 +11613,13 @@ impl AppServices {
     pub fn mark_account_hydrated(&self, account_id: &str) {
         let key = format!("{ACCOUNT_HYDRATED_PREFIX}{account_id}");
         let _ = self.durable.set(&key, &now_ms().to_string(), false);
+    }
+
+    /// Record that local SQLite may only hold partial post-error chain/inbox rows because
+    /// cloud BRC-39 restore failed during recompose; next unlock retries a merge-only pull.
+    pub fn mark_account_history_pending(&self, account_id: &str) {
+        let key = format!("{ACCOUNT_HYDRATED_PREFIX}{account_id}");
+        let _ = self.durable.set(&key, &format!("pending:{}", now_ms()), false);
     }
 
     pub fn mark_account_confirmed_empty(&self, account_id: &str) {
@@ -11764,12 +11774,17 @@ impl AppServices {
                                 .has_wallet_state(target_acct_id, target_gen)
                                 .unwrap_or(false);
                             let confirmed_empty_cloud = msg.contains("HTTP 404");
-                            let history_errored = msg.contains("cloud history error:")
-                                || msg.contains("local archive error:")
-                                || (!confirmed_empty_cloud && msg.contains("local history ("));
-                            if has_state {
+                            let history_skipped_by_policy = msg.contains("Cloud history backup is disabled")
+                                || msg.contains("Network access is disabled");
+                            let history_errored = !history_skipped_by_policy
+                                && (msg.contains("cloud history error:")
+                                    || msg.contains("local archive error:")
+                                    || (!confirmed_empty_cloud && msg.contains("local history (")));
+                            if history_errored {
+                                svc.mark_account_history_pending(target_acct_id);
+                            } else if has_state {
                                 svc.mark_account_hydrated(target_acct_id);
-                            } else if confirmed_empty_cloud && !history_errored {
+                            } else if confirmed_empty_cloud {
                                 svc.mark_account_confirmed_empty(target_acct_id);
                             }
                         }
@@ -11821,12 +11836,17 @@ impl AppServices {
                                 .has_wallet_state(&expected_account_id, expected_generation)
                                 .unwrap_or(false);
                             let confirmed_empty_cloud = msg.contains("HTTP 404");
-                            let history_errored = msg.contains("cloud history error:")
-                                || msg.contains("local archive error:")
-                                || (!confirmed_empty_cloud && msg.contains("local history ("));
-                            if has_state {
+                            let history_skipped_by_policy = msg.contains("Cloud history backup is disabled")
+                                || msg.contains("Network access is disabled");
+                            let history_errored = !history_skipped_by_policy
+                                && (msg.contains("cloud history error:")
+                                    || msg.contains("local archive error:")
+                                    || (!confirmed_empty_cloud && msg.contains("local history (")));
+                            if history_errored {
+                                svc.mark_account_history_pending(&expected_account_id);
+                            } else if has_state {
                                 svc.mark_account_hydrated(&expected_account_id);
-                            } else if confirmed_empty_cloud && !history_errored {
+                            } else if confirmed_empty_cloud {
                                 svc.mark_account_confirmed_empty(&expected_account_id);
                             }
                         }
