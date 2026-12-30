@@ -420,6 +420,20 @@ impl AccountStore {
                 [],
             );
         }
+        // Heal any unspent change outputs regressed to `unconfirmed_change` while their
+        // creating transaction is already `mined` (e.g. from older stale BRC-38 merges).
+        let _ = writer.execute(
+            "UPDATE utxos
+             SET state = 'spendable'
+             WHERE state = 'unconfirmed_change'
+               AND spent_by_txid IS NULL
+               AND EXISTS (
+                   SELECT 1 FROM transactions t
+                   WHERE lower(t.txid) = lower(utxos.txid)
+                     AND lower(t.status) = 'mined'
+               )",
+            [],
+        );
 
         #[cfg(unix)]
         {
@@ -7260,6 +7274,58 @@ mod tests {
         let ordered = store.list_unproven_items(5).unwrap();
         let prefixes: Vec<&str> = ordered.iter().map(|r| &r.outpoint[..4]).collect();
         assert_eq!(prefixes, vec!["bbbb", "cccc", "dddd", "aaaa", "eeee"]);
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+    }
+
+    #[test]
+    fn open_repairs_mined_unconfirmed_change_outputs() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("hc-repair-mined-chg-{nanos}.sqlite3"));
+        let tx_mined = "11".repeat(32);
+        let op_mined = format!("{tx_mined}.0");
+        let tx_unmined = "22".repeat(32);
+        let op_unmined = format!("{tx_unmined}.0");
+        {
+            let store = AccountStore::open(&path, 1).unwrap();
+            store
+                .with_writer(|conn| {
+                    conn.execute(
+                        "INSERT INTO transactions (txid, status, is_outgoing, satoshis, description, created_at_ms, updated_at_ms)
+                         VALUES (?1, 'mined', 1, -100, 'mined tx', 1000, 1000),
+                                (?2, 'seen', 1, -100, 'seen tx', 1001, 1001)",
+                        params![tx_mined, tx_unmined],
+                    )?;
+                    conn.execute(
+                        "INSERT INTO utxos (outpoint, txid, vout, satoshis, basket, state, is_change, created_at_ms, updated_at_ms)
+                         VALUES (?1, ?2, 0, 5000, 'default', 'unconfirmed_change', 1, 1000, 1000),
+                                (?3, ?4, 0, 6000, 'default', 'unconfirmed_change', 1, 1001, 1001)",
+                        params![op_mined, tx_mined, op_unmined, tx_unmined],
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+        }
+        let reopened = AccountStore::open(&path, 1).unwrap();
+        let st_mined: String = reopened
+            .with_writer(|conn| {
+                conn.query_row("SELECT state FROM utxos WHERE outpoint = ?1", [&op_mined], |r| r.get(0))
+                    .map_err(Into::into)
+            })
+            .unwrap();
+        let st_unmined: String = reopened
+            .with_writer(|conn| {
+                conn.query_row("SELECT state FROM utxos WHERE outpoint = ?1", [&op_unmined], |r| r.get(0))
+                    .map_err(Into::into)
+            })
+            .unwrap();
+        assert_eq!(st_mined, "spendable");
+        assert_eq!(st_unmined, "unconfirmed_change");
 
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(format!("{}-wal", path.display()));

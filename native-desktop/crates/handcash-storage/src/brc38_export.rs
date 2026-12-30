@@ -161,6 +161,7 @@ fn export_brc38_json_inner(
         let mut transactions = Vec::new();
         let mut tx_row_id_by_txid: HashMap<String, i64> = HashMap::new();
         let mut non_spending_txids: HashSet<String> = HashSet::new();
+        let mut mined_txids: HashSet<String> = HashSet::new();
         let mut next_proven_id = 1i64;
 
         for (
@@ -187,6 +188,9 @@ fn export_brc38_json_inner(
             tx_row_id_by_txid.insert(txid.clone(), tx_row_id);
             if matches!(status.as_str(), "abandoned" | "proven_rejected" | "invalidated" | "rejected" | "draft") {
                 non_spending_txids.insert(txid.clone());
+            }
+            if status == "mined" {
+                mined_txids.insert(txid.clone());
             }
             let is_non_spending = matches!(
                 status.as_str(),
@@ -337,7 +341,11 @@ fn export_brc38_json_inner(
             // Monotonic unique outputId (`HC-S07-04`).
             let output_id = (idx + 1) as i64;
             let basket_id = ensure_basket(&basket);
-            let spendable = state == "spendable" || state == "reserved";
+            let spendable = state == "spendable"
+                || state == "reserved"
+                || (state == "unconfirmed_change"
+                    && spent_by_txid.is_none()
+                    && mined_txids.contains(&txid));
             let out_iso = iso8601_utc_from_ms(created_at_ms);
             let mut o_obj = Map::new();
             o_obj.insert("outputId".into(), Value::from(output_id));
@@ -563,6 +571,7 @@ pub fn export_brc38_delta_json(
         let mut proven_txs = Vec::new();
         let mut transactions = Vec::new();
         let mut tx_row_id_by_txid: HashMap<String, i64> = HashMap::new();
+        let mut mined_txids: HashSet<String> = HashSet::new();
         let mut next_proven_id = 1i64;
 
         for (
@@ -585,6 +594,9 @@ pub fn export_brc38_delta_json(
             }
             let tx_row_id = (transactions.len() + 1) as i64;
             tx_row_id_by_txid.insert(txid.clone(), tx_row_id);
+            if status == "mined" {
+                mined_txids.insert(txid.clone());
+            }
             let raw_b64 = load_blob_b64_capped(raw_hash, None);
             let bump_b64 = load_blob_b64_capped(bump_hash, None);
             let has_bump = bump_b64.is_some();
@@ -723,7 +735,11 @@ pub fn export_brc38_delta_json(
             }
             let output_id = (idx + 1) as i64;
             let basket_id = ensure_basket(&basket);
-            let spendable = state == "spendable" || state == "reserved";
+            let spendable = state == "spendable"
+                || state == "reserved"
+                || (state == "unconfirmed_change"
+                    && spent_by_txid.is_none()
+                    && mined_txids.contains(&txid));
             let out_iso = iso8601_utc_from_ms(created_at_ms);
             let mut o_obj = Map::new();
             o_obj.insert("outputId".into(), Value::from(output_id));
@@ -1207,6 +1223,53 @@ mod tests {
         let outs = doc["tables"]["outputs"].as_array().unwrap();
         let orig_out = outs.iter().find(|o| o["txid"].as_str() == Some(tx_orig.as_str())).unwrap();
         assert!(orig_out.get("spentBy").is_none(), "invalidated tx must not be exported as spentBy");
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn export_brc38_marks_mined_unconfirmed_change_spendable() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("hc-brc38-mined-chg-{nanos}.sqlite3"));
+        let store = AccountStore::open(&path, 1).unwrap();
+        let tx_mined = "aa".repeat(32);
+        let tx_unmined = "bb".repeat(32);
+        let tx_quarantined = "cc".repeat(32);
+        store
+            .with_writer(|conn| {
+                conn.execute(
+                    "INSERT INTO transactions (txid, status, is_outgoing, satoshis, description, created_at_ms, updated_at_ms)
+                     VALUES (?1, 'mined', 1, -100, 'Mined tx', 1000, 1000),
+                            (?2, 'seen', 1, -100, 'Seen tx', 1001, 1001),
+                            (?3, 'invalidated', 1, -100, 'Inv tx', 1002, 1002)",
+                    rusqlite::params![tx_mined, tx_unmined, tx_quarantined],
+                )?;
+                // Bypass AccountStore::open repair by inserting the regressed rows after open.
+                conn.execute(
+                    "INSERT INTO utxos (outpoint, txid, vout, satoshis, basket, state, is_change, created_at_ms, updated_at_ms)
+                     VALUES (?1, ?2, 0, 7166885, 'default', 'unconfirmed_change', 1, 1000, 1000),
+                            (?3, ?4, 0, 5000, 'default', 'unconfirmed_change', 1, 1001, 1001),
+                            (?5, ?6, 0, 9000, 'default', 'quarantined', 1, 1002, 1002)",
+                    rusqlite::params![
+                        format!("{tx_mined}.0"), tx_mined,
+                        format!("{tx_unmined}.0"), tx_unmined,
+                        format!("{tx_quarantined}.0"), tx_quarantined,
+                    ],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        let exported = export_brc38_json(&store, 2_000).unwrap();
+        let doc = validate_brc38_json(&exported).unwrap();
+        let outs = doc["tables"]["outputs"].as_array().unwrap();
+        let find_out = |id: &str| outs.iter().find(|o| o["txid"].as_str() == Some(id)).unwrap();
+        assert_eq!(find_out(&tx_mined)["spendable"].as_bool(), Some(true));
+        assert_eq!(find_out(&tx_unmined)["spendable"].as_bool(), Some(false));
+        assert_eq!(find_out(&tx_quarantined)["spendable"].as_bool(), Some(false));
 
         let _ = std::fs::remove_file(&path);
     }

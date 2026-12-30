@@ -991,6 +991,12 @@ pub fn import_brc38_json_authenticated(
                                 )
                             ) THEN 'spent'
                             WHEN utxos.state IN ('reserved', 'quarantined', 'double_spent', 'reorg_orphaned') AND excluded.state != 'spent' THEN utxos.state
+                            WHEN utxos.state = 'spendable' AND excluded.state = 'unconfirmed_change' THEN 'spendable'
+                            WHEN excluded.state = 'unconfirmed_change' AND excluded.spent_by_txid IS NULL AND EXISTS (
+                                SELECT 1 FROM transactions t
+                                WHERE t.txid = excluded.txid
+                                  AND t.status = 'mined'
+                            ) THEN 'spendable'
                             WHEN utxos.state = 'unconfirmed_change' AND excluded.state = 'spent' AND excluded.spent_by_txid IS NULL AND EXISTS (
                                 SELECT 1 FROM transactions t
                                 WHERE t.txid = excluded.txid
@@ -1860,6 +1866,53 @@ mod tests {
         }).unwrap();
         assert_eq!(st, "spent");
         assert_eq!(sb.as_deref(), Some(spender_txid.as_str()));
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn brc38_merge_never_downgrades_spendable_or_mined_to_unconfirmed_change() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("hc-brc38-no-downgrade-{nanos}.sqlite3"));
+        let store = AccountStore::open(&path, 2).unwrap();
+        let txid = "aa".repeat(32);
+        let op = format!("{txid}.0");
+
+        // Start with a mined tx and spendable change output.
+        let mined_doc = serde_json::json!({
+            "brc": 38,
+            "schema": "brc-38",
+            "tables": {
+                "outputBaskets": [{ "basketId": 1, "name": "default" }],
+                "transactions": [{ "transactionId": 1, "txid": txid, "status": "completed", "satoshis": 5000 }],
+                "outputs": [{ "outputId": 1, "transactionId": 1, "vout": 0, "satoshis": 5000, "basketId": 1, "spendable": true, "change": true }]
+            }
+        });
+        import_brc38_json(&store, &mined_doc.to_string(), 1_000).unwrap();
+
+        // A stale merge carrying the same tx as unproven with spendable=false, change=true
+        // must not downgrade the spendable output back to unconfirmed_change.
+        let stale_doc = serde_json::json!({
+            "brc": 38,
+            "schema": "brc-38",
+            "tables": {
+                "outputBaskets": [{ "basketId": 1, "name": "default" }],
+                "transactions": [{ "transactionId": 1, "txid": txid, "status": "unproven", "satoshis": 5000 }],
+                "outputs": [{ "outputId": 1, "transactionId": 1, "vout": 0, "satoshis": 5000, "basketId": 1, "spendable": false, "change": true }]
+            }
+        });
+        import_brc38_json(&store, &stale_doc.to_string(), 2_000).unwrap();
+
+        let st: String = store
+            .with_writer(|conn| {
+                conn.query_row("SELECT state FROM utxos WHERE outpoint = ?1", [&op], |r| r.get(0))
+                    .map_err(Into::into)
+            })
+            .unwrap();
+        assert_eq!(st, "spendable");
 
         let _ = std::fs::remove_file(&path);
     }
