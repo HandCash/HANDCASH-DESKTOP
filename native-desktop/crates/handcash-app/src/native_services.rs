@@ -3279,16 +3279,6 @@ async fn retire_own_requests(
     }
 }
 
-async fn take_account_record(
-    client: &reqwest::Client,
-    history_base: &str,
-    root: &SecretKeyBytes,
-    device_id: &str,
-    force: bool,
-) -> Result<HolderRecord, String> {
-    take_account_record_from_read(client, history_base, root, device_id, force, None).await
-}
-
 async fn take_account_record_from_read(
     client: &reqwest::Client,
     history_base: &str,
@@ -3399,6 +3389,65 @@ async fn release_account_record(
     Err("Another device kept changing this wallet's holder during release.".into())
 }
 
+async fn read_holder_record_with_fallbacks(
+    client: &reqwest::Client,
+    bases: &[String],
+    preferred_idx: usize,
+    root: &SecretKeyBytes,
+) -> (HolderRead, usize) {
+    debug_assert!(!bases.is_empty());
+    let start = preferred_idx.min(bases.len().saturating_sub(1));
+    let mut primary_err: Option<(HolderRead, usize)> = None;
+    for offset in 0..bases.len() {
+        let idx = (start + offset) % bases.len();
+        let res = read_holder_record(client, &bases[idx], root).await;
+        let should_fallback = offset + 1 < bases.len()
+            && matches!(&res, HolderRead::Unreachable(_) | HolderRead::Unsupported);
+        if !should_fallback {
+            return (res, idx);
+        }
+        if primary_err.is_none() || idx == 0 {
+            primary_err = Some((res, idx));
+        }
+    }
+    primary_err.unwrap_or_else(|| (HolderRead::Unreachable("no backup host configured".into()), 0))
+}
+
+async fn take_account_record_with_fallbacks(
+    client: &reqwest::Client,
+    bases: &[String],
+    preferred_idx: usize,
+    root: &SecretKeyBytes,
+    device_id: &str,
+    force: bool,
+    mut initial_read: Option<(HolderRecord, Option<String>)>,
+) -> Result<(HolderRecord, usize), String> {
+    debug_assert!(!bases.is_empty());
+    let start = preferred_idx.min(bases.len().saturating_sub(1));
+    let mut primary_err: Option<String> = None;
+    for offset in 0..bases.len() {
+        let idx = (start + offset) % bases.len();
+        let has_next = offset + 1 < bases.len();
+        let read = initial_read.take();
+        match take_account_record_from_read(client, &bases[idx], root, device_id, force, read).await {
+            Ok(record) => return Ok((record, idx)),
+            Err(err) => {
+                let retryable = has_next
+                    && (err.starts_with("Could not reach backup host:")
+                        || err.starts_with("Could not update holder record:")
+                        || err.starts_with("Your backup host cannot record"));
+                if !retryable {
+                    return Err(err);
+                }
+                if primary_err.is_none() || idx == 0 {
+                    primary_err = Some(err);
+                }
+            }
+        }
+    }
+    Err(primary_err.unwrap_or_else(|| "Could not reach backup host.".into()))
+}
+
 /// Move an account held on another device to this device (BRC-249, `accountMove.ts` + `accountMoveMachine.ts`).
 pub async fn move_account_here(services: &AppServices, account_index: u32) -> Result<String, String> {
     if services.is_network_disabled() {
@@ -3430,6 +3479,30 @@ pub async fn move_account_here_with_config(
     release_window_ms: u64,
     poll_interval_ms: u64,
 ) -> Result<String, String> {
+    let mut history_bases: Vec<String> = vec![history_base.to_string()];
+    history_bases.extend(direct_brc_cloud_fallback_bases(services, history_base));
+    move_account_here_with_bases(
+        services,
+        account_index,
+        &history_bases,
+        messagebox_base,
+        answer_window_ms,
+        release_window_ms,
+        poll_interval_ms,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn move_account_here_with_bases(
+    services: &AppServices,
+    account_index: u32,
+    history_bases: &[String],
+    messagebox_base: &str,
+    answer_window_ms: u64,
+    release_window_ms: u64,
+    poll_interval_ms: u64,
+) -> Result<String, String> {
     let (root, identity_key, master_ik) = {
         let guard = services.session.lock().unwrap_or_else(|e| e.into_inner());
         let active = guard.as_ref().ok_or("Wallet is locked.")?;
@@ -3452,39 +3525,44 @@ pub async fn move_account_here_with_config(
     let answer_dur = Duration::from_millis(answer_window_ms);
     let release_dur = Duration::from_millis(release_window_ms);
 
+    let mut active_base_idx: usize = 0;
     let result: Result<(HolderRecord, bool), String> = async {
         for restart in 0..=MAX_MOVE_RESTARTS {
-            // 1. Read authoritative holder.json from backup host.
-            let (asked_seq, expected_holder_device): (u64, Option<String>) =
-                match read_holder_record(&client, history_base, &root).await {
-                    HolderRead::Unreachable(reason) => {
-                        return Err(format!(
-                            "Could not reach your backup host to move this wallet: {reason}"
-                        ));
-                    }
-                    HolderRead::Unsupported => {
-                        return Err(
-                            "Your backup host cannot record which device holds a wallet.".into(),
-                        );
-                    }
-                    HolderRead::Record { record, etag }
-                        if record.state == "released"
-                            || (record.state == "held" && record.device_id == device_id) =>
-                    {
-                        let taken = take_account_record_from_read(
-                            client,
-                            history_base,
-                            &root,
-                            &device_id,
-                            false,
-                            Some((record, etag)),
-                        )
-                        .await?;
-                        return Ok((taken, false));
-                    }
-                    HolderRead::Record { record, .. } => (record.seq, Some(record.device_id)),
-                    HolderRead::Absent => (0, None),
-                };
+            // 1. Read authoritative holder.json from backup host (with direct brc-cloud fallback).
+            let (read_res, read_idx) =
+                read_holder_record_with_fallbacks(&client, history_bases, active_base_idx, &root)
+                    .await;
+            active_base_idx = read_idx;
+            let (asked_seq, expected_holder_device): (u64, Option<String>) = match read_res {
+                HolderRead::Unreachable(reason) => {
+                    return Err(format!(
+                        "Could not reach your backup host to move this wallet: {reason}"
+                    ));
+                }
+                HolderRead::Unsupported => {
+                    return Err(
+                        "Your backup host cannot record which device holds a wallet.".into(),
+                    );
+                }
+                HolderRead::Record { record, etag }
+                    if record.state == "released"
+                        || (record.state == "held" && record.device_id == device_id) =>
+                {
+                    let (taken, _) = take_account_record_with_fallbacks(
+                        &client,
+                        history_bases,
+                        active_base_idx,
+                        &root,
+                        &device_id,
+                        false,
+                        Some((record, etag)),
+                    )
+                    .await?;
+                    return Ok((taken, false));
+                }
+                HolderRead::Record { record, .. } => (record.seq, Some(record.device_id)),
+                HolderRead::Absent => (0, None),
+            };
 
             // 2. Ask holder directly over connected peer link first; fall back to BRC-33
             //    account-holding box if no direct peer accepts (fail closed if box send fails).
@@ -3568,14 +3646,19 @@ pub async fn move_account_here_with_config(
                     if accepted {
                         break;
                     }
-                    match read_holder_record(client, history_base, &root).await {
+                    let (poll_res, poll_idx) =
+                        read_holder_record_with_fallbacks(&client, history_bases, active_base_idx, &root)
+                            .await;
+                    active_base_idx = poll_idx;
+                    match poll_res {
                         HolderRead::Record { record, etag }
                             if record.state == "released"
                                 || (record.state == "held" && record.device_id == device_id) =>
                         {
-                            let taken = take_account_record_from_read(
-                                client,
-                                history_base,
+                            let (taken, _) = take_account_record_with_fallbacks(
+                                &client,
+                                history_bases,
+                                active_base_idx,
                                 &root,
                                 &device_id,
                                 false,
@@ -3609,14 +3692,19 @@ pub async fn move_account_here_with_config(
             if accepted {
                 let release_deadline = Instant::now() + release_dur;
                 loop {
-                    match read_holder_record(client, history_base, &root).await {
+                    let (poll_res, poll_idx) =
+                        read_holder_record_with_fallbacks(&client, history_bases, active_base_idx, &root)
+                            .await;
+                    active_base_idx = poll_idx;
+                    match poll_res {
                         HolderRead::Record { record, etag }
                             if record.state == "released"
                                 || (record.state == "held" && record.device_id == device_id) =>
                         {
-                            let taken = take_account_record_from_read(
-                                client,
-                                history_base,
+                            let (taken, _) = take_account_record_with_fallbacks(
+                                &client,
+                                history_bases,
+                                active_base_idx,
                                 &root,
                                 &device_id,
                                 false,
@@ -3647,8 +3735,16 @@ pub async fn move_account_here_with_config(
             }
 
             // 5. Holder offline (no accept within answer window) or stalled past release window: force take.
-            let taken =
-                take_account_record(&client, history_base, &root, &device_id, true).await?;
+            let (taken, _) = take_account_record_with_fallbacks(
+                &client,
+                history_bases,
+                active_base_idx,
+                &root,
+                &device_id,
+                true,
+                None,
+            )
+            .await?;
             return Ok((taken, true));
         }
         Err("Another device kept moving this wallet. Try again.".into())
@@ -7722,5 +7818,106 @@ mod tests {
         assert_eq!(svc.account_hydration_record(acct).unwrap().state, AccountHydrationState::Ready);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn move_account_here_falls_back_from_failing_primary_and_preserves_primary_error() {
+        use std::sync::{Arc, atomic::{AtomicBool, AtomicUsize, Ordering}};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let primary_hits = Arc::new(AtomicUsize::new(0));
+            let fallback_hits = Arc::new(AtomicUsize::new(0));
+            let fail_fallback = Arc::new(AtomicBool::new(false));
+
+            let primary_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let primary_addr = primary_listener.local_addr().unwrap();
+            let primary_hits_srv = Arc::clone(&primary_hits);
+            let primary_srv = tokio::spawn(async move {
+                loop {
+                    let Ok((mut sock, _)) = primary_listener.accept().await else { break };
+                    let mut buf = [0u8; 4096];
+                    let _ = sock.read(&mut buf).await;
+                    primary_hits_srv.fetch_add(1, Ordering::SeqCst);
+                    let resp = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+            });
+
+            let dir = std::env::temp_dir().join(format!("hc-move-fallback-{}", now_ms()));
+            let svc = AppServices::open_in(dir.clone(), false).unwrap();
+            let _ = svc.durable.set(crate::state::DEVICE_ID_STORAGE_KEY, "dev-b", false);
+            let phrase = "absurd avoid scissors anxiety gather lottery category door army half long cage bachelor another expect people blade school educate curtain scrub monitor lady beyond";
+            let sum = svc
+                .restore_vault("alice", phrase, "", "Pass1234!", "main", handcash_primitives::keys::MnemonicScheme::Brc157)
+                .unwrap();
+            let root = {
+                let guard = svc.session.lock().unwrap();
+                guard.as_ref().unwrap().vault.master.account_private_key(0).unwrap()
+            };
+            let released_record = sign_holder_record(&root, "dev-a", "released", 1, now_ms()).unwrap();
+            let released_json = serde_json::to_string(&released_record).unwrap();
+
+            let fallback_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let fallback_addr = fallback_listener.local_addr().unwrap();
+            let fallback_hits_srv = Arc::clone(&fallback_hits);
+            let fail_fallback_srv = Arc::clone(&fail_fallback);
+            let fallback_srv = tokio::spawn(async move {
+                loop {
+                    let Ok((mut sock, _)) = fallback_listener.accept().await else { break };
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let header_end = loop {
+                        let Ok(n) = sock.read(&mut tmp).await else { return };
+                        if n == 0 { return; }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&buf[..header_end]);
+                    let req_line = head.lines().next().unwrap_or("");
+                    let method = req_line.split_whitespace().next().unwrap_or("");
+                    fallback_hits_srv.fetch_add(1, Ordering::SeqCst);
+                    let resp = if fail_fallback_srv.load(Ordering::SeqCst) {
+                        "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                    } else if method == "GET" {
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nETag: \"e1\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{released_json}",
+                            released_json.len()
+                        )
+                    } else if method == "PUT" {
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".to_string()
+                    } else {
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                    };
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+            });
+
+            let bases = vec![
+                format!("http://{primary_addr}"),
+                format!("http://{fallback_addr}"),
+            ];
+            let mbox_base = format!("http://{primary_addr}/v1/messagebox");
+
+            // 1. Primary returns 503 -> falls back to second base and completes move.
+            let moved = move_account_here_with_bases(&svc, 0, &bases, &mbox_base, 120, 120, 25).await;
+            assert!(moved.is_ok(), "fallback move failed: {moved:?}");
+            assert!(primary_hits.load(Ordering::SeqCst) >= 1);
+            assert!(fallback_hits.load(Ordering::SeqCst) >= 2);
+            assert_eq!(read_local_holding(&svc, &sum.identity_key, 0), LocalHolding::Here { seq: 2 });
+
+            // 2. Both primary (503) and fallback (500) fail -> fails closed with primary error (no fallback URL leak).
+            fail_fallback.store(true, Ordering::SeqCst);
+            let err = move_account_here_with_bases(&svc, 0, &bases, &mbox_base, 120, 120, 25).await.unwrap_err();
+            assert!(err.contains("503"), "expected primary 503 error, got: {err}");
+            assert!(!err.contains(&fallback_addr.to_string()), "leaked fallback addr: {err}");
+
+            primary_srv.abort();
+            fallback_srv.abort();
+            let _ = std::fs::remove_dir_all(&dir);
+        });
     }
 }
