@@ -1325,7 +1325,7 @@ impl Brc100Bridge {
                                     &json!({
                                         "status": "error",
                                         "code": "METHOD_NOT_ALLOWED",
-                                        "description": format!("HTTP {} is not allowed for {}; use POST.", req.method, req.path),
+                                        "description": format!("HTTP {} is not allowed for {}; use POST.", req.method, log_path(&req.path)),
                                     })
                                     .to_string(),
                                     &req.path,

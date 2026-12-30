@@ -63,7 +63,10 @@ const READ_METHODS: &[&str] = &[
 ];
 
 fn method_of(path: &str) -> String {
-    path.trim()
+    path.split('?')
+        .next()
+        .unwrap_or(path)
+        .trim()
         .to_ascii_lowercase()
         .trim_matches('/')
         .to_string()
@@ -93,10 +96,11 @@ pub fn bridge_deadline_code(path: &str) -> &'static str {
 pub fn bridge_deadline_message(method: &str, path: &str) -> String {
     let code = bridge_deadline_code(path);
     let ms = bridge_deadline_ms(path);
+    let clean_path = path.split('?').next().unwrap_or(path);
     if code == "WALLET_BRIDGE_PENDING" {
-        format!("{code}: {method} {path} is still running in the wallet after {ms}ms — it may still complete; reconcile before retrying")
+        format!("{code}: {method} {clean_path} is still running in the wallet after {ms}ms — it may still complete; reconcile before retrying")
     } else {
-        format!("{code}: no renderer reply for {method} {path} within {ms}ms")
+        format!("{code}: no renderer reply for {method} {clean_path} within {ms}ms")
     }
 }
 
@@ -581,10 +585,10 @@ pub fn device_peer_origin_allowed(origin: Option<&str>) -> bool {
 
 pub fn device_peer_cors_headers(origin: Option<&str>) -> Vec<(&'static str, String)> {
     let Some(o) = origin else {
-        return vec![];
+        return vec![("Vary", "Origin".into())];
     };
     if !device_peer_origin_allowed(Some(o)) {
-        return vec![];
+        return vec![("Vary", "Origin".into())];
     }
     vec![
         ("Access-Control-Allow-Origin", o.to_string()),
@@ -815,5 +819,26 @@ mod tests {
         assert!(dp.iter().any(|(k, v)| *k == "Vary" && v == "Origin"));
         assert!(!dp.iter().any(|(k, v)| *k == "Access-Control-Allow-Headers" && v == "*"));
         assert!(!dp.iter().any(|(k, _)| k.eq_ignore_ascii_case("Access-Control-Allow-Credentials")));
+
+        let dp_none = device_peer_cors_headers(None);
+        assert!(dp_none.iter().any(|(k, v)| *k == "Vary" && v == "Origin"));
+        let dp_bad = device_peer_cors_headers(Some("https://evil.example"));
+        assert!(dp_bad.iter().any(|(k, v)| *k == "Vary" && v == "Origin"));
+        assert!(!dp_bad.iter().any(|(k, _)| *k == "Access-Control-Allow-Origin"));
+    }
+
+    #[test]
+    fn bridge_deadline_message_strips_query_strings() {
+        let spend = bridge_deadline_message("POST", "/createAction?token=secret-tok");
+        assert!(spend.starts_with("WALLET_BRIDGE_PENDING:"), "{spend}");
+        assert!(spend.contains("/createAction"), "{spend}");
+        assert!(!spend.contains("secret-tok"), "{spend}");
+        assert!(!spend.contains("?"), "{spend}");
+
+        let read = bridge_deadline_message("GET", "/getVersion?challenge=secret-q");
+        assert!(read.starts_with("WALLET_BRIDGE_TIMEOUT:"), "{read}");
+        assert!(read.contains("/getVersion"), "{read}");
+        assert!(!read.contains("secret-q"), "{read}");
+        assert!(!read.contains("?"), "{read}");
     }
 }

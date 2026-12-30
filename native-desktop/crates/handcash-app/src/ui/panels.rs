@@ -7482,12 +7482,13 @@ pub fn ChartAppsPanel(
                                                         let rt = svc.engine.runtime_handle().clone();
                                                         let res = rt
                                                             .spawn_blocking(move || {
-                                                                crate::brc100_native::handle_brc100_request(
+                                                                crate::brc100_native::handle_brc100_request_with_transport(
                                                                     &svc,
                                                                     "POST",
                                                                     &path,
                                                                     &hdrs,
                                                                     &body,
+                                                                    crate::brc100_native::TransportClass::InApp,
                                                                 )
                                                             })
                                                             .await;

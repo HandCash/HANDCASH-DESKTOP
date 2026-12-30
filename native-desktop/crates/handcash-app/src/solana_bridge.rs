@@ -134,7 +134,7 @@ pub fn handle_request(
     } else {
         match serde_json::from_str(body_str) {
             Ok(v) => v,
-            Err(e) => return err_reply(400, "INVALID_JSON", &format!("Invalid JSON body: {e}")),
+            Err(_) => return err_reply(400, "INVALID_JSON", "Invalid JSON body."),
         }
     };
 
@@ -389,7 +389,7 @@ pub fn handle_request(
         _ => err_reply(
             404,
             "UNSUPPORTED_ACTION",
-            &format!("Unsupported Solana Wallet Standard action: {action}"),
+            "Unsupported Solana Wallet Standard action.",
         ),
     }
 }

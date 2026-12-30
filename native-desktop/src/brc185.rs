@@ -520,7 +520,7 @@ pub fn validate_loopback_host_header(
 
     let lower_host = host.to_ascii_lowercase();
     if !is_loopback_host(&lower_host) {
-        return Err(format!("non-loopback Host header: {raw}"));
+        return Err("non-loopback Host header".to_string());
     }
     let default_port = if is_https { 443 } else { 80 };
     let effective_port = port_opt.unwrap_or(default_port);
@@ -1377,6 +1377,7 @@ mod tests {
         assert!(validate_loopback_host_header(Some("127.0.0.1:3321"), 3321, false).is_ok());
         assert!(validate_loopback_host_header(Some("[::1]:3321"), 3321, false).is_ok());
         assert!(validate_loopback_host_header(Some("evil.example:3321"), 3321, false).is_err());
+        assert!(!validate_loopback_host_header(Some("evil.example:3321"), 3321, false).unwrap_err().contains("evil.example"));
         assert!(validate_loopback_host_header(Some("127.0.0.01:3321"), 3321, false).is_err());
         assert!(validate_loopback_host_header(Some("localhost:9999"), 3321, false).is_err());
     }
