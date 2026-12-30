@@ -1,5 +1,15 @@
 # Changelog
 
+## [2.3.4] - 2026-12-30
+
+### Added
+
+- **BRC-100 admin request signatures (`POST /createAdminRequestSignature`):** Added the `handcash-request-v1` bridge endpoint with origin/scope/path enforcement and round-trip verification (`native-desktop/crates/handcash-app/src/brc100_native.rs`, `native_services.rs`, `native-desktop/src/bridge_protocol.rs`).
+
+### Fixed
+
+- **Windows launch crash diagnostics:** Added persistent, flushed startup and crash logging to `handcash-aeon.rs`.
+
 ## [2.3.3] - 2026-12-30
 
 ### Fixed
