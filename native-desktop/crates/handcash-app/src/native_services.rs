@@ -1200,29 +1200,82 @@ async fn upload_brc39_cloud_for_account_with_base(
     Ok(format!("Uploaded {} bytes to cloud backup", ciphertext_bytes.len()))
 }
 
-/// Download a BRC-39 cloud backup for a specific account key (read-only; never activates an engine).
-pub async fn download_brc39_cloud_for_key(
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CloudBackupDownload {
+    pub bytes: Vec<u8>,
+    pub etag: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CloudDownloadError {
+    NetworkDisabled,
+    FileOnlyMode,
+    NotFound { status: u16, message: String },
+    Http { status: u16, message: String },
+    Transport { message: String },
+}
+
+impl CloudDownloadError {
+    pub fn message(&self) -> &str {
+        match self {
+            Self::NetworkDisabled => "Network access is disabled.",
+            Self::FileOnlyMode => "Cloud history backup is disabled (file-only mode).",
+            Self::NotFound { message, .. }
+            | Self::Http { message, .. }
+            | Self::Transport { message } => message.as_str(),
+        }
+    }
+
+    pub fn error_kind(&self) -> String {
+        match self {
+            Self::NetworkDisabled => "network_disabled".into(),
+            Self::FileOnlyMode => "file_only".into(),
+            Self::NotFound { .. } => "http_404".into(),
+            Self::Http { status, .. } => format!("http_{status}"),
+            Self::Transport { .. } => "transport".into(),
+        }
+    }
+}
+
+async fn download_brc39_cloud_for_key_typed(
     services: &AppServices,
     root: &SecretKeyBytes,
-) -> Result<Vec<u8>, String> {
+) -> Result<CloudBackupDownload, CloudDownloadError> {
     if services.is_network_disabled() {
-        return Err("Network access is disabled.".into());
+        return Err(CloudDownloadError::NetworkDisabled);
     }
-    let identity_key = root.public_key_hex().map_err(|e| e.to_string())?.to_ascii_lowercase();
+    let identity_key = root
+        .public_key_hex()
+        .map_err(|e| CloudDownloadError::Transport {
+            message: e.to_string(),
+        })?
+        .to_ascii_lowercase();
     let Some(base) = resolved_history_base_url(services) else {
-        return Err("Cloud history backup is disabled (file-only mode).".into());
+        return Err(CloudDownloadError::FileOnlyMode);
     };
     let direct_fallbacks = direct_brc_cloud_fallback_bases(services, &base);
     let mut get_bases: Vec<&str> = vec![base.as_str()];
     for direct_base in &direct_fallbacks {
         get_bases.push(direct_base.as_str());
     }
-    let client = shared_http_client()?;
+    let client = shared_http_client().map_err(|e| CloudDownloadError::Transport { message: e })?;
     let mut resp_opt: Option<reqwest::Response> = None;
     let mut last_err: Option<String> = None;
     for (idx, get_base) in get_bases.iter().enumerate() {
         let url = history_backup_object_url(get_base, &identity_key);
-        let headers = signed_identity_request_headers(root, "history", "GET", &url, "", &[], now_ms(), "", "", "")?;
+        let headers = signed_identity_request_headers(
+            root,
+            "history",
+            "GET",
+            &url,
+            "",
+            &[],
+            now_ms(),
+            "",
+            "",
+            "",
+        )
+        .map_err(|e| CloudDownloadError::Transport { message: e })?;
         let mut req = client
             .get(&url)
             .timeout(Duration::from_secs(180))
@@ -1254,7 +1307,11 @@ pub async fn download_brc39_cloud_for_key(
     }
     let resp = match resp_opt {
         Some(r) => r,
-        None => return Err(last_err.unwrap_or_else(|| "Cloud backup download failed.".into())),
+        None => {
+            return Err(CloudDownloadError::Transport {
+                message: last_err.unwrap_or_else(|| "Cloud backup download failed.".into()),
+            });
+        }
     };
     if let Some(dir_hdr) = resp
         .headers()
@@ -1263,19 +1320,67 @@ pub async fn download_brc39_cloud_for_key(
     {
         let _ = crate::service_directory::try_ingest_service_directory_header(services, dir_hdr);
     }
-    if !resp.status().is_success() {
-        return Err(format!("No cloud backup available (HTTP {}).", resp.status().as_u16()));
+    let status = resp.status();
+    if !status.is_success() {
+        let code = status.as_u16();
+        let message = format!("No cloud backup available (HTTP {code}).");
+        if code == 404 {
+            return Err(CloudDownloadError::NotFound {
+                status: code,
+                message,
+            });
+        }
+        return Err(CloudDownloadError::Http {
+            status: code,
+            message,
+        });
     }
-    resp.bytes().await.map(|b| b.to_vec()).map_err(|e| e.to_string())
+    let etag = resp
+        .headers()
+        .get("etag")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let bytes = resp
+        .bytes()
+        .await
+        .map(|b| b.to_vec())
+        .map_err(|e| CloudDownloadError::Transport {
+            message: e.to_string(),
+        })?;
+    Ok(CloudBackupDownload { bytes, etag })
+}
+
+/// Download a BRC-39 cloud backup for a specific account key (read-only; never activates an engine).
+pub async fn download_brc39_cloud_for_key(
+    services: &AppServices,
+    root: &SecretKeyBytes,
+) -> Result<Vec<u8>, String> {
+    download_brc39_cloud_for_key_typed(services, root)
+        .await
+        .map(|d| d.bytes)
+        .map_err(|e| e.message().to_string())
+}
+
+async fn download_brc39_cloud_typed(
+    services: &AppServices,
+) -> Result<CloudBackupDownload, CloudDownloadError> {
+    let root = {
+        let guard = services.session.lock().unwrap_or_else(|e| e.into_inner());
+        let active = guard.as_ref().ok_or_else(|| CloudDownloadError::Transport {
+            message: "Wallet is locked.".into(),
+        })?;
+        active.deriver.root_key().clone()
+    };
+    download_brc39_cloud_for_key_typed(services, &root).await
 }
 
 pub async fn download_brc39_cloud(services: &AppServices) -> Result<Vec<u8>, String> {
-    let root = {
-        let guard = services.session.lock().unwrap_or_else(|e| e.into_inner());
-        let active = guard.as_ref().ok_or("Wallet is locked.")?;
-        active.deriver.root_key().clone()
-    };
-    download_brc39_cloud_for_key(services, &root).await
+    download_brc39_cloud_typed(services)
+        .await
+        .map(|d| d.bytes)
+        .map_err(|e| e.message().to_string())
 }
 
 /// Merge the remote BRC-39 history backup for an account that just moved onto this device
@@ -1395,7 +1500,12 @@ pub async fn merge_arrived_for_spend_with_base(
         .map_err(|e| {
             format!("This wallet moved here but its history could not be merged ({e}), so it was not spent.")
         })?;
-    services.mark_account_hydrated(&account_id);
+    services.set_account_hydration_state(
+        &account_id,
+        crate::state::AccountHydrationState::CatchingUp,
+        None,
+        None,
+    );
     let _ = crate::account_metadata::sync_account_metadata_with_base(
         &services.durable, &validated_base, &chain, account_index, &root, &identity_key,
     ).await;
@@ -1406,6 +1516,7 @@ pub async fn merge_arrived_for_spend_with_base(
     // that arrived after the previous holder's last BRC-39 upload.
     let _ = crate::messagebox::poll_active_account_brc29_inbox(services).await;
     let _ = services.sync_now_async().await;
+    services.mark_account_hydrated(&account_id);
     services.notify_snapshot_changed();
     Ok(format!("Merged arrived history ({msg})"))
 }
@@ -1812,14 +1923,73 @@ pub fn spawn_fetch_viewed_account_readonly_snapshot(
     });
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HistoryOutcome {
+    Merged {
+        summary: String,
+        etag: Option<String>,
+        archive_restored: bool,
+    },
+    ConfirmedEmpty {
+        archive_restored: bool,
+    },
+    SkippedByPolicy {
+        reason: String,
+    },
+    Failed {
+        error: String,
+        error_kind: String,
+        archive_restored: bool,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecomposeOutcome {
+    pub history: HistoryOutcome,
+    pub archive_note: Option<String>,
+    pub cloud_note: String,
+    pub journals_synced: bool,
+    pub inbox_polled: bool,
+    pub chain_note: String,
+}
+
+impl RecomposeOutcome {
+    pub fn summary_line(&self) -> String {
+        let history_note = match &self.archive_note {
+            Some(a) => format!("{a}; {}", self.cloud_note),
+            None => self.cloud_note.clone(),
+        };
+        format!("Recomposed via {history_note}; {}", self.chain_note)
+    }
+}
+
 /// Recompose wallet: history replica first (download + decrypt + merge), then chain ingest (`src/wallet/layers.ts`).
 /// History failure does not skip chain ingest. If cloud download fails while local SQLite is empty,
 /// falls back to the newest local BRC-39 archive snapshot for the active identity.
-pub async fn recompose_wallet(services: &AppServices) -> Result<String, String> {
+pub async fn recompose_wallet(services: &AppServices) -> Result<RecomposeOutcome, String> {
     let _sync_guard = services.begin_sync_scope(true, true, true, true, false);
+    let target_owner = services
+        .current_session_summary()
+        .map(|s| (s.account_id, s.generation));
+    let still_same_owner = || match &target_owner {
+        Some((acct_id, target_gen)) => services
+            .current_session_summary()
+            .is_some_and(|s| s.account_id == *acct_id && s.generation == *target_gen),
+        None => false,
+    };
+    if let Some((ref acct_id, _)) = target_owner {
+        services.set_account_hydration_state(
+            acct_id,
+            crate::state::AccountHydrationState::MergingHistory,
+            None,
+            None,
+        );
+    }
     // When local SQLite is completely empty and a local BRC-39 archive exists on disk,
     // restore it first (~2 s) so the user's balance appears immediately while cloud merges on top.
     let mut archive_note: Option<String> = None;
+    let mut archive_restored = false;
+    let mut archive_error: Option<String> = None;
     let local_empty = services
         .current_session_summary()
         .map(|s| !services.engine.has_wallet_state(&s.account_id, s.generation).unwrap_or(false))
@@ -1834,13 +2004,16 @@ pub async fn recompose_wallet(services: &AppServices) -> Result<String, String> 
                                 Ok(()) => match services.restore_brc39_backup_bytes_async(&bytes, None).await {
                                     Ok(msg) => {
                                         services.notify_snapshot_changed();
+                                        archive_restored = true;
                                         archive_note = Some(format!("local archive ({msg})"));
                                     }
                                     Err(e) => {
+                                        archive_error = Some(e.clone());
                                         archive_note = Some(format!("local archive error: {e}"));
                                     }
                                 },
                                 Err(e) => {
+                                    archive_error = Some(e.clone());
                                     archive_note = Some(format!("local archive error: {e}"));
                                 }
                             }
@@ -1852,29 +2025,112 @@ pub async fn recompose_wallet(services: &AppServices) -> Result<String, String> 
     }
     // Run identity/profile metadata sync in parallel with cloud BRC-39 download + restore
     // so profile, handles, friends, and settings appear immediately without waiting for BRC-39.
-    let (cloud_note, _meta_res) = tokio::join!(
+    let ((history, cloud_note), _meta_res) = tokio::join!(
         async {
-            match download_brc39_cloud(services).await {
-                Ok(bytes) => match require_brc39_ciphertext_bytes(&bytes) {
-                    Ok(()) => match services.restore_brc39_backup_bytes_async(&bytes, None).await {
+            match download_brc39_cloud_typed(services).await {
+                Ok(download) => match require_brc39_ciphertext_bytes(&download.bytes) {
+                    Ok(()) => match services.restore_brc39_backup_bytes_async(&download.bytes, None).await {
                         Ok(msg) => {
                             services.notify_snapshot_changed();
-                            format!("cloud history ({msg})")
+                            (
+                                HistoryOutcome::Merged {
+                                    summary: msg.clone(),
+                                    etag: download.etag,
+                                    archive_restored,
+                                },
+                                format!("cloud history ({msg})"),
+                            )
                         }
-                        Err(e) => format!("cloud history error: {e}"),
+                        Err(e) => (
+                            HistoryOutcome::Failed {
+                                error: e.clone(),
+                                error_kind: "merge_failed".into(),
+                                archive_restored,
+                            },
+                            format!("cloud history error: {e}"),
+                        ),
                     },
-                    Err(e) => format!("cloud history error: {e}"),
+                    Err(e) => (
+                        HistoryOutcome::Failed {
+                            error: e.clone(),
+                            error_kind: "auth_failed".into(),
+                            archive_restored,
+                        },
+                        format!("cloud history error: {e}"),
+                    ),
                 },
-                Err(cloud_err) => format!("local history ({cloud_err})"),
+                Err(CloudDownloadError::NotFound { message, .. }) => {
+                    let outcome = if let Some(err) = archive_error.clone() {
+                        HistoryOutcome::Failed {
+                            error: err,
+                            error_kind: "local_archive_failed".into(),
+                            archive_restored,
+                        }
+                    } else {
+                        HistoryOutcome::ConfirmedEmpty { archive_restored }
+                    };
+                    (outcome, format!("local history ({message})"))
+                }
+                Err(CloudDownloadError::NetworkDisabled) => (
+                    HistoryOutcome::SkippedByPolicy {
+                        reason: "network_disabled".into(),
+                    },
+                    format!("local history ({})", CloudDownloadError::NetworkDisabled.message()),
+                ),
+                Err(CloudDownloadError::FileOnlyMode) => (
+                    HistoryOutcome::SkippedByPolicy {
+                        reason: "file_only".into(),
+                    },
+                    format!("local history ({})", CloudDownloadError::FileOnlyMode.message()),
+                ),
+                Err(cloud_err) => {
+                    let msg = cloud_err.message().to_string();
+                    (
+                        HistoryOutcome::Failed {
+                            error: msg.clone(),
+                            error_kind: cloud_err.error_kind(),
+                            archive_restored,
+                        },
+                        format!("local history ({msg})"),
+                    )
+                }
             }
         },
         sync_identity_metadata_now(services),
     );
-    let history_note = match archive_note {
-        Some(a) => format!("{a}; {cloud_note}"),
-        None => cloud_note,
-    };
+    if still_same_owner() {
+        if let Some((ref acct_id, _)) = target_owner {
+            match &history {
+                HistoryOutcome::Merged { etag, .. } => {
+                    services.set_account_hydration_state(
+                        acct_id,
+                        crate::state::AccountHydrationState::CatchingUp,
+                        etag.clone(),
+                        None,
+                    );
+                }
+                HistoryOutcome::ConfirmedEmpty { .. } => {
+                    services.set_account_hydration_state(
+                        acct_id,
+                        crate::state::AccountHydrationState::CatchingUp,
+                        None,
+                        None,
+                    );
+                }
+                HistoryOutcome::Failed { error_kind, .. } => {
+                    services.set_account_hydration_state(
+                        acct_id,
+                        crate::state::AccountHydrationState::NeedsHistory,
+                        None,
+                        Some(error_kind.clone()),
+                    );
+                }
+                HistoryOutcome::SkippedByPolicy { .. } => {}
+            }
+        }
+    }
     // Pull custody & notice journals when a history backup host is configured.
+    let mut journals_synced = false;
     if let Some(history_base) = resolved_history_base_url(services) {
         let journal_ctx = {
             let guard = services.session.lock().unwrap_or_else(|e| e.into_inner());
@@ -1889,16 +2145,25 @@ pub async fn recompose_wallet(services: &AppServices) -> Result<String, String> 
                 sync_custody_journal_with_base(services, &history_base, &chain, &key, &ik),
                 sync_notice_journal_with_base(services, &history_base, &chain, &key, &ik),
             );
+            journals_synced = true;
         }
     }
     if !services.is_network_disabled() {
         let _ = crate::messagebox::flush_pending_brc29_payment_notices(services).await;
     }
     let _ = crate::messagebox::poll_active_inboxes(services, crate::messagebox::InboxPollScope::All).await;
+    let inbox_polled = true;
     services.notify_snapshot_changed();
     let chain_note = services.sync_now_async().await?;
     services.notify_snapshot_changed();
-    Ok(format!("Recomposed via {history_note}; {chain_note}"))
+    Ok(RecomposeOutcome {
+        history,
+        archive_note,
+        cloud_note,
+        journals_synced,
+        inbox_polled,
+        chain_note,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -7347,6 +7612,107 @@ mod tests {
             let async_res = svc.engine.runtime_handle().block_on(ensure_send_allowed(&svc));
             assert!(async_res.is_err());
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn account_hydration_record_parses_and_lazily_migrates_legacy_markers() {
+        use crate::state::{AccountHydrationRecord, AccountHydrationState};
+
+        let (bare, was_legacy) = AccountHydrationRecord::parse_or_migrate("1735000000000").unwrap();
+        assert!(was_legacy);
+        assert_eq!(bare.state, AccountHydrationState::Ready);
+        assert_eq!(bare.last_history_merge_ms, Some(1735000000000));
+        assert_eq!(bare.last_history_attempt_ms, Some(1735000000000));
+        assert!(bare.is_satisfied());
+
+        let (pending, was_legacy) = AccountHydrationRecord::parse_or_migrate("pending:1735000000001").unwrap();
+        assert!(was_legacy);
+        assert_eq!(pending.state, AccountHydrationState::NeedsHistory);
+        assert_eq!(pending.last_history_attempt_ms, Some(1735000000001));
+        assert_eq!(pending.last_error_kind.as_deref(), Some("legacy_pending"));
+        assert!(!pending.is_satisfied());
+
+        let (empty, was_legacy) = AccountHydrationRecord::parse_or_migrate("empty:1735000000002").unwrap();
+        assert!(was_legacy);
+        assert_eq!(empty.state, AccountHydrationState::ConfirmedEmpty);
+        assert_eq!(empty.last_history_attempt_ms, Some(1735000000002));
+        assert!(empty.is_satisfied());
+
+        let (unknown, was_legacy) = AccountHydrationRecord::parse_or_migrate("garbage").unwrap();
+        assert!(was_legacy);
+        assert_eq!(unknown.state, AccountHydrationState::NeedsHistory);
+        assert_eq!(unknown.last_error_kind.as_deref(), Some("unrecognized_marker"));
+
+        let json = serde_json::to_string(&bare).unwrap();
+        let (roundtrip, was_legacy) = AccountHydrationRecord::parse_or_migrate(&json).unwrap();
+        assert!(!was_legacy);
+        assert_eq!(roundtrip, bare);
+    }
+
+    #[test]
+    fn apply_recompose_outcome_and_lazy_migration_persist_typed_records() {
+        use crate::state::{AccountHydrationState, ACCOUNT_HYDRATED_PREFIX};
+
+        let dir = std::env::temp_dir().join(format!("hc-hydration-record-{}", now_ms()));
+        let svc = AppServices::open_in(dir.clone(), true).unwrap();
+        let acct = "main:test-acct";
+        let key = format!("{ACCOUNT_HYDRATED_PREFIX}{acct}");
+
+        let _ = svc.durable.set(&key, "1735000000123", false);
+        let migrated = svc.account_hydration_record(acct).expect("should migrate");
+        assert_eq!(migrated.state, AccountHydrationState::Ready);
+        let stored = svc.durable.get(&key).expect("json stored");
+        assert!(stored.trim_start().starts_with('{'), "expected JSON rewrite, got: {stored}");
+
+        let failed = RecomposeOutcome {
+            history: HistoryOutcome::Failed {
+                error: "boom".into(),
+                error_kind: "transport".into(),
+                archive_restored: false,
+            },
+            archive_note: None,
+            cloud_note: "local history (boom)".into(),
+            journals_synced: false,
+            inbox_polled: true,
+            chain_note: "ok".into(),
+        };
+        svc.apply_recompose_outcome(acct, &failed, true);
+        let rec = svc.account_hydration_record(acct).unwrap();
+        assert_eq!(rec.state, AccountHydrationState::NeedsHistory);
+        assert_eq!(rec.last_error_kind.as_deref(), Some("transport"));
+
+        let merged = RecomposeOutcome {
+            history: HistoryOutcome::Merged {
+                summary: "ok".into(),
+                etag: Some("\"etag-1\"".into()),
+                archive_restored: false,
+            },
+            archive_note: None,
+            cloud_note: "cloud history (ok)".into(),
+            journals_synced: true,
+            inbox_polled: true,
+            chain_note: "ok".into(),
+        };
+        svc.apply_recompose_outcome(acct, &merged, true);
+        let rec = svc.account_hydration_record(acct).unwrap();
+        assert_eq!(rec.state, AccountHydrationState::Ready);
+        assert_eq!(rec.last_history_etag.as_deref(), Some("\"etag-1\""));
+        assert_eq!(rec.last_error_kind, None);
+
+        let empty = RecomposeOutcome {
+            history: HistoryOutcome::ConfirmedEmpty { archive_restored: false },
+            archive_note: None,
+            cloud_note: "local history (HTTP 404)".into(),
+            journals_synced: true,
+            inbox_polled: true,
+            chain_note: "ok".into(),
+        };
+        svc.apply_recompose_outcome(acct, &empty, false);
+        assert_eq!(svc.account_hydration_record(acct).unwrap().state, AccountHydrationState::ConfirmedEmpty);
+        svc.apply_recompose_outcome(acct, &empty, true);
+        assert_eq!(svc.account_hydration_record(acct).unwrap().state, AccountHydrationState::Ready);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

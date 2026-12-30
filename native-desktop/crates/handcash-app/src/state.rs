@@ -222,6 +222,103 @@ pub fn with_lab_flag(raw: Option<&str>, feature: LabFeature, enabled: bool) -> S
 }
 pub const VAULT_ACCOUNTS_PREFIX: &str = "handcash.vault-accounts.v1:";
 pub const ACCOUNT_HYDRATED_PREFIX: &str = "handcash.account-hydrated.v1:";
+
+/// Persisted hydration state for an account's local BRC-39 history on this device.
+/// Replaces legacy bare timestamp / `pending:` / `empty:` string markers while keeping
+/// the same durable key prefix and lazily migrating old entries on read.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccountHydrationState {
+    NeedsHistory,
+    MergingHistory,
+    CatchingUp,
+    Ready,
+    ConfirmedEmpty,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountHydrationRecord {
+    pub state: AccountHydrationState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_history_merge_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_history_attempt_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_history_etag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error_kind: Option<String>,
+}
+
+impl AccountHydrationRecord {
+    pub fn is_satisfied(&self) -> bool {
+        matches!(self.state, AccountHydrationState::Ready | AccountHydrationState::ConfirmedEmpty)
+    }
+
+    /// Parse a persisted JSON record or lazily migrate legacy string markers:
+    /// - `pending:<ms>` -> `NeedsHistory`
+    /// - `empty:<ms>` -> `ConfirmedEmpty`
+    /// - bare `<ms>` -> `Ready` (preserving timestamp)
+    /// Returns `(record, was_legacy)` so callers can write back the migrated JSON record.
+    pub fn parse_or_migrate(raw: &str) -> Option<(Self, bool)> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if trimmed.starts_with('{') {
+            let rec = serde_json::from_str::<Self>(trimmed).ok()?;
+            return Some((rec, false));
+        }
+        if let Some(rest) = trimmed.strip_prefix("pending:") {
+            let ts = rest.trim().parse::<i64>().ok();
+            return Some((
+                Self {
+                    state: AccountHydrationState::NeedsHistory,
+                    last_history_merge_ms: None,
+                    last_history_attempt_ms: ts,
+                    last_history_etag: None,
+                    last_error_kind: Some("legacy_pending".into()),
+                },
+                true,
+            ));
+        }
+        if let Some(rest) = trimmed.strip_prefix("empty:") {
+            let ts = rest.trim().parse::<i64>().ok();
+            return Some((
+                Self {
+                    state: AccountHydrationState::ConfirmedEmpty,
+                    last_history_merge_ms: None,
+                    last_history_attempt_ms: ts,
+                    last_history_etag: None,
+                    last_error_kind: None,
+                },
+                true,
+            ));
+        }
+        if let Ok(ts) = trimmed.parse::<i64>() {
+            return Some((
+                Self {
+                    state: AccountHydrationState::Ready,
+                    last_history_merge_ms: Some(ts),
+                    last_history_attempt_ms: Some(ts),
+                    last_history_etag: None,
+                    last_error_kind: None,
+                },
+                true,
+            ));
+        }
+        Some((
+            Self {
+                state: AccountHydrationState::NeedsHistory,
+                last_history_merge_ms: None,
+                last_history_attempt_ms: None,
+                last_history_etag: None,
+                last_error_kind: Some("unrecognized_marker".into()),
+            },
+            true,
+        ))
+    }
+}
 pub const VIEWED_SNAPSHOT_CACHE_PREFIX: &str = "handcash.viewed-snapshot.v1:";
 pub const TOOLBOX_DB_POINTER_V1_PREFIX: &str = "handcash.toolboxDatabasePointer.v1:";
 pub const TOOLBOX_DB_POINTER_LEGACY_PREFIX: &str = "handcash.toolbox.dbPointer.";
@@ -9300,10 +9397,14 @@ impl AppServices {
         {
             self.persist_last_trusted_balance(&summary, bal.displayed_sats);
         }
+        // Never let chainIngest mark an account Ready while history hydration is unresolved.
         if self
             .engine
             .has_wallet_state(&summary.account_id, summary.generation)
             .unwrap_or(false)
+            && self
+                .account_hydration_record(&summary.account_id)
+                .is_some_and(|r| matches!(r.state, AccountHydrationState::CatchingUp))
         {
             self.mark_account_hydrated(&summary.account_id);
         }
@@ -11818,9 +11919,8 @@ impl AppServices {
         let Some(summary) = self.current_session_summary() else {
             return false;
         };
-        let hydrated_key = format!("{ACCOUNT_HYDRATED_PREFIX}{}", summary.account_id);
-        if let Some(marker) = self.durable.get(&hydrated_key) {
-            if marker.starts_with("pending:") {
+        if let Some(rec) = self.account_hydration_record(&summary.account_id) {
+            if !rec.is_satisfied() {
                 return false;
             }
             if self.brc39_archive.list_identity(&summary.identity_key).is_empty() {
@@ -11838,26 +11938,141 @@ impl AppServices {
         snap.balance.displayed_sats > 0 || !snap.items.is_empty() || !snap.activity.is_empty()
     }
 
-    pub fn mark_account_hydrated(&self, account_id: &str) {
+    /// Read the typed hydration state record for `account_id`, lazily migrating any legacy
+    /// bare timestamp, `pending:<ms>`, or `empty:<ms>` marker to JSON in place.
+    pub fn account_hydration_record(&self, account_id: &str) -> Option<AccountHydrationRecord> {
         let key = format!("{ACCOUNT_HYDRATED_PREFIX}{account_id}");
-        let _ = self.durable.set(&key, &now_ms().to_string(), false);
+        let raw = self.durable.get(&key)?;
+        let (record, was_legacy) = AccountHydrationRecord::parse_or_migrate(&raw)?;
+        if was_legacy {
+            self.set_account_hydration_record(account_id, &record);
+        }
+        Some(record)
+    }
+
+    pub fn set_account_hydration_record(&self, account_id: &str, record: &AccountHydrationRecord) {
+        let key = format!("{ACCOUNT_HYDRATED_PREFIX}{account_id}");
+        if let Ok(json) = serde_json::to_string(record) {
+            let _ = self.durable.set(&key, &json, false);
+        }
+    }
+
+    pub fn set_account_hydration_state(
+        &self,
+        account_id: &str,
+        state: AccountHydrationState,
+        etag: Option<String>,
+        error_kind: Option<String>,
+    ) {
+        let prev = self.account_hydration_record(account_id);
+        let now = now_ms();
+        let last_history_merge_ms = match state {
+            AccountHydrationState::Ready | AccountHydrationState::CatchingUp => Some(now),
+            AccountHydrationState::NeedsHistory
+            | AccountHydrationState::MergingHistory
+            | AccountHydrationState::ConfirmedEmpty => prev.as_ref().and_then(|p| p.last_history_merge_ms),
+        };
+        let last_history_etag = etag.or_else(|| prev.and_then(|p| p.last_history_etag));
+        let last_error_kind = match state {
+            AccountHydrationState::Ready
+            | AccountHydrationState::ConfirmedEmpty
+            | AccountHydrationState::CatchingUp
+            | AccountHydrationState::MergingHistory => None,
+            AccountHydrationState::NeedsHistory => error_kind,
+        };
+        self.set_account_hydration_record(
+            account_id,
+            &AccountHydrationRecord {
+                state,
+                last_history_merge_ms,
+                last_history_attempt_ms: Some(now),
+                last_history_etag,
+                last_error_kind,
+            },
+        );
+    }
+
+    pub fn mark_account_hydrated(&self, account_id: &str) {
+        self.set_account_hydration_state(account_id, AccountHydrationState::Ready, None, None);
     }
 
     /// Record that local SQLite may only hold partial post-error chain/inbox rows because
     /// cloud BRC-39 restore failed during recompose; next unlock retries a merge-only pull.
     pub fn mark_account_history_pending(&self, account_id: &str) {
-        let key = format!("{ACCOUNT_HYDRATED_PREFIX}{account_id}");
-        let _ = self.durable.set(&key, &format!("pending:{}", now_ms()), false);
+        self.set_account_hydration_state(
+            account_id,
+            AccountHydrationState::NeedsHistory,
+            None,
+            Some("history_pending".into()),
+        );
     }
 
     pub fn mark_account_confirmed_empty(&self, account_id: &str) {
-        let key = format!("{ACCOUNT_HYDRATED_PREFIX}{account_id}");
-        let _ = self.durable.set(&key, &format!("empty:{}", now_ms()), false);
+        self.set_account_hydration_state(
+            account_id,
+            AccountHydrationState::ConfirmedEmpty,
+            None,
+            None,
+        );
     }
 
     pub fn clear_account_hydrated(&self, account_id: &str) {
         let key = format!("{ACCOUNT_HYDRATED_PREFIX}{account_id}");
         let _ = self.durable.remove(&key);
+    }
+
+    /// Persist the typed hydration state transition produced by `recompose_wallet`.
+    pub fn apply_recompose_outcome(
+        &self,
+        account_id: &str,
+        outcome: &crate::native_services::RecomposeOutcome,
+        has_state: bool,
+    ) {
+        match &outcome.history {
+            crate::native_services::HistoryOutcome::Failed { error_kind, .. } => {
+                self.set_account_hydration_state(
+                    account_id,
+                    AccountHydrationState::NeedsHistory,
+                    None,
+                    Some(error_kind.clone()),
+                );
+            }
+            crate::native_services::HistoryOutcome::Merged { etag, .. } => {
+                self.set_account_hydration_state(
+                    account_id,
+                    AccountHydrationState::Ready,
+                    etag.clone(),
+                    None,
+                );
+            }
+            crate::native_services::HistoryOutcome::ConfirmedEmpty { .. } => {
+                if has_state {
+                    self.set_account_hydration_state(
+                        account_id,
+                        AccountHydrationState::Ready,
+                        None,
+                        None,
+                    );
+                } else {
+                    self.set_account_hydration_state(
+                        account_id,
+                        AccountHydrationState::ConfirmedEmpty,
+                        None,
+                        None,
+                    );
+                }
+            }
+            crate::native_services::HistoryOutcome::SkippedByPolicy { .. } => {
+                if has_state {
+                    self.set_account_hydration_state(
+                        account_id,
+                        AccountHydrationState::Ready,
+                        None,
+                        None,
+                    );
+                }
+            }
+        }
     }
 
     fn save_persisted_viewed_snapshot(&self, account_id: &str, snap: &WalletSnapshot) {
@@ -11990,7 +12205,7 @@ impl AppServices {
                 );
             }
             match crate::native_services::recompose_wallet(&svc).await {
-                Ok(msg) => {
+                Ok(outcome) => {
                     // Only record hydration if the session still points to the same account & generation.
                     if let Some((ref target_acct_id, target_gen)) = target_owner {
                         let still_same = svc.current_session_summary().is_some_and(|s| {
@@ -12001,23 +12216,10 @@ impl AppServices {
                                 .engine
                                 .has_wallet_state(target_acct_id, target_gen)
                                 .unwrap_or(false);
-                            let confirmed_empty_cloud = msg.contains("HTTP 404");
-                            let history_skipped_by_policy = msg.contains("Cloud history backup is disabled")
-                                || msg.contains("Network access is disabled");
-                            let history_errored = !history_skipped_by_policy
-                                && (msg.contains("cloud history error:")
-                                    || msg.contains("local archive error:")
-                                    || (!confirmed_empty_cloud && msg.contains("local history (")));
-                            if history_errored {
-                                svc.mark_account_history_pending(target_acct_id);
-                            } else if has_state {
-                                svc.mark_account_hydrated(target_acct_id);
-                            } else if confirmed_empty_cloud {
-                                svc.mark_account_confirmed_empty(target_acct_id);
-                            }
+                            svc.apply_recompose_outcome(target_acct_id, &outcome, has_state);
                         }
                     }
-                    svc.host_log.append("info", "recompose", &msg);
+                    svc.host_log.append("info", "recompose", &outcome.summary_line());
                 }
                 Err(err) => {
                     svc.host_log.append("warn", "recompose", &err);
@@ -12057,28 +12259,15 @@ impl AppServices {
             }
             if !has_local {
                 match crate::native_services::recompose_wallet(&svc).await {
-                    Ok(msg) => {
+                    Ok(outcome) => {
                         if still_same() {
                             let has_state = svc
                                 .engine
                                 .has_wallet_state(&expected_account_id, expected_generation)
                                 .unwrap_or(false);
-                            let confirmed_empty_cloud = msg.contains("HTTP 404");
-                            let history_skipped_by_policy = msg.contains("Cloud history backup is disabled")
-                                || msg.contains("Network access is disabled");
-                            let history_errored = !history_skipped_by_policy
-                                && (msg.contains("cloud history error:")
-                                    || msg.contains("local archive error:")
-                                    || (!confirmed_empty_cloud && msg.contains("local history (")));
-                            if history_errored {
-                                svc.mark_account_history_pending(&expected_account_id);
-                            } else if has_state {
-                                svc.mark_account_hydrated(&expected_account_id);
-                            } else if confirmed_empty_cloud {
-                                svc.mark_account_confirmed_empty(&expected_account_id);
-                            }
+                            svc.apply_recompose_outcome(&expected_account_id, &outcome, has_state);
                         }
-                        svc.host_log.append("info", "recompose", &msg);
+                        svc.host_log.append("info", "recompose", &outcome.summary_line());
                     }
                     Err(err) => {
                         svc.host_log.append("warn", "recompose", &err);
@@ -12996,10 +13185,14 @@ impl AppServices {
         {
             self.persist_last_trusted_balance(&summary, bal.displayed_sats);
         }
+        // Never let full chain sync mark an account Ready while history hydration is unresolved.
         if self
             .engine
             .has_wallet_state(&summary.account_id, summary.generation)
             .unwrap_or(false)
+            && self
+                .account_hydration_record(&summary.account_id)
+                .is_some_and(|r| matches!(r.state, AccountHydrationState::CatchingUp))
         {
             self.mark_account_hydrated(&summary.account_id);
         }
