@@ -1745,8 +1745,11 @@ textarea,
   .wallet-nav-bar {{
     display: flex !important;
     flex: 0 0 auto;
-    width: auto;
-    margin: 0 8px 8px;
+    width: 100%;
+    margin: 0;
+    box-sizing: border-box;
+    background-color: var(--wallet-nav-unselected);
+    border-top: var(--hc-border-w) solid var(--hc-border);
   }}
   .wallet-nav-bar-track {{
     display: flex;
@@ -1754,7 +1757,7 @@ textarea,
     align-items: stretch;
     width: 100%;
     min-height: 56px;
-    border-radius: var(--wallet-nav-pill-radius);
+    border-radius: 0;
     overflow: hidden;
   }}
   .wallet-nav-bar-track .wallet-nav-tab {{
