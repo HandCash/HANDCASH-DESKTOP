@@ -5740,6 +5740,7 @@ fn RecoverTxPanel(
         busy: bool,
         claiming: bool,
         result: Option<Result<RecoverScan, String>>,
+        bnt_status: Option<Result<String, String>>,
     }
     let services = use_context::<Arc<AppServices>>();
     let svc_scan = Arc::clone(&services);
@@ -5772,6 +5773,7 @@ fn RecoverTxPanel(
                 oninput: move |e| {
                     let mut st = ui.write();
                     st.result = None;
+                    st.bnt_status = None;
                     st.txid = e.value();
                 },
             }
@@ -5787,6 +5789,7 @@ fn RecoverTxPanel(
                             let mut st = ui.write();
                             st.busy = true;
                             st.result = None;
+                            st.bnt_status = None;
                         }
                         spawn(async move {
                             let handle = svc.engine.runtime_handle().clone();
@@ -5819,6 +5822,7 @@ fn RecoverTxPanel(
                     let scan_txid = scan.txid.clone();
                     let scan_txid_bnt = scan.txid.clone();
                     let bnt_note = scan.bnt_note.clone();
+                    let current_bnt_status = ui.read().bnt_status.clone();
                     let svc_claim = Arc::clone(&services);
                     let svc_bnt_recover = Arc::clone(&services);
                     rsx! {
@@ -5914,23 +5918,37 @@ fn RecoverTxPanel(
                                                 match out {
                                                     Ok(msg) => {
                                                         snapshot.set(svc.read_snapshot());
+                                                        ui.write().bnt_status = Some(Ok(msg.clone()));
                                                         toast.set(Some(ToastNotice {
                                                             title: "Checked BNT/IPT inbox".into(),
                                                             body: Some(msg),
                                                             tone: "info",
                                                         }));
                                                     }
-                                                    Err(e) => toast.set(Some(ToastNotice {
-                                                        title: "Recovery failed".into(),
-                                                        body: Some(e),
-                                                        tone: "error",
-                                                    })),
+                                                    Err(e) => {
+                                                        ui.write().bnt_status = Some(Err(e.clone()));
+                                                        toast.set(Some(ToastNotice {
+                                                            title: "Recovery failed".into(),
+                                                            body: Some(e),
+                                                            tone: "error",
+                                                        }));
+                                                    }
                                                 }
                                             });
                                         },
                                         button::Label {
                                             if is_claiming { "Checking…" } else { "Check inbox & recover" }
                                         }
+                                    }
+                                }
+                                if let Some(status) = current_bnt_status {
+                                    match status {
+                                        Ok(msg) => rsx! {
+                                            p { class: "settings-row-desc", role: "status", "{msg}" }
+                                        },
+                                        Err(err) => rsx! {
+                                            p { class: "settings-row-desc", role: "alert", "data-tone": "error", "{err}" }
+                                        },
                                     }
                                 }
                             }

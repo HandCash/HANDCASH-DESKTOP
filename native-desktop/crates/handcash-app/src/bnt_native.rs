@@ -5866,9 +5866,10 @@ fn build_bounded_bnt_transfer_wire(
             "deploys": deploys_ef,
         },
     });
+    let b64_len = |b: &[u8]| b.len().div_ceil(3) * 4;
     let chosen_beef = full_atomic_beef
-        .filter(|b| !b.is_empty() && b.len() <= max_wire_bytes)
-        .or_else(|| (!atomic_beef.is_empty() && atomic_beef.len() <= max_wire_bytes).then_some(atomic_beef));
+        .filter(|b| !b.is_empty() && b64_len(b) <= max_wire_bytes)
+        .or_else(|| (!atomic_beef.is_empty() && b64_len(atomic_beef) <= max_wire_bytes).then_some(atomic_beef));
     if let Some(b) = chosen_beef {
         wire["beef"] = Value::String(BASE64.encode(b));
     }
@@ -5935,6 +5936,12 @@ fn build_bounded_bnt_transfer_wire(
         }
     }
     // Step 4: last resort — omit beef only if the compact atomic_beef itself cannot fit.
+    log::warn!(
+        "[bnt] omitting beef from transfer wire for {} (atomic_beef={} bytes, b64={} bytes, max={max_wire_bytes}); recipient will reject without BEEF",
+        &subject_txid[..subject_txid.len().min(12)],
+        atomic_beef.len(),
+        b64_len(atomic_beef),
+    );
     if let Some(obj) = wire.as_object_mut() {
         obj.remove("beef");
     }

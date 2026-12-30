@@ -3415,6 +3415,33 @@ pub async fn ingest_same_vault_brc29_notice_by_txid(
                 }
             }
         }
+        if let Some(asset_notice) = load_asset_notice(services, &summary.chain, &sibling_ik, &target_txid) {
+            if matches!(asset_notice.kind.as_str(), "bnt" | "ipt")
+                && asset_notice.recipient_identity_key.trim().eq_ignore_ascii_case(&active_ik)
+            {
+                if let Some(ref wire_body) = asset_notice.wire_body {
+                    match crate::bnt_native::ingest_inbound_bnt_transfer_wire(
+                        services,
+                        &summary,
+                        &deriver,
+                        &sibling_ik,
+                        wire_body,
+                    ) {
+                        Ok(true) => {
+                            ingested += 1;
+                        }
+                        Ok(false) => {}
+                        Err(e) => {
+                            services.host_log.append(
+                                "warn",
+                                "recover-tx",
+                                &format!("same-vault {} ingest failed for {}: {e}", asset_notice.kind, &target_txid[..target_txid.len().min(12)]),
+                            );
+                        }
+                    }
+                }
+            }
+        }
         for owed in collect_owed_journal_outputs_for_txid(services, &summary.chain, &sibling_ik, &target_txid) {
             if !owed.payee.eq_ignore_ascii_case(&active_ik) {
                 continue;
@@ -3676,7 +3703,7 @@ impl AppServices {
             .await
             .unwrap_or(0);
         if brc29_ingested > 0 {
-            parts.push(format!("{brc29_ingested} same-vault BRC-29 output(s)"));
+            parts.push(format!("{brc29_ingested} same-vault output(s)"));
         }
 
         // 2. Fetch transaction bytes (explicit BEEF first, then local store / chain fetchers).
@@ -4001,6 +4028,16 @@ impl AppServices {
             if load_asset_notice(self, &summary.chain, &summary.identity_key, &txid).is_some() {
                 return Ok(format!(
                     "This account is the sender of this BNT/IPT transaction ({summary_list}). Use Resend notice (or sync) to re-deliver the derivation metadata to the recipient."
+                ));
+            }
+            let quarantined_match = list_quarantined_bnt_messages(self, &summary)
+                .into_iter()
+                .find(|q| q.raw_body.to_ascii_lowercase().contains(&txid));
+            if let Some(q) = quarantined_match {
+                return Ok(format!(
+                    "Detected {} BNT/IPT output(s) in this transaction ({summary_list}), but the sender's notice was quarantined and could not be ingested: {}",
+                    bnt_outputs.len(),
+                    q.error
                 ));
             }
             return Ok(format!(
