@@ -2351,6 +2351,32 @@ struct CachedToolboxItem {
     meta: Option<ItemDisplayMeta>,
 }
 
+const MAX_ITEM_ART_MEM_ENTRIES: usize = 512;
+const MAX_TOOLBOX_ITEM_CACHE_ENTRIES: usize = 512;
+const MAX_ENGINE_BLOB_ART_CACHE_ENTRIES: usize = 256;
+const MAX_VIEWED_CLOUD_SNAPSHOTS: usize = 4;
+const MAX_BAP_IDENTITY_CACHE_ENTRIES: usize = 64;
+
+fn insert_bounded<K: Eq + std::hash::Hash + Clone, V>(
+    map: &mut HashMap<K, V>,
+    max_entries: usize,
+    key: K,
+    value: V,
+) {
+    if max_entries == 0 {
+        return;
+    }
+    if !map.contains_key(&key) {
+        while map.len() >= max_entries {
+            let Some(evict_key) = map.keys().find(|k| *k != &key).cloned() else {
+                break;
+            };
+            map.remove(&evict_key);
+        }
+    }
+    map.insert(key, value);
+}
+
 pub struct AppServices {
     pub user_data_dir: PathBuf,
     pub durable: Arc<DurableStore>,
@@ -2375,6 +2401,10 @@ pub struct AppServices {
     toolbox_item_cache: Mutex<HashMap<(String, Option<String>), CachedToolboxItem>>,
     /// In-memory session cache of engine-store art blobs (`art_blob_hash -> Option<data_uri>`).
     engine_blob_art_cache: Mutex<HashMap<String, Option<Arc<str>>>>,
+    /// Bounded cache of verified BAP identity packages keyed by `chain:bap_id` and `sha256(raw)`.
+    /// Prevents repeated BEEF decode, B:// / ord:// base64 re-encoding, and AIP ECDSA checks
+    /// on every render of `WalletAccountMenu` and `IdentityPanel`.
+    bap_identity_cache: Mutex<HashMap<String, ([u8; 32], Option<VerifiedBapIdentity>)>>,
     /// Per-account in-memory snapshot cache (`account_id -> WalletSnapshot`, O(1) Arc clones)
     /// so switching accounts is instant without blocking the UI thread on SQLite scans.
     snapshot_cache: Mutex<HashMap<String, WalletSnapshot>>,
@@ -2550,6 +2580,7 @@ impl AppServices {
             item_art_mem: Mutex::new(HashMap::new()),
             toolbox_item_cache: Mutex::new(HashMap::new()),
             engine_blob_art_cache: Mutex::new(HashMap::new()),
+            bap_identity_cache: Mutex::new(HashMap::new()),
             snapshot_cache: Mutex::new(HashMap::new()),
             connected_apps_cache: Mutex::new(None),
             activity_pages_loaded: Mutex::new(HashMap::new()),
@@ -4221,6 +4252,15 @@ impl AppServices {
         if let Ok(mut asked) = self.meta_backfill_asked.lock() {
             asked.clear();
         }
+        if let Ok(mut art) = self.item_art_mem.lock() {
+            art.clear();
+        }
+        if let Ok(mut cache) = self.toolbox_item_cache.lock() {
+            cache.clear();
+        }
+        if let Ok(mut blob_art) = self.engine_blob_art_cache.lock() {
+            blob_art.clear();
+        }
         self.notify_snapshot_changed();
         let log_label = if summary.handle.is_empty() {
             summary.identity_key.chars().take(12).collect::<String>()
@@ -5761,6 +5801,9 @@ impl AppServices {
         if let Ok(mut blob_art) = self.engine_blob_art_cache.lock() {
             blob_art.clear();
         }
+        if let Ok(mut bap) = self.bap_identity_cache.lock() {
+            bap.clear();
+        }
         if let Ok(mut snaps) = self.snapshot_cache.lock() {
             snaps.clear();
         }
@@ -6351,7 +6394,7 @@ impl AppServices {
         if !newly_cached.is_empty() {
             if let Ok(mut cache) = self.toolbox_item_cache.lock() {
                 for (k, v) in newly_cached {
-                    cache.insert(k, v);
+                    insert_bounded(&mut cache, MAX_TOOLBOX_ITEM_CACHE_ENTRIES, k, v);
                 }
             }
         }
@@ -6437,7 +6480,7 @@ impl AppServices {
                 snap.activity = persisted.activity.clone();
                 snap.activity_total = persisted.activity_total;
                 if let Ok(mut cache) = self.viewed_cloud_snapshots.lock() {
-                    cache.insert(summary.account_id.clone(), persisted);
+                    insert_bounded(&mut cache, MAX_VIEWED_CLOUD_SNAPSHOTS, summary.account_id.clone(), persisted);
                 }
                 balance_known = true;
             }
@@ -6685,7 +6728,7 @@ impl AppServices {
                                     let b64 = base64::engine::general_purpose::STANDARD.encode(&body);
                                     let uri: Arc<str> = Arc::from(format!("data:{mime};base64,{b64}"));
                                     if let Ok(mut mem) = svc.item_art_mem.lock() {
-                                        mem.insert(origin.clone(), Some(uri));
+                                        insert_bounded(&mut mem, MAX_ITEM_ART_MEM_ENTRIES, origin.clone(), Some(uri));
                                     }
                                     if b64.len() <= 350_000 {
                                         new_durable.push((origin, mime.clone(), b64));
@@ -6708,7 +6751,7 @@ impl AppServices {
                                 }
                                 None => {
                                     if let Ok(mut mem) = svc.item_art_mem.lock() {
-                                        mem.insert(origin, None);
+                                        insert_bounded(&mut mem, MAX_ITEM_ART_MEM_ENTRIES, origin, None);
                                     }
                                 }
                             }
@@ -8786,7 +8829,7 @@ impl AppServices {
             .and_then(|bytes| decode_engine_art_blob(&bytes, mime_hint))
             .map(Arc::<str>::from);
         if let Ok(mut cache) = self.engine_blob_art_cache.lock() {
-            cache.insert(hash.to_string(), resolved.clone());
+            insert_bounded(&mut cache, MAX_ENGINE_BLOB_ART_CACHE_ENTRIES, hash.to_string(), resolved.clone());
         }
         resolved
     }
@@ -11890,7 +11933,7 @@ impl AppServices {
                     }
                     svc.save_persisted_viewed_snapshot(&account_id, &snap);
                     if let Ok(mut cache) = svc.viewed_cloud_snapshots.lock() {
-                        cache.insert(account_id, snap);
+                        insert_bounded(&mut cache, MAX_VIEWED_CLOUD_SNAPSHOTS, account_id, snap);
                     }
                     svc.notify_snapshot_changed();
                 }
@@ -13691,9 +13734,22 @@ impl AppServices {
         let id = normalize_bap_id(bap_id)?;
         let key = format!("handcash.issuerIdentities.v1:{chain}:{id}");
         let raw = self.durable.get(&key)?;
-        let v: Value = serde_json::from_str(&raw).ok()?;
-        let verified = verify_issuer_identity_package(&v)?;
-        (verified.bap_id == id && !verified.revoked).then_some(verified)
+        let digest = sha256(raw.as_bytes());
+        if let Ok(cache) = self.bap_identity_cache.lock() {
+            if let Some((cached_digest, cached_val)) = cache.get(&key) {
+                if *cached_digest == digest {
+                    return cached_val.clone();
+                }
+            }
+        }
+        let verified = serde_json::from_str::<Value>(&raw)
+            .ok()
+            .and_then(|v| verify_issuer_identity_package(&v))
+            .filter(|v| v.bap_id == id && !v.revoked);
+        if let Ok(mut cache) = self.bap_identity_cache.lock() {
+            insert_bounded(&mut cache, MAX_BAP_IDENTITY_CACHE_ENTRIES, key, (digest, verified.clone()));
+        }
+        verified
     }
 
     /// Find a stored non-revoked BAP identity linked to `identity_key` on `chain`.

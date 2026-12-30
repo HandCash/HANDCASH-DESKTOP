@@ -317,9 +317,9 @@ pub fn ProfileAvatar(
                     {
                         #[cfg(feature = "aeon")]
                         {
+                            let _ = src;
                             rsx! {
                                 img {
-                                    src: "{src}",
                                     "aeon-image": aeon_pixels,
                                     alt: "",
                                     draggable: "false",
@@ -375,10 +375,10 @@ pub fn PeerAvatar(
                     {
                         #[cfg(feature = "aeon")]
                         {
+                            let _ = src;
                             rsx! {
                                 img {
                                     class: "peer-avatar-image",
-                                    src: "{src}",
                                     "aeon-image": aeon_pixels,
                                     alt: "",
                                     draggable: "false",

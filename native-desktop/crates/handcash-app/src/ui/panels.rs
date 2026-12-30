@@ -949,10 +949,10 @@ fn PublicIdentityAvatar(
                     {
                         #[cfg(feature = "aeon")]
                         {
+                            let _ = src;
                             rsx! {
                                 img {
                                     class: "public-identity-avatar-img",
-                                    src: "{src}",
                                     "aeon-image": aeon_pixels,
                                     alt: "",
                                     width: "{size_str}",
@@ -995,7 +995,6 @@ fn ProfileImagePreview(src: String) -> Element {
         {
             return rsx! {
                 img {
-                    src: "{src}",
                     "aeon-image": aeon_pixels,
                     alt: "",
                     width: "80",
@@ -1047,8 +1046,22 @@ pub fn IdentityPanel(
         None => cached_prof,
     };
     let cards = services.build_identity_cards(&profile);
-    let qr_src = crate::scan_login::render_qr_svg_data_uri(&profile.identity_key);
-    let qr_pixels = crate::scan_login::render_qr_image_attr(&profile.identity_key, 112);
+    let qr_data = use_memo(use_reactive((&profile.identity_key,), |(ik,)| {
+        let svg = crate::scan_login::render_qr_svg_data_uri(&ik);
+        #[cfg(feature = "aeon")]
+        let pixels = crate::scan_login::render_qr_aeon_image_attr(&ik, 112);
+        #[cfg(not(feature = "aeon"))]
+        let pixels: Option<()> = None;
+        (svg, pixels)
+    }));
+    let (qr_src, qr_pixels) = {
+        let q = qr_data.read();
+        #[cfg(feature = "aeon")]
+        let attr = q.1.clone().map(|img| img.into_attr_value());
+        #[cfg(not(feature = "aeon"))]
+        let attr: Option<dioxus::dioxus_core::AttributeValue> = None;
+        (q.0.clone(), attr)
+    };
     let has_claimed_handle = services
         .claimed_handle_for(&profile.chain, profile.account_index, &profile.identity_key)
         .is_some();
