@@ -4166,7 +4166,7 @@ impl AppServices {
                         &deriver,
                         &sender_key_for_ingest,
                         &payment,
-                        true,
+                        !network_disabled,
                     )
                     .await
                     {
@@ -4201,7 +4201,7 @@ impl AppServices {
                     &deriver,
                     &sender_key_for_ingest,
                     &transfer,
-                    true,
+                    !network_disabled,
                 )
                 .await
                 {
@@ -9386,6 +9386,9 @@ mod tests {
         let svc_a = AppServices::open_in(dir_a.clone(), false).unwrap();
         let svc_b = AppServices::open_in(dir_b.clone(), false).unwrap();
         let svc_c = AppServices::open_in(dir_c.clone(), false).unwrap();
+        svc_a.set_network_disabled(true);
+        svc_b.set_network_disabled(true);
+        svc_c.set_network_disabled(true);
         let sum_a = svc_a.create_vault("bukake", "Pass1234!", "main").unwrap().0;
         let sum_b = svc_b.create_vault("gerard", "Pass1234!", "main").unwrap().0;
         let _sum_c = svc_c.create_vault("other", "Pass1234!", "main").unwrap().0;
