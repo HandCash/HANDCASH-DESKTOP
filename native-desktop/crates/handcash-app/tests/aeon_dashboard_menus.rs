@@ -348,6 +348,7 @@ fn apps_focused_tile_panel_and_app_details_are_visible_across_viewports() {
                     connected_at: 1_700_000_000_000 + i as i64,
                     accept_incoming_funds: Some(i == 0),
                     expires_at: None,
+                    origin_bound_in_app: false,
                 })
                 .expect("save connected app");
         }

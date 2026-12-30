@@ -914,6 +914,7 @@ fn seed_demo_services(
             connected_at: now - days_ago * 86_400_000,
             accept_incoming_funds: accept_incoming,
             expires_at: Some(now + 30 * 86_400_000),
+            origin_bound_in_app: false,
         });
     }
 

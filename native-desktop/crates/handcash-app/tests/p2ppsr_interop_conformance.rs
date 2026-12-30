@@ -164,6 +164,7 @@ fn setup_unlocked_app(tag: &str) -> (PathBuf, Arc<AppServices>, HashMap<String, 
         connected_at: 1_700_000_000_000,
         accept_incoming_funds: Some(true),
         expires_at: None,
+        origin_bound_in_app: false,
     })
     .expect("save_connected_app");
     let headers = HashMap::from([("origin".to_string(), origin.to_string())]);

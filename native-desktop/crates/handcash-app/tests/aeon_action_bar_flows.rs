@@ -285,6 +285,7 @@ fn FlowHarness(props: FlowHarnessProps) -> Element {
                             connected_at: 1,
                             expires_at: None,
                             accept_incoming_funds: Some(true),
+                            origin_bound_in_app: false,
                         }),
                     }
                 },
@@ -496,6 +497,7 @@ fn app_launcher_grid_and_inline_action_bar_parity() {
         connected_at: 1_700_000_000_000,
         expires_at: None,
         accept_incoming_funds: None,
+        origin_bound_in_app: false,
     });
     let dom = VirtualDom::new(handcash_app::HandCashApp);
     dom.provide_root_context(Arc::clone(&services));
@@ -568,6 +570,7 @@ fn app_launcher_icons_stay_centered_when_sibling_is_open() {
             connected_at: 1_700_000_000_000,
             expires_at: None,
             accept_incoming_funds: None,
+            origin_bound_in_app: false,
         });
     }
     let dom = VirtualDom::new(handcash_app::HandCashApp);
@@ -626,6 +629,7 @@ fn accept_incoming_checkbox_reads_http_origin_toggles_icon_and_persists_before_a
         connected_at: 1_700_000_000_000,
         expires_at: None,
         accept_incoming_funds: Some(true),
+        origin_bound_in_app: false,
     }).expect("save connected app");
     #[derive(Clone)]
     struct SeenCell(Arc<std::sync::Mutex<Option<Option<bool>>>>);

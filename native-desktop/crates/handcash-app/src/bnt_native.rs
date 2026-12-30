@@ -13556,6 +13556,7 @@ pub(crate) mod tests {
             connected_at: now_ms(),
             accept_incoming_funds: Some(true),
             expires_at: None,
+            origin_bound_in_app: false,
         });
         let mut headers = HashMap::new();
         headers.insert("origin".into(), "https://brc-cloud.example".into());

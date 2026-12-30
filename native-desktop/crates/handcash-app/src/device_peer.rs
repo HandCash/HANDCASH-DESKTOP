@@ -39,6 +39,17 @@ const MAX_LAN_BUNDLE_BYTES: usize = 1_200_000;
 
 use crate::state::now_ms;
 
+/// Hard upper bound on nonces retained within the replay window to prevent memory exhaustion.
+pub const MAX_REPLAY_CACHE_ENTRIES: usize = 4_096;
+/// Sliding window used for per-route/per-peer device-peer rate limiting.
+pub const DEVICE_PEER_RATE_WINDOW_MS: i64 = 60_000;
+/// Hard upper bound on distinct rate-limiter buckets tracked in memory.
+pub const MAX_DEVICE_PEER_RATE_BUCKETS: usize = 256;
+const MAX_DEVICE_PEER_REQ_PER_WINDOW: usize = 120;
+const MAX_DEVICE_PEER_HOLDING_PER_WINDOW: usize = 30;
+const MAX_DEVICE_PEER_SCAN_LOGIN_PER_WINDOW: usize = 20;
+const MAX_DEVICE_PEER_AUTH_FAIL_PER_WINDOW: usize = 12;
+
 #[derive(Default)]
 pub struct DeviceAuthReplayCache {
     seen: HashMap<String, i64>,
@@ -51,7 +62,45 @@ impl DeviceAuthReplayCache {
         if self.seen.contains_key(nonce) {
             return false;
         }
+        if self.seen.len() >= MAX_REPLAY_CACHE_ENTRIES {
+            return false;
+        }
         self.seen.insert(nonce.to_string(), ts);
+        true
+    }
+}
+
+/// Bounded sliding-window rate limiter for LAN device-peer routes.
+#[derive(Default)]
+pub struct DevicePeerRateLimiter {
+    buckets: HashMap<String, std::collections::VecDeque<i64>>,
+}
+
+impl DevicePeerRateLimiter {
+    pub fn allow(&mut self, bucket: &str, max_per_window: usize, now: i64) -> bool {
+        let cutoff = now.saturating_sub(DEVICE_PEER_RATE_WINDOW_MS);
+        if let Some(entries) = self.buckets.get_mut(bucket) {
+            while entries.front().is_some_and(|&ts| ts < cutoff) {
+                entries.pop_front();
+            }
+            if entries.len() >= max_per_window {
+                return false;
+            }
+            entries.push_back(now);
+            return true;
+        }
+        self.buckets.retain(|_, entries| {
+            while entries.front().is_some_and(|&ts| ts < cutoff) {
+                entries.pop_front();
+            }
+            !entries.is_empty()
+        });
+        if self.buckets.len() >= MAX_DEVICE_PEER_RATE_BUCKETS {
+            return false;
+        }
+        let mut entries = std::collections::VecDeque::with_capacity(max_per_window.min(32));
+        entries.push_back(now);
+        self.buckets.insert(bucket.to_string(), entries);
         true
     }
 }
@@ -1185,6 +1234,7 @@ pub fn handle_direct_device_peer_request(
 pub fn install_direct_device_peer_handler(services: &Arc<AppServices>) {
     let svc = Arc::clone(services);
     let replay = Arc::new(Mutex::new(DeviceAuthReplayCache::default()));
+    let limiter = Arc::new(Mutex::new(DevicePeerRateLimiter::default()));
     services
         .brc100
         .set_direct_device_peer_handler(move |method, path, headers, body| {
@@ -1196,10 +1246,44 @@ pub fn install_direct_device_peer_handler(services: &Arc<AppServices>) {
                 .find("/handcash-device/v1/")
                 .map(|at| &clean_path[at..])
                 .unwrap_or(clean_path);
-            if method.eq_ignore_ascii_case("POST") && route == "/handcash-device/v1/holding" {
-                return handle_direct_holding_request(&svc, &replay, headers, body);
+            let now = now_ms();
+            let (bucket, limit) = if crate::scan_login::is_scan_login_path(route) {
+                ("scan-login", MAX_DEVICE_PEER_SCAN_LOGIN_PER_WINDOW)
+            } else if method.eq_ignore_ascii_case("POST") && route == "/handcash-device/v1/holding" {
+                ("holding", MAX_DEVICE_PEER_HOLDING_PER_WINDOW)
+            } else {
+                ("peer", MAX_DEVICE_PEER_REQ_PER_WINDOW)
+            };
+            let allowed = limiter
+                .lock()
+                .map(|mut l| l.allow(bucket, limit, now))
+                .unwrap_or(false);
+            if !allowed {
+                return error_reply(
+                    429,
+                    "RATE_LIMITED",
+                    "Too many requests. Please try again shortly.",
+                );
             }
-            handle_direct_device_peer_request(&svc, &replay, method, path, headers, body)
+            let reply = if method.eq_ignore_ascii_case("POST") && route == "/handcash-device/v1/holding" {
+                handle_direct_holding_request(&svc, &replay, headers, body)
+            } else {
+                handle_direct_device_peer_request(&svc, &replay, method, path, headers, body)
+            };
+            if reply.status == 401 {
+                let auth_ok = limiter
+                    .lock()
+                    .map(|mut l| l.allow("auth-fail", MAX_DEVICE_PEER_AUTH_FAIL_PER_WINDOW, now_ms()))
+                    .unwrap_or(false);
+                if !auth_ok {
+                    return error_reply(
+                        429,
+                        "RATE_LIMITED",
+                        "Too many requests. Please try again shortly.",
+                    );
+                }
+            }
+            reply
         });
 }
 
@@ -1287,6 +1371,9 @@ pub fn handle_direct_holding_request(
         };
         if req.device_id == device_id {
             return error_reply(400, "SELF_REQUEST", "Ignoring own release request.");
+        }
+        if services.is_device_revoked(&req.device_id) {
+            return error_reply(403, "DEVICE_REVOKED", "This device has been revoked.");
         }
         let local = crate::native_services::read_local_holding(services, &master_ik, index);
         match crate::native_services::decide_request_answer(&req, &local, now) {
@@ -2529,5 +2616,35 @@ mod tests {
                 "identity sync probing must honor overall deadline, got {elapsed:?}"
             );
         });
+    }
+
+    #[test]
+    fn replay_cache_is_bounded_and_prunes_expired_entries() {
+        let mut cache = DeviceAuthReplayCache::default();
+        let base = 1_000_000;
+        for i in 0..MAX_REPLAY_CACHE_ENTRIES {
+            assert!(cache.check_and_insert(&format!("n-{i}"), base, base));
+        }
+        // At capacity within the active window, new nonces fail closed.
+        assert!(!cache.check_and_insert("overflow", base, base));
+        // Once the window expires, expired entries are pruned and new nonces succeed.
+        let later = base + DEVICE_PEER_AUTH_WINDOW_MS + 1;
+        assert!(cache.check_and_insert("fresh", later, later));
+    }
+
+    #[test]
+    fn rate_limiter_enforces_window_and_bucket_caps() {
+        let mut limiter = DevicePeerRateLimiter::default();
+        let now = 500_000;
+        assert!(limiter.allow("holding", 2, now));
+        assert!(limiter.allow("holding", 2, now + 10));
+        assert!(!limiter.allow("holding", 2, now + 20));
+        // Window rollover restores budget.
+        assert!(limiter.allow("holding", 2, now + DEVICE_PEER_RATE_WINDOW_MS + 1));
+        // Distinct bucket cap fails closed.
+        for i in 0..MAX_DEVICE_PEER_RATE_BUCKETS {
+            limiter.allow(&format!("b-{i}"), 1, now + DEVICE_PEER_RATE_WINDOW_MS + 1);
+        }
+        assert!(!limiter.allow("overflow-bucket", 1, now + DEVICE_PEER_RATE_WINDOW_MS + 1));
     }
 }

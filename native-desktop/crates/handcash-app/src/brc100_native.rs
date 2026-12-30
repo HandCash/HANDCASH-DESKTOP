@@ -168,10 +168,18 @@ pub fn handle_brc100_request_with_transport(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .contains(&session_grant_key);
+    let mut persisted_app = if !has_session_grant || endpoint == "internalizeAction" {
+        services.find_connected_app_by_host(&origin)
+    } else {
+        None
+    };
     let is_in_app_bound = in_app_origin_grants()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .contains(&session_grant_key);
+        .contains(&session_grant_key)
+        || persisted_app
+            .as_ref()
+            .is_some_and(|app| app.origin_bound_in_app);
     // Refuse non-InApp callers for InApp-bound grants without echoing the origin or account.
     // Return `authenticated: false` on `isAuthenticated` to prevent probing which origins exist.
     if is_in_app_bound && transport != TransportClass::InApp {
@@ -184,11 +192,6 @@ pub fn handle_brc100_request_with_transport(
             "Origin is bound to an in-app session.",
         );
     }
-    let mut persisted_app = if !has_session_grant || endpoint == "internalizeAction" {
-        services.find_connected_app_by_host(&origin)
-    } else {
-        None
-    };
     let connected = has_session_grant || persisted_app.is_some();
     if endpoint == "isAuthenticated" {
         return json_reply(200, json!({ "authenticated": connected }));
@@ -240,6 +243,7 @@ pub fn handle_brc100_request_with_transport(
                 connected_at: now,
                 accept_incoming_funds: Some(true),
                 expires_at: grant_expiry_ms(duration, now),
+                origin_bound_in_app: transport == TransportClass::InApp,
             };
             let _ = services.save_connected_app(record.clone());
             persisted_app = Some(record);
@@ -10489,6 +10493,7 @@ mod brc100_extended_tests {
             connected_at: crate::state::now_ms(),
             accept_incoming_funds: Some(true),
             expires_at: None,
+            origin_bound_in_app: false,
         });
         let admin_headers = HashMap::from([("origin".into(), "https://conformance.localhost".into())]);
         let admin_resp = super::handle_brc100_request(
@@ -10530,6 +10535,7 @@ mod brc100_extended_tests {
             connected_at: crate::state::now_ms(),
             accept_incoming_funds: Some(true),
             expires_at: None,
+            origin_bound_in_app: false,
         });
         let _ = svc.save_connected_app(crate::state::ConnectedAppRecord {
             origin: "https://market.handcash.io".into(),
@@ -10537,6 +10543,7 @@ mod brc100_extended_tests {
             connected_at: crate::state::now_ms(),
             accept_incoming_funds: Some(true),
             expires_at: None,
+            origin_bound_in_app: false,
         });
 
         // 1. Connected third-party origin is not refused with MARKET_ORIGIN_DENIED; it reaches listing validation.
@@ -10606,6 +10613,7 @@ mod brc100_extended_tests {
             connected_at: crate::state::now_ms(),
             accept_incoming_funds: Some(true),
             expires_at: None,
+            origin_bound_in_app: false,
         });
         let headers = HashMap::from([("origin".into(), "https://brc-demo.example".into())]);
 
@@ -10827,6 +10835,7 @@ mod brc100_extended_tests {
             connected_at: crate::state::now_ms(),
             accept_incoming_funds: Some(true),
             expires_at: None,
+            origin_bound_in_app: false,
         });
         let mut headers = HashMap::new();
         headers.insert("origin".into(), "https://ref.handcash.io".into());
@@ -10932,6 +10941,7 @@ mod brc100_extended_tests {
             connected_at: crate::state::now_ms(),
             accept_incoming_funds: Some(true),
             expires_at: None,
+            origin_bound_in_app: false,
         });
 
         // Seed 4 spendable funding UTXOs (covers listing + 2 buyer pads + purchase funding).
@@ -11395,6 +11405,7 @@ mod brc100_extended_tests {
             connected_at: crate::state::now_ms(),
             accept_incoming_funds: Some(true),
             expires_at: None,
+            origin_bound_in_app: false,
         })
         .unwrap();
 
@@ -11459,6 +11470,7 @@ mod brc100_extended_tests {
             connected_at: crate::state::now_ms(),
             accept_incoming_funds: Some(true),
             expires_at: None,
+            origin_bound_in_app: false,
         })
         .unwrap();
         let rogue_headers = HashMap::from([
@@ -12812,6 +12824,7 @@ mod brc100_extended_tests {
             connected_at: crate::state::now_ms(),
             accept_incoming_funds: Some(true),
             expires_at: None,
+            origin_bound_in_app: false,
         });
 
         // 4. Pre-consent invalid JSON returns 400 INVALID_JSON immediately.
@@ -13019,6 +13032,7 @@ mod brc100_extended_tests {
             connected_at: crate::state::now_ms(),
             accept_incoming_funds: Some(false),
             expires_at: None,
+            origin_bound_in_app: false,
         })
         .unwrap();
         let headers = HashMap::from([("origin".into(), origin.into())]);
@@ -13205,6 +13219,7 @@ mod brc100_extended_tests {
             connected_at: crate::state::now_ms(),
             accept_incoming_funds: Some(false),
             expires_at: None,
+            origin_bound_in_app: false,
         })
         .unwrap();
         svc.set_auto_pay_settings(https_origin, true, 5.0, 12).unwrap();
@@ -13258,6 +13273,7 @@ mod brc100_extended_tests {
                 connected_at: crate::state::now_ms(),
                 accept_incoming_funds: Some(false),
                 expires_at: None,
+                origin_bound_in_app: false,
             })
             .unwrap();
         }
@@ -14354,6 +14370,7 @@ mod brc100_extended_tests {
             connected_at: crate::state::now_ms(),
             accept_incoming_funds: Some(true),
             expires_at: None,
+            origin_bound_in_app: false,
         })
         .unwrap();
         let grant_key2 = format!(
@@ -14534,6 +14551,65 @@ mod brc100_extended_tests {
         );
         assert_eq!(after_revoke.status, 200);
         assert!(after_revoke.body.contains("\"authenticated\":false"), "{}", after_revoke.body);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn persisted_in_app_binding_survives_restart_without_memory_set() {
+        let _perm_lock = lock_pending_permissions_for_test();
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("hc-brc100-inapp-persist-{nanos}"));
+        let svc = Arc::new(AppServices::open_in(dir.clone(), false).unwrap());
+        svc.create_vault("inapppersist", "password1234", "main").unwrap();
+        let origin = "https://persisted-inapp.example";
+        let headers = HashMap::from([("Origin".to_string(), origin.to_string())]);
+
+        svc.save_connected_app(crate::state::ConnectedAppRecord {
+            origin: origin.to_string(),
+            name: "Persisted InApp".to_string(),
+            connected_at: crate::state::now_ms(),
+            accept_incoming_funds: Some(true),
+            expires_at: None,
+            origin_bound_in_app: true,
+        })
+        .unwrap();
+
+        // Explicitly clear in-memory grants to simulate process restart.
+        super::revoke_session_grant(origin);
+
+        let loopback_auth = super::handle_brc100_request_with_transport(
+            &svc,
+            "POST",
+            "/isAuthenticated",
+            &headers,
+            "{}",
+            TransportClass::Loopback,
+        );
+        assert_eq!(loopback_auth.status, 200);
+        assert!(loopback_auth.body.contains("\"authenticated\":false"), "{}", loopback_auth.body);
+
+        let loopback_rpc = super::handle_brc100_request_with_transport(
+            &svc,
+            "POST",
+            "/getPublicKey",
+            &headers,
+            "{\"identityKey\":true}",
+            TransportClass::Loopback,
+        );
+        assert_eq!(loopback_rpc.status, 403);
+        assert!(loopback_rpc.body.contains("ORIGIN_BOUND_IN_APP"), "{}", loopback_rpc.body);
+
+        let in_app_auth = super::handle_brc100_request_with_transport(
+            &svc,
+            "POST",
+            "/isAuthenticated",
+            &headers,
+            "{}",
+            TransportClass::InApp,
+        );
+        assert_eq!(in_app_auth.status, 200);
+        assert!(in_app_auth.body.contains("\"authenticated\":true"), "{}", in_app_auth.body);
 
         let _ = std::fs::remove_dir_all(dir);
     }

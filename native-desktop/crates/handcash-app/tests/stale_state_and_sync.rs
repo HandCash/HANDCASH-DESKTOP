@@ -376,6 +376,7 @@ fn account_metadata_canonical_keys_and_own_profile_roundtrip() {
             connected_at: 1_700_000_000_000,
             expires_at: None,
             accept_incoming_funds: Some(true),
+            origin_bound_in_app: false,
         })
         .unwrap();
     svc_a.set_auto_pay_settings("https://demo.app", true, 5.0, 24).unwrap();

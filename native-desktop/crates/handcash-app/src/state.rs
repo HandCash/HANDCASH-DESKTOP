@@ -62,6 +62,8 @@ pub const BACKUP_DEFERRED_KEY: &str = "handcash.brc100.backupDeferred";
 pub const BACKUP_FORMATS_SAVED_KEY: &str = "handcash.backup.formatsSaved.v1";
 pub const DEVICE_ID_STORAGE_KEY: &str = "handcash.brc100.deviceId.v1";
 pub const DEVICE_WALLETS_STORAGE_KEY: &str = "handcash.brc100.deviceWallets.v1";
+pub const REVOKED_DEVICES_STORAGE_KEY: &str = "handcash.brc100.revokedDevices.v1";
+const MAX_REVOKED_DEVICES: usize = 512;
 /// Canonical HandCash services proxy origin (`https://handcash.io/services`,
 /// Cloudflare Worker `handcash-services-proxy`) for BRC-39 backups & identity metadata.
 pub const SUGGESTED_HISTORY_BACKUP_BASE_URL: &str =
@@ -654,6 +656,8 @@ pub struct ConnectedAppRecord {
     pub accept_incoming_funds: Option<bool>,
     #[serde(default)]
     pub expires_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub origin_bound_in_app: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -13583,14 +13587,46 @@ impl AppServices {
     }
 
     pub fn remove_peer_device(&self, device_id: &str) {
+        let id = device_id.trim().to_string();
         let _ = self.durable.update_json::<Vec<DeviceWalletRow>, _, _>(
             DEVICE_WALLETS_STORAGE_KEY,
             Vec::new,
             |peers| {
-                peers.retain(|p| p.device_id != device_id);
+                peers.retain(|p| p.device_id != id);
                 Ok(())
             },
         );
+        if !id.is_empty() {
+            let now = now_ms();
+            let _ = self.durable.update_json::<std::collections::BTreeMap<String, i64>, _, _>(
+                REVOKED_DEVICES_STORAGE_KEY,
+                std::collections::BTreeMap::new,
+                |revoked| {
+                    revoked.insert(id.clone(), now);
+                    while revoked.len() > MAX_REVOKED_DEVICES {
+                        let oldest = revoked
+                            .iter()
+                            .min_by_key(|(_, ts)| **ts)
+                            .map(|(k, _)| k.clone());
+                        let Some(k) = oldest else { break; };
+                        revoked.remove(&k);
+                    }
+                    Ok(())
+                },
+            );
+            self.schedule_account_metadata_sync();
+        }
+    }
+
+    pub fn is_device_revoked(&self, device_id: &str) -> bool {
+        let id = device_id.trim();
+        if id.is_empty() {
+            return false;
+        }
+        self.durable
+            .get(REVOKED_DEVICES_STORAGE_KEY)
+            .and_then(|s| serde_json::from_str::<std::collections::BTreeMap<String, i64>>(&s).ok())
+            .is_some_and(|revoked| revoked.contains_key(id))
     }
 
     // ── Identity Cards, Public Identities, Notes, Messages & Developer Keys ──

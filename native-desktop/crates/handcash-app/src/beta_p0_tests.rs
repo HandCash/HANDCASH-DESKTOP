@@ -437,6 +437,7 @@ fn p0_6_internalize_action_and_sensitive_reads_require_consent() {
         connected_at: crate::state::now_ms(),
         accept_incoming_funds: Some(true),
         expires_at: None,
+        origin_bound_in_app: false,
     });
     let persisted_headers = HashMap::from([("origin".into(), "https://trusted-app.example".into())]);
     let basket_int = run_expecting_prompt(
@@ -540,6 +541,7 @@ fn p0_8_originator_spoofing_and_scheme_downgrade_are_blocked() {
         connected_at: crate::state::now_ms(),
         accept_incoming_funds: Some(true),
         expires_at: None,
+        origin_bound_in_app: false,
     });
     let _ = svc.save_connected_app(ConnectedAppRecord {
         origin: "https://localhost:5173".into(),
@@ -547,6 +549,7 @@ fn p0_8_originator_spoofing_and_scheme_downgrade_are_blocked() {
         connected_at: crate::state::now_ms(),
         accept_incoming_funds: Some(true),
         expires_at: None,
+        origin_bound_in_app: false,
     });
 
     // 1. Browser Origin matches its own grant.

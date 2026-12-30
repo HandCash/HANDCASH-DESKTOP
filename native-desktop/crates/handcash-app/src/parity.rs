@@ -971,6 +971,7 @@ mod tests {
             connected_at: 1700000000000,
             accept_incoming_funds: None,
             expires_at: None,
+            origin_bound_in_app: false,
         };
         rsx! {
             crate::ui::apps::AppDetailsPanel {

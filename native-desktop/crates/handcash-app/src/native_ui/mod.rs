@@ -6855,6 +6855,7 @@ mod tests {
             connected_at: 1,
             accept_incoming_funds: None,
             expires_at: None,
+            origin_bound_in_app: false,
         });
         let apps_tab = find_button_by_text(&host, NavSection::Apps.label());
         click_node(&mut host, apps_tab);
