@@ -413,29 +413,22 @@ pub fn TextOverflowCarousel(
     let overflows = label.chars().count() > max_fit_chars;
 
     // On aeon-native, keep Activity rows minimal and 0Hz by default, while
-    // opt-in callers (such as the titlebar status pill) emit the duplicated
-    // track/item markup driven natively by `@keyframes aeon-text-overflow-carousel`.
+    // opt-in callers (such as the titlebar status pill) mount the dedicated
+    // animated marquee helper. We drive the offset in Rust here because
+    // aeon-native 0.3.16's VirtualDom runner (`runtime.rs`) does not call
+    // `MotionEngine::apply` / `advance_motion_live` on `RedrawRequested`.
     #[cfg(feature = "aeon")]
     {
-        let state_attr = if overflows { "carousel" } else { "fit" };
         if animate_on_aeon {
             return rsx! {
-                span {
-                    class: "{class}",
-                    "data-aeon-scope": "text-overflow",
-                    "data-aeon-mode": "carousel",
-                    "data-aeon-state": "{state_attr}",
-                    span { "data-aeon-part": "viewport",
-                        span { "data-aeon-part": "track",
-                            span { "data-aeon-part": "item", "{label}" }
-                            if overflows {
-                                span { "data-aeon-part": "item", aria_hidden: true, "{label}" }
-                            }
-                        }
-                    }
+                AnimatedTextOverflowCarousel {
+                    label,
+                    class,
+                    max_fit_chars,
                 }
             };
         }
+        let state_attr = if overflows { "carousel" } else { "fit" };
         return rsx! {
             span {
                 class: "{class}",
@@ -508,6 +501,87 @@ pub fn TextOverflowCarousel(
                         if overflows {
                             span { "data-aeon-part": "item", aria_hidden: true, "{label}" }
                         }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(feature = "aeon")]
+#[component]
+fn AnimatedTextOverflowCarousel(
+    label: String,
+    class: String,
+    max_fit_chars: usize,
+) -> Element {
+    let overflows = label.chars().count() > max_fit_chars;
+    let mut paused = use_signal(|| false);
+    let mut offset_pct = use_signal(|| 0.0_f64);
+    let mut active_label = use_signal(|| label.clone());
+    if *active_label.read() != label {
+        active_label.set(label.clone());
+        offset_pct.set(0.0);
+    }
+
+    // Drive the duplicated track in Rust because aeon-native 0.3.16's VirtualDom
+    // runner (`runtime.rs`) never invokes `MotionEngine::apply` / `advance_motion_live`
+    // inside `WindowEvent::RedrawRequested`, leaving CSS `@keyframes` frozen.
+    use_future(move || async move {
+        // Match the 9s linear 0% -> -50% CSS marquee loop.
+        const TICK_MS: u64 = 33;
+        const LOOP_MS: f64 = 9_000.0;
+        const STEP_PCT: f64 = 50.0 * (TICK_MS as f64 / LOOP_MS);
+        loop {
+            let len = active_label.read().chars().count();
+            if len <= max_fit_chars {
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                continue;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(TICK_MS)).await;
+            if *paused.read() {
+                continue;
+            }
+            let next = *offset_pct.read() + STEP_PCT;
+            if next >= 50.0 {
+                offset_pct.set(next - 50.0);
+            } else {
+                offset_pct.set(next);
+            }
+        }
+    });
+
+    let state_attr = if !overflows {
+        "fit"
+    } else if *paused.read() {
+        "paused"
+    } else {
+        "carousel"
+    };
+    let cur_offset = *offset_pct.read();
+    // Leave inline `style` empty at t=0 so CSS animation metadata remains intact
+    // (preserving `aeon_status_pill` motion tests) while live ticks override transform.
+    let track_style = if overflows && cur_offset > 0.0 {
+        format!("transform: translateX(-{cur_offset:.2}%);")
+    } else {
+        String::new()
+    };
+
+    rsx! {
+        span {
+            class: "{class}",
+            "data-aeon-scope": "text-overflow",
+            "data-aeon-mode": "carousel",
+            "data-aeon-state": "{state_attr}",
+            onmouseenter: move |_| paused.set(true),
+            onmouseleave: move |_| paused.set(false),
+            span { "data-aeon-part": "viewport",
+                span {
+                    "data-aeon-part": "track",
+                    style: "{track_style}",
+                    span { "data-aeon-part": "item", "{label}" }
+                    if overflows {
+                        span { "data-aeon-part": "item", aria_hidden: true, "{label}" }
                     }
                 }
             }

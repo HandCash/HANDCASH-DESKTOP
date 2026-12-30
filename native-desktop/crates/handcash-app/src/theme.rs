@@ -2379,6 +2379,18 @@ textarea,
   display: flex;
   flex-direction: column;
 }}
+.wallet-nav-panel,
+.wallet-nav-slot,
+.history-embedded.history-with-filters {{
+  height: auto;
+  justify-content: flex-start;
+}}
+.wallet-nav-stage .history-with-filters > .connected-panel-head {{
+  position: relative;
+  top: auto;
+  flex: 0 0 auto;
+  margin-top: 0;
+}}
 .wallet-nav-slot[hidden],
 .wallet-nav-panel[hidden] {{
   display: none !important;
