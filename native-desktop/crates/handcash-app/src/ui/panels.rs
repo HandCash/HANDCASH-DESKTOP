@@ -847,15 +847,53 @@ pub fn ScanPanel(
 pub fn IdentityCards(
     cards: Vec<IdentityCardItem>,
     mut toast: Signal<Option<ToastNotice>>,
+    #[props(default)] profile: Option<SessionSummary>,
+    #[props(default)] on_select_default: Option<EventHandler<String>>,
 ) -> Element {
+    let services = use_context::<Arc<AppServices>>();
+    let mut pinned_order = use_signal(|| Option::<Vec<String>>::None);
+    let ordered_cards = {
+        if let Some(pinned) = pinned_order.read().as_ref() {
+            let mut key_cards = Vec::new();
+            let mut handle_cards = Vec::new();
+            for card in cards {
+                if card.kind == "handle" {
+                    handle_cards.push(card);
+                } else {
+                    key_cards.push(card);
+                }
+            }
+            handle_cards.sort_by_key(|c| {
+                c.handle
+                    .as_deref()
+                    .and_then(|h| pinned.iter().position(|p| p.eq_ignore_ascii_case(h)))
+                    .unwrap_or(usize::MAX)
+            });
+            key_cards.extend(handle_cards);
+            key_cards
+        } else {
+            cards
+        }
+    };
+    let current_handle_order: Vec<String> = ordered_cards
+        .iter()
+        .filter(|c| c.kind == "handle")
+        .filter_map(|c| c.handle.clone())
+        .collect();
     rsx! {
         div {
             class: "id-deck",
             "data-aeon-scope": "identity-cards",
             aria_label: "Identity cards",
-            for c in cards {
+            for c in ordered_cards {
                 {
                     let ik_copy = c.identity_key.clone();
+                    let handle_opt = c.handle.clone();
+                    let is_handle = c.kind == "handle";
+                    let is_default = is_handle && c.is_default;
+                    let services = services.clone();
+                    let profile = profile.clone();
+                    let current_handle_order = current_handle_order.clone();
                     let has_ipt = c.ipt_asset_id.is_some();
                     let kind_label = if c.kind == "key" {
                         "KEY"
@@ -865,18 +903,60 @@ pub fn IdentityCards(
                         "BRC-169"
                     };
                     let own_str = if c.own { "true" } else { "false" };
-                    let card_title = format!("Copy identity key\n{}", c.identity_key);
+                    let card_class = if is_default { "id-card is-selected" } else { "id-card" };
+                    let aria_selected = if is_handle {
+                        Some(if is_default { "true" } else { "false" })
+                    } else {
+                        None
+                    };
+                    let data_selected = if is_default { Some("true") } else { None };
+                    let card_title = if is_handle {
+                        if is_default {
+                            format!("Default handle: {}", c.title)
+                        } else {
+                            format!("Set {} as default handle", c.title)
+                        }
+                    } else {
+                        format!("Copy identity key\n{}", c.identity_key)
+                    };
                     rsx! {
                         button {
                             key: "{c.id}",
                             r#type: "button",
-                            class: "id-card",
+                            class: "{card_class}",
                             "data-aeon-part": "card",
                             "data-aeon-state": "{c.kind}",
                             "data-own": "{own_str}",
+                            "data-selected": data_selected,
+                            aria_selected: aria_selected,
                             title: "{card_title}",
                             onclick: move |_| { crate::sound::click();
-                                if copy_to_clipboard(&ik_copy).is_ok() {
+                                if is_handle {
+                                    if let (Some(ref prof), Some(ref handle)) = (&profile, &handle_opt) {
+                                        if pinned_order.read().is_none() {
+                                            pinned_order.set(Some(current_handle_order.clone()));
+                                        }
+                                        match crate::brc100_native::set_default_claimed_handle(&services, prof, handle) {
+                                            Ok(selected) => {
+                                                toast.set(Some(ToastNotice {
+                                                    title: "Default handle updated".into(),
+                                                    body: Some(format!("${}", selected.handle)),
+                                                    tone: "success",
+                                                }));
+                                                if let Some(cb) = &on_select_default {
+                                                    cb.call(selected.handle);
+                                                }
+                                            }
+                                            Err(err) => {
+                                                toast.set(Some(ToastNotice {
+                                                    title: "Handle".into(),
+                                                    body: Some(err),
+                                                    tone: "error",
+                                                }));
+                                            }
+                                        }
+                                    }
+                                } else if copy_to_clipboard(&ik_copy).is_ok() {
                                     toast.set(Some(ToastNotice {
                                         title: "Copied wallet key".into(),
                                         body: None,
@@ -903,6 +983,9 @@ pub fn IdentityCards(
                             }
                             span { class: "id-card-bottom",
                                 span { class: "id-card-holder", "{c.holder}" }
+                                if is_default {
+                                    span { class: "id-card-default-badge", "DEFAULT" }
+                                }
                                 if c.kind == "handle" {
                                     span {
                                         class: "id-card-mark id-card-mark-ipt",
@@ -1080,7 +1163,14 @@ pub fn IdentityPanel(
                 h2 { "Identity" }
             }
             div { class: "nav-section-scroll-body",
-                IdentityCards { cards, toast }
+                IdentityCards {
+                    cards,
+                    toast,
+                    profile: Some(profile.clone()),
+                    on_select_default: Some(EventHandler::new(move |_| {
+                        rev += 1;
+                    })),
+                }
 
                 section { class: "identity-card identity-overview", aria_label: "Wallet identity",
                     div { class: "identity-hero",

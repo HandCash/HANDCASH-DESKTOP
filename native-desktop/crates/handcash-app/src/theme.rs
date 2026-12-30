@@ -1745,16 +1745,19 @@ textarea,
   .wallet-nav-bar {{
     display: flex !important;
     flex: 0 0 auto;
-    width: auto;
-    margin: 0 8px 8px;
+    width: 100%;
+    margin: 0;
+    box-sizing: border-box;
+    background-color: var(--wallet-nav-unselected);
+    border-top: var(--hc-border-w) solid var(--hc-border);
   }}
   .wallet-nav-bar-track {{
     display: flex;
     flex-direction: row;
     align-items: stretch;
     width: 100%;
-    min-height: 40px;
-    border-radius: var(--wallet-nav-pill-radius);
+    min-height: 48px;
+    border-radius: 0;
     overflow: hidden;
   }}
   .wallet-nav-bar-track .wallet-nav-tab {{
@@ -4626,10 +4629,32 @@ a.history-row-link:focus-visible,
    hover transitions (and full relayout/repaint cycles) across decorative child spans. */
 button.history-row-btn *,
 .wallet-nav-tab *,
+.wallet-nav-chrome-btn *,
+.wallet-account-option *,
+.fiat-currency-option *,
+.bsv-asset-trigger *,
 button.friend-row-main *,
 button.collection-grid-main *,
 .wallet-actions [data-aeon-scope="button"] * {{
   pointer-events: none;
+}}
+/* Instant :active press feedback on touch/pointer down (aeon-native clears :hover on touch). */
+[data-aeon-scope="button"][data-aeon-part="root"].btn:active:not([data-disabled]),
+.wallet-nav-bar-track .wallet-nav-tab:active:not(:disabled),
+.wallet-nav-titlebar-pill .wallet-nav-tab:active:not(:disabled),
+.wallet-nav-chrome-btn:active:not(:disabled),
+button.history-row-btn:active:not(:disabled),
+button.friend-row-main:active:not(:disabled),
+button.collection-grid-main:active:not(:disabled),
+.wallet-account-option:active:not(:disabled),
+.fiat-currency-option:active:not(:disabled),
+.settings-row:active:not(:disabled),
+.settings-icon-toggle-btn:active:not(:disabled),
+.settings-sfx-toggle:active:not(:disabled),
+.bsv-asset-trigger:active:not(:disabled),
+.collectables-sort-btn:active:not(:disabled),
+.collectables-search-suggestions > button:active:not(:disabled) {{
+  opacity: 0.72;
 }}
 /* Clip Activity rows at their outer li bounds (padding 8px 12px > 4px badge overhang)
    so aeon-native culls off-screen rows in O(1) while scrolling. */
@@ -4838,6 +4863,21 @@ button.collection-grid-main *,
   justify-content: space-between;
   align-items: stretch;
   text-align: left;
+}}
+.id-card.is-selected,
+.id-card[aria-selected="true"],
+.id-card[data-selected="true"] {{
+  border: 2px solid #57ff97;
+  box-shadow: 0 0 0 1px rgba(87, 255, 151, 0.32), 0 6px 18px rgba(87, 255, 151, 0.12);
+}}
+.id-card-default-badge {{
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: #57ff97;
+  color: #062414;
 }}
 .id-card-top,
 .id-card-bottom {{

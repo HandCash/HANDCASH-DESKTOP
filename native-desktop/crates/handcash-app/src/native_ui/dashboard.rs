@@ -49,6 +49,10 @@ pub struct IdentityHandleDraft {
     pub preview_last_click_ms: Option<u64>,
     pub preview_loading: bool,
     pub preview_gen: u64,
+    /// Pinned handle order for the current visit to the Identity page so
+    /// clicking a handle card to set it as default does not jump cards in place.
+    /// Cleared on fresh navigation / reload so the default handle loads first.
+    pub pinned_card_order: Option<Vec<String>>,
 }
 
 impl Default for IdentityHandleDraft {
@@ -69,6 +73,7 @@ impl Default for IdentityHandleDraft {
             preview_last_click_ms: None,
             preview_loading: false,
             preview_gen: 0,
+            pinned_card_order: None,
         }
     }
 }
@@ -1675,7 +1680,26 @@ fn project_section(
                 vm.profile.account_index,
                 &vm.profile.identity_key,
             );
-            let identity_cards = vm.services.build_identity_cards(vm.profile);
+            let mut identity_cards = vm.services.build_identity_cards(vm.profile);
+            if let Some(ref pinned) = vm.identity_handle.pinned_card_order {
+                let mut key_cards = Vec::new();
+                let mut handle_cards = Vec::new();
+                for card in identity_cards {
+                    if card.kind == "handle" {
+                        handle_cards.push(card);
+                    } else {
+                        key_cards.push(card);
+                    }
+                }
+                handle_cards.sort_by_key(|c| {
+                    c.handle
+                        .as_deref()
+                        .and_then(|h| pinned.iter().position(|p| p.eq_ignore_ascii_case(h)))
+                        .unwrap_or(usize::MAX)
+                });
+                key_cards.extend(handle_cards);
+                identity_cards = key_cards;
+            }
             let pending_purchases = crate::handle_market_native::list_pending_handle_purchases(
                 vm.services,
                 vm.profile,
@@ -1711,25 +1735,49 @@ fn project_section(
                             "BRC-169"
                         };
                         let own_str = if card.own { "true" } else { "false" };
-                        let card_border = if card.kind == "handle" {
-                            "1px solid rgba(87,255,151,0.45)"
+                        let is_handle = card.kind == "handle";
+                        let is_default = is_handle && card.is_default;
+                        let card_class = if is_default {
+                            "id-card is-selected"
+                        } else {
+                            "id-card"
+                        };
+                        let card_border = if is_default {
+                            "2px solid #57ff97"
+                        } else if is_handle {
+                            "1px solid rgba(87,255,151,0.32)"
                         } else {
                             "1px solid rgba(255,255,255,0.14)"
                         };
-                        let card_bg = if card.kind == "handle" {
-                            "rgba(6,36,20,0.82)"
+                        let card_bg = if is_default {
+                            "rgba(10,58,32,0.92)"
+                        } else if is_handle {
+                            "rgba(6,36,20,0.72)"
                         } else {
                             "rgba(16,20,24,0.72)"
                         };
-                        let card_id = b
+                        let card_shadow = if is_default {
+                            "box-shadow:0 0 0 1px rgba(87,255,151,0.32),0 6px 18px rgba(87,255,151,0.12);"
+                        } else {
+                            ""
+                        };
+                        let mut card_builder = b
                             .button(deck)
-                            .class("id-card")
+                            .class(card_class)
                             .attr("data-aeon-part", "card")
                             .attr("data-aeon-state", card.kind)
-                            .attr("data-own", own_str)
+                            .attr("data-own", own_str);
+                        if is_handle {
+                            card_builder = card_builder
+                                .attr("aria-selected", if is_default { "true" } else { "false" });
+                            if is_default {
+                                card_builder = card_builder.attr("data-selected", "true");
+                            }
+                        }
+                        let card_id = card_builder
                             .clickable()
                             .inline_style(format!(
-                                "display:flex;flex-direction:column;justify-content:space-between;gap:10px;min-width:220px;flex:1 1 220px;max-width:320px;padding:14px;border-radius:14px;border:{card_border};background:{card_bg};text-align:left;"
+                                "display:flex;flex-direction:column;justify-content:space-between;gap:10px;min-width:220px;flex:1 1 220px;max-width:320px;padding:14px;border-radius:14px;border:{card_border};background:{card_bg};{card_shadow}text-align:left;"
                             ))
                             .children(|b, c| {
                                 b.div(c)
@@ -1772,19 +1820,33 @@ fn project_section(
                                             .class("id-card-holder")
                                             .inline_style("font-size:11px;opacity:0.7;letter-spacing:0.08em;")
                                             .text(card.holder.clone());
-                                        if has_ipt {
-                                            b.span(bot)
-                                                .class("id-card-mark id-card-mark-ipt")
-                                                .inline_style("font-size:11px;font-weight:600;color:#57ff97;")
-                                                .text("IPT");
-                                        }
+                                        b.div(bot)
+                                            .inline_style("display:flex;align-items:center;gap:6px;")
+                                            .children(|b, badges| {
+                                                if is_default {
+                                                    b.span(badges)
+                                                        .class("id-card-default-badge")
+                                                        .inline_style("font-size:10px;font-weight:700;letter-spacing:0.06em;padding:2px 7px;border-radius:999px;background:#57ff97;color:#062414;")
+                                                        .text("DEFAULT");
+                                                }
+                                                if has_ipt {
+                                                    b.span(badges)
+                                                        .class("id-card-mark id-card-mark-ipt")
+                                                        .inline_style("font-size:11px;font-weight:600;color:#57ff97;")
+                                                        .text("IPT");
+                                                }
+                                            });
                                     });
                             })
                             .finish();
-                        actions.on_click(
-                            card_id,
-                            TreeAction::DevKeyCopyPubkey(card.identity_key),
-                        );
+                        if let Some(handle) = card.handle.clone().filter(|_| is_handle) {
+                            actions.on_click(card_id, TreeAction::SelectDefaultHandle(handle));
+                        } else {
+                            actions.on_click(
+                                card_id,
+                                TreeAction::DevKeyCopyPubkey(card.identity_key),
+                            );
+                        }
                     }
                 });
             b.p(panel).text(if claimed_handles.len() > 1 {

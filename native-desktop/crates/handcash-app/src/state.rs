@@ -13522,6 +13522,8 @@ impl AppServices {
             own: true,
             ipt_asset_id: None,
             ipt_outpoint: None,
+            handle: None,
+            is_default: false,
         }];
         let handles =
             self.claimed_handles_for(&profile.chain, profile.account_index, &profile.identity_key);
@@ -13541,6 +13543,8 @@ impl AppServices {
                 own: true,
                 ipt_asset_id: h.ipt.as_ref().map(|i| i.asset_id.clone()),
                 ipt_outpoint: h.ipt.map(|i| i.outpoint),
+                handle: Some(h.handle),
+                is_default: idx == 0,
             });
         }
         cards
@@ -15542,6 +15546,8 @@ pub struct IdentityCardItem {
     pub own: bool,
     pub ipt_asset_id: Option<String>,
     pub ipt_outpoint: Option<String>,
+    pub handle: Option<String>,
+    pub is_default: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -10,7 +10,7 @@
 
 pub mod android_adapters;
 
-use android_adapters::{AndroidClipboard, AndroidDeviceAuth, AndroidFileDialogs, AndroidKeychainSealer, AndroidSoftKeyboard};
+use android_adapters::{AndroidClipboard, AndroidDeviceAuth, AndroidFileDialogs, AndroidKeychainSealer, AndroidSoftKeyboard, AndroidSoundPlayer};
 use handcash_platform::{AppPaths, Clipboard, DeviceAuth, FileDialogs, KeychainSealer, PlatformHost};
 use handcash_shell::paths::{set_mobile_paths, MobilePathOverrides};
 use std::path::PathBuf;
@@ -262,11 +262,13 @@ mod android_entry {
         let Ok(clip_vm) = env.get_java_vm() else { return };
         let Ok(kb_vm) = env.get_java_vm() else { return };
         let Ok(pick_vm) = env.get_java_vm() else { return };
+        let Ok(sound_vm) = env.get_java_vm() else { return };
         let Ok(seal_ref) = env.new_global_ref(&host_obj) else { return };
         let Ok(auth_ref) = env.new_global_ref(&host_obj) else { return };
         let Ok(clip_ref) = env.new_global_ref(&host_obj) else { return };
         let Ok(kb_ref) = env.new_global_ref(&host_obj) else { return };
         let Ok(pick_ref) = env.new_global_ref(&host_obj) else { return };
+        let Ok(sound_ref) = env.new_global_ref(&host_obj) else { return };
 
         let sealer = Arc::new(AndroidKeychainSealer::new(Arc::new(
             android_adapters::jni_bridge::JniSealKeyProvider::new(seal_vm, seal_ref),
@@ -283,10 +285,17 @@ mod android_entry {
         let file_dialogs = Arc::new(AndroidFileDialogs::new(Arc::new(
             android_adapters::jni_bridge::JniFilePickerBackend::new(pick_vm, pick_ref),
         )));
+        let sound_player = Arc::new(AndroidSoundPlayer::new(Arc::new(
+            android_adapters::jni_bridge::JniSoundBackend::new(sound_vm, sound_ref),
+        )));
         sealer.register_with_shell_seal();
         handcash_platform::register_device_auth(device_auth.clone() as Arc<dyn DeviceAuth>);
         handcash_platform::register_clipboard(clipboard.clone() as Arc<dyn Clipboard>);
         handcash_platform::register_file_dialogs(file_dialogs.clone() as Arc<dyn FileDialogs>);
+        handcash_app::sound::register_platform_player(Arc::new(move |kind| {
+            let wav = handcash_app::sound::synthesize_wav(kind);
+            sound_player.play(kind.slug(), &wav);
+        }));
         aeon_native::set_clipboard_provider(Arc::new(
             handcash_app::platform::PlatformClipboardProvider,
         ));

@@ -313,6 +313,29 @@ impl FileDialogs for AndroidFileDialogs {
     }
 }
 
+/// Low-level Android sound-effect bridge implemented by JNI on device and mocks in unit tests.
+pub trait SoundBackend: Send + Sync {
+    fn play_wav(&self, slug: &str, wav_bytes: &[u8]);
+}
+
+/// Plays synthesized wallet SFX via Android `SoundPool` on `HandCashActivity`.
+pub struct AndroidSoundPlayer {
+    backend: Arc<dyn SoundBackend>,
+}
+
+impl AndroidSoundPlayer {
+    pub fn new(backend: Arc<dyn SoundBackend>) -> Self {
+        Self { backend }
+    }
+
+    pub fn play(&self, slug: &str, wav_bytes: &[u8]) {
+        if slug.is_empty() || wav_bytes.is_empty() {
+            return;
+        }
+        self.backend.play_wav(slug, wav_bytes);
+    }
+}
+
 #[cfg(target_os = "android")]
 pub mod jni_bridge {
     use super::*;
@@ -633,6 +656,37 @@ pub mod jni_bridge {
             }
         }
     }
+    /// Calls `playSfx(String slug, byte[] wavBytes)` on `HandCashActivity` (`SoundPool`).
+    pub struct JniSoundBackend {
+        vm: JavaVM,
+        host_ref: GlobalRef,
+    }
+
+    impl JniSoundBackend {
+        pub fn new(vm: JavaVM, host_ref: GlobalRef) -> Self {
+            Self { vm, host_ref }
+        }
+    }
+
+    impl SoundBackend for JniSoundBackend {
+        fn play_wav(&self, slug: &str, wav_bytes: &[u8]) {
+            let Ok(mut env) = self.vm.attach_current_thread() else {
+                return;
+            };
+            let Ok(jslug) = env.new_string(slug) else {
+                return;
+            };
+            let Ok(jwav) = env.byte_array_from_slice(wav_bytes) else {
+                return;
+            };
+            let _ = env.call_method(
+                self.host_ref.as_obj(),
+                "playSfx",
+                "(Ljava/lang/String;[B)V",
+                &[JValue::Object(&jslug), JValue::Object(&jwav)],
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -865,5 +919,18 @@ mod tests {
             Some(PathBuf::from("/cache/test.png"))
         );
         assert_eq!(dialogs.save_file("out.png", Some("Images"), &["png"]), None);
+
+        struct MockSound(Mutex<Vec<(String, usize)>>);
+        impl SoundBackend for MockSound {
+            fn play_wav(&self, slug: &str, wav_bytes: &[u8]) {
+                self.0.lock().unwrap().push((slug.to_string(), wav_bytes.len()));
+            }
+        }
+        let sound_log = Arc::new(MockSound(Mutex::new(Vec::new())));
+        let sfx = AndroidSoundPlayer::new(sound_log.clone());
+        sfx.play("", b"RIFF");
+        sfx.play("soft", b"");
+        sfx.play("soft", b"RIFFWAVE");
+        assert_eq!(*sound_log.0.lock().unwrap(), vec![("soft".to_string(), 8)]);
     }
 }

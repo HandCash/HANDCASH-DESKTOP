@@ -335,6 +335,7 @@ pub enum TreeAction {
     DevKeyRequestRemoveLegacyStub(String),
     DevKeyConfirmAction,
     DevKeyCancelConfirm,
+    SelectDefaultHandle(String),
 }
 
 #[derive(Default)]
@@ -3012,6 +3013,7 @@ impl HandCashTreeApp {
                 if self.nav_section != sec || self.nav_child.is_some() {
                     self.settings_sub.clear_reveal();
                     self.dev_keys.clear_ephemeral();
+                    self.identity_handle.pinned_card_order = None;
                     self.notes_cache = None;
                     self.pending_delete_note_id = None;
                     self.nav_section = sec;
@@ -5113,6 +5115,45 @@ impl HandCashTreeApp {
                     Err(err) => {
                         self.toast = Some(ToastNotice {
                             title: "Developer key".into(),
+                            body: Some(err),
+                            tone: "error",
+                        });
+                    }
+                }
+                true
+            }
+            TreeAction::SelectDefaultHandle(handle) => {
+                let Some(ref svc) = self.services else {
+                    return false;
+                };
+                let Some(profile) = svc.current_session_summary() else {
+                    return false;
+                };
+                // Snapshot the visible handle order before persisting so cards stay
+                // in place immediately on click instead of jumping.
+                if self.identity_handle.pinned_card_order.is_none() {
+                    let order = svc
+                        .claimed_handles_for(
+                            &profile.chain,
+                            profile.account_index,
+                            &profile.identity_key,
+                        )
+                        .into_iter()
+                        .map(|h| h.handle)
+                        .collect();
+                    self.identity_handle.pinned_card_order = Some(order);
+                }
+                match crate::brc100_native::set_default_claimed_handle(svc, &profile, &handle) {
+                    Ok(selected) => {
+                        self.toast = Some(ToastNotice {
+                            title: "Default handle updated".into(),
+                            body: Some(format!("${}", selected.handle)),
+                            tone: "success",
+                        });
+                    }
+                    Err(err) => {
+                        self.toast = Some(ToastNotice {
+                            title: "Handle".into(),
                             body: Some(err),
                             tone: "error",
                         });

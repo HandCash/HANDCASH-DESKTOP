@@ -9,11 +9,11 @@
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-#[cfg(all(not(test), any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+#[cfg(all(not(test), any(target_os = "linux", target_os = "macos", target_os = "windows", target_os = "android", target_os = "ios")))]
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::mpsc::SyncSender;
-use std::sync::OnceLock;
-#[cfg(all(not(test), any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+use std::sync::{Arc, OnceLock, RwLock};
+#[cfg(all(not(test), any(target_os = "linux", target_os = "macos", target_os = "windows", target_os = "android", target_os = "ios")))]
 use std::time::Duration;
 
 const SAMPLE_RATE: u32 = 44_100;
@@ -31,6 +31,22 @@ const SOFT_COALESCE_MS: u64 = 12;
 static SFX_ENABLED: AtomicBool = AtomicBool::new(true);
 static LAST_SOFT_MS: AtomicU64 = AtomicU64::new(0);
 static AUDIO_TX: OnceLock<Option<SyncSender<WalletSound>>> = OnceLock::new();
+static PLATFORM_PLAYER: OnceLock<RwLock<Option<Arc<dyn Fn(WalletSound) + Send + Sync>>>> =
+    OnceLock::new();
+
+/// Register a native host audio backend (used on Android/iOS where OS CLI players do not exist).
+pub fn register_platform_player(player: Arc<dyn Fn(WalletSound) + Send + Sync>) {
+    let slot = PLATFORM_PLAYER.get_or_init(|| RwLock::new(None));
+    if let Ok(mut guard) = slot.write() {
+        *guard = Some(player);
+    }
+}
+
+fn platform_player() -> Option<Arc<dyn Fn(WalletSound) + Send + Sync>> {
+    PLATFORM_PLAYER
+        .get()
+        .and_then(|slot| slot.read().ok().and_then(|g| g.clone()))
+}
 
 #[cfg(test)]
 static TEST_HOOK: OnceLock<std::sync::Mutex<Option<std::sync::Arc<dyn Fn(WalletSound) + Send + Sync>>>> =
@@ -248,7 +264,7 @@ fn play_inner(kind: WalletSound, force: bool) {
 fn audio_sender() -> Option<&'static SyncSender<WalletSound>> {
     AUDIO_TX
         .get_or_init(|| {
-            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows", target_os = "android", target_os = "ios"))]
             {
                 let (tx, rx) = mpsc::sync_channel::<WalletSound>(32);
                 let spawned = std::thread::Builder::new()
@@ -259,7 +275,7 @@ fn audio_sender() -> Option<&'static SyncSender<WalletSound>> {
                     Err(_) => None,
                 }
             }
-            #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+            #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows", target_os = "android", target_os = "ios")))]
             {
                 None
             }
@@ -267,7 +283,7 @@ fn audio_sender() -> Option<&'static SyncSender<WalletSound>> {
         .as_ref()
 }
 
-#[cfg(all(not(test), any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+#[cfg(all(not(test), any(target_os = "linux", target_os = "macos", target_os = "windows", target_os = "android", target_os = "ios")))]
 fn run_audio_worker(rx: mpsc::Receiver<WalletSound>) {
     while let Ok(first) = rx.recv() {
         let chosen = if first == WalletSound::Soft {
@@ -293,7 +309,11 @@ fn run_audio_worker(rx: mpsc::Receiver<WalletSound>) {
         } else {
             first
         };
-        play_wav_on_os(chosen);
+        if let Some(player) = platform_player() {
+            player(chosen);
+        } else {
+            play_wav_on_os(chosen);
+        }
     }
 }
 

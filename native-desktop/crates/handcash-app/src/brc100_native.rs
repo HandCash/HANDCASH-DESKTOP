@@ -7414,6 +7414,44 @@ fn remove_claimed_cloud_handle(
     }
 }
 
+/// Persist `handle` as the account's default/primary selected handle without
+/// discarding any other owned handles. Fails closed if `handle` is not owned
+/// by `summary`. Writes into the existing `AccountMeta`-replicated primary
+/// handle keys with a monotonically newer `claimedAt` so LWW sync propagates
+/// the user's choice across devices.
+pub fn set_default_claimed_handle(
+    services: &AppServices,
+    summary: &crate::state::SessionSummary,
+    handle: &str,
+) -> Result<ClaimedHandleState, String> {
+    let norm = normalize_handle_name(handle);
+    if norm.is_empty() {
+        return Err("Invalid handle".into());
+    }
+    let handles = services.claimed_handles_for(
+        &summary.chain,
+        summary.account_index,
+        &summary.identity_key,
+    );
+    let Some(mut selected) = handles
+        .iter()
+        .find(|h| h.handle.eq_ignore_ascii_case(&norm))
+        .cloned()
+    else {
+        return Err(format!("Handle ${norm} is not on this account."));
+    };
+    let max_claimed_at = handles.iter().map(|h| h.claimed_at).max().unwrap_or(0);
+    selected.handle = norm;
+    selected.identity_key = summary.identity_key.trim().to_ascii_lowercase();
+    selected.claimed_at = crate::state::now_ms().max(max_claimed_at.saturating_add(1));
+    let encoded = serde_json::to_string(&selected)
+        .map_err(|e| format!("Failed to encode handle: {e}"))?;
+    for key in claimed_handle_storage_keys(summary) {
+        let _ = services.durable.set(&key, &encoded, false);
+    }
+    Ok(selected)
+}
+
 pub(crate) fn resolve_handles_base_url(services: &AppServices) -> String {
     services
         .durable
@@ -13587,6 +13625,22 @@ mod brc100_extended_tests {
         assert!(sync_held_handle_certificate(&svc, &summary.identity_key, Some(&c2), &certifier_pub, Some(&deriver)));
         let held = load_certificates(&svc, &summary.identity_key);
         assert_eq!(held.len(), 2, "must retain both handle certificates, got {held:?}");
+
+        // Selecting $brandonc as default must persist it to primary slots, move it first,
+        // mark only its card as is_default, and reject unowned handles.
+        assert!(set_default_claimed_handle(&svc, &summary, "not-owned").is_err());
+        let selected = set_default_claimed_handle(&svc, &summary, "brandonc")
+            .expect("select owned handle as default");
+        assert_eq!(selected.handle, "brandonc");
+        let handles_after = svc.claimed_handles_for(&summary.chain, summary.account_index, &summary.identity_key);
+        assert_eq!(handles_after[0].handle, "brandonc");
+        assert_eq!(handles_after[1].handle, "second");
+        let cards_after = svc.build_identity_cards(&summary);
+        assert!(!cards_after[0].is_default, "key card must never be default");
+        assert_eq!(cards_after[1].handle.as_deref(), Some("brandonc"));
+        assert!(cards_after[1].is_default);
+        assert_eq!(cards_after[2].handle.as_deref(), Some("second"));
+        assert!(!cards_after[2].is_default);
 
         svc.lock();
         let _ = std::fs::remove_dir_all(&dir);
