@@ -558,12 +558,10 @@ pub fn extract_issuer_from_beef(beef_bytes: &[u8], origin_outpoint: &str) -> Opt
     extract_proven_issuer_from_beef(beef_bytes, origin_outpoint, Some(origin_outpoint))
 }
 
-/// Extract issuer fields and any embedded BRC-150 provenance BEEF from `custom_instructions` JSON.
-/// Issuer attribution (`issuer_attested`) is bound strictly to the BRC-150 proven origin (`HC-S04-02`).
-pub fn extract_issuer_from_custom_instructions(
-    ci_json: &str,
-    fallback_origin: &str,
-) -> ExtractedItemIssuer {
+/// Extract lightweight issuer metadata fields (`issuer_key`, `bap_id`, `provenance_origin`) from
+/// `custom_instructions` JSON without base64-decoding BEEF or running `brc150::verify_lineage`.
+/// Always leaves `issuer_attested = false` so unverified claims are never promoted to proven.
+pub fn extract_issuer_metadata_from_custom_instructions(ci_json: &str) -> ExtractedItemIssuer {
     let Ok(v) = serde_json::from_str::<Value>(ci_json) else {
         return ExtractedItemIssuer::default();
     };
@@ -584,8 +582,7 @@ pub fn extract_issuer_from_custom_instructions(
     {
         out.bap_id = Some(bap);
     }
-
-    let prov_origin = v
+    out.provenance_origin = v
         .get("provenance")
         .and_then(|p| p.get("origin"))
         .and_then(Value::as_str)
@@ -593,6 +590,20 @@ pub fn extract_issuer_from_custom_instructions(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|s| s.replace('_', "."));
+    out
+}
+
+/// Extract issuer fields and any embedded BRC-150 provenance BEEF from `custom_instructions` JSON.
+/// Issuer attribution (`issuer_attested`) is bound strictly to the BRC-150 proven origin (`HC-S04-02`).
+pub fn extract_issuer_from_custom_instructions(
+    ci_json: &str,
+    fallback_origin: &str,
+) -> ExtractedItemIssuer {
+    let Ok(v) = serde_json::from_str::<Value>(ci_json) else {
+        return ExtractedItemIssuer::default();
+    };
+    let mut out = extract_issuer_metadata_from_custom_instructions(ci_json);
+    let prov_origin = out.provenance_origin.clone();
     let prov_tip = v
         .get("provenance")
         .and_then(|p| p.get("tip"))

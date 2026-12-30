@@ -41,25 +41,26 @@ const LANDING_POLL_SECS: u64 = 3;
 const LANDING_FRESH_WINDOW_MS: i64 = 2 * 60_000;
 const LANDING_STALE_INTERVAL_MS: i64 = 20_000;
 const BRC150_IDLE_SECS: u64 = 30;
-const BRC150_BACKLOG_SECS: u64 = 4;
-const BRC150_ACTIVE_BACKLOG_MS: u64 = 1500;
+const BRC150_INITIAL_DELAY_SECS: u64 = 15;
+const BRC150_BACKLOG_SECS: u64 = 10;
+const BRC150_ACTIVE_BACKLOG_MS: u64 = 5_000;
 const BRC150_DIRTY_EMIT_SECS: u64 = 2;
 const BRC150_WAVE_YIELD_MS: u64 = 25;
-const BRC150_BATCH_SIZE: usize = 50;
+const BRC150_BATCH_SIZE: usize = 12;
 const INBOX_SWEEP_IDLE_SECS: u64 = 25;
 const DELTA_SEAL_SECS: u64 = 45;
 const MAX_LOCAL_CLOSURE_TXS: usize = 1024;
-const MAX_BRC150_PHASE1_NET_FETCHES: usize = 256;
+const MAX_BRC150_PHASE1_NET_FETCHES: usize = 64;
 const MAX_BRC150_HOP_PREFETCH_BATCH: usize = 24;
-const MAX_BRC150_WAVE_FRONTIER_TXS: usize = 60;
-const MAX_BRC150_PASS_WAVES: usize = 128;
+const MAX_BRC150_WAVE_FRONTIER_TXS: usize = 32;
+const MAX_BRC150_PASS_WAVES: usize = 32;
 const MAX_BRC150_CLOSURE_FETCH_TXS: usize = 256;
 const MAX_BRC150_CLOSURE_NET_SECS: u64 = 25;
 /// Cap on BEEF blob size loaded by background sync/verification loops so a single
 /// oversized ancestor bundle cannot spike RSS or stall Tokio workers every tick.
 const MAX_BG_BEEF_BYTES: usize = 16 * 1024 * 1024;
 /// Byte ceiling for the shared in-memory BEEF workspace during BRC-150 waves.
-const MAX_SHARED_BEEF_BYTES: usize = 32 * 1024 * 1024;
+const MAX_SHARED_BEEF_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -157,8 +158,12 @@ pub fn spawn_background_runtime(
     handle.spawn(async move {
         // Run BRC-150 provenance verification on its own task so long Lane 2 sync passes
         // (address scans, pending ingestions, proof polling) can never starve Collectables scanning.
-        let mut brc150_tick = tokio::time::interval(Duration::from_secs(BRC150_BACKLOG_SECS));
-        brc150_tick.reset();
+        // Defer initial BRC-150 pass so startup/unlock/account-switch snapshot hydration,
+        // Profile, and dropdown renders settle uncontended before background verification begins.
+        let mut brc150_tick = tokio::time::interval_at(
+            tokio::time::Instant::now() + Duration::from_secs(BRC150_INITIAL_DELAY_SECS),
+            Duration::from_secs(BRC150_BACKLOG_SECS),
+        );
         loop {
             tokio::select! {
                 _ = brc150_cancel_rx.changed() => {
@@ -183,7 +188,7 @@ pub fn spawn_background_runtime(
                         if proven > 0 {
                             Duration::from_millis(BRC150_ACTIVE_BACKLOG_MS)
                         } else if had_unattempted {
-                            Duration::from_secs(1)
+                            Duration::from_secs(BRC150_BACKLOG_SECS)
                         } else {
                             Duration::from_secs(BRC150_IDLE_SECS)
                         }

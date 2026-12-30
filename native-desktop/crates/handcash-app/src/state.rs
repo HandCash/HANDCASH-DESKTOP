@@ -6,8 +6,9 @@ use crate::theme::{read_resolved_theme, AppearancePreference, ResolvedTheme};
 use base64::Engine as _;
 use handcash_bitcoin::beef::Beef;
 use handcash_bitcoin::issuer::{
-    compute_issuer_trust_state, extract_issuer_from_beef, extract_issuer_from_custom_instructions,
-    extract_issuer_from_tx, issuer_metadata_from_script, normalize_bap_id,
+    compute_issuer_trust_state, extract_issuer_from_beef,
+    extract_issuer_metadata_from_custom_instructions, extract_issuer_from_tx,
+    issuer_metadata_from_script, normalize_bap_id,
     normalize_issuer_identity_key, parse_outpoint, verify_and_decrypt_profile_certificate,
     verify_issuer_identity_package, verify_verified_issuer_list, VerifiedBapIdentity,
     VerifiedIssuerEntry,
@@ -2220,7 +2221,8 @@ pub fn parse_brc38_readonly_snapshot(json: &str, _chain: &str) -> Result<WalletS
                 }
 
                 if let Some(ci) = row.get("customInstructions").and_then(Value::as_str) {
-                    let ex = extract_issuer_from_custom_instructions(ci, &origin_outpoint);
+                    // Metadata-only on read-only backup projection: defer BRC-150 BEEF lineage checks.
+                    let ex = extract_issuer_metadata_from_custom_instructions(ci);
                     if let Some(po) = ex.provenance_origin {
                         origin_outpoint = po;
                     }
@@ -6308,9 +6310,11 @@ impl AppServices {
                 }
             }
 
-            // Extract issuer key / Sigma verification from custom_instructions (incl. BRC-150 provenance BEEF).
+            // Extract lightweight issuer metadata from custom_instructions without running
+            // eager BRC-150 BEEF lineage or Sigma verification during snapshot projection.
+            // Full cryptographic verification is deferred to the capped Lane 3 background worker.
             if let Some(ci_json) = ci_map.get(&item.outpoint) {
-                let ex = extract_issuer_from_custom_instructions(ci_json, &item.origin_outpoint);
+                let ex = extract_issuer_metadata_from_custom_instructions(ci_json);
                 if let Some(po) = ex.provenance_origin {
                     if item.origin_outpoint == item.outpoint {
                         item.origin_outpoint = po;
@@ -6329,51 +6333,6 @@ impl AppServices {
                     }
                     if ex.issuer_attested {
                         entry.issuer_attested = true;
-                    }
-                }
-            }
-
-            // Verify Sigma / extract origin MAP issuer from local raw_tx or input_beef when not yet attested.
-            let already_attested = item_meta
-                .get(&item.outpoint)
-                .is_some_and(|m| m.issuer_attested);
-            if !already_attested {
-                let mut from_chain = None;
-                if let Some((orig_txid, orig_vout)) = parse_outpoint(&item.origin_outpoint) {
-                    if let Some(raw_tx) = tb.read_raw_tx_by_txid(&orig_txid) {
-                        if let Ok(tx) = Transaction::from_bytes(&raw_tx) {
-                            from_chain = Some(extract_issuer_from_tx(&tx, orig_vout));
-                        }
-                    }
-                    if from_chain
-                        .as_ref()
-                        .is_none_or(|e| e.issuer_key.is_none() && e.signer.is_none())
-                    {
-                        if let Some((tip_txid, _)) = parse_outpoint(&item.outpoint) {
-                            if let Some(beef_bytes) = tb.read_input_beef_by_txid(&tip_txid) {
-                                from_chain = extract_issuer_from_beef(
-                                    &beef_bytes,
-                                    &item.origin_outpoint,
-                                );
-                            }
-                        }
-                    }
-                }
-                if let Some(ex) = from_chain {
-                    if ex.issuer_key.is_some() {
-                        item.issuer_key = ex.issuer_key;
-                    }
-                    if ex.bap_id.is_some() || ex.signer.is_some() || ex.issuer_attested {
-                        let entry = item_meta.entry(item.outpoint.clone()).or_default();
-                        if ex.bap_id.is_some() {
-                            entry.bap_id = ex.bap_id;
-                        }
-                        if ex.signer.is_some() {
-                            entry.signer = ex.signer;
-                        }
-                        if ex.issuer_attested {
-                            entry.issuer_attested = true;
-                        }
                     }
                 }
             }
