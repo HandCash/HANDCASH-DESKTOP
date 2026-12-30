@@ -6391,6 +6391,7 @@ mod tests {
             force_locked: true,
             ..Default::default()
         });
+        host.app.auth_form.unlock_has_password = true;
         host.rebuild_view();
         assert!(host.session.tree.nodes.iter().flatten().any(|n| n.attr("data-aeon-scope") == Some("auth-shell") && n.attr("data-aeon-state") == Some("awaitingDevice")));
         assert!(host.session.tree.nodes.iter().flatten().any(|n| n.attr("role") == Some("progressbar")));
@@ -6735,7 +6736,7 @@ mod tests {
         click_node(&mut host, friends_tab);
         assert!(!tree_contains_text(&host, "Messages"));
         svc.set_lab_enabled(LabFeature::P2pChatCalls, true);
-        host.wake();
+        host.rebuild_view();
         let msg_btn = find_button_by_text(&host, "Message");
         click_node(&mut host, msg_btn);
         assert!(tree_contains_text(&host, "P2P Messages"));
