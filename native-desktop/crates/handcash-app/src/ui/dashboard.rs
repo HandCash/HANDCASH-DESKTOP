@@ -1816,12 +1816,12 @@ pub fn Dashboard(
                                                 }
                                             },
                                             match sec {
-                                                NavSection::Activity => rsx! { ActivityIcon { size: 20 } },
-                                                NavSection::Apps => rsx! { AppsIcon { size: 20 } },
-                                                NavSection::Collectables => rsx! { CollectablesIcon { size: 20 } },
-                                                NavSection::Friends => rsx! { FriendsIcon { size: 20 } },
-                                                NavSection::Identity => rsx! { IdentityIcon { size: 20 } },
-                                                NavSection::Settings => rsx! { SettingsIcon { size: 20 } },
+                                                NavSection::Activity => rsx! { ActivityIcon { size: 22 } },
+                                                NavSection::Apps => rsx! { AppsIcon { size: 22 } },
+                                                NavSection::Collectables => rsx! { CollectablesIcon { size: 22 } },
+                                                NavSection::Friends => rsx! { FriendsIcon { size: 22 } },
+                                                NavSection::Identity => rsx! { IdentityIcon { size: 22 } },
+                                                NavSection::Settings => rsx! { SettingsIcon { size: 22 } },
                                             }
                                             span { class: "wallet-nav-tab-label", "{sec.label()}" }
                                             span { class: "wallet-nav-tab-label-short", "{sec.short_label()}" }

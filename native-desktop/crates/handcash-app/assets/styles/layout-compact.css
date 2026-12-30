@@ -567,7 +567,7 @@ html:is(.platform-mobile, .layout-compact) .wallet-nav-bar-track {
   display: flex;
   width: 100%;
   min-width: 0;
-  min-height: 40px;
+  min-height: 64px;
   gap: 0;
   justify-content: stretch;
   align-items: stretch;
@@ -579,14 +579,14 @@ html:is(.platform-mobile, .layout-compact) .wallet-nav-tab {
   position: relative;
   flex: 1 1 0;
   min-width: 0;
-  min-height: 0;
+  min-height: 56px;
   height: auto;
   align-self: stretch;
   flex-direction: column;
   justify-content: center;
   align-items: center;
-  gap: 2px;
-  padding: 4px 1px;
+  gap: 3px;
+  padding: 8px 4px;
   /* Mid-run unselected — square edges so adjacent muted tabs join. */
   border-radius: 0;
   scroll-snap-align: none;
@@ -599,8 +599,8 @@ html:is(.platform-mobile, .layout-compact) .wallet-nav-tab {
 }
 
 html:is(.platform-mobile, .layout-compact) .wallet-nav-tab svg {
-  width: 17px;
-  height: 17px;
+  width: 22px;
+  height: 22px;
   flex-shrink: 0;
 }
 
