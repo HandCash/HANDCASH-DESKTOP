@@ -1,5 +1,20 @@
 # Changelog
 
+## [2.3.2] - 2026-12-29
+
+### Fixed
+
+- **Candy Cane / BNT notice resend & local recovery:** Added `rebuild_bnt_transfer_wire_from_local_tx` and `recover_bnt_transfer_wire_from_activity` (`bnt_native.rs`, `messagebox.rs`) to reconstruct and re-deliver missing BNT/IPT transfer wire bodies from local transactions, ancestry crawls, and sent activity metadata (`bnt-transfer:*`). Journaled future BNT sends via `journal_owed_notice_typed`, surfaced unsettled owed journal entries and non-burn/non-self sent BNT/IPT activity rows in `list_outbound_asset_notices`, switched Activity details gating to `AppServices::can_resend_outbound_notice_for_tx` (`native_ui/dashboard.rs`), and added a **Resend notice** button alongside **Check inbox & recover** on the sender Recover screen (`ui/panels.rs`).
+- **BNT/IPT ancestry crawl & bounded payloads:** Bounded BNT transfer wire payloads, compacted oversized `wire_body` entries while preserving retryable delivery, logged messagebox failures (`listMessages` diagnostics), fixed E0502 borrow conflicts and `bnt_deploy_lock` test arg, and crawled BNT/IPT ancestry hops into BEEF.
+- **Profile & account-switch memory leak:** Fixed retained allocations and memory leaks across Profile rendering and account switching (`state.rs`, `ui/panels.rs`, `ui/primitives.rs`).
+- **Burn transactions, legacy import & storage:** Fixed invalid scripts on burn transactions (`engine.rs`, `store.rs`), fixed `StorageError` conversion in `store::tests::revert_verifiably_invalid_tx`, and fixed legacy import SPV exclusion.
+- **1Sat & asset pipeline audits:** Audited eager 1Sat item loading and token/item asset pipelines.
+
+### Changed
+
+- **Developer Keys & P2P swaps UI:** Sorted, labeled, and formatted Developer Keys (`account_metadata.rs`, `dev_keys.rs`, `native_ui/mod.rs`, `native_ui/panels.rs`, `ui/apps.rs`, `ui/dashboard.rs`) and cleaned up P2P swaps UI layout (`theme.rs`).
+- **Docs:** Updated `docs/specs/haste-trustholder-recovery.md`.
+
 ## [2.3.1] - 2026-12-29
 
 ### Fixed
