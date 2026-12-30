@@ -2362,8 +2362,15 @@ mod tests {
             .find_map(|e| e.tx.as_ref().filter(|t| t.txid_hex().ok().as_deref() == Some(ipt_txid)))
             .expect("deploy tx in beef");
         let from_tx = crate::bnt_native::read_handle_card_from_deploy_script(&deploy_tx.outputs[0].locking_script)
-            .expect("decode embedded GLB + image from deploy tx output 0");
-        assert_eq!(from_tx, token);
+            .expect("decode hybrid GLB ref + image from deploy tx output 0");
+        assert!(from_tx.glb.is_empty(), "hybrid on-chain script omits inline GLB bytes");
+        assert_eq!(from_tx.name, token.name);
+        assert_eq!(from_tx.handle, token.handle);
+        assert_eq!(from_tx.model_media_type, token.model_media_type);
+        assert_eq!(from_tx.model_sha256, token.model_sha256);
+        assert_eq!(from_tx.model_byte_len, token.model_byte_len);
+        assert_eq!(from_tx.image_media_type, token.image_media_type);
+        assert_eq!(from_tx.image_bytes, token.image_bytes);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2433,7 +2440,6 @@ mod tests {
         use base64::Engine as _;
         use handcash_primitives::encoding::{decode_hex, encode_hex, sha256};
         use handcash_primitives::keys::{Counterparty, KeyDeriver};
-        use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM};
         let cert_type = handcash_bitcoin::issuer::dev_server_cert_type();
         let type_bytes = base64::engine::general_purpose::STANDARD.decode(&cert_type).unwrap();
         let serial_bytes = sha256(format!("server-serial:{server_pub}").as_bytes());
@@ -2452,13 +2458,7 @@ mod tests {
         pre.push(1u8);
         let fname = "role";
         let sym_key = sha256(b"role-sym-key");
-        let nonce_bytes = [7u8; 12];
-        let mut in_out = b"server-wallet".to_vec();
-        let key = LessSafeKey::new(UnboundKey::new(&AES_256_GCM, &sym_key).unwrap());
-        key.seal_in_place_append_tag(Nonce::assume_unique_for_key(nonce_bytes), Aad::empty(), &mut in_out).unwrap();
-        let mut enc_field = Vec::with_capacity(12 + in_out.len());
-        enc_field.extend_from_slice(&nonce_bytes);
-        enc_field.extend_from_slice(&in_out);
+        let enc_field = handcash_primitives::keys::encrypt_brc2(&sym_key, b"server-wallet").unwrap();
         let enc_field_b64 = base64::engine::general_purpose::STANDARD.encode(&enc_field);
         let enc_key = kd
             .encrypt(

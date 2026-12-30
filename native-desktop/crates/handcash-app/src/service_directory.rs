@@ -1110,6 +1110,42 @@ where
     out
 }
 
+fn dedupe_https_or_loopback<'a, I>(urls: I) -> Vec<String>
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    let mut out = Vec::new();
+    for raw in urls {
+        let trimmed = raw.trim();
+        let norm = normalize_https_service_base_url(trimmed).or_else(|| {
+            let parsed = handcash_shell::bridge_protocol::parse_strict_https_or_loopback_url(trimmed)?;
+            if !parsed.username().is_empty()
+                || parsed.password().is_some()
+                || parsed.query().is_some()
+                || parsed.fragment().is_some()
+            {
+                return None;
+            }
+            let origin = parsed.origin().ascii_serialization();
+            if origin == "null" {
+                return None;
+            }
+            let path = parsed.path().trim_end_matches('/');
+            if path.is_empty() {
+                Some(origin)
+            } else {
+                Some(format!("{origin}{path}"))
+            }
+        });
+        if let Some(u) = norm {
+            if !out.contains(&u) {
+                out.push(u);
+            }
+        }
+    }
+    out
+}
+
 /// Resolve HTTPS endpoint(s) for a service identity key through the modular chain:
 /// 1. Verified BRC-211 reachability manifest (signed by service key or pinned trust root).
 /// 2. Verified HandCash signed service directory (v1 `historyBackup` compatibility).
@@ -1207,7 +1243,7 @@ pub fn resolve_service_endpoint_with_providers(
         }
     }
 
-    let fallback = dedupe_https(query.fallback_url.as_deref(), false);
+    let fallback = dedupe_https_or_loopback(query.fallback_url.as_deref());
     ResolvedServiceEndpoint {
         identity_key: Some(identity_key),
         url: fallback.first().cloned().unwrap_or_default(),
@@ -1509,7 +1545,7 @@ pub fn resolve_wallet_storage_endpoint(
             },
         );
     }
-    let legacy = dedupe_https(storage_url, false);
+    let legacy = dedupe_https_or_loopback(storage_url);
     ResolvedServiceEndpoint {
         identity_key: None,
         url: legacy.first().cloned().unwrap_or_default(),

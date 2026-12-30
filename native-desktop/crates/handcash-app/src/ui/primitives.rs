@@ -400,6 +400,13 @@ pub fn PeerAvatar(
     }
 }
 
+#[derive(Clone, PartialEq)]
+struct MarqueeState {
+    paused: bool,
+    offset: f64,
+    active_label: String,
+}
+
 /// 1:1 port of Aeon `TextOverflow` (`mode="carousel"`) used by `WalletStatusPill`.
 /// Static (`data-aeon-state="fit"`, 0Hz) when `label` fits within `max_fit_chars` (6 = "Synced");
 /// smoothly loops horizontally when longer (e.g. "Bridge off", "Syncing", "Catching up").
@@ -442,45 +449,47 @@ pub fn TextOverflowCarousel(
 
     #[cfg(not(feature = "aeon"))]
     {
-        let mut paused = use_signal(|| false);
-        let mut offset_px = use_signal(|| 0.0_f64);
-        let mut active_label = use_signal(|| label.clone());
-        if *active_label.read() != label {
-            active_label.set(label.clone());
-            offset_px.set(0.0);
+        let mut marquee = use_signal(|| MarqueeState {
+            paused: false,
+            offset: 0.0_f64,
+            active_label: label.clone(),
+        });
+        if marquee.read().active_label != label {
+            let mut m = marquee.write();
+            m.active_label = label.clone();
+            m.offset = 0.0;
         }
 
         use_future(move || async move {
             loop {
-                let cur = active_label.read().clone();
+                let cur = marquee.read().active_label.clone();
                 let len = cur.chars().count();
                 if len <= max_fit_chars {
                     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
                     continue;
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                if *paused.read() {
+                if marquee.read().paused {
                     continue;
                 }
                 let cycle_px = (len as f64) * 9.5 + 24.0;
-                let next = *offset_px.read() + 1.1;
-                if next >= cycle_px {
-                    offset_px.set(0.0);
-                } else {
-                    offset_px.set(next);
-                }
+                let next = marquee.read().offset + 1.1;
+                let mut m = marquee.write();
+                m.offset = if next >= cycle_px { 0.0 } else { next };
             }
         });
 
+        let is_paused = marquee.read().paused;
+        let cur_offset = marquee.read().offset;
         let state_attr = if !overflows {
             "fit"
-        } else if *paused.read() {
+        } else if is_paused {
             "paused"
         } else {
             "carousel"
         };
         let track_style = if overflows {
-            format!("transform: translateX(-{:.1}px);", *offset_px.read())
+            format!("transform: translateX(-{:.1}px);", cur_offset)
         } else {
             String::new()
         };
@@ -491,8 +500,8 @@ pub fn TextOverflowCarousel(
                 "data-aeon-scope": "text-overflow",
                 "data-aeon-mode": "carousel",
                 "data-aeon-state": "{state_attr}",
-                onmouseenter: move |_| paused.set(true),
-                onmouseleave: move |_| paused.set(false),
+                onmouseenter: move |_| marquee.write().paused = true,
+                onmouseleave: move |_| marquee.write().paused = false,
                 span { "data-aeon-part": "viewport",
                     span {
                         "data-aeon-part": "track",
@@ -516,12 +525,15 @@ fn AnimatedTextOverflowCarousel(
     max_fit_chars: usize,
 ) -> Element {
     let overflows = label.chars().count() > max_fit_chars;
-    let mut paused = use_signal(|| false);
-    let mut offset_pct = use_signal(|| 0.0_f64);
-    let mut active_label = use_signal(|| label.clone());
-    if *active_label.read() != label {
-        active_label.set(label.clone());
-        offset_pct.set(0.0);
+    let mut marquee = use_signal(|| MarqueeState {
+        paused: false,
+        offset: 0.0_f64,
+        active_label: label.clone(),
+    });
+    if marquee.read().active_label != label {
+        let mut m = marquee.write();
+        m.active_label = label.clone();
+        m.offset = 0.0;
     }
 
     // Drive the duplicated track in Rust because aeon-native 0.3.16's VirtualDom
@@ -533,32 +545,30 @@ fn AnimatedTextOverflowCarousel(
         const LOOP_MS: f64 = 9_000.0;
         const STEP_PCT: f64 = 50.0 * (TICK_MS as f64 / LOOP_MS);
         loop {
-            let len = active_label.read().chars().count();
+            let len = marquee.read().active_label.chars().count();
             if len <= max_fit_chars {
                 tokio::time::sleep(std::time::Duration::from_millis(500)).await;
                 continue;
             }
             tokio::time::sleep(std::time::Duration::from_millis(TICK_MS)).await;
-            if *paused.read() {
+            if marquee.read().paused {
                 continue;
             }
-            let next = *offset_pct.read() + STEP_PCT;
-            if next >= 50.0 {
-                offset_pct.set(next - 50.0);
-            } else {
-                offset_pct.set(next);
-            }
+            let next = marquee.read().offset + STEP_PCT;
+            let mut m = marquee.write();
+            m.offset = if next >= 50.0 { next - 50.0 } else { next };
         }
     });
 
+    let is_paused = marquee.read().paused;
+    let cur_offset = marquee.read().offset;
     let state_attr = if !overflows {
         "fit"
-    } else if *paused.read() {
+    } else if is_paused {
         "paused"
     } else {
         "carousel"
     };
-    let cur_offset = *offset_pct.read();
     // Leave inline `style` empty at t=0 so CSS animation metadata remains intact
     // (preserving `aeon_status_pill` motion tests) while live ticks override transform.
     let track_style = if overflows && cur_offset > 0.0 {
@@ -573,8 +583,8 @@ fn AnimatedTextOverflowCarousel(
             "data-aeon-scope": "text-overflow",
             "data-aeon-mode": "carousel",
             "data-aeon-state": "{state_attr}",
-            onmouseenter: move |_| paused.set(true),
-            onmouseleave: move |_| paused.set(false),
+            onmouseenter: move |_| marquee.write().paused = true,
+            onmouseleave: move |_| marquee.write().paused = false,
             span { "data-aeon-part": "viewport",
                 span {
                     "data-aeon-part": "track",

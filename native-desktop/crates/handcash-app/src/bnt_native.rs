@@ -1353,6 +1353,22 @@ pub fn read_handle_card_from_deploy_script(script: &[u8]) -> Option<HandleCardTo
     read_handle_card_from_fields(mode, supply, &fields)
 }
 
+/// Hydrate off-chain (`csha`/`clen`) handle card GLB bytes from the verified local disk cache.
+fn hydrate_handle_card_glb(services: &AppServices, mut card: HandleCardTokenData) -> HandleCardTokenData {
+    if card.glb.is_empty() {
+        if let Some(ref csha) = card.model_sha256 {
+            if let Ok(Some(bytes)) = crate::media_cache::read_verified_cached_glb(
+                &services.media_cache_dir(),
+                csha,
+                card.model_byte_len,
+            ) {
+                card.glb = bytes;
+            }
+        }
+    }
+    card
+}
+
 /// Read back a minted handle card IPT token from the account's effective BNT ledger
 /// (durable ledger + internalized AccountStore/ToolboxDb deploys) by asset ID.
 pub fn read_handle_card_token(
@@ -1372,7 +1388,7 @@ pub fn read_handle_card_token(
             deploy.fields.mode
         };
         if let Some(card) = read_handle_card_from_fields(mode, deploy.supply, &deploy.fields) {
-            return Some(card);
+            return Some(hydrate_handle_card_glb(services, card));
         }
     }
     let row = ledger
@@ -1380,7 +1396,7 @@ pub fn read_handle_card_token(
         .iter()
         .find(|r| r.form == "deploy" && row_matches_asset_id(r, asset_id))?;
     let script = decode_hex(&row.locking_script_hex).ok()?;
-    read_handle_card_from_deploy_script(&script)
+    read_handle_card_from_deploy_script(&script).map(|card| hydrate_handle_card_glb(services, card))
 }
 
 /// Read back any embedded or off-chain (`csha`) 3D model reference from a BNT/IPT item deploy script.
@@ -1416,25 +1432,22 @@ pub fn read_bnt_model_from_deploy_script(script: &[u8]) -> Option<(String, Vec<u
     read_bnt_model_from_fields(&fields)
 }
 
-/// Read back any embedded 3D model from the account's effective BNT ledger
+/// Read back any embedded or cached off-chain (`csha`/`clen`) 3D model from the account's effective BNT ledger
 /// (durable ledger + internalized AccountStore/ToolboxDb deploys) by asset ID.
 pub fn read_bnt_model_bytes(services: &AppServices, summary: &SessionSummary, asset_id: &str) -> Option<(String, Vec<u8>)> {
-    let ledger = load_effective_ledger(services, summary);
-    if let Some(deploy) = ledger
-        .deploys
-        .iter()
-        .find(|d| deploy_matches_asset_id(d, asset_id))
-    {
-        if let Some(model) = read_bnt_model_from_fields(&deploy.fields) {
-            return Some(model);
+    let model_ref = read_bnt_model_ref(services, summary, asset_id)?;
+    match model_ref {
+        BntModelRef::Inline { media_type, bytes } => Some((media_type, bytes)),
+        BntModelRef::OffChain { media_type, sha256_hex, byte_len } => {
+            let bytes = crate::media_cache::read_verified_cached_glb(
+                &services.media_cache_dir(),
+                &sha256_hex,
+                byte_len,
+            )
+            .ok()??;
+            Some((media_type, bytes))
         }
     }
-    let row = ledger
-        .rows
-        .iter()
-        .find(|r| r.form == "deploy" && row_matches_asset_id(r, asset_id))?;
-    let script = decode_hex(&row.locking_script_hex).ok()?;
-    read_bnt_model_from_deploy_script(&script)
 }
 
 /// Pack the fetched GLB model and card image via `handle_card_ipt_fields` and mint the
@@ -2392,7 +2405,7 @@ pub fn decode_bnt_payload(bytes: &[u8]) -> Option<BntDeployFields> {
                     let mut tx_raw = b[..32].to_vec();
                     tx_raw.reverse();
                     let vout = u32::from_le_bytes([b[32], b[33], b[34], b[35]]);
-                    bcn = Some(format!("{}.{vout}", encode_hex(&tx_raw)));
+                    bcn = Some(format!("{}_{vout}", encode_hex(&tx_raw)));
                 }
                 _ => return None,
             },
@@ -15552,8 +15565,15 @@ pub(crate) mod tests {
             .find_map(|e| e.tx.as_ref().filter(|t| t.txid_hex().ok().as_deref() == Some(minted.txid.as_str())))
             .expect("deploy tx in beef");
         let from_tx = read_handle_card_from_deploy_script(&deploy_tx.outputs[0].locking_script)
-            .expect("decode embedded GLB + image from deploy output 0");
-        assert_eq!(from_tx, from_ledger);
+            .expect("decode hybrid GLB ref + image from deploy output 0");
+        assert!(from_tx.glb.is_empty(), "hybrid on-chain script omits inline GLB bytes");
+        assert_eq!(from_tx.name, from_ledger.name);
+        assert_eq!(from_tx.handle, from_ledger.handle);
+        assert_eq!(from_tx.model_media_type, from_ledger.model_media_type);
+        assert_eq!(from_tx.model_sha256, from_ledger.model_sha256);
+        assert_eq!(from_tx.model_byte_len, from_ledger.model_byte_len);
+        assert_eq!(from_tx.image_media_type, from_ledger.image_media_type);
+        assert_eq!(from_tx.image_bytes, from_ledger.image_bytes);
         let (bnt_mime, bnt_glb) = read_bnt_model_bytes(&services, &summary, &minted.asset_id).expect("read_bnt_model_bytes");
         assert_eq!(bnt_mime, HANDLE_CARD_MODEL_TYPE);
         assert_eq!(bnt_glb, glb);
@@ -15587,6 +15607,13 @@ pub(crate) mod tests {
         })
         .unwrap();
         let payload = encode_bnt_payload(&fields).unwrap();
+        // Hybrid handle card IPT stores off-chain GLB in the content-addressed media cache.
+        crate::media_cache::write_verified_cached_glb(
+            &services.media_cache_dir(),
+            fields.csha.as_deref().unwrap(),
+            &glb,
+        )
+        .unwrap();
         let dep_holder = derive_holder_pub(&deriver, BntMode::Countersign, "dep", "0", None).unwrap();
         let dep_script = bnt_deploy_lock(1, &payload, &fields, &dep_holder).unwrap();
         let held_holder = derive_holder_pub(&deriver, BntMode::Countersign, "hld", "0", None).unwrap();

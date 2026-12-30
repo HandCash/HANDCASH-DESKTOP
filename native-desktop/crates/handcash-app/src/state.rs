@@ -6142,6 +6142,7 @@ impl AppServices {
             .store(0, std::sync::atomic::Ordering::Relaxed);
         self.holding_service_running
             .store(false, std::sync::atomic::Ordering::SeqCst);
+        #[cfg(not(test))]
         crate::brc100_native::cancel_all_pending_permissions();
         crate::brc100_native::revoke_pending_handcash_imports(None);
         crate::legacy_import::clear_pending_import_intent();

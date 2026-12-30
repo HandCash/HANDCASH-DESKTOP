@@ -1246,17 +1246,35 @@ pub(crate) fn purge_origin_spending_state(services: &AppServices, origin: &str) 
             }
         }
     }
-    // Purge persisted auto-pay setting for (canonical_origin, account).
-    let ap_key = if let Some(s) = services.current_session_summary() {
-        format!("{}:{}:{}", crate::state::AUTO_PAY_STORAGE_KEY, s.chain, s.identity_key.trim().to_ascii_lowercase())
+    // Purge persisted auto-pay setting for (canonical_origin, account) across scoped and legacy keys.
+    let ap_keys: Vec<String> = if let Some(s) = services.current_session_summary() {
+        let scoped = crate::account_metadata::account_scoped_key(
+            crate::state::AUTO_PAY_STORAGE_KEY,
+            &s.chain,
+            s.account_index,
+            &s.identity_key,
+        );
+        let legacy = format!(
+            "{}:{}:{}",
+            crate::state::AUTO_PAY_STORAGE_KEY,
+            s.chain,
+            s.identity_key.trim().to_ascii_lowercase()
+        );
+        if scoped == legacy {
+            vec![scoped]
+        } else {
+            vec![scoped, legacy]
+        }
     } else {
-        crate::state::AUTO_PAY_STORAGE_KEY.to_string()
+        vec![crate::state::AUTO_PAY_STORAGE_KEY.to_string()]
     };
-    if let Some(raw) = services.durable.get(&ap_key) {
-        if let Ok(mut map) = serde_json::from_str::<HashMap<String, crate::state::AutoPayRecord>>(&raw) {
-            if map.remove(&canon).is_some() {
-                if let Ok(json) = serde_json::to_string(&map) {
-                    let _ = services.durable.set(&ap_key, &json, false);
+    for ap_key in ap_keys {
+        if let Some(raw) = services.durable.get(&ap_key) {
+            if let Ok(mut map) = serde_json::from_str::<HashMap<String, crate::state::AutoPayRecord>>(&raw) {
+                if map.remove(&canon).is_some() {
+                    if let Ok(json) = serde_json::to_string(&map) {
+                        let _ = services.durable.set(&ap_key, &json, false);
+                    }
                 }
             }
         }
