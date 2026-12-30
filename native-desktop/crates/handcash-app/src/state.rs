@@ -6137,6 +6137,7 @@ impl AppServices {
         if let Ok(mut inflight) = self.viewed_cloud_inflight.lock() {
             inflight.clear();
         }
+        crate::native_services::clear_viewed_readonly_snapshot_cache();
         if let Ok(mut art) = self.item_art_mem.lock() {
             art.clear();
         }

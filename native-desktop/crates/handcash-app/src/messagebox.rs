@@ -4958,6 +4958,7 @@ struct Brc29RetryState {
     next_retry_after_ms: i64,
 }
 
+const BRC29_FLUSH_BACKOFF_MAX: usize = 256;
 static BRC29_FLUSH_BACKOFF: OnceLock<Mutex<HashMap<String, Brc29RetryState>>> = OnceLock::new();
 
 fn brc29_retry_key(chain: &str, own_ik: &str, kind: &str, txid: &str) -> String {
@@ -4997,6 +4998,19 @@ fn record_brc29_retry_failure(chain: &str, own_ik: &str, kind: &str, txid: &str,
     let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
     let next_attempts = guard.get(&key).map(|s| s.attempts.saturating_add(1)).unwrap_or(1);
     let delay = brc29_retry_backoff_ms(next_attempts);
+    if !guard.contains_key(&key) && guard.len() >= BRC29_FLUSH_BACKOFF_MAX {
+        guard.retain(|_, s| s.next_retry_after_ms > now);
+        while guard.len() >= BRC29_FLUSH_BACKOFF_MAX {
+            let Some(evict_key) = guard
+                .iter()
+                .min_by_key(|(_, s)| s.next_retry_after_ms)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            guard.remove(&evict_key);
+        }
+    }
     guard.insert(
         key,
         Brc29RetryState {
