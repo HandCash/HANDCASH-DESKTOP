@@ -3428,6 +3428,131 @@ pub async fn resend_brc29_payment_notice(
             ));
         }
     }
+    if let Some(ref beef) = atomic_beef {
+        let mut candidate_recipient: Option<String> =
+            load_asset_notice(services, &summary.chain, &summary.identity_key, &txid)
+                .map(|n| n.recipient_identity_key);
+        let mut candidate_ts: Option<i64> =
+            load_asset_notice(services, &summary.chain, &summary.identity_key, &txid)
+                .map(|n| n.created_at_ms);
+        if candidate_recipient.is_none() || candidate_ts.is_none() {
+            for act in services.read_app_activity_rows(&summary) {
+                let row_tx = act
+                    .get("txid")
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_ascii_lowercase());
+                if row_tx.as_deref() != Some(txid.as_str()) {
+                    continue;
+                }
+                if act.get("kind").and_then(Value::as_str) != Some("spent") {
+                    continue;
+                }
+                let method = act.get("method").and_then(Value::as_str).unwrap_or_default();
+                if method.starts_with("burn-") {
+                    continue;
+                }
+                if candidate_recipient.is_none() {
+                    candidate_recipient = act
+                        .get("counterparty")
+                        .and_then(Value::as_str)
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .filter(|s| s.len() == 66);
+                }
+                if candidate_ts.is_none() {
+                    candidate_ts = act.get("at").and_then(Value::as_i64);
+                }
+                if candidate_recipient.is_some() && candidate_ts.is_some() {
+                    break;
+                }
+            }
+        }
+        if let (Some(recipient_ik), Some(approx_ts_ms)) = (candidate_recipient, candidate_ts) {
+            let recovered = crate::bnt_native::recover_bnt_transfer_wire_from_activity(
+                services,
+                &summary,
+                &deriver,
+                &txid,
+                &recipient_ik,
+                approx_ts_ms,
+                beef,
+            );
+            if let Some((rebuilt_wire, rebuilt_label, mode_kind, prefix, suffix)) = recovered {
+                let box_name = if mode_kind == "ipt" { IPT_BOX } else { BNT_BOX };
+                let existing = load_asset_notice(services, &summary.chain, &summary.identity_key, &txid);
+                let asset_notice = StoredAssetNotice {
+                    txid: txid.clone(),
+                    kind: mode_kind.clone(),
+                    box_name: box_name.into(),
+                    recipient_identity_key: recipient_ik.clone(),
+                    messagebox: existing.as_ref().and_then(|n| n.messagebox.clone()),
+                    label: existing
+                        .as_ref()
+                        .map(|n| n.label.clone())
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| rebuilt_label.clone()),
+                    status: existing
+                        .as_ref()
+                        .map(|n| n.status.clone())
+                        .unwrap_or_else(|| "pending".into()),
+                    created_at_ms: existing.as_ref().map(|n| n.created_at_ms).unwrap_or(approx_ts_ms),
+                    delivered_at_ms: existing.as_ref().and_then(|n| n.delivered_at_ms),
+                    recipient_acked_at_ms: existing.as_ref().and_then(|n| n.recipient_acked_at_ms),
+                    attempts: existing.as_ref().map(|n| n.attempts).unwrap_or(0),
+                    next_retry_at_ms: existing.as_ref().and_then(|n| n.next_retry_at_ms),
+                    last_error: existing.as_ref().and_then(|n| n.last_error.clone()),
+                    auto_resent_after_delivery: existing
+                        .as_ref()
+                        .is_some_and(|n| n.auto_resent_after_delivery),
+                    wire_body: Some(rebuilt_wire),
+                };
+                upsert_asset_notice(
+                    services,
+                    &summary.chain,
+                    &summary.identity_key,
+                    asset_notice.clone(),
+                );
+                crate::native_services::journal_owed_notice_typed(
+                    services,
+                    &summary.chain,
+                    &summary.identity_key,
+                    &txid,
+                    0,
+                    1,
+                    &recipient_ik,
+                    &prefix,
+                    &suffix,
+                    None,
+                    Some(&mode_kind),
+                );
+                let ok = deliver_stored_asset_notice(
+                    services,
+                    deriver.root_key(),
+                    &summary.chain,
+                    &summary.identity_key,
+                    &asset_notice,
+                    true,
+                )
+                .await;
+                if !ok {
+                    return Err(format!(
+                        "Failed to deliver {} notice to recipient messagebox (network or auth error).",
+                        mode_kind.to_ascii_uppercase()
+                    ));
+                }
+                crate::native_services::settle_journal_notice(
+                    services,
+                    &summary.chain,
+                    &summary.identity_key,
+                    &txid,
+                    0,
+                );
+                return Ok(format!(
+                    "Resent {} notice for {short_tx}… ({rebuilt_label}).",
+                    mode_kind.to_ascii_uppercase()
+                ));
+            }
+        }
+    }
     Err("No outbound BRC-29 payment or collectable notice found for this transaction in the active account.".to_string())
 }
 
@@ -3693,6 +3818,55 @@ impl AppServices {
                 label,
                 status: "pending".into(),
                 created_at_ms: now_ms(),
+                delivered_at_ms: None,
+                recipient_acked_at_ms: None,
+                attempts: 0,
+                last_error: None,
+            });
+        }
+        for act in self.read_app_activity_rows(&summary) {
+            if act.get("kind").and_then(Value::as_str) != Some("spent") {
+                continue;
+            }
+            let method = act.get("method").and_then(Value::as_str).unwrap_or_default();
+            if !matches!(method, "send-collectable" | "send-token") {
+                continue;
+            }
+            let Some(txid) = act
+                .get("txid")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| s.len() == 64)
+            else {
+                continue;
+            };
+            let Some(counterparty) = act
+                .get("counterparty")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| s.len() == 66)
+            else {
+                continue;
+            };
+            if counterparty.eq_ignore_ascii_case(&summary.identity_key)
+                || counterparty.eq_ignore_ascii_case(crate::bnt_native::BNT_BURN_HOLDER)
+            {
+                continue;
+            }
+            let label = act
+                .get("description")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("BNT transfer")
+                .to_string();
+            let created_at_ms = act.get("at").and_then(Value::as_i64).unwrap_or_else(now_ms);
+            by_tx.entry(txid.clone()).or_insert_with(|| OutboundNoticeRow {
+                txid,
+                kind: "bnt".into(),
+                label,
+                status: "pending".into(),
+                created_at_ms,
                 delivered_at_ms: None,
                 recipient_acked_at_ms: None,
                 attempts: 0,

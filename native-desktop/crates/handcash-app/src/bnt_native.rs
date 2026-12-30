@@ -6123,6 +6123,89 @@ pub(crate) fn rebuild_bnt_transfer_wire_from_local_tx(
     Some((wire_str, label, mode_kind.to_string()))
 }
 
+/// Recover `(wire_json, asset_label, mode_kind, prefix, suffix)` for an already-sent BNT/IPT
+/// transfer when both `asset_notice.wire_body` and `notice_journal` are missing, by matching
+/// the on-chain `ParsedBntScript::Held.holder` pubkey against `fresh_derivation("bnt-pay")`
+/// around the activity row's timestamp (`at`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn recover_bnt_transfer_wire_from_activity(
+    services: &AppServices,
+    summary: &SessionSummary,
+    deriver: &KeyDeriver,
+    txid: &str,
+    recipient_ik: &str,
+    approx_ts_ms: i64,
+    atomic_beef: &[u8],
+) -> Option<(String, String, String, String, String)> {
+    let recipient = recipient_ik.trim().to_ascii_lowercase();
+    if atomic_beef.is_empty()
+        || recipient.len() != 66
+        || recipient.eq_ignore_ascii_case(&summary.identity_key)
+        || recipient.eq_ignore_ascii_case(BNT_BURN_HOLDER)
+    {
+        return None;
+    }
+    let mut full_beef = handcash_bitcoin::beef::Beef::from_bytes(atomic_beef).unwrap_or_default();
+    full_beef.link_matching_bumps();
+    let subject_tx = full_beef
+        .find_tx(txid)
+        .cloned()
+        .or_else(|| handcash_bitcoin::tx::Transaction::from_bytes(atomic_beef).ok())?;
+
+    let mut held_match: Option<(BntMode, [u8; 33])> = None;
+    for (vout, out) in subject_tx.outputs.iter().enumerate() {
+        if let Some(ParsedBntScript::Held { mode, holder, .. }) =
+            parse_bnt_script_output(&out.locking_script)
+        {
+            if vout == 0 {
+                held_match = Some((mode, holder));
+                break;
+            }
+            if held_match.is_none() {
+                held_match = Some((mode, holder));
+            }
+        }
+    }
+    let (mode, target_holder) = held_match?;
+    // Search backwards from `approx_ts_ms` first (`fresh_derivation("bnt-pay")` runs before
+    // broadcast and messagebox delivery, which finishes before `activity_at = now_ms()`).
+    let mut matched: Option<(String, String)> = None;
+    for back_ms in 0..=90_000i64 {
+        let ts = approx_ts_ms.saturating_sub(back_ms);
+        let h = sha256(format!("bnt-pay:{ts}").as_bytes());
+        let prefix = BASE64.encode(&h[..16]);
+        let suffix = BASE64.encode(&h[16..32]);
+        if let Ok(pub_key) =
+            derive_holder_pub(deriver, mode, &prefix, &suffix, Some(recipient.as_str()))
+        {
+            if pub_key == target_holder {
+                matched = Some((prefix, suffix));
+                break;
+            }
+        }
+    }
+    if matched.is_none() {
+        for fwd_ms in 1..=2_000i64 {
+            let ts = approx_ts_ms.saturating_add(fwd_ms);
+            let h = sha256(format!("bnt-pay:{ts}").as_bytes());
+            let prefix = BASE64.encode(&h[..16]);
+            let suffix = BASE64.encode(&h[16..32]);
+            if let Ok(pub_key) =
+                derive_holder_pub(deriver, mode, &prefix, &suffix, Some(recipient.as_str()))
+            {
+                if pub_key == target_holder {
+                    matched = Some((prefix, suffix));
+                    break;
+                }
+            }
+        }
+    }
+    let (prefix, suffix) = matched?;
+    let (wire_str, label, mode_kind) =
+        rebuild_bnt_transfer_wire_from_local_tx(services, summary, txid, &prefix, &suffix, atomic_beef)?;
+    Some((wire_str, label, mode_kind, prefix, suffix))
+}
+
 /// Best-effort BRC-33 messagebox delivery of a BNT transfer wire message (`BNT_BOX = "bnt"`).
 /// Wire-compatible with both Rust `ingest_inbound_bnt_transfer_wire` and TS `ingestTransfer`.
 #[allow(clippy::too_many_arguments)]
@@ -6260,6 +6343,19 @@ fn deliver_bnt_transfer_to_peer_box(
         .as_deref()
         .or(deploy.fields.name.as_deref())
         .unwrap_or("BNT asset");
+    crate::native_services::journal_owed_notice_typed(
+        services,
+        &summary.chain,
+        &summary.identity_key,
+        subject_txid,
+        0,
+        1,
+        &recipient_ik.to_ascii_lowercase(),
+        prefix,
+        suffix,
+        None,
+        Some("bnt"),
+    );
     crate::messagebox::upsert_asset_notice(
         services,
         &summary.chain,
