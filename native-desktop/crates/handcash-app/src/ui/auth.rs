@@ -519,8 +519,8 @@ pub fn AuthFlow(
     let mut root_key_input = use_signal(String::new);
     let mut restore_role = use_signal(RestoreRole::default);
     let mut offer_restore_on_lock = use_signal(|| false);
-    let passphrase_input = use_signal(String::new);
-    let scheme = use_signal(|| "brc157".to_string());
+    let passphrase_input = "";
+    let scheme = "brc157";
     let chain = use_signal(|| "main".to_string());
     let mut pending_onboard = use_signal(|| Option::<PendingOnboard>::None);
     let mut phrase_copied = use_signal(|| false);
@@ -1639,14 +1639,14 @@ pub fn AuthFlow(
                         AuthFormMode::Phrase => {
                             let eff_handle = handle.read().trim().to_string();
                             let m = mnemonic_input.read().clone();
-                            let pass = passphrase_input.read().clone();
+                            let pass = passphrase_input;
                             let c = chain.read().clone();
-                            let sch = match scheme.read().as_str() {
+                            let sch = match scheme {
                                 "brc75" => MnemonicScheme::Brc75,
                                 "legacy" => MnemonicScheme::LegacyHd,
                                 _ => MnemonicScheme::Brc157,
                             };
-                            match svc_submit.restore_vault_onboard(&eff_handle, &m, &pass, &c, sch) {
+                            match svc_submit.restore_vault_onboard(&eff_handle, &m, pass, &c, sch) {
                                 Ok((sum, wrap_pw)) => {
                                     mnemonic_input.set(String::new());
                                     unlock_chart.send(UnlockEvent::Success);

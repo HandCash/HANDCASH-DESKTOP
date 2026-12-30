@@ -317,6 +317,7 @@ mod tests {
             "handcash.mobile",
             "handcash.mobile.HandCashActivity",
             "handcash.mobile.HandCashActivity.onCreate",
+            "handcash.mobile.HandCashActivity.onResume",
             "handcash.mobile.HandCashRustPlugin",
             "handcash.brc39.v2",
             "handcash.brc100.",
