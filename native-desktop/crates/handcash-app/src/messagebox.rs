@@ -1507,8 +1507,14 @@ pub(crate) async fn list_messages(
     root: &SecretKeyBytes,
     message_box: &str,
 ) -> Option<Vec<Value>> {
-    let body_bytes = serde_json::to_vec(&json!({ "messageBox": message_box })).ok()?;
-    let (status, resp_body) = post_messagebox_authenticated(
+    let body_bytes = match serde_json::to_vec(&json!({ "messageBox": message_box })) {
+        Ok(b) => b,
+        Err(e) => {
+            log::warn!("[messagebox] listMessages serialize failed (box={message_box}): {e}");
+            return None;
+        }
+    };
+    let (status, resp_body) = match post_messagebox_authenticated(
         client,
         base_url,
         "listMessages",
@@ -1517,12 +1523,32 @@ pub(crate) async fn list_messages(
         body_bytes,
     )
     .await
-    .ok()?;
+    {
+        Ok(res) => res,
+        Err(e) => {
+            log::warn!("[messagebox] listMessages request failed (box={message_box}, base={base_url}): {e}");
+            return None;
+        }
+    };
     if !(200..300).contains(&status) {
+        log::warn!("[messagebox] listMessages HTTP {status} (box={message_box}, base={base_url})");
         return None;
     }
-    let val = serde_json::from_slice::<Value>(&resp_body).ok()?;
-    val.get("messages").and_then(Value::as_array).cloned()
+    let val = match serde_json::from_slice::<Value>(&resp_body) {
+        Ok(v) => v,
+        Err(e) => {
+            log::warn!("[messagebox] listMessages invalid JSON (box={message_box}, bytes={}): {e}", resp_body.len());
+            return None;
+        }
+    };
+    let Some(msgs) = val.get("messages").and_then(Value::as_array).cloned() else {
+        log::warn!("[messagebox] listMessages response missing messages array (box={message_box})");
+        return None;
+    };
+    if message_box == BNT_BOX || message_box == IPT_BOX {
+        log::info!("[messagebox] listMessages box={message_box} returned {} message(s)", msgs.len());
+    }
+    Some(msgs)
 }
 
 pub(crate) async fn send_message_status(
@@ -3687,11 +3713,17 @@ impl AppServices {
         };
 
         let mut parts: Vec<String> = Vec::new();
+        let tx_short = &txid[..txid.len().min(12)];
 
         // 1. If a plain txid was entered while online, poll BRC-29 inbox first in case the sender
         //    just resent the notice, then check same-vault sibling BRC-29 notices.
-        if explicit_brc29.is_none() && !self.is_network_disabled() {
+        let mut polled_brc29 = 0usize;
+        let mut polled_bnt = 0usize;
+        let network_disabled = self.is_network_disabled();
+        if explicit_brc29.is_none() && !network_disabled {
             let polled = poll_active_inboxes(self, InboxPollScope::Payments).await;
+            polled_brc29 = polled.brc29;
+            polled_bnt = polled.bnt;
             if polled.brc29 > 0 {
                 parts.push(format!("{} BRC-29 inbox item/payment(s)", polled.brc29));
             }
@@ -3705,6 +3737,14 @@ impl AppServices {
         if brc29_ingested > 0 {
             parts.push(format!("{brc29_ingested} same-vault output(s)"));
         }
+        self.host_log.append(
+            "info",
+            "recover-tx",
+            &format!(
+                "tx={tx_short} account=#{} network_disabled={network_disabled} polled_brc29={polled_brc29} polled_bnt={polled_bnt} same_vault_ingested={brc29_ingested}",
+                summary.account_index
+            ),
+        );
 
         // 2. Fetch transaction bytes (explicit BEEF first, then local store / chain fetchers).
         let fetched = if let Some(beef) = explicit_brc29.as_ref().and_then(|s| s.beef_bytes.clone()) {
@@ -4026,20 +4066,40 @@ impl AppServices {
                 .collect::<Vec<_>>()
                 .join(", ");
             if load_asset_notice(self, &summary.chain, &summary.identity_key, &txid).is_some() {
+                self.host_log.append(
+                    "info",
+                    "recover-tx",
+                    &format!("tx={tx_short} outcome=sender-owned bnt_outputs={}", bnt_outputs.len()),
+                );
                 return Ok(format!(
                     "This account is the sender of this BNT/IPT transaction ({summary_list}). Use Resend notice (or sync) to re-deliver the derivation metadata to the recipient."
                 ));
             }
             let quarantined_match = list_quarantined_bnt_messages(self, &summary)
                 .into_iter()
-                .find(|q| q.raw_body.to_ascii_lowercase().contains(&txid));
+                .find(|q| {
+                    q.subject_txid
+                        .as_deref()
+                        .is_some_and(|s| s.eq_ignore_ascii_case(&txid))
+                        || q.raw_body.to_ascii_lowercase().contains(&txid)
+                });
             if let Some(q) = quarantined_match {
+                self.host_log.append(
+                    "warn",
+                    "recover-tx",
+                    &format!("tx={tx_short} outcome=quarantined error={}", q.error),
+                );
                 return Ok(format!(
                     "Detected {} BNT/IPT output(s) in this transaction ({summary_list}), but the sender's notice was quarantined and could not be ingested: {}",
                     bnt_outputs.len(),
                     q.error
                 ));
             }
+            self.host_log.append(
+                "info",
+                "recover-tx",
+                &format!("tx={tx_short} outcome=no-bnt-notice bnt_outputs={}", bnt_outputs.len()),
+            );
             return Ok(format!(
                 "Detected {} BNT/IPT output(s) in this transaction ({summary_list}). BNT/IPT outputs use derived holder keys, so they require the sender's BNT notice (polled during this scan). If they were not imported, ask the sender to open/sync their wallet to resend the notice.",
                 bnt_outputs.len()
@@ -6300,6 +6360,19 @@ pub struct QuarantinedBntMessage {
     pub body_preview: String,
     pub raw_body: String,
     pub body_truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject_txid: Option<String>,
+}
+
+fn extract_bnt_subject_txid(raw_body: &str) -> Option<String> {
+    let val = serde_json::from_str::<Value>(raw_body).ok()?;
+    let candidate = val
+        .get("proof")
+        .and_then(|p| p.get("subject"))
+        .and_then(Value::as_str)
+        .or_else(|| val.get("txid").and_then(Value::as_str))
+        .map(|s| s.trim().to_ascii_lowercase())?;
+    (candidate.len() == 64 && candidate.bytes().all(|b| b.is_ascii_hexdigit())).then_some(candidate)
 }
 
 fn bnt_quarantine_storage_key(summary: &crate::state::SessionSummary) -> String {
@@ -6347,6 +6420,7 @@ pub(crate) fn quarantine_bnt_message(
     let now = now_ms();
     let body_sha256 = encode_hex(&sha256(raw_body.as_bytes()));
     let body_preview: String = raw_body.chars().take(BNT_QUARANTINE_PREVIEW_CHARS).collect();
+    let subject_txid = extract_bnt_subject_txid(raw_body);
     let (stored_body, body_truncated) = truncate_utf8_bytes(raw_body, BNT_QUARANTINE_MAX_BODY_BYTES);
     let msg_id_owned = message_id.map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string);
     let sender_owned = sender_ik.map(str::trim).filter(|s| !s.is_empty()).map(str::to_ascii_lowercase);
@@ -6367,6 +6441,9 @@ pub(crate) fn quarantine_bnt_message(
             entry.error = error.to_string();
             entry.last_seen_at_ms = now;
             entry.attempts = entry.attempts.saturating_add(1);
+            if entry.subject_txid.is_none() {
+                entry.subject_txid = subject_txid;
+            }
         } else {
             items.push(QuarantinedBntMessage {
                 message_id: msg_id_owned,
@@ -6381,6 +6458,7 @@ pub(crate) fn quarantine_bnt_message(
                 body_preview,
                 raw_body: stored_body,
                 body_truncated,
+                subject_txid,
             });
             if items.len() > BNT_QUARANTINE_MAX_ENTRIES {
                 let excess = items.len() - BNT_QUARANTINE_MAX_ENTRIES;
@@ -8600,6 +8678,30 @@ mod tests {
 
         remove_quarantined_bnt_message(&svc, &profile, "msg-123");
         assert!(list_quarantined_bnt_messages(&svc, &profile).is_empty());
+
+        // Large (>64 KiB) BNT wire body keeps subject_txid extracted before truncation.
+        let big_txid = "ab".repeat(32);
+        let big_payload = json!({
+            "v": 1,
+            "t": "transfer",
+            "beef": "A".repeat(70 * 1024),
+            "proof": { "subject": big_txid }
+        })
+        .to_string();
+        quarantine_bnt_message(
+            &svc,
+            &profile,
+            Some("msg-big"),
+            Some(&sender_pk),
+            "bnt-transfer",
+            "INVALID: deploy tx has no input signed ALL|FORKID",
+            &big_payload,
+        );
+        let big_items = list_quarantined_bnt_messages(&svc, &profile);
+        assert_eq!(big_items.len(), 1);
+        assert!(big_items[0].body_truncated);
+        assert!(!big_items[0].raw_body.contains(&big_txid));
+        assert_eq!(big_items[0].subject_txid.as_deref(), Some(big_txid.as_str()));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

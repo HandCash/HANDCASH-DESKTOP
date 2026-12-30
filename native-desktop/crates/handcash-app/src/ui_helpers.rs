@@ -272,16 +272,20 @@ pub(crate) fn resolve_bnt_recipient_key(
             "Could not resolve recipient '{trimmed}'. Use a verified contact's $handle or a 66-hex identity key."
         ));
     }
-    let own_handle = if handcash_primitives::vault::is_placeholder_handle(&summary.handle) {
-        String::new()
-    } else {
-        normalize_bnt_handle_needle(&summary.handle)
-    };
-    if !own_handle.is_empty()
-        && needle == own_handle
-        && is_compressed_pubkey_hex_str(&summary.identity_key)
-    {
-        return Ok(summary.identity_key.to_ascii_lowercase());
+    if is_compressed_pubkey_hex_str(&summary.identity_key) {
+        let own_primary_match = !handcash_primitives::vault::is_placeholder_handle(&summary.handle)
+            && normalize_bnt_handle_needle(&summary.handle) == needle;
+        let own_claimed_match = own_primary_match
+            || services
+                .claimed_handles_for(&summary.chain, summary.account_index, &summary.identity_key)
+                .into_iter()
+                .any(|h| {
+                    !handcash_primitives::vault::is_placeholder_handle(&h.handle)
+                        && normalize_bnt_handle_needle(&h.handle) == needle
+                });
+        if own_claimed_match {
+            return Ok(summary.identity_key.to_ascii_lowercase());
+        }
     }
     // HC-S43-01 / HC-S31-05: Never allow an arbitrary mutable contact label to spoof a `$handle`,
     // and never accept a contact whose stored identity_key is not a valid 66-hex compressed pubkey.
