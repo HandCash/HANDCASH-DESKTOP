@@ -3389,6 +3389,36 @@ async fn release_account_record(
     Err("Another device kept changing this wallet's holder during release.".into())
 }
 
+async fn release_account_record_with_fallbacks(
+    client: &reqwest::Client,
+    bases: &[String],
+    root: &SecretKeyBytes,
+    device_id: &str,
+    local_seq: u64,
+) -> Result<LocalHolding, String> {
+    debug_assert!(!bases.is_empty());
+    let mut primary_err: Option<String> = None;
+    for (idx, base) in bases.iter().enumerate() {
+        let has_next = idx + 1 < bases.len();
+        match release_account_record(client, base, root, device_id, local_seq).await {
+            Ok(holding) => return Ok(holding),
+            Err(err) => {
+                let retryable = has_next
+                    && (err.starts_with("Could not reach backup host to release:")
+                        || err.starts_with("Could not publish release record:")
+                        || err.starts_with("Backup host does not support holder records."));
+                if !retryable {
+                    return Err(err);
+                }
+                if primary_err.is_none() || idx == 0 {
+                    primary_err = Some(err);
+                }
+            }
+        }
+    }
+    Err(primary_err.unwrap_or_else(|| "Could not reach backup host to release.".into()))
+}
+
 async fn read_holder_record_with_fallbacks(
     client: &reqwest::Client,
     bases: &[String],
@@ -4138,6 +4168,20 @@ pub async fn serve_holding_channels_with_urls(
                 }
                 continue;
             }
+            if services.is_device_revoked(&req.device_id) {
+                services.host_log.append(
+                    "warn",
+                    "account-holding",
+                    &format!(
+                        "dropped release-request for a{index} from revoked device {}",
+                        &req.device_id[..req.device_id.len().min(8)]
+                    ),
+                );
+                if let Some(id) = msg_id {
+                    consumed.push(id);
+                }
+                continue;
+            }
             match decide_request_answer(&req, &local, now) {
                 RequestAnswer::Accept => {
                     if let Some(id) = msg_id {
@@ -4344,7 +4388,11 @@ async fn complete_accepted_release_with_client(
             &services.durable, history_base, &chain, index, key, ik,
         ).await;
     }
-    match release_account_record(client, history_base, key, device_id, local_seq).await {
+    let mut release_bases: Vec<String> = vec![history_base.to_string()];
+    release_bases.extend(direct_brc_cloud_fallback_bases(services, history_base));
+    match release_account_record_with_fallbacks(client, &release_bases, key, device_id, local_seq)
+        .await
+    {
         Ok(next_holding) => {
             set_local_holding(services, master_ik, index, ik, &next_holding);
             services.host_log.append(
@@ -5583,6 +5631,19 @@ async fn receive_handovers_for_account(
         };
         seen_ids.insert(msg_id.clone());
         if part.device_id == device_id {
+            continue;
+        }
+        if services.is_device_revoked(&part.device_id) {
+            services.host_log.append(
+                "warn",
+                "account-holding",
+                &format!(
+                    "ignored handover part from revoked device {}",
+                    &part.device_id[..part.device_id.len().min(8)]
+                ),
+            );
+            acknowledge_messages(client, messagebox_base, key, ACCOUNT_HOLDING_BOX, &[msg_id])
+                .await;
             continue;
         }
         let g = groups.entry(part.handover_id.clone()).or_insert_with(|| Group {

@@ -7,7 +7,7 @@
 //! info = "handcash account metadata v1" | "handcash vault metadata v1"), CAS via
 //! `If-Match`, plus BRC-249 handover parts (`kind = "metadata"`).
 
-use aes_gcm::aead::{Aead, KeyInit};
+use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
@@ -2433,6 +2433,10 @@ fn derive_meta_aes_key(info: &str, root: &SecretKeyBytes, identity_key: &str) ->
     Ok(out)
 }
 
+fn metadata_envelope_aad(info: &str, identity_key: &str, root_hash: &str) -> Vec<u8> {
+    format!("hc-meta-v2\n{info}\n{}\n{}", identity_key.trim().to_ascii_lowercase(), root_hash.trim().to_ascii_lowercase()).into_bytes()
+}
+
 fn seal_payload<T: Serialize>(
     info: &str,
     root_key: &SecretKeyBytes,
@@ -2456,6 +2460,33 @@ fn seal_payload<T: Serialize>(
     })
 }
 
+fn seal_payload_v2<T: Serialize>(
+    info: &str,
+    root_key: &SecretKeyBytes,
+    identity_key: &str,
+    root_hash: &str,
+    payload: &T,
+) -> Result<SealedMetadataEnvelope, String> {
+    let ik = identity_key.trim().to_ascii_lowercase();
+    let root = root_hash.trim().to_ascii_lowercase();
+    let key_bytes = derive_meta_aes_key(info, root_key, &ik)?;
+    let cipher = Aes256Gcm::new_from_slice(&key_bytes).map_err(|e| e.to_string())?;
+    let mut iv = [0u8; 12];
+    SystemRandom::new().fill(&mut iv).map_err(|_| "RNG failure".to_string())?;
+    let plain = serde_json::to_vec(payload).map_err(|e| e.to_string())?;
+    let aad = metadata_envelope_aad(info, &ik, &root);
+    let ct = cipher
+        .encrypt(Nonce::from_slice(&iv), Payload { msg: plain.as_slice(), aad: &aad })
+        .map_err(|_| "AES-GCM encrypt failed".to_string())?;
+    Ok(SealedMetadataEnvelope {
+        v: 2,
+        identity_key: ik,
+        root,
+        iv: BASE64.encode(iv),
+        ciphertext: BASE64.encode(ct),
+    })
+}
+
 fn open_payload<T: for<'de> Deserialize<'de>>(
     info: &str,
     root_key: &SecretKeyBytes,
@@ -2463,7 +2494,7 @@ fn open_payload<T: for<'de> Deserialize<'de>>(
     sealed: &SealedMetadataEnvelope,
 ) -> Result<T, String> {
     let ik = identity_key.trim().to_ascii_lowercase();
-    if sealed.v != 1 {
+    if sealed.v != 1 && sealed.v != 2 {
         return Err("unsupported metadata envelope version".into());
     }
     if !sealed.identity_key.trim().eq_ignore_ascii_case(&ik) {
@@ -2476,7 +2507,16 @@ fn open_payload<T: for<'de> Deserialize<'de>>(
         return Err("invalid iv length".into());
     }
     let ct = BASE64.decode(&sealed.ciphertext).map_err(|e| format!("invalid ciphertext: {e}"))?;
-    let plain = cipher.decrypt(Nonce::from_slice(&iv), ct.as_slice()).map_err(|_| "metadata decrypt failed".to_string())?;
+    let plain = if sealed.v == 2 {
+        let aad = metadata_envelope_aad(info, &ik, &sealed.root);
+        cipher
+            .decrypt(Nonce::from_slice(&iv), Payload { msg: ct.as_slice(), aad: &aad })
+            .map_err(|_| "metadata decrypt failed".to_string())?
+    } else {
+        cipher
+            .decrypt(Nonce::from_slice(&iv), ct.as_slice())
+            .map_err(|_| "metadata decrypt failed".to_string())?
+    };
     serde_json::from_slice(&plain).map_err(|e| format!("invalid metadata json: {e}"))
 }
 
@@ -2488,12 +2528,25 @@ pub fn seal_account_metadata(
     seal_payload(ACCOUNT_META_HKDF_INFO, root_key, &doc.identity_key, &root, doc)
 }
 
+pub fn seal_account_metadata_v2(
+    root_key: &SecretKeyBytes,
+    doc: &AccountMetadataDocument,
+) -> Result<SealedMetadataEnvelope, String> {
+    let root = account_metadata_root(doc);
+    seal_payload_v2(ACCOUNT_META_HKDF_INFO, root_key, &doc.identity_key, &root, doc)
+}
+
 pub fn open_account_metadata(
     root_key: &SecretKeyBytes,
     identity_key: &str,
     sealed: &SealedMetadataEnvelope,
 ) -> Result<AccountMetadataDocument, String> {
-    open_payload(ACCOUNT_META_HKDF_INFO, root_key, identity_key, sealed)
+    let doc: AccountMetadataDocument = open_payload(ACCOUNT_META_HKDF_INFO, root_key, identity_key, sealed)?;
+    let computed = account_metadata_root(&doc);
+    if !sealed.root.trim().eq_ignore_ascii_case(&computed) {
+        return Err("account metadata envelope root mismatch".into());
+    }
+    Ok(doc)
 }
 
 pub fn seal_vault_metadata(
@@ -2504,12 +2557,25 @@ pub fn seal_vault_metadata(
     seal_payload(VAULT_META_HKDF_INFO, master_root_key, &doc.master_identity_key, &root, doc)
 }
 
+pub fn seal_vault_metadata_v2(
+    master_root_key: &SecretKeyBytes,
+    doc: &VaultMetadataDocument,
+) -> Result<SealedMetadataEnvelope, String> {
+    let root = vault_metadata_root(doc);
+    seal_payload_v2(VAULT_META_HKDF_INFO, master_root_key, &doc.master_identity_key, &root, doc)
+}
+
 pub fn open_vault_metadata(
     master_root_key: &SecretKeyBytes,
     master_identity_key: &str,
     sealed: &SealedMetadataEnvelope,
 ) -> Result<VaultMetadataDocument, String> {
-    open_payload(VAULT_META_HKDF_INFO, master_root_key, master_identity_key, sealed)
+    let doc: VaultMetadataDocument = open_payload(VAULT_META_HKDF_INFO, master_root_key, master_identity_key, sealed)?;
+    let computed = vault_metadata_root(&doc);
+    if !sealed.root.trim().eq_ignore_ascii_case(&computed) {
+        return Err("vault metadata envelope root mismatch".into());
+    }
+    Ok(doc)
 }
 
 impl AccountMetaTombstones {
@@ -2967,9 +3033,10 @@ pub async fn sync_account_metadata_with_base(
             let etag = resp.headers().get("etag").and_then(|v| v.to_str().ok()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
             let sealed: SealedMetadataEnvelope = resp.json().await.map_err(|e| format!("account-meta parse failed: {e}"))?;
             let opened = open_account_metadata(key, &ik, &sealed)?;
+            let computed_root = account_metadata_root(&opened);
             let (_, changed) = import_account_metadata(durable, chain, account_index, &ik, &opened)?;
             if changed { pulled = true; }
-            (etag, Some(sealed.root))
+            (etag, Some(computed_root))
         } else {
             return Err(format!("account-meta GET returned HTTP {status}"));
         };
@@ -2992,7 +3059,11 @@ pub async fn sync_account_metadata_with_base(
             key, "history", "PUT", &url, META_MEDIA, &body, now_ms(), "", "", "", if_match,
         )?;
         let mut put_req = client.put(&url).header("Content-Type", META_MEDIA).body(body);
-        if !if_match.is_empty() { put_req = put_req.header("If-Match", if_match); }
+        if !if_match.is_empty() {
+            put_req = put_req.header("If-Match", if_match);
+        } else {
+            put_req = put_req.header("If-None-Match", "*");
+        }
         for (k, v) in put_headers { put_req = put_req.header(k, v); }
         let put_resp = put_req.send().await.map_err(|e| format!("account-meta PUT failed: {e}"))?;
         let ps = put_resp.status().as_u16();
@@ -3035,9 +3106,10 @@ pub async fn sync_vault_metadata_with_base(
             let etag = resp.headers().get("etag").and_then(|v| v.to_str().ok()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
             let sealed: SealedMetadataEnvelope = resp.json().await.map_err(|e| format!("vault-meta parse failed: {e}"))?;
             let opened = open_vault_metadata(master_key, &master, &sealed)?;
+            let computed_root = vault_metadata_root(&opened);
             let (_, changed) = import_vault_metadata(durable, &master, chain, &opened)?;
             if changed { pulled = true; }
-            (etag, Some(sealed.root))
+            (etag, Some(computed_root))
         } else {
             return Err(format!("vault-meta GET returned HTTP {status}"));
         };
@@ -3054,7 +3126,11 @@ pub async fn sync_vault_metadata_with_base(
             master_key, "history", "PUT", &url, META_MEDIA, &body, now_ms(), "", "", "", if_match,
         )?;
         let mut put_req = client.put(&url).header("Content-Type", META_MEDIA).body(body);
-        if !if_match.is_empty() { put_req = put_req.header("If-Match", if_match); }
+        if !if_match.is_empty() {
+            put_req = put_req.header("If-Match", if_match);
+        } else {
+            put_req = put_req.header("If-None-Match", "*");
+        }
         for (k, v) in put_headers { put_req = put_req.header(k, v); }
         let put_resp = put_req.send().await.map_err(|e| format!("vault-meta PUT failed: {e}"))?;
         let ps = put_resp.status().as_u16();
@@ -3637,5 +3713,41 @@ mod tests {
         let decoded: HeadPointerManifest = serde_json::from_str(&raw).unwrap();
         assert_eq!(decoded, manifest);
         assert!(head_pointer_signing_payload(&manifest).starts_with(b"hc-wallet-head-v1\n"));
+    }
+
+    #[test]
+    fn open_metadata_rejects_tampered_outer_root_and_v2_binds_aad() {
+        let key = SecretKeyBytes::from_bytes([0x55; 32]).unwrap();
+        let ik = key.public_key_hex().unwrap().to_ascii_lowercase();
+        let durable = temp_durable("meta-aad-root");
+        let acc_doc = export_account_metadata(&durable, "main", 0, &ik);
+        let vault_doc = export_vault_metadata(&durable, &ik, "main");
+
+        let mut acc_v1 = seal_account_metadata(&key, &acc_doc).unwrap();
+        assert_eq!(acc_v1.v, 1);
+        acc_v1.root = "0".repeat(64);
+        assert!(open_account_metadata(&key, &ik, &acc_v1).is_err());
+
+        let mut vault_v1 = seal_vault_metadata(&key, &vault_doc).unwrap();
+        assert_eq!(vault_v1.v, 1);
+        vault_v1.root = "0".repeat(64);
+        assert!(open_vault_metadata(&key, &ik, &vault_v1).is_err());
+
+        let acc_v2 = seal_account_metadata_v2(&key, &acc_doc).unwrap();
+        assert_eq!(acc_v2.v, 2);
+        assert_eq!(open_account_metadata(&key, &ik, &acc_v2).unwrap(), acc_doc);
+        let mut acc_v2_bad_root = acc_v2.clone();
+        acc_v2_bad_root.root = "1".repeat(64);
+        assert!(open_account_metadata(&key, &ik, &acc_v2_bad_root).is_err());
+        let mut acc_v2_downgrade = acc_v2;
+        acc_v2_downgrade.v = 1;
+        assert!(open_account_metadata(&key, &ik, &acc_v2_downgrade).is_err());
+
+        let vault_v2 = seal_vault_metadata_v2(&key, &vault_doc).unwrap();
+        assert_eq!(vault_v2.v, 2);
+        assert_eq!(open_vault_metadata(&key, &ik, &vault_v2).unwrap(), vault_doc);
+        let mut vault_v2_bad_root = vault_v2;
+        vault_v2_bad_root.root = "2".repeat(64);
+        assert!(open_vault_metadata(&key, &ik, &vault_v2_bad_root).is_err());
     }
 }

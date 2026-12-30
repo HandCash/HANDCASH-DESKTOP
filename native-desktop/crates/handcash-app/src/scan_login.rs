@@ -642,6 +642,16 @@ pub fn handle_scan_login_request_at(
                 Ok(t) => t,
                 Err(_) => return reply(400, json!({ "error": "bad-vault" })),
             };
+            if now_ms() >= live.payload.expires_at {
+                live.done = true;
+                released_lease = live.peer_lease.take();
+                services.scan_login.phase_tx.send_replace(ScanLoginPhase::Ended {
+                    reason: ScanLoginEndReason::Expired,
+                });
+                drop(guard);
+                drop(released_lease);
+                return reply(410, json!({ "error": "no-scan-login" }));
+            }
             live.done = true;
             released_lease = live.peer_lease.take();
             services.scan_login.phase_tx.send_replace(ScanLoginPhase::Restoring);
@@ -843,35 +853,44 @@ async fn run_scan_login_relay(services: Arc<AppServices>, session_id: u64, base_
                         let Some(msg_id) = m.get("messageId").and_then(Value::as_str) else {
                             continue;
                         };
-                        handled.push(msg_id.to_string());
                         let Some(sender) = m
                             .get("sender")
                             .and_then(Value::as_str)
                             .map(|s| s.to_ascii_lowercase())
                         else {
+                            handled.push(msg_id.to_string());
                             continue;
                         };
                         let mut req = match m.get("body") {
                             Some(Value::String(raw_body)) => {
                                 match serde_json::from_str::<Value>(raw_body) {
                                     Ok(v) => v,
-                                    Err(_) => continue,
+                                    Err(_) => {
+                                        handled.push(msg_id.to_string());
+                                        continue;
+                                    }
                                 }
                             }
                             Some(v @ Value::Object(_)) => v.clone(),
-                            _ => continue,
+                            _ => {
+                                handled.push(msg_id.to_string());
+                                continue;
+                            }
                         };
                         if req.get("t").and_then(Value::as_str) != Some("req") {
+                            handled.push(msg_id.to_string());
                             continue;
                         }
                         let Some(id) =
                             req.get("id").and_then(Value::as_str).map(ToString::to_string)
                         else {
+                            handled.push(msg_id.to_string());
                             continue;
                         };
                         let Some(step) =
                             req.get("step").and_then(Value::as_str).map(ToString::to_string)
                         else {
+                            handled.push(msg_id.to_string());
                             continue;
                         };
                         if let Some(obj) = req.as_object_mut() {
@@ -894,7 +913,7 @@ async fn run_scan_login_relay(services: Arc<AppServices>, session_id: u64, base_
                             "status": out.status,
                             "body": out_body,
                         });
-                        if let Err(err) = relay_post(
+                        match relay_post(
                             &client,
                             &base_url,
                             &key,
@@ -911,11 +930,16 @@ async fn run_scan_login_relay(services: Arc<AppServices>, session_id: u64, base_
                         )
                         .await
                         {
-                            services.host_log.append(
-                                "warn",
-                                "scan-login",
-                                &format!("relay reply failed ({step}): {err}"),
-                            );
+                            Ok(_) => {
+                                handled.push(msg_id.to_string());
+                            }
+                            Err(err) => {
+                                services.host_log.append(
+                                    "warn",
+                                    "scan-login",
+                                    &format!("relay reply failed ({step}; leaving unacked): {err}"),
+                                );
+                            }
                         }
                     }
                     if !handled.is_empty() {
@@ -1261,6 +1285,37 @@ mod tests {
             orig.identity_key,
             "existing vault must remain untouched"
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn scan_login_rejects_expired_vault_without_installing() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("hc-scan-login-expired-{nanos}"));
+        let svc = AppServices::open_in(dir.clone(), false).unwrap();
+        let (_id, _payload, _) = svc
+            .scan_login
+            .start_session(vec!["http://127.0.0.1:3340".into()], "Linux PC".into());
+        let approver = SecretKeyBytes::random();
+        let approver_ik = approver.public_key_hex().unwrap().to_ascii_lowercase();
+        {
+            let mut guard = svc.scan_login.active.lock().unwrap();
+            let live = guard.as_mut().unwrap();
+            live.approver_key = Some(approver_ik.clone());
+            live.confirmed = true;
+            live.payload.expires_at = now_ms() - 1;
+        }
+        let resp = handle_scan_login_request(
+            &svc,
+            "POST",
+            "/handcash-device/v1/scan-login/vault",
+            &json!({ "approverKey": approver_ik, "sealedVault": "", "proof": "" }).to_string(),
+        );
+        assert_eq!(resp.status, 404);
+        assert!(svc.load_vault_record().is_none());
         let _ = std::fs::remove_dir_all(dir);
     }
 }
