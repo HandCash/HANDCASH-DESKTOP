@@ -517,7 +517,7 @@ pub fn ImportItemBrowser(
     }
 }
 
-const MIGRATE_LOGIN_URL: &str = "https://migrate.handcash.io/login";
+const MIGRATE_LOGIN_URL: &str = "https://handcash.io/migrate?from=wallet-login";
 
 fn format_bsv_sats(sats: u64) -> String {
     let whole = sats / 100_000_000;

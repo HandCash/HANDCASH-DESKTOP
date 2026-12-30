@@ -4075,7 +4075,7 @@ impl HandCashTreeApp {
                 true
             }
             TreeAction::OpenLegacyMigrateLogin => {
-                match crate::platform::open_external_url("https://migrate.handcash.io/login") {
+                match crate::platform::open_external_url("https://handcash.io/migrate?from=wallet-login") {
                     Ok(()) => {
                         self.legacy_import.status = Some(
                             "Continue in your browser to sign in to handcash.io and export your legacy wallet. Return here to scan and sweep.".to_string(),
