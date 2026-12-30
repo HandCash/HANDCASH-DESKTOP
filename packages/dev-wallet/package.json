@@ -1,0 +1,60 @@
+{
+  "name": "@handcash/dev-wallet",
+  "version": "0.1.0",
+  "description": "Self-custodial HandCash BSV developer server wallet (WASM + Node 22) for BRC-29 payouts, verify_beef_spv validation, PeerPay payment_inbox delivery, and idempotent retries without HandCash Desktop.",
+  "type": "module",
+  "license": "Apache-2.0",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "main": "./src/index.mjs",
+  "types": "./types/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./types/index.d.ts",
+      "import": "./src/index.mjs"
+    },
+    "./fixtures": {
+      "types": "./types/index.d.ts",
+      "import": "./src/fixtures.mjs"
+    },
+    "./stores/sqlite": {
+      "types": "./types/index.d.ts",
+      "import": "./src/stores/sqlite.mjs"
+    },
+    "./stores/postgres": {
+      "types": "./types/index.d.ts",
+      "import": "./src/stores/postgres.mjs"
+    },
+    "./testing": {
+      "types": "./types/index.d.ts",
+      "import": "./src/testing.mjs"
+    }
+  },
+  "files": [
+    "src/",
+    "types/",
+    "wasm/",
+    "CHANGELOG.md",
+    "README.md"
+  ],
+  "scripts": {
+    "build:wasm": "bash ../../scripts/build-dev-wallet-wasm.sh",
+    "test": "node --test test/*.test.mjs"
+  },
+  "keywords": [
+    "handcash",
+    "bsv",
+    "brc-29",
+    "brc-100",
+    "beef",
+    "spv",
+    "peerpay",
+    "wasm"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/HandCash/HANDCASH-DESKTOP.git",
+    "directory": "packages/dev-wallet"
+  }
+}

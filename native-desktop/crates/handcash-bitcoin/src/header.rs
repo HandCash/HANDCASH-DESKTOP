@@ -7,6 +7,7 @@ use crate::{reverse_32, BitcoinError};
 use handcash_primitives::encoding::{decode_hex, double_sha256, encode_hex};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Bitcoin/BSV network selection for checkpoints and PoW limits.
@@ -142,11 +143,18 @@ pub fn header_work(bits: u32) -> ChainWork {
 }
 
 /// Current Unix timestamp in seconds (if system clock is post-epoch).
+#[cfg(not(target_arch = "wasm32"))]
 pub fn current_unix_secs() -> Option<u64> {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .ok()
         .map(|d| d.as_secs())
+}
+
+/// `SystemTime::now()` is unavailable on `wasm32-unknown-unknown`; callers pass explicit timestamps.
+#[cfg(target_arch = "wasm32")]
+pub fn current_unix_secs() -> Option<u64> {
+    None
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

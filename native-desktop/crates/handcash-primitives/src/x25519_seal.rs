@@ -546,6 +546,7 @@ mod tests {
         );
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn x25519_cross_checks_against_ring_agreement() {
         let rng = ring::rand::SystemRandom::new();

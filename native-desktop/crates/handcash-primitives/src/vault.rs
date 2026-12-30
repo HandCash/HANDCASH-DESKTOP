@@ -13,11 +13,11 @@ use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Key, Nonce};
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
+use hmac::{Hmac, Mac};
 use rand::RngCore;
-use ring::pbkdf2;
 use serde::{Deserialize, Serialize};
+use sha2::Sha256;
 use std::fmt;
-use std::num::NonZeroU32;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 pub const VAULT_STORAGE_KEY: &str = "handcash.brc100.vault.v1";
@@ -245,19 +245,25 @@ pub fn generate_wrap_secret() -> Zeroizing<String> {
 }
 
 fn derive_pbkdf2_key(password: &str, salt: &[u8]) -> Zeroizing<[u8; 32]> {
-    const ITERATIONS: NonZeroU32 = match NonZeroU32::new(PBKDF2_ITERATIONS) {
-        Some(n) => n,
-        None => NonZeroU32::MIN,
-    };
-    let mut key = Zeroizing::new([0u8; 32]);
-    pbkdf2::derive(
-        pbkdf2::PBKDF2_HMAC_SHA256,
-        ITERATIONS,
-        salt,
-        password.as_bytes(),
-        &mut *key,
-    );
-    key
+    // RFC 2898 PBKDF2-HMAC-SHA256 (32-byte single block, 210,000 iterations).
+    // Pure-Rust over `hmac` + `sha2` so `handcash-primitives` compiles cleanly on wasm32.
+    type HmacSha256 = Hmac<Sha256>;
+    let mut mac = <HmacSha256 as Mac>::new_from_slice(password.as_bytes())
+        .expect("HMAC accepts any key length");
+    mac.update(salt);
+    mac.update(&1u32.to_be_bytes());
+    let mut u: [u8; 32] = mac.finalize().into_bytes().into();
+    let mut out = Zeroizing::new(u);
+    for _ in 1..PBKDF2_ITERATIONS {
+        let mut iter_mac = <HmacSha256 as Mac>::new_from_slice(password.as_bytes())
+            .expect("HMAC accepts any key length");
+        iter_mac.update(&u);
+        u = iter_mac.finalize().into_bytes().into();
+        for (o, b) in out.iter_mut().zip(u.iter()) {
+            *o ^= *b;
+        }
+    }
+    out
 }
 
 fn aes_gcm_encrypt(key_bytes: &[u8; 32], plaintext: &[u8]) -> Result<(String, String), VaultError> {

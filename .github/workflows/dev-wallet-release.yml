@@ -1,0 +1,60 @@
+name: Dev Wallet Release (@handcash/dev-wallet)
+
+on:
+  push:
+    tags:
+      - 'dev-wallet-v*'
+  pull_request:
+    paths:
+      - 'packages/dev-wallet/**'
+      - 'native-desktop/crates/handcash-dev-wallet-wasm/**'
+      - 'native-desktop/crates/handcash-primitives/**'
+      - 'native-desktop/crates/handcash-bitcoin/**'
+      - 'scripts/build-dev-wallet-wasm.sh'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          registry-url: 'https://registry.npmjs.org'
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Install wasm-pack
+        run: curl https://rustwasm.github.io/wasm-pack/installer/init.sh -sSf | sh
+
+      - name: Test Rust WASM crate natively
+        working-directory: native-desktop/crates/handcash-dev-wallet-wasm
+        run: cargo test
+
+      - name: Build WASM bundle for Node 22
+        run: bash scripts/build-dev-wallet-wasm.sh
+
+      - name: Run @handcash/dev-wallet tests (WASM + Node backends)
+        working-directory: packages/dev-wallet
+        run: |
+          npm test
+          node -e "import('./src/index.mjs').then(m => { const b = m.loadCryptoBackend('wasm'); if (b.kind !== 'wasm') process.exit(1); console.log('WASM backend verified:', b.kind); })"
+
+      - name: Pack tarball dry-run
+        working-directory: packages/dev-wallet
+        run: npm pack --dry-run
+
+      - name: Publish to npm on dev-wallet-v* tag
+        if: startsWith(github.ref, 'refs/tags/dev-wallet-v')
+        working-directory: packages/dev-wallet
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: npm publish --access public --provenance

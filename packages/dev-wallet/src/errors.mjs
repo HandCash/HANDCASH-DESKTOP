@@ -1,0 +1,42 @@
+// Copyright HandCash. Licensed under the Apache License, Version 2.0.
+
+export const ErrorCode = Object.freeze({
+  BEEF_PARSE_ERROR: 'BEEF_PARSE_ERROR',
+  SUBJECT_MISMATCH: 'SUBJECT_MISMATCH',
+  INCOMPLETE_ANCESTRY: 'INCOMPLETE_ANCESTRY',
+  MISSING_VERIFIED_HEADER: 'MISSING_VERIFIED_HEADER',
+  INVALID_BUMP_MERKLE_PROOF: 'INVALID_BUMP_MERKLE_PROOF',
+  INVALID_HEADER_POW: 'INVALID_HEADER_POW',
+  TX_NOT_FINAL: 'TX_NOT_FINAL',
+  INVALID_VALUE_CONSERVATION: 'INVALID_VALUE_CONSERVATION',
+  INVALID_SIGNATURE: 'INVALID_SIGNATURE',
+  DUPLICATE_INPUT: 'DUPLICATE_INPUT',
+  OUT_OF_RANGE_VOUT: 'OUT_OF_RANGE_VOUT',
+  OUTPUT_MISMATCH: 'OUTPUT_MISMATCH',
+  REJECTED_ANCESTOR: 'REJECTED_ANCESTOR',
+  SPV_VERIFICATION_FAILED: 'SPV_VERIFICATION_FAILED',
+  INSUFFICIENT_FUNDS: 'INSUFFICIENT_FUNDS',
+  IDEMPOTENCY_CONFLICT: 'IDEMPOTENCY_CONFLICT',
+  PAYLOAD_TOO_LARGE: 'PAYLOAD_TOO_LARGE',
+  INVALID_KEY: 'INVALID_KEY',
+  INVALID_PARAM: 'INVALID_PARAM',
+  AUTH_FAILED: 'AUTH_FAILED',
+  CRYPTO_ERROR: 'CRYPTO_ERROR',
+  WASM_UNAVAILABLE: 'WASM_UNAVAILABLE',
+});
+
+export class DevWalletError extends Error {
+  /**
+   * @param {string} code
+   * @param {string} message
+   * @param {Record<string, unknown>} [details]
+   */
+  constructor(code, message, details = undefined) {
+    super(message);
+    this.name = 'DevWalletError';
+    this.code = code;
+    if (details !== undefined) {
+      this.details = details;
+    }
+  }
+}
