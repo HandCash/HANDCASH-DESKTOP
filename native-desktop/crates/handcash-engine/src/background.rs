@@ -1618,9 +1618,23 @@ pub async fn ingest_receive_address_utxos_with_derivation(
     crate::ingestion::ingest_receive_address_utxos(ctx, address, derivation_json).await
 }
 
+const MAX_LEGACY_SELF_PEERPAY_SCANNED: usize = 4_096;
+
 fn legacy_self_peerpay_scanned() -> &'static Mutex<HashSet<String>> {
     static SCANNED: std::sync::OnceLock<Mutex<HashSet<String>>> = std::sync::OnceLock::new();
     SCANNED.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn mark_legacy_self_peerpay_scanned(key: String) {
+    let mut set = legacy_self_peerpay_scanned()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if set.len() >= MAX_LEGACY_SELF_PEERPAY_SCANNED && !set.contains(&key) {
+        if let Some(evict) = set.iter().next().cloned() {
+            set.remove(&evict);
+        }
+    }
+    set.insert(key);
 }
 
 /// Recover self-sent BRC-29 PeerPay outputs created before immediate self-send ingestion
@@ -1721,10 +1735,7 @@ fn recover_legacy_self_peerpay_utxos_inner(
             .collect();
         if candidates.is_empty() {
             if let Some(k) = scan_key {
-                legacy_self_peerpay_scanned()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(k);
+                mark_legacy_self_peerpay_scanned(k);
             }
             continue;
         }
@@ -1768,10 +1779,7 @@ fn recover_legacy_self_peerpay_utxos_inner(
             .collect();
         if missing.is_empty() {
             if let Some(k) = scan_key {
-                legacy_self_peerpay_scanned()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(k);
+                mark_legacy_self_peerpay_scanned(k);
             }
             continue;
         }
@@ -1869,10 +1877,7 @@ fn recover_legacy_self_peerpay_utxos_inner(
         }
 
         if let Some(k) = scan_key {
-            legacy_self_peerpay_scanned()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(k);
+            mark_legacy_self_peerpay_scanned(k);
         }
     }
 

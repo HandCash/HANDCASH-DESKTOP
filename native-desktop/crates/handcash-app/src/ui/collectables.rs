@@ -595,6 +595,14 @@ fn store_global_group_cache(
     }
 }
 
+pub fn clear_global_group_cache() {
+    if let Some(lock) = GLOBAL_GROUP_CACHE.get() {
+        if let Ok(mut guard) = lock.lock() {
+            *guard = None;
+        }
+    }
+}
+
 /// Lightweight projection for `group_by_identity`: skips cloning traits, extras, content,
 /// item_type, sub_type, and mime_type that `collectables::group` never reads.
 fn read_item_for_group(item: &ItemCardRow, snap: &WalletSnapshot) -> handcash_engine::collectables::Item {

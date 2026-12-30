@@ -20,10 +20,17 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, OnceLock};
 
+const MAX_SOLANA_SESSION_GRANTS: usize = 128;
 static SOLANA_SESSION_GRANTS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 
 fn solana_grants() -> &'static Mutex<HashSet<String>> {
     SOLANA_SESSION_GRANTS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+pub fn clear_solana_session_grants() {
+    if let Some(grants) = SOLANA_SESSION_GRANTS.get() {
+        grants.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
 }
 
 fn header_value<'a>(headers: &'a HashMap<String, String>, name: &str) -> Option<&'a str> {
@@ -188,10 +195,15 @@ pub fn handle_request(
         }) {
             return err_reply(403, "SESSION_CHANGED", "Wallet session changed during approval.");
         }
-        solana_grants()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(grant_key.clone());
+        {
+            let mut grants = solana_grants().lock().unwrap_or_else(|e| e.into_inner());
+            if grants.len() >= MAX_SOLANA_SESSION_GRANTS && !grants.contains(&grant_key) {
+                if let Some(evict) = grants.iter().next().cloned() {
+                    grants.remove(&evict);
+                }
+            }
+            grants.insert(grant_key.clone());
+        }
         services.record_wallet_event(
             &owner,
             Some(&origin),

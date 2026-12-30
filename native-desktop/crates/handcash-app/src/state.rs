@@ -2688,10 +2688,14 @@ struct CachedToolboxItem {
 }
 
 const MAX_ITEM_ART_MEM_ENTRIES: usize = 512;
+const MAX_ITEM_ART_MEM_BYTES: usize = 16 * 1024 * 1024;
 const MAX_TOOLBOX_ITEM_CACHE_ENTRIES: usize = 512;
+const MAX_TOOLBOX_ITEM_CACHE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_ENGINE_BLOB_ART_CACHE_ENTRIES: usize = 256;
+const MAX_ENGINE_BLOB_ART_CACHE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_VIEWED_CLOUD_SNAPSHOTS: usize = 4;
 const MAX_BAP_IDENTITY_CACHE_ENTRIES: usize = 64;
+const MAX_META_BACKFILL_ASKED_ENTRIES: usize = 4_096;
 
 fn insert_bounded<K: Eq + std::hash::Hash + Clone, V>(
     map: &mut HashMap<K, V>,
@@ -2709,6 +2713,49 @@ fn insert_bounded<K: Eq + std::hash::Hash + Clone, V>(
             };
             map.remove(&evict_key);
         }
+    }
+    map.insert(key, value);
+}
+
+fn insert_bounded_bytes<K: Eq + std::hash::Hash + Clone, V>(
+    map: &mut HashMap<K, V>,
+    max_entries: usize,
+    max_bytes: usize,
+    key: K,
+    value: V,
+    size_of: impl Fn(&V) -> usize,
+) {
+    if max_entries == 0 || max_bytes == 0 {
+        return;
+    }
+    let incoming_bytes = size_of(&value);
+    if incoming_bytes > max_bytes {
+        map.remove(&key);
+        return;
+    }
+    if !map.contains_key(&key) {
+        while map.len() >= max_entries {
+            let Some(evict_key) = map.keys().find(|k| *k != &key).cloned() else {
+                break;
+            };
+            map.remove(&evict_key);
+        }
+    }
+    let mut total_bytes: usize = map
+        .iter()
+        .filter(|(k, _)| *k != &key)
+        .map(|(_, v)| size_of(v))
+        .fold(0usize, |acc, n| acc.saturating_add(n));
+    while total_bytes.saturating_add(incoming_bytes) > max_bytes {
+        let Some((evict_key, evict_size)) = map
+            .iter()
+            .find(|(k, _)| *k != &key)
+            .map(|(k, v)| (k.clone(), size_of(v)))
+        else {
+            break;
+        };
+        map.remove(&evict_key);
+        total_bytes = total_bytes.saturating_sub(evict_size);
     }
     map.insert(key, value);
 }
@@ -4606,6 +4653,7 @@ impl AppServices {
         if let Ok(mut blob_art) = self.engine_blob_art_cache.lock() {
             blob_art.clear();
         }
+        crate::ui::collectables::clear_global_group_cache();
         self.notify_snapshot_changed();
         let log_label = if summary.handle.is_empty() {
             summary.identity_key.chars().take(12).collect::<String>()
@@ -6138,6 +6186,8 @@ impl AppServices {
             inflight.clear();
         }
         crate::native_services::clear_viewed_readonly_snapshot_cache();
+        crate::solana_bridge::clear_solana_session_grants();
+        crate::ui::collectables::clear_global_group_cache();
         if let Ok(mut art) = self.item_art_mem.lock() {
             art.clear();
         }
@@ -6741,7 +6791,14 @@ impl AppServices {
         if !newly_cached.is_empty() {
             if let Ok(mut cache) = self.toolbox_item_cache.lock() {
                 for (k, v) in newly_cached {
-                    insert_bounded(&mut cache, MAX_TOOLBOX_ITEM_CACHE_ENTRIES, k, v);
+                    insert_bounded_bytes(
+                        &mut cache,
+                        MAX_TOOLBOX_ITEM_CACHE_ENTRIES,
+                        MAX_TOOLBOX_ITEM_CACHE_BYTES,
+                        k,
+                        v,
+                        |item| item.art.as_ref().map_or(0, |a| a.len()),
+                    );
                 }
             }
         }
@@ -7075,7 +7132,14 @@ impl AppServices {
                                     let b64 = base64::engine::general_purpose::STANDARD.encode(&body);
                                     let uri: Arc<str> = Arc::from(format!("data:{mime};base64,{b64}"));
                                     if let Ok(mut mem) = svc.item_art_mem.lock() {
-                                        insert_bounded(&mut mem, MAX_ITEM_ART_MEM_ENTRIES, origin.clone(), Some(uri));
+                                        insert_bounded_bytes(
+                                            &mut mem,
+                                            MAX_ITEM_ART_MEM_ENTRIES,
+                                            MAX_ITEM_ART_MEM_BYTES,
+                                            origin.clone(),
+                                            Some(uri),
+                                            |v| v.as_ref().map_or(0, |a| a.len()),
+                                        );
                                     }
                                     if b64.len() <= 350_000 {
                                         new_durable.push((origin, mime.clone(), b64));
@@ -7098,7 +7162,14 @@ impl AppServices {
                                 }
                                 None => {
                                     if let Ok(mut mem) = svc.item_art_mem.lock() {
-                                        insert_bounded(&mut mem, MAX_ITEM_ART_MEM_ENTRIES, origin, None);
+                                        insert_bounded_bytes(
+                                            &mut mem,
+                                            MAX_ITEM_ART_MEM_ENTRIES,
+                                            MAX_ITEM_ART_MEM_BYTES,
+                                            origin,
+                                            None,
+                                            |v| v.as_ref().map_or(0, |a| a.len()),
+                                        );
                                     }
                                 }
                             }
@@ -7449,6 +7520,11 @@ impl AppServices {
                     let Ok(vout) = vout_str.parse::<u32>() else {
                         continue;
                     };
+                    if asked.len() >= MAX_META_BACKFILL_ASKED_ENTRIES && !asked.contains(&start) {
+                        if let Some(evict) = asked.iter().next().cloned() {
+                            asked.remove(&evict);
+                        }
+                    }
                     asked.insert(start.clone());
                     by_txid
                         .entry(txid_str.to_string())
@@ -9176,7 +9252,14 @@ impl AppServices {
             .and_then(|bytes| decode_engine_art_blob(&bytes, mime_hint))
             .map(Arc::<str>::from);
         if let Ok(mut cache) = self.engine_blob_art_cache.lock() {
-            insert_bounded(&mut cache, MAX_ENGINE_BLOB_ART_CACHE_ENTRIES, hash.to_string(), resolved.clone());
+            insert_bounded_bytes(
+                &mut cache,
+                MAX_ENGINE_BLOB_ART_CACHE_ENTRIES,
+                MAX_ENGINE_BLOB_ART_CACHE_BYTES,
+                hash.to_string(),
+                resolved.clone(),
+                |v| v.as_ref().map_or(0, |a| a.len()),
+            );
         }
         resolved
     }

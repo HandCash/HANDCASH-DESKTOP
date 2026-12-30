@@ -1525,7 +1525,7 @@ pub async fn merge_arrived_for_spend_with_base(
 // Read-Only Viewed Account Snapshot Overlay (BRC-249 display-only projection)
 // ---------------------------------------------------------------------------
 
-const MAX_VIEWED_READONLY_CACHE_ENTRIES: usize = 16;
+const MAX_VIEWED_READONLY_CACHE_ENTRIES: usize = 4;
 
 static VIEWED_READONLY_TICK: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(1);
