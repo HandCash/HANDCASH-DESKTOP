@@ -1053,9 +1053,7 @@ fn project_child(
                                     .text(format!("Delivery: {}", notice_row.status_label()));
                             }
                         }
-                        let can_resend_notice = outbound_notice
-                            .as_ref()
-                            .is_some_and(|n| !n.is_void() && !n.is_acked());
+                        let can_resend_notice = vm.services.can_resend_outbound_notice_for_tx(txid);
                         let can_cpfp = crate::activity_display::activity_can_cpfp(row, meta);
                         let has_cpfp_anchor = can_cpfp && vm.services.can_cpfp_tx(txid);
                         let can_rebroadcast = crate::activity_display::activity_can_rebroadcast(row, meta);

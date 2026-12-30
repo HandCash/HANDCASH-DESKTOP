@@ -5834,10 +5834,13 @@ fn RecoverTxPanel(
                     let bnt_count = scan.bnt_outputs.len();
                     let scan_txid = scan.txid.clone();
                     let scan_txid_bnt = scan.txid.clone();
+                    let scan_txid_resend = scan.txid.clone();
                     let bnt_note = scan.bnt_note.clone();
+                    let can_resend_notice = services.can_resend_outbound_notice_for_tx(&scan.txid);
                     let current_bnt_status = ui.read().bnt_status.clone();
                     let svc_claim = Arc::clone(&services);
                     let svc_bnt_recover = Arc::clone(&services);
+                    let svc_bnt_resend = Arc::clone(&services);
                     rsx! {
                         if count > 0 {
                             p { class: "settings-row-desc",
@@ -5911,7 +5914,7 @@ fn RecoverTxPanel(
                                 p { class: "settings-row-desc", "{note}" }
                             }
                             if count == 0 {
-                                div { class: "actions",
+                                div { class: "actions", style: "display: flex; flex-wrap: wrap; gap: 8px;",
                                     button::Root {
                                         variant: button::ButtonVariant::Solid,
                                         class: "btn btn-primary",
@@ -5951,6 +5954,49 @@ fn RecoverTxPanel(
                                         },
                                         button::Label {
                                             if is_claiming { "Checking…" } else { "Check inbox & recover" }
+                                        }
+                                    }
+                                    if can_resend_notice {
+                                        button::Root {
+                                            variant: button::ButtonVariant::Ghost,
+                                            class: "btn btn-ghost",
+                                            disabled: is_claiming,
+                                            onclick: move |_| { crate::sound::click();
+                                                let svc = Arc::clone(&svc_bnt_resend);
+                                                let raw_tx = scan_txid_resend.clone();
+                                                ui.write().claiming = true;
+                                                spawn(async move {
+                                                    let handle = svc.engine.runtime_handle().clone();
+                                                    let svc_bg = Arc::clone(&svc);
+                                                    let out = handle
+                                                        .spawn(async move { svc_bg.resend_brc29_payment_notice_async(&raw_tx).await })
+                                                        .await
+                                                        .unwrap_or_else(|e| Err(e.to_string()));
+                                                    ui.write().claiming = false;
+                                                    match out {
+                                                        Ok(msg) => {
+                                                            snapshot.set(svc.read_snapshot());
+                                                            ui.write().bnt_status = Some(Ok(msg.clone()));
+                                                            toast.set(Some(ToastNotice {
+                                                                title: "Notice resent".into(),
+                                                                body: Some(msg),
+                                                                tone: "success",
+                                                            }));
+                                                        }
+                                                        Err(e) => {
+                                                            ui.write().bnt_status = Some(Err(e.clone()));
+                                                            toast.set(Some(ToastNotice {
+                                                                title: "Resend failed".into(),
+                                                                body: Some(e),
+                                                                tone: "error",
+                                                            }));
+                                                        }
+                                                    }
+                                                });
+                                            },
+                                            button::Label {
+                                                if is_claiming { "Working…" } else { "Resend notice" }
+                                            }
                                         }
                                     }
                                 }

@@ -3214,7 +3214,34 @@ pub async fn resend_brc29_payment_notice(
             item_notice.items.len()
         ));
     }
-    if let Some(asset_notice) = load_asset_notice(services, &summary.chain, &summary.identity_key, &txid) {
+    let journal_entries =
+        collect_owed_journal_outputs_for_txid(services, &summary.chain, &summary.identity_key, &txid);
+    if let Some(mut asset_notice) = load_asset_notice(services, &summary.chain, &summary.identity_key, &txid) {
+        if asset_notice.wire_body.is_none() && matches!(asset_notice.kind.as_str(), "bnt" | "ipt") {
+            if let (Some(ref beef), Some(first)) = (atomic_beef.as_deref(), journal_entries.first()) {
+                if let Some((rebuilt_wire, rebuilt_label, _)) =
+                    crate::bnt_native::rebuild_bnt_transfer_wire_from_local_tx(
+                        services,
+                        &summary,
+                        &txid,
+                        &first.prefix,
+                        &first.suffix,
+                        beef,
+                    )
+                {
+                    asset_notice.wire_body = Some(rebuilt_wire);
+                    if asset_notice.label.trim().is_empty() {
+                        asset_notice.label = rebuilt_label;
+                    }
+                    upsert_asset_notice(
+                        services,
+                        &summary.chain,
+                        &summary.identity_key,
+                        asset_notice.clone(),
+                    );
+                }
+            }
+        }
         if asset_notice.wire_body.is_some() {
             let ok = deliver_stored_asset_notice(
                 services,
@@ -3238,9 +3265,72 @@ pub async fn resend_brc29_payment_notice(
             ));
         }
     }
-    let journal_entries =
-        collect_owed_journal_outputs_for_txid(services, &summary.chain, &summary.identity_key, &txid);
     if !journal_entries.is_empty() {
+        if let (Some(ref beef), Some(first)) = (atomic_beef.as_deref(), journal_entries.first()) {
+            if let Some((rebuilt_wire, rebuilt_label, mode_kind)) =
+                crate::bnt_native::rebuild_bnt_transfer_wire_from_local_tx(
+                    services,
+                    &summary,
+                    &txid,
+                    &first.prefix,
+                    &first.suffix,
+                    beef,
+                )
+            {
+                let box_name = if mode_kind == "ipt" { IPT_BOX } else { BNT_BOX };
+                let asset_notice = StoredAssetNotice {
+                    txid: txid.clone(),
+                    kind: mode_kind.clone(),
+                    box_name: box_name.into(),
+                    recipient_identity_key: first.payee.to_ascii_lowercase(),
+                    messagebox: None,
+                    label: rebuilt_label.clone(),
+                    status: "pending".into(),
+                    created_at_ms: now_ms(),
+                    delivered_at_ms: None,
+                    recipient_acked_at_ms: None,
+                    attempts: 0,
+                    next_retry_at_ms: None,
+                    last_error: None,
+                    auto_resent_after_delivery: false,
+                    wire_body: Some(rebuilt_wire),
+                };
+                upsert_asset_notice(
+                    services,
+                    &summary.chain,
+                    &summary.identity_key,
+                    asset_notice.clone(),
+                );
+                let ok = deliver_stored_asset_notice(
+                    services,
+                    deriver.root_key(),
+                    &summary.chain,
+                    &summary.identity_key,
+                    &asset_notice,
+                    true,
+                )
+                .await;
+                if !ok {
+                    return Err(format!(
+                        "Failed to deliver {} notice to recipient messagebox (network or auth error).",
+                        mode_kind.to_ascii_uppercase()
+                    ));
+                }
+                for e in &journal_entries {
+                    crate::native_services::settle_journal_notice(
+                        services,
+                        &summary.chain,
+                        &summary.identity_key,
+                        &txid,
+                        e.vout,
+                    );
+                }
+                return Ok(format!(
+                    "Resent {} notice for {short_tx}… ({rebuilt_label}).",
+                    mode_kind.to_ascii_uppercase()
+                ));
+            }
+        }
         let is_items = journal_entries
             .iter()
             .all(|e| e.asset_kind.as_deref() == Some("1sat") || (e.asset_kind.is_none() && e.satoshis == 1));
@@ -3586,9 +3676,39 @@ impl AppServices {
                 last_error: None,
             });
         }
+        for owed in collect_owed_journal_outputs(self, &summary.chain, &summary.identity_key) {
+            let kind = owed
+                .asset_kind
+                .clone()
+                .unwrap_or_else(|| if owed.satoshis == 1 { "1sat".into() } else { "bsv".into() });
+            let label = match kind.as_str() {
+                "bnt" => "BNT transfer".into(),
+                "ipt" => "IPT transfer".into(),
+                "1sat" => "Collectable (1Sat)".into(),
+                _ => format!("{} sats", owed.satoshis),
+            };
+            by_tx.entry(owed.txid.clone()).or_insert_with(|| OutboundNoticeRow {
+                txid: owed.txid,
+                kind,
+                label,
+                status: "pending".into(),
+                created_at_ms: now_ms(),
+                delivered_at_ms: None,
+                recipient_acked_at_ms: None,
+                attempts: 0,
+                last_error: None,
+            });
+        }
         let mut rows: Vec<OutboundNoticeRow> = by_tx.into_values().collect();
         rows.sort_by(|a, b| b.created_at_ms.cmp(&a.created_at_ms));
         rows
+    }
+
+    /// Whether the active account has a non-void outbound notice (or unsettled owed journal
+    /// entry) for `raw_txid` that can be resent from Transaction Details or Recover.
+    pub fn can_resend_outbound_notice_for_tx(&self, raw_txid: &str) -> bool {
+        self.outbound_notice_status_for_tx(raw_txid)
+            .is_some_and(|n| !n.is_void())
     }
 
     /// Lookup delivery/ACK status for a single outgoing transaction ID.

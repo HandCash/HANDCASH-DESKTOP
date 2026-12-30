@@ -5948,6 +5948,181 @@ fn build_bounded_bnt_transfer_wire(
     wire.to_string()
 }
 
+/// Rebuild a BNT/IPT transfer wire JSON body from a local transaction and the sender's
+/// BRC-29 derivation prefix/suffix so `resend_brc29_payment_notice` can recover when a stored
+/// `asset_notice.wire_body` is missing (for example after an older oversized notice dropped it).
+pub(crate) fn rebuild_bnt_transfer_wire_from_local_tx(
+    services: &AppServices,
+    summary: &SessionSummary,
+    txid: &str,
+    prefix: &str,
+    suffix: &str,
+    atomic_beef: &[u8],
+) -> Option<(String, String, String)> {
+    if atomic_beef.is_empty() || prefix.trim().is_empty() || suffix.trim().is_empty() {
+        return None;
+    }
+    const MAX_WIRE_BEEF_BYTES: usize = 220_000;
+    let mut full_beef = handcash_bitcoin::beef::Beef::from_bytes(atomic_beef).unwrap_or_default();
+    full_beef.link_matching_bumps();
+    let subject_tx = full_beef
+        .find_tx(txid)
+        .cloned()
+        .or_else(|| handcash_bitcoin::tx::Transaction::from_bytes(atomic_beef).ok())?;
+
+    let mut held_match: Option<(BntMode, String)> = None;
+    for (vout, out) in subject_tx.outputs.iter().enumerate() {
+        if let Some(ParsedBntScript::Held { mode, asset_id, .. }) =
+            parse_bnt_script_output(&out.locking_script)
+        {
+            if vout == 0 {
+                held_match = Some((mode, asset_id));
+                break;
+            }
+            if held_match.is_none() {
+                held_match = Some((mode, asset_id));
+            }
+        }
+    }
+    let (mode, asset_id) = held_match?;
+    let ledger = load_ledger(services, summary);
+    let deploy = ledger
+        .deploys
+        .iter()
+        .find(|d| deploy_matches_asset_id(d, &asset_id))?
+        .clone();
+
+    let mut txs_by_id: std::collections::HashMap<String, handcash_bitcoin::tx::Transaction> =
+        std::collections::HashMap::new();
+    for entry in full_beef.txs.values() {
+        if let Some(ref tx) = entry.tx {
+            if let Ok(tid) = tx.txid_hex() {
+                txs_by_id.entry(tid).or_insert_with(|| tx.clone());
+            }
+        }
+    }
+    txs_by_id
+        .entry(txid.to_ascii_lowercase())
+        .or_insert(subject_tx);
+    crawl_bnt_ancestry_into(
+        services,
+        summary,
+        txid,
+        &deploy.txid,
+        &asset_id,
+        &mut txs_by_id,
+        &mut full_beef,
+    );
+    let full_atomic_beef = full_beef.to_atomic_bytes(txid).ok();
+
+    let mut txs_ef: Vec<String> = Vec::new();
+    let mut deploys_ef: Vec<String> = Vec::new();
+    let deploy_tid_low = deploy.txid.to_ascii_lowercase();
+    let mut seen_ef: HashSet<String> = HashSet::new();
+    let mut deploy_included = false;
+    if let Ok(ef) = full_beef.ef_bytes_for(txid) {
+        txs_ef.push(encode_hex(&ef));
+        seen_ef.insert(txid.to_ascii_lowercase());
+    }
+    if let Ok(def) = full_beef.ef_bytes_for(&deploy.txid) {
+        deploys_ef.push(encode_hex(&def));
+        seen_ef.insert(deploy_tid_low.clone());
+        deploy_included = true;
+    } else if let Some(dtx) = full_beef.find_tx(&deploy.txid) {
+        if let Ok(raw) = dtx.to_bytes() {
+            deploys_ef.push(encode_hex(&raw));
+            seen_ef.insert(deploy_tid_low.clone());
+            deploy_included = true;
+        }
+    }
+    for (tid, entry) in &full_beef.txs {
+        let low = tid.to_ascii_lowercase();
+        if seen_ef.contains(&low) {
+            continue;
+        }
+        if let Ok(ef) = full_beef.ef_bytes_for(&low) {
+            txs_ef.push(encode_hex(&ef));
+            seen_ef.insert(low);
+        } else if let Some(ref atx) = entry.tx {
+            if let Ok(raw) = atx.to_bytes() {
+                txs_ef.push(encode_hex(&raw));
+                seen_ef.insert(low);
+            }
+        }
+    }
+    if !deploy_included {
+        if let Ok(Some((kind, bytes))) = services.engine.get_tx_source_bytes(
+            &summary.account_id,
+            summary.generation,
+            &deploy.txid,
+        ) {
+            if kind == "beef" {
+                if let Ok(dbeef) = handcash_bitcoin::beef::Beef::from_bytes(&bytes) {
+                    if let Ok(def) = dbeef.ef_bytes_for(&deploy.txid) {
+                        deploys_ef.push(encode_hex(&def));
+                        seen_ef.insert(deploy_tid_low.clone());
+                    } else if let Some(dtx) = dbeef.find_tx(&deploy.txid) {
+                        if let Ok(raw) = dtx.to_bytes() {
+                            deploys_ef.push(encode_hex(&raw));
+                            seen_ef.insert(deploy_tid_low.clone());
+                        }
+                    }
+                    for (tid, entry) in &dbeef.txs {
+                        let low = tid.to_ascii_lowercase();
+                        if seen_ef.contains(&low) {
+                            continue;
+                        }
+                        if let Ok(ef) = dbeef.ef_bytes_for(&low) {
+                            txs_ef.push(encode_hex(&ef));
+                            seen_ef.insert(low);
+                        } else if let Some(ref ptx) = entry.tx {
+                            if let Ok(raw) = ptx.to_bytes() {
+                                txs_ef.push(encode_hex(&raw));
+                                seen_ef.insert(low);
+                            }
+                        }
+                    }
+                }
+            } else if let Ok(dtx) = handcash_bitcoin::tx::Transaction::from_bytes(&bytes) {
+                if let Ok(raw) = dtx.to_bytes() {
+                    deploys_ef.push(encode_hex(&raw));
+                }
+            }
+        }
+    }
+    let wire_str = build_bounded_bnt_transfer_wire(
+        &asset_id,
+        &deploy.txid,
+        deploy.vout,
+        &summary.identity_key,
+        prefix,
+        suffix,
+        txid,
+        txs_ef,
+        deploys_ef,
+        full_atomic_beef.as_deref(),
+        atomic_beef,
+        MAX_WIRE_BEEF_BYTES,
+    );
+    let mode_kind = if mode == BntMode::Countersign {
+        "ipt"
+    } else {
+        "bnt"
+    };
+    let raw_label = deploy
+        .fields
+        .sym
+        .as_deref()
+        .or(deploy.fields.name.as_deref())
+        .unwrap_or(if mode_kind == "ipt" {
+            "IPT asset"
+        } else {
+            "BNT asset"
+        });
+    let label = format!("{raw_label} ({})", mode_kind.to_ascii_uppercase());
+    Some((wire_str, label, mode_kind.to_string()))
+}
+
 /// Best-effort BRC-33 messagebox delivery of a BNT transfer wire message (`BNT_BOX = "bnt"`).
 /// Wire-compatible with both Rust `ingest_inbound_bnt_transfer_wire` and TS `ingestTransfer`.
 #[allow(clippy::too_many_arguments)]
