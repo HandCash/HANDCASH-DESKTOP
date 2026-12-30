@@ -388,6 +388,7 @@ mod android_entry {
                 });
                 match res {
                     Ok(services) => {
+                        services.start_bridge();
                         eprintln!("[mobile-startup] ready ({}ms)", t0.elapsed().as_millis());
                         if let Ok(mut guard) = active_services_slot().write() {
                             *guard = Some(Arc::clone(&services));

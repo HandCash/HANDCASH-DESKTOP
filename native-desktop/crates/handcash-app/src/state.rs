@@ -31,7 +31,7 @@ use handcash_primitives::vault::{
     restore_vault_from_root_key, unlock_vault_with_password, UnlockedVault, VaultRecord,
     VAULT_STORAGE_KEY,
 };
-use handcash_shell::brc100_server::Brc100Bridge;
+use handcash_shell::brc100_server::{Brc100Bridge, Brc100ServerConfig};
 use handcash_shell::brc39_archive::{Brc39Archive, Brc39ArchiveMeta};
 use handcash_shell::durable::DurableStore;
 use handcash_shell::host_log::HostLog;
@@ -2860,7 +2860,16 @@ impl AppServices {
         on_phase("Starting wallet engine…", 2, 3);
         let engine = WalletEngine::open(&user_data_dir, testnet).map_err(|e| e.to_string())?;
         let toolbox = ToolboxDbManager::new(&user_data_dir);
-        let brc100 = Brc100Bridge::new(user_data_dir.clone(), Arc::clone(&host_log));
+        let brc100_config = if cfg!(any(target_os = "android", target_os = "ios")) {
+            Brc100ServerConfig::mobile()
+        } else {
+            Brc100ServerConfig::desktop()
+        };
+        let brc100 = Brc100Bridge::new_with_config(
+            user_data_dir.clone(),
+            Arc::clone(&host_log),
+            brc100_config,
+        );
         let brc39_archive_path = if user_data_dir == paths::user_data_dir() {
             paths::brc39_archive_dir()
         } else {

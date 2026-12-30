@@ -1333,6 +1333,10 @@ html, body {{
   min-width: 100%;
   max-width: 100%;
   overflow: hidden;
+  /* Keep aeon-native 0.3.16's built-in text_carousels painter from painting a
+     duplicate ghost copy of each already-duplicated [data-aeon-part="item"] span.
+     The track itself is scrolled smoothly by AnimatedTextOverflowCarousel. */
+  text-overflow: ellipsis;
 }}
 .status-pill [data-aeon-scope="text-overflow"] > [data-aeon-part="viewport"] {{
   display: flex;
