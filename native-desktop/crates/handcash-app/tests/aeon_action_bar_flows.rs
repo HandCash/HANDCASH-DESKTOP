@@ -789,6 +789,9 @@ fn dev_wallet_fund_routes_to_send_money_and_displays_badge_across_send_confirm_a
         fx.usd_per_bsv = 50.0;
         fx.per_bsv.insert("usd".into(), 50.0);
         fx.fetched_at_ms = handcash_app::state::now_ms();
+        let currency = use_signal(|| handcash_app::machines::DisplayCurrency::Bsv);
+        let fiat_code = use_signal(|| FiatCode::Usd);
+        let fx_rates = use_signal(|| fx.clone());
         let cur_child = nav_child.read().clone();
         rsx! {
             style { "{css}" }
@@ -807,7 +810,13 @@ fn dev_wallet_fund_routes_to_send_money_and_displays_badge_across_send_confirm_a
                 }
                 match cur_child {
                     Some(NavChild::DevKeys) => rsx! {
-                        handcash_app::ui::apps::DevKeysPanel { toast, nav_child }
+                        handcash_app::ui::apps::DevKeysPanel {
+                            toast,
+                            nav_child,
+                            currency,
+                            fiat_code,
+                            fx_rates,
+                        }
                     },
                     Some(NavChild::Send(initial_recipient)) => rsx! {
                         SendPanel {
