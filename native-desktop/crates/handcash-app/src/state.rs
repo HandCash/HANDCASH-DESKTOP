@@ -2245,7 +2245,7 @@ pub fn parse_brc38_readonly_snapshot(json: &str, _chain: &str) -> Result<WalletS
                 .is_some_and(|id| proven_ids.contains(&id));
             let status = if proven || raw_status == "completed" {
                 "mined"
-            } else if raw_status == "failed" || raw_status == "abandoned" {
+            } else if raw_status == "failed" || raw_status == "abandoned" || raw_status == "invalidated" || raw_status == "rejected" {
                 "abandoned"
             } else {
                 "signed"
@@ -2290,6 +2290,7 @@ pub fn parse_brc38_readonly_snapshot(json: &str, _chain: &str) -> Result<WalletS
     let mut spendable_sats: u64 = 0;
     let mut pending_change_sats: u64 = 0;
     let mut spendable_utxo_count: u64 = 0;
+    let mut seen_outpoints: HashSet<(String, u32)> = HashSet::new();
     let mut items: Vec<ItemCardRow> = Vec::new();
     let mut item_art: HashMap<String, Arc<str>> = HashMap::new();
     let mut item_meta: HashMap<String, ItemDisplayMeta> = HashMap::new();
@@ -2306,14 +2307,17 @@ pub fn parse_brc38_readonly_snapshot(json: &str, _chain: &str) -> Result<WalletS
                 .filter(|&id| id > 0)
                 .filter(|id| tx_status_by_row_id.get(id).copied() != Some("abandoned"));
             let tx_row_id = row.get("transactionId").and_then(Value::as_i64).unwrap_or(0);
+            // Match brc38_import.rs: only live unconfirmed ('signed') change rows may be
+            // counted when spendable=false and spentBy is absent. Default missing tx status
+            // to 'abandoned' so orphaned/spent/quarantined rows never inflate displayed_sats.
             let creator_status = tx_status_by_row_id
                 .get(&tx_row_id)
                 .copied()
-                .unwrap_or("mined");
+                .unwrap_or("abandoned");
             let is_pending_change = !spendable
                 && is_change
                 && spent_by.is_none()
-                && creator_status != "abandoned";
+                && creator_status == "signed";
             if (!spendable && !is_pending_change) || spent_by.is_some() {
                 continue;
             }
@@ -2327,6 +2331,9 @@ pub fn parse_brc38_readonly_snapshot(json: &str, _chain: &str) -> Result<WalletS
                 continue;
             };
             let vout = row.get("vout").and_then(Value::as_u64).unwrap_or(0) as u32;
+            if !seen_outpoints.insert((txid.clone(), vout)) {
+                continue;
+            }
             let sats = row.get("satoshis").and_then(Value::as_u64).unwrap_or(0);
             let basket = row
                 .get("basketId")

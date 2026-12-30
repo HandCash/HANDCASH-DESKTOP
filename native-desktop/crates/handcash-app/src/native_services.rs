@@ -7070,16 +7070,24 @@ mod tests {
     fn parse_brc38_readonly_snapshot_includes_unspent_change_for_live_txs() {
         let live_tx = "11".repeat(32);
         let failed_tx = "22".repeat(32);
+        let spent_mined_tx = "33".repeat(32);
+        let invalidated_tx = "44".repeat(32);
         let brc38 = json!({
             "tables": {
                 "outputBaskets": [{ "basketId": 1, "name": "default" }],
                 "transactions": [
                     { "transactionId": 1, "txid": live_tx, "status": "unproven", "isOutgoing": false, "satoshis": 12000 },
-                    { "transactionId": 2, "txid": failed_tx, "status": "failed", "isOutgoing": false, "satoshis": 9000 }
+                    { "transactionId": 2, "txid": failed_tx, "status": "failed", "isOutgoing": false, "satoshis": 9000 },
+                    { "transactionId": 3, "txid": spent_mined_tx, "status": "completed", "isOutgoing": false, "satoshis": 7899555 },
+                    { "transactionId": 4, "txid": invalidated_tx, "status": "invalidated", "isOutgoing": false, "satoshis": 2642017 }
                 ],
                 "outputs": [
                     { "transactionId": 1, "vout": 0, "basketId": 1, "satoshis": 12000, "spendable": false, "change": true },
-                    { "transactionId": 2, "vout": 0, "basketId": 1, "satoshis": 9000, "spendable": false, "change": true }
+                    { "transactionId": 1, "vout": 0, "basketId": 1, "satoshis": 12000, "spendable": false, "change": true },
+                    { "transactionId": 2, "vout": 0, "basketId": 1, "satoshis": 9000, "spendable": false, "change": true },
+                    { "transactionId": 3, "vout": 0, "basketId": 1, "satoshis": 7899555, "spendable": false, "change": true },
+                    { "transactionId": 4, "vout": 0, "basketId": 1, "satoshis": 2642017, "spendable": false, "change": true },
+                    { "transactionId": 99, "txid": "55".repeat(32), "vout": 0, "basketId": 1, "satoshis": 5000, "spendable": false, "change": true }
                 ]
             }
         }).to_string();

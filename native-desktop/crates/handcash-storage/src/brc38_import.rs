@@ -991,7 +991,11 @@ pub fn import_brc38_json_authenticated(
                                 )
                             ) THEN 'spent'
                             WHEN utxos.state IN ('reserved', 'quarantined', 'double_spent', 'reorg_orphaned') AND excluded.state != 'spent' THEN utxos.state
-                            WHEN utxos.state = 'unconfirmed_change' AND excluded.state = 'spent' AND excluded.spent_by_txid IS NULL THEN utxos.state
+                            WHEN utxos.state = 'unconfirmed_change' AND excluded.state = 'spent' AND excluded.spent_by_txid IS NULL AND EXISTS (
+                                SELECT 1 FROM transactions t
+                                WHERE t.txid = excluded.txid
+                                  AND t.status IN ('signed', 'queued', 'accepted', 'seen', 'broadcasting')
+                            ) THEN utxos.state
                             ELSE excluded.state
                         END,
                         derivation_json = CASE
@@ -1789,13 +1793,13 @@ mod tests {
         }).unwrap();
         assert_eq!(st, "unconfirmed_change");
 
-        // A stale/incomplete row with spendable=false and no spentBy must not overwrite to spent.
+        // A stale/incomplete row with spendable=false, status=unproven (live signed), and no spentBy must not overwrite to spent.
         let stale_doc = serde_json::json!({
             "brc": 38,
             "schema": "brc-38",
             "tables": {
                 "outputBaskets": [{ "basketId": 1, "name": "default" }],
-                "transactions": [{ "transactionId": 1, "txid": txid, "status": "completed", "satoshis": 5000 }],
+                "transactions": [{ "transactionId": 1, "txid": txid, "status": "unproven", "satoshis": 5000 }],
                 "outputs": [{ "outputId": 1, "transactionId": 1, "vout": 0, "satoshis": 5000, "basketId": 1, "spendable": false, "change": true }]
             }
         });
@@ -1806,14 +1810,44 @@ mod tests {
         }).unwrap();
         assert_eq!(st, "unconfirmed_change");
 
-        // A real spend with a valid spent_by_txid must still transition to spent.
+        // Once the creating tx is completed/mined with spendable=false and no spentBy,
+        // it represents a spent output rather than live unconfirmed change.
+        let spent_mined_doc = serde_json::json!({
+            "brc": 38,
+            "schema": "brc-38",
+            "tables": {
+                "outputBaskets": [{ "basketId": 1, "name": "default" }],
+                "transactions": [{ "transactionId": 1, "txid": txid, "status": "completed", "satoshis": 5000 }],
+                "outputs": [{ "outputId": 1, "transactionId": 1, "vout": 0, "satoshis": 5000, "basketId": 1, "spendable": false, "change": true }]
+            }
+        });
+        import_brc38_json(&store, &spent_mined_doc.to_string(), 2_500).unwrap();
+        let st: String = store.with_writer(|conn| {
+            conn.query_row("SELECT state FROM utxos WHERE outpoint = ?1", [&op], |r| r.get(0))
+                .map_err(Into::into)
+        }).unwrap();
+        assert_eq!(st, "spent");
+
+        // A real spend with a valid spent_by_txid must also transition unconfirmed_change to spent.
+        let txid2 = "77".repeat(32);
+        let op2 = format!("{txid2}.0");
+        let initial_doc2 = serde_json::json!({
+            "brc": 38,
+            "schema": "brc-38",
+            "tables": {
+                "outputBaskets": [{ "basketId": 1, "name": "default" }],
+                "transactions": [{ "transactionId": 1, "txid": txid2, "status": "unproven", "satoshis": 5000 }],
+                "outputs": [{ "outputId": 1, "transactionId": 1, "vout": 0, "satoshis": 5000, "basketId": 1, "spendable": false, "change": true }]
+            }
+        });
+        import_brc38_json(&store, &initial_doc2.to_string(), 2_800).unwrap();
         let spent_doc = serde_json::json!({
             "brc": 38,
             "schema": "brc-38",
             "tables": {
                 "outputBaskets": [{ "basketId": 1, "name": "default" }],
                 "transactions": [
-                    { "transactionId": 1, "txid": txid, "status": "completed", "satoshis": 5000 },
+                    { "transactionId": 1, "txid": txid2, "status": "completed", "satoshis": 5000 },
                     { "transactionId": 2, "txid": spender_txid, "status": "completed", "satoshis": -5000 }
                 ],
                 "outputs": [{ "outputId": 1, "transactionId": 1, "vout": 0, "satoshis": 5000, "basketId": 1, "spendable": false, "change": true, "spentBy": 2 }]
@@ -1821,7 +1855,7 @@ mod tests {
         });
         import_brc38_json(&store, &spent_doc.to_string(), 3_000).unwrap();
         let (st, sb): (String, Option<String>) = store.with_writer(|conn| {
-            conn.query_row("SELECT state, spent_by_txid FROM utxos WHERE outpoint = ?1", [&op], |r| Ok((r.get(0)?, r.get(1)?)))
+            conn.query_row("SELECT state, spent_by_txid FROM utxos WHERE outpoint = ?1", [&op2], |r| Ok((r.get(0)?, r.get(1)?)))
                 .map_err(Into::into)
         }).unwrap();
         assert_eq!(st, "spent");

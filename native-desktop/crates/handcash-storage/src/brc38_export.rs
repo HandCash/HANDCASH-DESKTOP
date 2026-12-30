@@ -185,12 +185,12 @@ fn export_brc38_json_inner(
             }
             let tx_row_id = (transactions.len() + 1) as i64;
             tx_row_id_by_txid.insert(txid.clone(), tx_row_id);
-            if matches!(status.as_str(), "abandoned" | "proven_rejected" | "draft") {
+            if matches!(status.as_str(), "abandoned" | "proven_rejected" | "invalidated" | "rejected" | "draft") {
                 non_spending_txids.insert(txid.clone());
             }
             let is_non_spending = matches!(
                 status.as_str(),
-                "abandoned" | "proven_rejected" | "draft" | "cached"
+                "abandoned" | "proven_rejected" | "invalidated" | "rejected" | "draft" | "cached"
             );
             let raw_b64 = load_blob_b64_capped(raw_hash, None);
             let bump_b64 = load_blob_b64_capped(bump_hash, None);
@@ -236,7 +236,7 @@ fn export_brc38_json_inner(
 
             let brc38_status = match status.as_str() {
                 "mined" => "completed",
-                "abandoned" | "proven_rejected" => "failed",
+                "abandoned" | "proven_rejected" | "invalidated" | "rejected" => "failed",
                 "draft" => "unsigned",
                 _ => "unproven",
             };
@@ -511,7 +511,7 @@ pub fn export_brc38_delta_json(
         let mut excluded_txids: std::collections::HashSet<String> = std::collections::HashSet::new();
         {
             let mut ex_stmt = conn.prepare(
-                "SELECT txid FROM transactions WHERE status IN ('draft', 'signed', 'queued', 'abandoned', 'proven_rejected')",
+                "SELECT txid FROM transactions WHERE status IN ('draft', 'signed', 'queued', 'abandoned', 'proven_rejected', 'invalidated', 'rejected')",
             )?;
             let rows = ex_stmt.query_map([], |r| r.get::<_, String>(0))?;
             for row in rows {
@@ -524,7 +524,7 @@ pub fn export_brc38_delta_json(
                     block_height, merkle_root, raw_blob_hash, beef_blob_hash, bump_blob_hash, created_at_ms,
                     EXISTS (SELECT 1 FROM utxos u WHERE u.txid = transactions.txid) AS has_utxo
              FROM transactions
-             WHERE status NOT IN ('draft', 'signed', 'queued', 'abandoned', 'proven_rejected')
+             WHERE status NOT IN ('draft', 'signed', 'queued', 'abandoned', 'proven_rejected', 'invalidated', 'rejected')
                AND updated_at_ms > ?1 AND created_at_ms <= ?2
              ORDER BY created_at_ms ASC, txid ASC",
         )?;
@@ -621,6 +621,8 @@ pub fn export_brc38_delta_json(
 
             let brc38_status = match status.as_str() {
                 "mined" => "completed",
+                "abandoned" | "proven_rejected" | "invalidated" | "rejected" => "failed",
+                "draft" => "unsigned",
                 _ => "unproven",
             };
             let mut t_obj = Map::new();
@@ -1163,6 +1165,48 @@ mod tests {
 
         let mined = find_tx(&tx_mined);
         assert!(mined.get("inputBEEF").is_none(), "mined tx must omit inputBEEF");
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn export_brc38_maps_invalidated_and_rejected_to_failed_and_non_spending() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("hc-brc38-inv-rej-{nanos}.sqlite3"));
+        let store = AccountStore::open(&path, 1).unwrap();
+        let tx_inv = "dd".repeat(32);
+        let tx_rej = "ee".repeat(32);
+        let tx_orig = "ff".repeat(32);
+        store
+            .with_writer(|conn| {
+                conn.execute(
+                    "INSERT INTO transactions (txid, status, is_outgoing, satoshis, description, created_at_ms, updated_at_ms)
+                     VALUES (?1, 'invalidated', 1, -100, 'Invalidated tx', 1000, 1000),
+                            (?2, 'rejected', 1, -50, 'Rejected tx', 1001, 1001),
+                            (?3, 'mined', 0, 200, 'Origin tx', 900, 900)",
+                    rusqlite::params![tx_inv, tx_rej, tx_orig],
+                )?;
+                conn.execute(
+                    "INSERT INTO utxos (outpoint, txid, vout, satoshis, basket, state, is_change, spent_by_txid, created_at_ms, updated_at_ms)
+                     VALUES (?1, ?2, 0, 200, 'default', 'spendable', 1, ?3, 900, 900)",
+                    rusqlite::params![format!("{tx_orig}.0"), tx_orig, tx_inv],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        let exported = export_brc38_json(&store, 2_000).unwrap();
+        let doc = validate_brc38_json(&exported).unwrap();
+        let txs = doc["tables"]["transactions"].as_array().unwrap();
+        let find_tx = |id: &str| txs.iter().find(|t| t["txid"].as_str() == Some(id)).unwrap();
+        assert_eq!(find_tx(&tx_inv)["status"].as_str(), Some("failed"));
+        assert_eq!(find_tx(&tx_rej)["status"].as_str(), Some("failed"));
+        let outs = doc["tables"]["outputs"].as_array().unwrap();
+        let orig_out = outs.iter().find(|o| o["txid"].as_str() == Some(tx_orig.as_str())).unwrap();
+        assert!(orig_out.get("spentBy").is_none(), "invalidated tx must not be exported as spentBy");
 
         let _ = std::fs::remove_file(&path);
     }
