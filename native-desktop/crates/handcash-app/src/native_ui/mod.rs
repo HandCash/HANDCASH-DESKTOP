@@ -6545,8 +6545,8 @@ mod tests {
 
     #[test]
     fn pure_aeon_tree_brc100_permission_modals_connect_and_action() {
-        let _guard = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _perm_lock = crate::brc100_native::lock_pending_permissions_for_test();
+        let _guard = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         crate::brc100_native::cancel_all_pending_permissions();
         let (dir, svc, mut host) = setup_unlocked_host("perms");
 
@@ -6622,8 +6622,8 @@ mod tests {
 
     #[test]
     fn pure_aeon_tree_swaps_collectables_bnt_messages_import_devices_and_settings() {
-        let _guard = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _perm_lock = crate::brc100_native::lock_pending_permissions_for_test();
+        let _guard = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         crate::brc100_native::cancel_all_pending_permissions();
         let (dir, svc, mut host) = setup_unlocked_host("deep");
 
@@ -6881,8 +6881,8 @@ mod tests {
         use handcash_primitives::encoding::encode_hex;
         use handcash_primitives::keys::{brc78_encrypt, SecretKeyBytes};
 
-        let _guard = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _perm_lock = crate::brc100_native::lock_pending_permissions_for_test();
+        let _guard = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         crate::brc100_native::cancel_all_pending_permissions();
         let dir = temp_dir("scan-login-tree");
         let svc = AppServices::open_in(dir.clone(), false).unwrap();
@@ -7010,8 +7010,8 @@ mod tests {
 
     #[test]
     fn pure_aeon_tree_p0_3_backup_reveal_requires_password_and_clears_on_close() {
-        let _guard = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _perm_lock = crate::brc100_native::lock_pending_permissions_for_test();
+        let _guard = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         crate::brc100_native::cancel_all_pending_permissions();
         let dir = temp_dir("p0-3-backup-tree");
         let svc = AppServices::open_in(dir.clone(), false).unwrap();
@@ -7095,8 +7095,8 @@ mod tests {
 
     #[test]
     fn pure_aeon_tree_p0_5_history_backup_explicit_file_only_opt_out() {
-        let _guard = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _perm_lock = crate::brc100_native::lock_pending_permissions_for_test();
+        let _guard = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         crate::brc100_native::cancel_all_pending_permissions();
         let dir = temp_dir("p0-5-history-tree");
         let svc = AppServices::open_in(dir.clone(), false).unwrap();
@@ -7133,8 +7133,8 @@ mod tests {
 
     #[test]
     fn onboarding_finish_persists_proxy_backup_url_and_migrates_legacy_workers_dev() {
-        let _guard = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _perm_lock = crate::brc100_native::lock_pending_permissions_for_test();
+        let _guard = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         crate::brc100_native::cancel_all_pending_permissions();
 
         // 1. Legacy saved workers.dev URL transparently normalizes to https://handcash.io/services.
@@ -7187,8 +7187,8 @@ mod tests {
         use std::sync::{Arc, Mutex};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        let _guard = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _perm_lock = crate::brc100_native::lock_pending_permissions_for_test();
+        let _guard = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         crate::brc100_native::cancel_all_pending_permissions();
 
         let dir_a = temp_dir("id-restore-aeon-a");
@@ -7679,8 +7679,8 @@ mod tests {
 
     #[test]
     fn pure_aeon_tree_ipt_badges_and_issuer_actions() {
-        let _guard = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _perm_lock = crate::brc100_native::lock_pending_permissions_for_test();
+        let _guard = UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         crate::brc100_native::cancel_all_pending_permissions();
         let dir = temp_dir("ipt-aeon-badges");
         let svc = AppServices::open_in(dir.clone(), false).unwrap();
