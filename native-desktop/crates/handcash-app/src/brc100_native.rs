@@ -965,6 +965,7 @@ fn action_activity_note(method: &str, body: &Value) -> String {
         "clearClaimedCloudHandle" => "Clear claimed handle".to_string(),
         "issueHandle" => "Issue handle certificate".to_string(),
         "createAdminIdentityProof" => "Open transaction operations".to_string(),
+        "createAdminRequestSignature" => "Sign admin request".to_string(),
         "listCoins" => format!("View {} balance", coin_label_from_chain(body.get("chain").and_then(Value::as_str))),
         "listLtcDeposits" => "View Litecoin balance".to_string(),
         "listArcUsd" => "View USDC balance".to_string(),
@@ -1010,6 +1011,7 @@ fn is_holding_guarded_method(endpoint: &str) -> bool {
             | "issueHandle"
             | "claimCloudHandle"
             | "createAdminIdentityProof"
+            | "createAdminRequestSignature"
             | "revealCounterpartyKeyLinkage"
             | "revealSpecificKeyLinkage"
     )
@@ -2058,6 +2060,11 @@ fn pre_dispatch_refusal(
                 return Some(reply);
             }
         }
+        "createAdminRequestSignature" => {
+            if let Err(reply) = preflight_admin_request_signature(services, origin, body, crate::state::now_ms()) {
+                return Some(reply);
+            }
+        }
         "issueHandle" => {
             match parse_handle_issue_scope(body) {
                 Err(err) => return Some(err.to_reply()),
@@ -2462,6 +2469,7 @@ fn dispatch_brc100_request_with_caller(
                 | "upgradeClaimedHandleIptnft"
                 | "issueHandle"
                 | "createAdminIdentityProof"
+                | "createAdminRequestSignature"
                 | "issueBntAsset"
                 | "issueCountersignedAsset"
                 | "mintBntAsset"
@@ -4136,6 +4144,10 @@ fn dispatch_brc100_request_with_caller(
             let origin = request_origin(headers).unwrap_or_default();
             create_admin_identity_proof(services, &origin, &deriver, &body)
         }
+        "createAdminRequestSignature" => {
+            let origin = request_origin(headers).unwrap_or_default();
+            create_admin_request_signature(services, &origin, &deriver, &body)
+        }
         "listAssetProfiles" => json_reply(200, crate::coin_wallet::list_asset_profiles_payload(services)),
         "getCoinAddress" => {
             let coin = match crate::coin_wallet::parse_brc213_chain(body.get("chain").and_then(Value::as_str)) {
@@ -5392,6 +5404,7 @@ fn build_prompt_view(
         "clearClaimedCloudHandle" => "Clear claimed handle".into(),
         "issueHandle" => "Issue a handle".into(),
         "createAdminIdentityProof" => "Open transaction operations".into(),
+        "createAdminRequestSignature" => "Sign admin request".into(),
         "purchaseMarketListing" => {
             let name = body
                 .get("listing")
@@ -5421,6 +5434,15 @@ fn build_prompt_view(
         format!("Bind @{h}@{HOME_HANDLE_DOMAIN} to your identity key")
     } else if method == "createAdminIdentityProof" {
         "Prove this wallet is the configured operations administrator".to_string()
+    } else if method == "createAdminRequestSignature" {
+        let req_method = body.get("method").and_then(Value::as_str).unwrap_or("GET").to_ascii_uppercase();
+        let req_path = body
+            .get("url")
+            .and_then(Value::as_str)
+            .map(|u| crate::native_services::url_path_and_query(u).into_owned())
+            .or_else(|| body.get("path").and_then(Value::as_str).map(ToString::to_string))
+            .unwrap_or_else(|| "/v1/admin/".to_string());
+        format!("Authorize HandCash admin request: {req_method} {req_path}")
     } else if method == "listOutputs" {
         describe_list_outputs_scope(body).1
     } else if method == "getBalance" {
@@ -5490,6 +5512,17 @@ fn build_prompt_view(
         details.push("One use; this approval expires two minutes after you approve".to_string());
     } else if method == "createAdminIdentityProof" {
         details.push("Signs a short-lived handcash.io login challenge".to_string());
+        details.push("Does not authorize a payment or reveal private keys".to_string());
+    } else if method == "createAdminRequestSignature" {
+        let req_method = body.get("method").and_then(Value::as_str).unwrap_or("GET").to_ascii_uppercase();
+        let req_path = body
+            .get("url")
+            .and_then(Value::as_str)
+            .map(|u| crate::native_services::url_path_and_query(u).into_owned())
+            .or_else(|| body.get("path").and_then(Value::as_str).map(ToString::to_string))
+            .unwrap_or_else(|| "/v1/admin/".to_string());
+        details.push("Scope: admin (HandCash-request-v1)".to_string());
+        details.push(format!("Target: {req_method} {req_path}"));
         details.push("Does not authorize a payment or reveal private keys".to_string());
     } else if method == "listOutputs" {
         details.extend(describe_list_outputs_scope(body).2);
@@ -9078,6 +9111,275 @@ pub fn create_admin_identity_proof(
     }
 }
 
+const ADMIN_REQUEST_SCOPE: &str = "admin";
+const ADMIN_REQUEST_DEFAULT_ORIGIN: &str = "https://brc-cloud.bcryderman.workers.dev";
+const ADMIN_REQUEST_MAX_BODY_BYTES: usize = 1_048_576;
+const ADMIN_REQUEST_MAX_HEADER_LEN: usize = 256;
+
+struct ValidatedAdminRequest {
+    method: String,
+    target_url: String,
+    path_q: String,
+    content_type: String,
+    if_match: String,
+    body_bytes: Vec<u8>,
+    timestamp_ms: i64,
+}
+
+fn is_allowed_admin_request_host(host: &str) -> bool {
+    matches!(
+        host,
+        "brc-cloud.bcryderman.workers.dev"
+            | "brc-cloud.handcash.io"
+            | "handcash.io"
+            | "www.handcash.io"
+    ) || host == HOME_HANDLE_DOMAIN
+}
+
+fn is_valid_admin_request_path(path_q: &str) -> bool {
+    if path_q.is_empty() || path_q.len() > 2048 {
+        return false;
+    }
+    if path_q.bytes().any(|b| b == b'\r' || b == b'\n' || b == b'\0') {
+        return false;
+    }
+    let path_only = path_q.split('?').next().unwrap_or(path_q);
+    if !(path_only == "/v1/admin" || path_only.starts_with("/v1/admin/")) {
+        return false;
+    }
+    if path_only.bytes().any(|b| b.is_ascii_whitespace() || b == b'\\') {
+        return false;
+    }
+    let lower_path = path_only.to_ascii_lowercase();
+    !path_only.contains("..") && !lower_path.contains("%2e%2e")
+}
+
+fn validate_bound_header_value(raw: Option<&Value>, name: &str) -> Result<String, BridgeReply> {
+    let val = match raw {
+        None | Some(Value::Null) => return Ok(String::new()),
+        Some(Value::String(s)) => s.trim(),
+        Some(_) => {
+            return Err(err_reply(
+                400,
+                "INVALID_PARAM",
+                &format!("{name} must be a string"),
+            ));
+        }
+    };
+    if val.len() > ADMIN_REQUEST_MAX_HEADER_LEN
+        || val.bytes().any(|b| b == b'\r' || b == b'\n' || b == b'\0')
+    {
+        return Err(err_reply(
+            400,
+            "INVALID_PARAM",
+            &format!("Invalid {name} header value"),
+        ));
+    }
+    Ok(val.to_string())
+}
+
+fn preflight_admin_request_signature(
+    services: &AppServices,
+    origin: &str,
+    body: &Value,
+    now_ms: i64,
+) -> Result<ValidatedAdminRequest, BridgeReply> {
+    let bare = bare_host(origin);
+    let is_local = bare == "localhost" || bare == "127.0.0.1";
+    if !is_admin_proof_origin(services, origin) {
+        let mut msg = "Admin request signing is restricted to HandCash.".to_string();
+        if is_local {
+            msg.push_str(" Enable Settings -> Labs -> Local HandCash hosts to test from localhost.");
+        }
+        return Err(err_reply(403, "ADMIN_REQUEST_ORIGIN_DENIED", &msg));
+    }
+    let scope = match body.get("scope") {
+        None | Some(Value::Null) => ADMIN_REQUEST_SCOPE,
+        Some(Value::String(s)) => s.trim(),
+        Some(_) => {
+            return Err(err_reply(
+                400,
+                "INVALID_REQUEST_SCOPE",
+                "Admin request signing only allows scope 'admin'",
+            ));
+        }
+    };
+    if scope != ADMIN_REQUEST_SCOPE {
+        return Err(err_reply(
+            400,
+            "INVALID_REQUEST_SCOPE",
+            "Admin request signing only allows scope 'admin'",
+        ));
+    }
+    let method = body
+        .get("method")
+        .and_then(Value::as_str)
+        .map(|m| m.trim().to_ascii_uppercase())
+        .unwrap_or_default();
+    if !matches!(
+        method.as_str(),
+        "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE"
+    ) {
+        return Err(err_reply(
+            400,
+            "INVALID_PARAM",
+            "method must be GET, HEAD, POST, PUT, PATCH, or DELETE",
+        ));
+    }
+    let target_url = if let Some(raw_url) = body.get("url").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+        let parsed = reqwest::Url::parse(raw_url).map_err(|_| {
+            err_reply(400, "INVALID_ADMIN_REQUEST_URL", "Invalid admin request URL")
+        })?;
+        if parsed.scheme() != "https" || !parsed.username().is_empty() || parsed.password().is_some() {
+            return Err(err_reply(
+                400,
+                "INVALID_ADMIN_REQUEST_URL",
+                "Admin request URL must use https:// without credentials",
+            ));
+        }
+        let host = parsed
+            .host_str()
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+        if !is_allowed_admin_request_host(&host) {
+            return Err(err_reply(
+                400,
+                "INVALID_ADMIN_REQUEST_URL",
+                "Admin request URL host is not an allowed HandCash admin host",
+            ));
+        }
+        raw_url.to_string()
+    } else if let Some(raw_path) = body.get("path").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+        if !raw_path.starts_with('/') {
+            return Err(err_reply(
+                400,
+                "INVALID_ADMIN_REQUEST_PATH",
+                "Admin request path must start with /v1/admin/",
+            ));
+        }
+        format!("{ADMIN_REQUEST_DEFAULT_ORIGIN}{raw_path}")
+    } else {
+        return Err(err_reply(
+            400,
+            "INVALID_ADMIN_REQUEST_URL",
+            "url or path is required",
+        ));
+    };
+    let path_q = crate::native_services::url_path_and_query(&target_url).into_owned();
+    if !is_valid_admin_request_path(&path_q) {
+        return Err(err_reply(
+            400,
+            "INVALID_ADMIN_REQUEST_PATH",
+            "Admin request path must stay within /v1/admin/",
+        ));
+    }
+    let content_type = validate_bound_header_value(body.get("contentType"), "contentType")?;
+    let if_match = validate_bound_header_value(body.get("ifMatch"), "ifMatch")?;
+    let body_bytes = match body.get("body") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::String(s)) => s.as_bytes().to_vec(),
+        Some(_) => {
+            return Err(err_reply(
+                400,
+                "INVALID_PARAM",
+                "body must be a UTF-8 string",
+            ));
+        }
+    };
+    if body_bytes.len() > ADMIN_REQUEST_MAX_BODY_BYTES {
+        return Err(err_reply(
+            400,
+            "BODY_TOO_LARGE",
+            "Admin request body exceeds 1 MiB limit",
+        ));
+    }
+    let timestamp_ms = match body.get("timestamp") {
+        None | Some(Value::Null) => now_ms,
+        Some(Value::Number(n)) => n.as_i64().ok_or_else(|| {
+            err_reply(400, "INVALID_TIMESTAMP", "timestamp must be an integer millisecond epoch")
+        })?,
+        Some(_) => {
+            return Err(err_reply(
+                400,
+                "INVALID_TIMESTAMP",
+                "timestamp must be an integer millisecond epoch",
+            ));
+        }
+    };
+    if timestamp_ms <= 0 || (now_ms - timestamp_ms).abs() > ADMIN_PROOF_MAX_WINDOW_MS {
+        return Err(err_reply(
+            400,
+            "INVALID_TIMESTAMP",
+            "timestamp is outside the allowed 5-minute window",
+        ));
+    }
+    Ok(ValidatedAdminRequest {
+        method,
+        target_url,
+        path_q,
+        content_type,
+        if_match,
+        body_bytes,
+        timestamp_ms,
+    })
+}
+
+/// Sign a scoped `HandCash-request-v1` HTTP request (`scope: 'admin'`) for
+/// BRC-CLOUD `/v1/admin/*` endpoints (`createAdminRequestSignature`).
+pub fn create_admin_request_signature(
+    services: &AppServices,
+    origin: &str,
+    deriver: &KeyDeriver,
+    body: &Value,
+) -> BridgeReply {
+    let req = match preflight_admin_request_signature(services, origin, body, crate::state::now_ms()) {
+        Ok(r) => r,
+        Err(reply) => return reply,
+    };
+    let signed = match crate::native_services::signed_identity_request_headers_with_if_match(
+        deriver.root_key(),
+        ADMIN_REQUEST_SCOPE,
+        &req.method,
+        &req.target_url,
+        &req.content_type,
+        &req.body_bytes,
+        req.timestamp_ms,
+        "",
+        "",
+        "",
+        &req.if_match,
+    ) {
+        Ok(h) => h,
+        Err(e) => return err_reply(400, "SIGN_ERROR", &e),
+    };
+    let mut identity_key = String::new();
+    let mut nonce = String::new();
+    let mut signature = String::new();
+    let mut headers_obj = serde_json::Map::new();
+    for (k, v) in signed {
+        match k {
+            "X-HandCash-Identity" => identity_key = v.clone(),
+            "X-HandCash-Nonce" => nonce = v.clone(),
+            "X-HandCash-Request-Signature" => signature = v.clone(),
+            _ => {}
+        }
+        headers_obj.insert(k.to_string(), Value::String(v));
+    }
+    json_reply(
+        200,
+        json!({
+            "identityKey": identity_key,
+            "timestamp": req.timestamp_ms,
+            "nonce": nonce,
+            "signature": signature,
+            "scope": ADMIN_REQUEST_SCOPE,
+            "method": req.method,
+            "path": req.path_q,
+            "headers": Value::Object(headers_obj),
+        }),
+    )
+}
+
 #[cfg(test)]
 pub(crate) fn lock_pending_permissions_for_test() -> std::sync::MutexGuard<'static, ()> {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -11641,6 +11943,159 @@ mod brc100_extended_tests {
         let pub_bytes = decode_hex(ik).unwrap();
         let der = compact_sig_hex_to_der(sig_hex);
         assert!(verify_ecdsa_der(&pub_bytes, &sha256(challenge_str.as_bytes()), &der).unwrap());
+
+        svc.lock();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn create_admin_request_signature_enforces_origin_scope_path_and_verifies_round_trip() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("hc-brc100-admin-req-sig-{nanos}"));
+        let _ = std::fs::create_dir_all(&dir);
+        let svc = AppServices::open_in(dir.clone(), false).unwrap();
+        svc.create_vault("opsadmin", "password1234", "main").unwrap();
+        let summary = svc.current_session_summary().unwrap();
+
+        assert!(sensitive_method("createAdminRequestSignature"));
+        assert!(is_holding_guarded_method("createAdminRequestSignature"));
+
+        let now = crate::state::now_ms();
+        let list_req = json!({
+            "method": "GET",
+            "url": "https://brc-cloud.bcryderman.workers.dev/v1/admin/tickets?status=open&limit=20",
+            "timestamp": now,
+        })
+        .to_string();
+
+        // 1. Foreign origin refused before prompting
+        let mut evil_headers = HashMap::new();
+        evil_headers.insert("origin".into(), "https://evil.example".into());
+        let denied = handle_brc100_request(&svc, "POST", "/createAdminRequestSignature", &evil_headers, &list_req);
+        assert_eq!(denied.status, 403);
+        assert!(denied.body.contains("ADMIN_REQUEST_ORIGIN_DENIED"));
+
+        // 2. Localhost refused without Lab, allowed with Lab
+        let mut local_headers = HashMap::new();
+        local_headers.insert("origin".into(), "http://localhost:5173".into());
+        assert_eq!(
+            handle_brc100_request(&svc, "POST", "/createAdminRequestSignature", &local_headers, &list_req).status,
+            403
+        );
+        svc.set_lab_enabled(LabFeature::LocalHandCashHosts, true);
+        assert_eq!(
+            handle_brc100_request(&svc, "POST", "/createAdminRequestSignature", &local_headers, &list_req).status,
+            200
+        );
+
+        // 3. Reject non-admin scope, non-/v1/admin/ path, traversal, foreign URL host, bad method, stale timestamp, oversized body
+        let mut hc_headers = HashMap::new();
+        hc_headers.insert("origin".into(), "https://handcash.io".into());
+        for (bad_body, expected_code) in [
+            (json!({ "scope": "history", "method": "GET", "path": "/v1/admin/tickets" }), "INVALID_REQUEST_SCOPE"),
+            (json!({ "method": "GET", "path": "/v1/wallets/abc" }), "INVALID_ADMIN_REQUEST_PATH"),
+            (json!({ "method": "GET", "path": "/v1/admin/../history" }), "INVALID_ADMIN_REQUEST_PATH"),
+            (json!({ "method": "GET", "url": "https://evil.example/v1/admin/tickets" }), "INVALID_ADMIN_REQUEST_URL"),
+            (json!({ "method": "GET", "url": "http://brc-cloud.bcryderman.workers.dev/v1/admin/tickets" }), "INVALID_ADMIN_REQUEST_URL"),
+            (json!({ "method": "TRACE", "path": "/v1/admin/tickets" }), "INVALID_PARAM"),
+            (json!({ "method": "GET", "path": "/v1/admin/tickets", "timestamp": now - 6 * 60_000 }), "INVALID_TIMESTAMP"),
+            (json!({ "method": "POST", "path": "/v1/admin/tickets/T-1/reply", "body": "x".repeat(1_048_577) }), "BODY_TOO_LARGE"),
+        ] {
+            let res = handle_brc100_request(&svc, "POST", "/createAdminRequestSignature", &hc_headers, &bad_body.to_string());
+            assert_eq!(res.status, 400, "expected 400 for {bad_body}, got {}", res.body);
+            assert!(res.body.contains(expected_code), "expected {expected_code} in {}", res.body);
+        }
+
+        // 4. Valid GET /v1/admin/tickets?status=open&limit=20 (via url) verifies against HandCash-request-v1
+        let ok_get = handle_brc100_request(&svc, "POST", "/createAdminRequestSignature", &hc_headers, &list_req);
+        assert_eq!(ok_get.status, 200, "get sig: {}", ok_get.body);
+        let out_get: Value = serde_json::from_str(&ok_get.body).unwrap();
+        let ik = out_get["identityKey"].as_str().unwrap();
+        let nonce = out_get["nonce"].as_str().unwrap();
+        let sig_hex = out_get["signature"].as_str().unwrap();
+        let ts = out_get["timestamp"].as_i64().unwrap();
+        assert_eq!(ik, summary.identity_key.to_ascii_lowercase());
+        assert_eq!(nonce.len(), 32);
+        assert!(nonce.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+        assert_eq!(sig_hex.len(), 128);
+        assert_eq!(out_get["path"].as_str().unwrap(), "/v1/admin/tickets?status=open&limit=20");
+        assert_eq!(out_get["headers"]["X-HandCash-Identity"].as_str().unwrap(), ik);
+        assert_eq!(out_get["headers"]["X-HandCash-Timestamp"].as_str().unwrap(), ts.to_string());
+        assert_eq!(out_get["headers"]["X-HandCash-Nonce"].as_str().unwrap(), nonce);
+        assert_eq!(out_get["headers"]["X-HandCash-Request-Signature"].as_str().unwrap(), sig_hex);
+        assert!(crate::native_services::verify_identity_request_signature(
+            ik,
+            "admin",
+            "GET",
+            "https://brc-cloud.bcryderman.workers.dev/v1/admin/tickets?status=open&limit=20",
+            "",
+            b"",
+            ts,
+            nonce,
+            "",
+            "",
+            "",
+            "",
+            sig_hex,
+        ));
+
+        // 5. handcash.io/services proxy URL strips /services before signing
+        let proxy_req = json!({
+            "method": "GET",
+            "url": "https://handcash.io/services/v1/admin/tickets/T-12345678",
+            "timestamp": now,
+        })
+        .to_string();
+        let ok_proxy = handle_brc100_request(&svc, "POST", "/createAdminRequestSignature", &hc_headers, &proxy_req);
+        assert_eq!(ok_proxy.status, 200, "proxy sig: {}", ok_proxy.body);
+        let out_proxy: Value = serde_json::from_str(&ok_proxy.body).unwrap();
+        assert_eq!(out_proxy["path"].as_str().unwrap(), "/v1/admin/tickets/T-12345678");
+        assert!(crate::native_services::verify_identity_request_signature(
+            out_proxy["identityKey"].as_str().unwrap(),
+            "admin",
+            "GET",
+            "https://brc-cloud.bcryderman.workers.dev/v1/admin/tickets/T-12345678",
+            "",
+            b"",
+            out_proxy["timestamp"].as_i64().unwrap(),
+            out_proxy["nonce"].as_str().unwrap(),
+            "",
+            "",
+            "",
+            "",
+            out_proxy["signature"].as_str().unwrap(),
+        ));
+
+        // 6. Valid POST reply with JSON body and Content-Type via path verifies against BRC-CLOUD preimage
+        let raw_reply_body = r#"{"message":"Reply text"}"#;
+        let post_req = json!({
+            "scope": "admin",
+            "method": "POST",
+            "path": "/v1/admin/tickets/T-12345678/reply",
+            "contentType": "application/json",
+            "body": raw_reply_body,
+            "timestamp": now,
+        })
+        .to_string();
+        let ok_post = handle_brc100_request(&svc, "POST", "/createAdminRequestSignature", &hc_headers, &post_req);
+        assert_eq!(ok_post.status, 200, "post sig: {}", ok_post.body);
+        let out_post: Value = serde_json::from_str(&ok_post.body).unwrap();
+        assert!(crate::native_services::verify_identity_request_signature(
+            out_post["identityKey"].as_str().unwrap(),
+            "admin",
+            "POST",
+            "https://brc-cloud.bcryderman.workers.dev/v1/admin/tickets/T-12345678/reply",
+            "application/json",
+            raw_reply_body.as_bytes(),
+            out_post["timestamp"].as_i64().unwrap(),
+            out_post["nonce"].as_str().unwrap(),
+            "",
+            "",
+            "",
+            "",
+            out_post["signature"].as_str().unwrap(),
+        ));
 
         svc.lock();
         let _ = std::fs::remove_dir_all(&dir);

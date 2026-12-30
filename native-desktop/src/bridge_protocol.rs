@@ -38,6 +38,7 @@ const READ_METHODS: &[&str] = &[
     "verifyhmac",
     "createsignature",
     "verifysignature",
+    "createadminrequestsignature",
     "getlegacyaddress",
     "listmigrationtxids",
     "openkeyrecovery",

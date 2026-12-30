@@ -417,7 +417,7 @@ pub fn require_brc39_ciphertext_bytes(bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-fn url_path_and_query(url: &str) -> std::borrow::Cow<'_, str> {
+pub(crate) fn url_path_and_query(url: &str) -> std::borrow::Cow<'_, str> {
     if let Some(rest) = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://")) {
         if let Some(pos) = rest.find('/') {
             let path_q = &rest[pos..];
