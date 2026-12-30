@@ -17,8 +17,8 @@ android {
         applicationId 'io.handcash.mobile'
         minSdk 29
         targetSdk 35
-        versionCode 1
-        versionName '0.1.0-rust-dev'
+        versionCode 10844
+        versionName '0.1.844-rust-dev'
 
         ndk {
             abiFilters 'arm64-v8a', 'x86_64'
