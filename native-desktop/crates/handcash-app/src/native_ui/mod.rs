@@ -212,6 +212,7 @@ pub enum TreeAction {
     TogglePermissionAutoPay,
     ResolvePermission(u64, bool),
     // Collectables multi-select / send / burn + BNT
+    ToggleCollectShelf(String),
     ToggleCollectSelectMode,
     ToggleCollectItem(String),
     ClearCollectSelection,
@@ -3473,6 +3474,14 @@ impl HandCashTreeApp {
                     });
                 }
                 self.pending_permission = current_pending_permission();
+                true
+            }
+            TreeAction::ToggleCollectShelf(key) => {
+                if self.collectables.open_shelf.as_deref() == Some(key.as_str()) {
+                    self.collectables.open_shelf = None;
+                } else {
+                    self.collectables.open_shelf = Some(key);
+                }
                 true
             }
             TreeAction::ToggleCollectSelectMode => {

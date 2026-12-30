@@ -112,6 +112,7 @@ impl SwapDraft {
 #[derive(Debug, Clone, Default)]
 pub struct CollectablesState {
     pub search: String,
+    pub open_shelf: Option<String>,
     pub select_mode: bool,
     pub selected: BTreeSet<String>,
     pub send_recipient: String,
@@ -429,41 +430,164 @@ pub fn project_collectables_section(
                 "No collectables match that search.".to_string()
             });
     } else {
-        builder
-            .div(panel)
-            .class("collection-grid collectables-grid")
-            .inline_style("display:grid;grid-template-columns:repeat(auto-fill, minmax(136px, 1fr));gap:10px;width:100%;min-width:0;box-sizing:border-box;")
-            .children(|b, list| {
-                for item in filtered.iter().take(40) {
-                    let op = item.outpoint.clone();
-                    let is_sel = st.selected.contains(&op);
-                    let badge = if item.authenticity_status == "brc150" {
-                        "proven"
-                    } else {
-                        "unproven"
-                    };
-                    let label = if st.select_mode {
-                        format!("{} {} ({badge})", if is_sel { "[x]" } else { "[ ]" }, item.name)
-                    } else {
-                        format!("{} ({badge})", item.name)
-                    };
-                    let row_id = b
-                        .button(list)
-                        .class(if is_sel { "btn btn-primary collectable-card" } else { "btn btn-ghost collectable-card" })
-                        .inline_style("width:100%;min-width:0;box-sizing:border-box;overflow:hidden;")
-                        .clickable()
-                        .children(|b, btn| {
-                            project_text_overflow(b, btn, "collection-grid-name", &label, 18);
-                        })
-                        .finish();
-                    if st.select_mode {
-                        actions.on_click(row_id, TreeAction::ToggleCollectItem(op));
-                    } else {
-                        actions.on_click(
-                            row_id,
-                            TreeAction::OpenChild(NavChild::CollectableDetails(op)),
-                        );
+        let by_outpoint: HashMap<&str, &&crate::state::ItemCardRow> = filtered
+            .iter()
+            .map(|it| (it.outpoint.as_str(), it))
+            .collect();
+        let projected: Vec<handcash_engine::collectables::Item> = filtered
+            .iter()
+            .map(|it| {
+                let meta = vm.snap.item_meta.get(&it.outpoint);
+                handcash_engine::collectables::Item {
+                    outpoint: it.outpoint.clone(),
+                    origin: it.origin_outpoint.clone(),
+                    name: it.name.clone(),
+                    issuer: it.issuer_key.clone().unwrap_or_default(),
+                    issuer_attested: meta.is_some_and(|m| m.issuer_attested),
+                    bap_id: meta.and_then(|m| m.bap_id.clone()).unwrap_or_default(),
+                    collection_id: meta
+                        .and_then(|m| m.collection_id.clone())
+                        .unwrap_or_default(),
+                    app: meta.and_then(|m| m.app.clone()).unwrap_or_default(),
+                    signer: meta.and_then(|m| m.signer.clone()).unwrap_or_default(),
+                    proven: crate::ui_helpers::authenticity_display(&it.authenticity_status).1 == "brc150",
+                    ..handcash_engine::collectables::Item::default()
+                }
+            })
+            .collect();
+        let grouped = handcash_engine::collectables::group(&projected, &[]);
+        let render_item_grid = |b: &mut TreeBuilder<'_>, parent: NodeId, outpoints: &[String], actions: &mut ActionRegistry| {
+            b.div(parent)
+                .class("collection-grid collectables-grid")
+                .inline_style("display:grid;grid-template-columns:repeat(auto-fill, minmax(136px, 1fr));gap:10px;width:100%;min-width:0;box-sizing:border-box;")
+                .children(|b, list| {
+                    for op in outpoints.iter().take(40) {
+                        let Some(item) = by_outpoint.get(op.as_str()) else {
+                            continue;
+                        };
+                        let is_sel = st.selected.contains(&item.outpoint);
+                        let badge = if crate::ui_helpers::authenticity_display(&item.authenticity_status).1 == "brc150" {
+                            "proven"
+                        } else {
+                            "unproven"
+                        };
+                        let label = if st.select_mode {
+                            format!("{} {} ({badge})", if is_sel { "[x]" } else { "[ ]" }, item.name)
+                        } else {
+                            format!("{} ({badge})", item.name)
+                        };
+                        let row_id = b
+                            .button(list)
+                            .class(if is_sel { "btn btn-primary collectable-card" } else { "btn btn-ghost collectable-card" })
+                            .inline_style("width:100%;min-width:0;box-sizing:border-box;overflow:hidden;")
+                            .clickable()
+                            .children(|b, btn| {
+                                project_text_overflow(b, btn, "collection-grid-name", &label, 18);
+                            })
+                            .finish();
+                        if st.select_mode {
+                            actions.on_click(row_id, TreeAction::ToggleCollectItem(item.outpoint.clone()));
+                        } else {
+                            actions.on_click(
+                                row_id,
+                                TreeAction::OpenChild(NavChild::CollectableDetails(item.outpoint.clone())),
+                            );
+                        }
                     }
+                });
+        };
+
+        builder
+            .section(panel)
+            .class("collect-items-section")
+            .attr("aria-label", "Issuers and items")
+            .children(|b, sec| {
+                if !grouped.issuers.is_empty() {
+                    b.div(sec)
+                        .class("collect-collections")
+                        .children(|b, cols| {
+                            for shelf in &grouped.issuers {
+                                let open = st.open_shelf.as_deref() == Some(shelf.issuer.key.as_str());
+                                let shelf_key = shelf.issuer.key.clone();
+                                let shelf_label = shelf.issuer.label.clone();
+                                let shelf_meta = shelf.quantity_label.clone();
+                                let indicator = if open { "▾" } else { "▸" };
+                                b.div(cols)
+                                    .class("collect-collection")
+                                    .attr("data-state", if open { "open" } else { "closed" })
+                                    .children(|b, card| {
+                                        b.div(card)
+                                            .class("collect-collection-head")
+                                            .children(|b, head| {
+                                                let trigger = b
+                                                    .button(head)
+                                                    .class("collect-collection-trigger")
+                                                    .attr("type", "button")
+                                                    .attr("aria-expanded", if open { "true" } else { "false" })
+                                                    .clickable()
+                                                    .children(|b, btn| {
+                                                        b.span(btn)
+                                                            .class("collect-collection-body")
+                                                            .children(|b, body| {
+                                                                b.span(body)
+                                                                    .class("collect-collection-name")
+                                                                    .children(|b, name| {
+                                                                        b.span(name)
+                                                                            .class("collect-collection-name-text")
+                                                                            .text(shelf_label.clone());
+                                                                    });
+                                                                b.span(body)
+                                                                    .class("collect-collection-meta")
+                                                                    .text(shelf_meta.clone());
+                                                            });
+                                                        b.span(btn)
+                                                            .class("collect-collection-indicator")
+                                                            .attr("aria-hidden", "true")
+                                                            .text(indicator);
+                                                    })
+                                                    .finish();
+                                                actions.on_click(trigger, TreeAction::ToggleCollectShelf(shelf_key));
+                                            });
+                                        if open {
+                                            b.div(card)
+                                                .class("collect-collection-body-content")
+                                                .children(|b, content| {
+                                                    for col in &shelf.collections {
+                                                        let col_label = col.label.clone();
+                                                        b.section(content)
+                                                            .class("collect-nested-collection")
+                                                            .children(|b, nsec| {
+                                                                b.h4(nsec)
+                                                                    .class("collect-section-title collect-nested-title")
+                                                                    .text(col_label);
+                                                                render_item_grid(b, nsec, &col.items, actions);
+                                                            });
+                                                    }
+                                                    if !shelf.loose.is_empty() {
+                                                        b.section(content)
+                                                            .class("collect-nested-collection")
+                                                            .children(|b, nsec| {
+                                                                if !shelf.collections.is_empty() {
+                                                                    b.h4(nsec)
+                                                                        .class("collect-section-title collect-nested-title")
+                                                                        .text("Uncollected");
+                                                                }
+                                                                render_item_grid(b, nsec, &shelf.loose, actions);
+                                                            });
+                                                    }
+                                                });
+                                        }
+                                    });
+                            }
+                        });
+                }
+                if !grouped.ungrouped.is_empty() {
+                    if !grouped.issuers.is_empty() {
+                        b.h3(sec)
+                            .class("collect-section-title")
+                            .text("No issuer");
+                    }
+                    render_item_grid(b, sec, &grouped.ungrouped, actions);
                 }
             });
     }
