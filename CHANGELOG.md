@@ -1,5 +1,14 @@
 # Changelog
 
+## [2.3.3] - 2026-12-30
+
+### Fixed
+
+- **Handle resolution hardening (`$brandonc`):** Enabled `reqwest` `gzip` and `brotli` features (`native-desktop/Cargo.toml`) and hardened handle resolution pooling, retries, and error-chain reporting (`brc100_native.rs`).
+- **BRC-29 & PeerPay payment notices (PR #83 + PR #84):** Kept stable per-box message IDs on BRC-29 payment notices and retries, distinguished HandCash-only (`inbox_only`) delivery with retry for missing PeerPay delivery, preserved per-output notice receipts, and enforced strict `notice_atomic_beef` proof selection (`messagebox.rs`, `native_ui/mod.rs`, `native_ui/panels.rs`, `state.rs`, `handcash-bitcoin/src/beef.rs`, `docs/wallet-p2p-messagebox.md`).
+- **CI baseline fixes:** Allowlisted `handcash.mobile.HandCashActivity.onResume` in `storage_registry.rs` and removed two unused `use_signal` wrappers in `ui/auth.rs` to bring it back within the `aeon_adherence` ratchet ceiling.
+- **macOS release workflow:** Build both `arm64` and `x64` Intel macOS artifacts on `v*` tag pushes in `.github/workflows/release-mac.yml`.
+
 ## [2.3.2] - 2026-12-29
 
 ### Fixed

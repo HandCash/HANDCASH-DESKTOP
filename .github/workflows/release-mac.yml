@@ -18,7 +18,7 @@ on:
         required: false
         type: string
       all_arches:
-        description: 'Also build secondary arch (x64 Intel). Tag pushes build arm64 only.'
+        description: 'Build both arm64 and x64 Intel macOS (set false to build arm64 only on manual dispatch).'
         required: false
         default: true
         type: boolean
@@ -36,7 +36,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include: ${{ fromJSON((github.event_name == 'workflow_dispatch' && inputs.all_arches) && '[{"arch":"arm64","runner":"macos-latest"},{"arch":"x64","runner":"macos-15-intel"}]' || '[{"arch":"arm64","runner":"macos-latest"}]') }}
+        include: ${{ fromJSON((github.event_name != 'workflow_dispatch' || inputs.all_arches) && '[{"arch":"arm64","runner":"macos-latest"},{"arch":"x64","runner":"macos-15-intel"}]' || '[{"arch":"arm64","runner":"macos-latest"}]') }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     steps:
