@@ -7536,6 +7536,49 @@ pub fn resolve_and_verify_cloud_handle(
     resolve_and_verify_cloud_handle_with_base(raw_handle, &base, HOME_HANDLE_CERTIFIER_PUB)
 }
 
+const HANDLE_RESOLVE_CONNECT_TIMEOUT_SECS: u64 = 10;
+const HANDLE_RESOLVE_REQUEST_TIMEOUT_SECS: u64 = 20;
+const HANDLE_RESOLVE_MAX_ATTEMPTS: usize = 2;
+const HANDLE_RESOLVE_RETRY_BACKOFF_MS: u64 = 250;
+
+/// Format an error together with its nested `source()` chain so transport root causes
+/// (timeout, TLS, DNS, connection reset) are never hidden behind a generic top-level message.
+fn format_error_chain(err: &dyn std::error::Error) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let mut current: Option<&dyn std::error::Error> = Some(err);
+    while let Some(e) = current {
+        let msg = e.to_string().trim().to_string();
+        if !msg.is_empty() && parts.last().map(String::as_str) != Some(msg.as_str()) {
+            parts.push(msg);
+        }
+        current = e.source();
+    }
+    parts.join(": ")
+}
+
+fn is_retryable_handle_resolve_status(status: u16) -> bool {
+    matches!(status, 429 | 502 | 503 | 504)
+}
+
+fn is_retryable_handle_resolve_error(err: &reqwest::Error) -> bool {
+    err.is_timeout() || err.is_connect() || err.is_body() || err.is_request()
+}
+
+/// Shared pooled keep-alive blocking HTTP client for BRC-169 handle resolution.
+fn handle_resolve_http_client() -> Result<&'static reqwest::blocking::Client, String> {
+    static CLIENT: std::sync::OnceLock<reqwest::blocking::Client> = std::sync::OnceLock::new();
+    if let Some(c) = CLIENT.get() {
+        return Ok(c);
+    }
+    let built = reqwest::blocking::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(HANDLE_RESOLVE_CONNECT_TIMEOUT_SECS))
+        .timeout(std::time::Duration::from_secs(HANDLE_RESOLVE_REQUEST_TIMEOUT_SECS))
+        .pool_max_idle_per_host(4)
+        .build()
+        .map_err(|e| format!("HTTP client init failed: {}", format_error_chain(&e)))?;
+    Ok(CLIENT.get_or_init(|| built))
+}
+
 pub fn resolve_and_verify_cloud_handle_with_base(
     raw_handle: &str,
     base_url: &str,
@@ -7556,15 +7599,47 @@ pub fn resolve_and_verify_cloud_handle_with_base(
         "{}/.well-known/metanet-handles/resolve?handle={handle}",
         base_url.trim_end_matches('/')
     );
-    let client = reqwest::blocking::Client::builder()
-        .timeout(std::time::Duration::from_secs(10))
-        .build()
-        .map_err(|e| format!("HTTP client init failed: {e}"))?;
-    let resp = client
-        .get(&url)
-        .header("Accept", "application/json")
-        .send()
-        .map_err(|e| format!("Could not resolve ${handle}: {e}"))?;
+    let client = handle_resolve_http_client()?;
+    let mut last_err: Option<String> = None;
+    let mut resp_opt: Option<reqwest::blocking::Response> = None;
+    for attempt in 0..HANDLE_RESOLVE_MAX_ATTEMPTS {
+        if attempt > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(
+                HANDLE_RESOLVE_RETRY_BACKOFF_MS * attempt as u64,
+            ));
+        }
+        match client
+            .get(&url)
+            .header("Accept", "application/json")
+            .send()
+        {
+            Ok(resp) => {
+                let status = resp.status().as_u16();
+                if is_retryable_handle_resolve_status(status)
+                    && attempt + 1 < HANDLE_RESOLVE_MAX_ATTEMPTS
+                {
+                    last_err = Some(format!("Could not resolve ${handle} (HTTP {status})."));
+                    continue;
+                }
+                resp_opt = Some(resp);
+                break;
+            }
+            Err(e) => {
+                let detail = format_error_chain(&e);
+                let msg = format!("Could not resolve ${handle}: {detail}");
+                if is_retryable_handle_resolve_error(&e)
+                    && attempt + 1 < HANDLE_RESOLVE_MAX_ATTEMPTS
+                {
+                    last_err = Some(msg);
+                    continue;
+                }
+                return Err(msg);
+            }
+        }
+    }
+    let resp = resp_opt.ok_or_else(|| {
+        last_err.unwrap_or_else(|| format!("Could not resolve ${handle}."))
+    })?;
     let status = resp.status().as_u16();
     if status == 404 || status == 410 {
         return Err(format!("Handle ${handle} was not found."));
@@ -7574,7 +7649,7 @@ pub fn resolve_and_verify_cloud_handle_with_base(
     }
     let data: Value = resp
         .json()
-        .map_err(|e| format!("Invalid resolve response for ${handle}: {e}"))?;
+        .map_err(|e| format!("Invalid resolve response for ${handle}: {}", format_error_chain(&e)))?;
     let resp_handle = data
         .get("handle")
         .and_then(Value::as_str)
@@ -13728,5 +13803,51 @@ mod brc100_extended_tests {
 
         svc.lock();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn format_error_chain_includes_nested_sources_and_dedups() {
+        use std::fmt;
+        #[derive(Debug)]
+        struct ChainErr {
+            msg: &'static str,
+            src: Option<Box<ChainErr>>,
+        }
+        impl fmt::Display for ChainErr {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(self.msg)
+            }
+        }
+        impl std::error::Error for ChainErr {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                self.src.as_deref().map(|e| e as &(dyn std::error::Error + 'static))
+            }
+        }
+        let err = ChainErr {
+            msg: "error sending request",
+            src: Some(Box::new(ChainErr {
+                msg: "error sending request",
+                src: Some(Box::new(ChainErr {
+                    msg: "operation timed out",
+                    src: None,
+                })),
+            })),
+        };
+        assert_eq!(
+            super::format_error_chain(&err),
+            "error sending request: operation timed out"
+        );
+    }
+
+    #[test]
+    fn handle_resolve_retry_status_classifies_transient_only() {
+        assert!(super::is_retryable_handle_resolve_status(429));
+        assert!(super::is_retryable_handle_resolve_status(502));
+        assert!(super::is_retryable_handle_resolve_status(503));
+        assert!(super::is_retryable_handle_resolve_status(504));
+        assert!(!super::is_retryable_handle_resolve_status(200));
+        assert!(!super::is_retryable_handle_resolve_status(400));
+        assert!(!super::is_retryable_handle_resolve_status(404));
+        assert!(!super::is_retryable_handle_resolve_status(410));
     }
 }
