@@ -5763,7 +5763,7 @@ fn RecoverTxPanel(
             style: "display: flex; flex-direction: column; gap: 12px;",
             h3 { "Recover from transaction" }
             p { class: "settings-row-desc",
-                "Paste the sender's transaction id to find the items in it that were sent to this wallet. Scanning only reads the chain; claiming adds them to your 1Sat items."
+                "Paste the sender's transaction id to find 1-sat items or BNT/IPT token outputs in it. Scanning only reads the chain; claiming adds matched items to your wallet."
             }
             input {
                 class: "mono",
@@ -5808,65 +5808,130 @@ fn RecoverTxPanel(
                 Some(Err(e)) => rsx! {
                     p { class: "settings-row-desc", role: "alert", "data-tone": "error", "{e}" }
                 },
-                Some(Ok(scan)) if scan.outputs.is_empty() => rsx! {
+                Some(Ok(scan)) if scan.outputs.is_empty() && scan.bnt_outputs.is_empty() => rsx! {
                     p { class: "settings-row-desc",
-                        "No 1-sat outputs in this transaction pay this wallet's address."
+                        "No 1-sat or BNT/IPT outputs in this transaction pay this wallet's address."
                     }
                 },
                 Some(Ok(scan)) => {
                     let count = scan.outputs.len();
+                    let bnt_count = scan.bnt_outputs.len();
                     let scan_txid = scan.txid.clone();
+                    let scan_txid_bnt = scan.txid.clone();
+                    let bnt_note = scan.bnt_note.clone();
                     let svc_claim = Arc::clone(&services);
+                    let svc_bnt_recover = Arc::clone(&services);
                     rsx! {
-                        p { class: "settings-row-desc",
-                            "{count} output(s) in this transaction pay this wallet."
-                        }
-                        ul { class: "identity-list",
-                            for out in scan.outputs {
-                                li { key: "{out.outpoint}", class: "identity-field",
-                                    span { class: "identity-field-label",
-                                        if out.inscribed { "Inscribed output" } else { "1-sat output" }
+                        if count > 0 {
+                            p { class: "settings-row-desc",
+                                "{count} output(s) in this transaction pay this wallet."
+                            }
+                            ul { class: "identity-list",
+                                for out in scan.outputs {
+                                    li { key: "{out.outpoint}", class: "identity-field",
+                                        span { class: "identity-field-label",
+                                            if out.inscribed { "Inscribed output" } else { "1-sat output" }
+                                        }
+                                        strong { class: "mono", "{truncate_mid(&out.outpoint, 10)}" }
                                     }
-                                    strong { class: "mono", "{truncate_mid(&out.outpoint, 10)}" }
+                                }
+                            }
+                            div { class: "actions",
+                                button::Root {
+                                    variant: button::ButtonVariant::Solid,
+                                    class: "btn btn-primary",
+                                    disabled: is_claiming,
+                                    onclick: move |_| { crate::sound::click();
+                                        let svc = Arc::clone(&svc_claim);
+                                        let raw_tx = scan_txid.clone();
+                                        ui.write().claiming = true;
+                                        spawn(async move {
+                                            let handle = svc.engine.runtime_handle().clone();
+                                            let svc_bg = Arc::clone(&svc);
+                                            let out = handle
+                                                .spawn(async move { svc_bg.claim_recover_tx(&raw_tx).await })
+                                                .await
+                                                .unwrap_or_else(|e| Err(e.to_string()));
+                                            ui.write().claiming = false;
+                                            match out {
+                                                Ok(msg) => {
+                                                    snapshot.set(svc.read_snapshot());
+                                                    toast.set(Some(ToastNotice {
+                                                        title: "Recovered".into(),
+                                                        body: Some(msg),
+                                                        tone: "success",
+                                                    }));
+                                                }
+                                                Err(e) => toast.set(Some(ToastNotice {
+                                                    title: "Claim failed".into(),
+                                                    body: Some(e),
+                                                    tone: "error",
+                                                })),
+                                            }
+                                        });
+                                    },
+                                    button::Label {
+                                        if is_claiming { "Claiming…" } else { "Claim into wallet" }
+                                    }
                                 }
                             }
                         }
-                        div { class: "actions",
-                            button::Root {
-                                variant: button::ButtonVariant::Solid,
-                                class: "btn btn-primary",
-                                disabled: is_claiming,
-                                onclick: move |_| { crate::sound::click();
-                                    let svc = Arc::clone(&svc_claim);
-                                    let raw_tx = scan_txid.clone();
-                                    ui.write().claiming = true;
-                                    spawn(async move {
-                                        let handle = svc.engine.runtime_handle().clone();
-                                        let svc_bg = Arc::clone(&svc);
-                                        let out = handle
-                                            .spawn(async move { svc_bg.claim_recover_tx(&raw_tx).await })
-                                            .await
-                                            .unwrap_or_else(|e| Err(e.to_string()));
-                                        ui.write().claiming = false;
-                                        match out {
-                                            Ok(msg) => {
-                                                snapshot.set(svc.read_snapshot());
-                                                toast.set(Some(ToastNotice {
-                                                    title: "Recovered".into(),
-                                                    body: Some(msg),
-                                                    tone: "success",
-                                                }));
-                                            }
-                                            Err(e) => toast.set(Some(ToastNotice {
-                                                title: "Claim failed".into(),
-                                                body: Some(e),
-                                                tone: "error",
-                                            })),
+                        if bnt_count > 0 {
+                            p { class: "settings-row-desc",
+                                "{bnt_count} BNT/IPT token output(s) detected in this transaction."
+                            }
+                            ul { class: "identity-list",
+                                for out in scan.bnt_outputs {
+                                    li { key: "{out.outpoint}", class: "identity-field",
+                                        span { class: "identity-field-label",
+                                            "{out.label} · {out.amount_display}"
                                         }
-                                    });
-                                },
-                                button::Label {
-                                    if is_claiming { "Claiming…" } else { "Claim into wallet" }
+                                        strong { class: "mono", "{truncate_mid(&out.outpoint, 10)}" }
+                                    }
+                                }
+                            }
+                            if let Some(note) = bnt_note {
+                                p { class: "settings-row-desc", "{note}" }
+                            }
+                            if count == 0 {
+                                div { class: "actions",
+                                    button::Root {
+                                        variant: button::ButtonVariant::Solid,
+                                        class: "btn btn-primary",
+                                        disabled: is_claiming,
+                                        onclick: move |_| { crate::sound::click();
+                                            let svc = Arc::clone(&svc_bnt_recover);
+                                            let raw_tx = scan_txid_bnt.clone();
+                                            ui.write().claiming = true;
+                                            spawn(async move {
+                                                let handle = svc.engine.runtime_handle().clone();
+                                                let svc_bg = Arc::clone(&svc);
+                                                let out = handle
+                                                    .spawn(async move { svc_bg.recover_from_tx_async(&raw_tx).await })
+                                                    .await
+                                                    .unwrap_or_else(|e| Err(e.to_string()));
+                                                ui.write().claiming = false;
+                                                match out {
+                                                    Ok(msg) => {
+                                                        snapshot.set(svc.read_snapshot());
+                                                        toast.set(Some(ToastNotice {
+                                                            title: "Checked BNT/IPT inbox".into(),
+                                                            body: Some(msg),
+                                                            tone: "info",
+                                                        }));
+                                                    }
+                                                    Err(e) => toast.set(Some(ToastNotice {
+                                                        title: "Recovery failed".into(),
+                                                        body: Some(e),
+                                                        tone: "error",
+                                                    })),
+                                                }
+                                            });
+                                        },
+                                        button::Label {
+                                            if is_claiming { "Checking…" } else { "Check inbox & recover" }
+                                        }
+                                    }
                                 }
                             }
                         }

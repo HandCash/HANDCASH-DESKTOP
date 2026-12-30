@@ -3991,6 +3991,23 @@ impl AppServices {
         {
             return Ok("This account is the sender of this BRC-29 transaction. Use Resend notice (or sync) to re-deliver the derivation metadata to the recipient, or export its recovery JSON for them.".into());
         }
+        let bnt_outputs = crate::bnt_native::inspect_tx_bnt_outputs(self, &summary, &txid, &tx);
+        if !bnt_outputs.is_empty() {
+            let summary_list = bnt_outputs
+                .iter()
+                .map(|o| format!("{} · {}", o.label, o.amount_display))
+                .collect::<Vec<_>>()
+                .join(", ");
+            if load_asset_notice(self, &summary.chain, &summary.identity_key, &txid).is_some() {
+                return Ok(format!(
+                    "This account is the sender of this BNT/IPT transaction ({summary_list}). Use Resend notice (or sync) to re-deliver the derivation metadata to the recipient."
+                ));
+            }
+            return Ok(format!(
+                "Detected {} BNT/IPT output(s) in this transaction ({summary_list}). BNT/IPT outputs use derived holder keys, so they require the sender's BNT notice (polled during this scan). If they were not imported, ask the sender to open/sync their wallet to resend the notice.",
+                bnt_outputs.len()
+            ));
+        }
         Ok("Transaction found on chain, but no output matches this account's receive addresses or local sibling notices. If this was a peer BRC-29 payment or collectable, ask the sender to open/sync their wallet to auto-resend, or paste their BRC-29 recovery JSON here.".into())
     }
 }

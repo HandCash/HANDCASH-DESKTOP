@@ -3040,6 +3040,127 @@ pub(crate) fn load_ledger(services: &AppServices, summary: &SessionSummary) -> B
         .unwrap_or_default()
 }
 
+fn format_bnt_scan_amount(amount: u64, dec: u8) -> String {
+    if dec == 0 || dec > 18 {
+        return amount.to_string();
+    }
+    let factor = 10u64.saturating_pow(dec as u32);
+    let whole = amount / factor;
+    let frac = amount % factor;
+    if frac == 0 {
+        return whole.to_string();
+    }
+    let frac_str = format!("{:0width$}", frac, width = dec as usize);
+    let trimmed = frac_str.trim_end_matches('0');
+    format!("{whole}.{trimmed}")
+}
+
+fn short_bnt_asset_id(asset_id: &str) -> String {
+    if asset_id.len() > 12 {
+        format!("{}…{}", &asset_id[..6], &asset_id[asset_id.len() - 4..])
+    } else {
+        asset_id.to_string()
+    }
+}
+
+/// Read-only inspection of any BNT/IPT outputs present in `tx`, annotated with
+/// metadata from the local ledger when known.
+pub(crate) fn inspect_tx_bnt_outputs(
+    services: &AppServices,
+    summary: &SessionSummary,
+    txid: &str,
+    tx: &handcash_bitcoin::tx::Transaction,
+) -> Vec<crate::state::RecoverableBntOutput> {
+    let ledger = load_ledger(services, summary);
+    let mut found = Vec::new();
+    for (vout, out) in tx.outputs.iter().enumerate() {
+        let Some(parsed) = parse_bnt_script_output(&out.locking_script) else {
+            continue;
+        };
+        let outpoint = format!("{txid}.{vout}");
+        let row = match parsed {
+            ParsedBntScript::Deploy {
+                mode,
+                supply,
+                fields,
+                ..
+            } => {
+                let mode_str = if mode == BntMode::Countersign { "IPT" } else { "BNT" };
+                let dec = fields.dec.unwrap_or(0);
+                let label = fields
+                    .sym
+                    .as_deref()
+                    .or(fields.name.as_deref())
+                    .map(|s| format!("{s} ({mode_str} deploy)"))
+                    .unwrap_or_else(|| format!("{mode_str} deploy"));
+                crate::state::RecoverableBntOutput {
+                    outpoint,
+                    vout: vout as u32,
+                    mode: mode_str.to_string(),
+                    kind: "deploy".to_string(),
+                    asset_id: String::new(),
+                    label,
+                    amount_display: format_bnt_scan_amount(supply, dec),
+                    amount: supply,
+                    satoshis: out.satoshis,
+                }
+            }
+            ParsedBntScript::Held {
+                mode,
+                asset_id,
+                amount,
+                ..
+            } => {
+                let mode_str = if mode == BntMode::Countersign { "IPT" } else { "BNT" };
+                let deploy = ledger
+                    .deploys
+                    .iter()
+                    .find(|d| deploy_matches_asset_id(d, &asset_id));
+                let dec = deploy.and_then(|d| d.fields.dec).unwrap_or(0);
+                let label = deploy
+                    .and_then(|d| d.fields.sym.as_deref().or(d.fields.name.as_deref()))
+                    .map(|s| format!("{s} ({mode_str})"))
+                    .unwrap_or_else(|| format!("{mode_str} {}", short_bnt_asset_id(&asset_id)));
+                crate::state::RecoverableBntOutput {
+                    outpoint,
+                    vout: vout as u32,
+                    mode: mode_str.to_string(),
+                    kind: "held".to_string(),
+                    asset_id,
+                    label,
+                    amount_display: format_bnt_scan_amount(amount, dec),
+                    amount,
+                    satoshis: out.satoshis,
+                }
+            }
+            ParsedBntScript::Authority { mode, asset_id, .. } => {
+                let mode_str = if mode == BntMode::Countersign { "IPT" } else { "BNT" };
+                let deploy = ledger
+                    .deploys
+                    .iter()
+                    .find(|d| deploy_matches_asset_id(d, &asset_id));
+                let label = deploy
+                    .and_then(|d| d.fields.sym.as_deref().or(d.fields.name.as_deref()))
+                    .map(|s| format!("{s} ({mode_str} authority)"))
+                    .unwrap_or_else(|| format!("{mode_str} authority {}", short_bnt_asset_id(&asset_id)));
+                crate::state::RecoverableBntOutput {
+                    outpoint,
+                    vout: vout as u32,
+                    mode: mode_str.to_string(),
+                    kind: "authority".to_string(),
+                    asset_id,
+                    label,
+                    amount_display: "authority".to_string(),
+                    amount: 0,
+                    satoshis: out.satoshis,
+                }
+            }
+        };
+        found.push(row);
+    }
+    found
+}
+
 pub(crate) fn deploy_matches_asset_id(deploy: &StoredBntDeploy, asset_id: &str) -> bool {
     let needle = asset_id.trim().replace('.', "_");
     if needle.is_empty() {

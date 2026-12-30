@@ -2308,11 +2308,27 @@ impl From<BalanceBreakdown> for BalanceSummary {
     }
 }
 
+/// One BNT/IPT output detected while scanning a transaction (locked to derived holder keys).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecoverableBntOutput {
+    pub outpoint: String,
+    pub vout: u32,
+    pub mode: String,
+    pub kind: String,
+    pub asset_id: String,
+    pub label: String,
+    pub amount_display: String,
+    pub amount: u64,
+    pub satoshis: u64,
+}
+
 /// Result of [`AppServices::scan_recover_tx`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RecoverScan {
     pub txid: String,
     pub outputs: Vec<RecoverableOutput>,
+    pub bnt_outputs: Vec<RecoverableBntOutput>,
+    pub bnt_note: Option<String>,
 }
 
 pub struct ActiveSession {
@@ -5704,8 +5720,20 @@ impl AppServices {
         if tx.txid_hex().map_err(|e| e.to_string())? != txid {
             return Err("Fetched transaction does not match the txid.".into());
         }
+        let bnt_outputs = crate::bnt_native::inspect_tx_bnt_outputs(self, &summary, &txid, &tx);
+        let bnt_note = if !bnt_outputs.is_empty() {
+            if crate::messagebox::load_asset_notice(self, &summary.chain, &summary.identity_key, &txid).is_some() {
+                Some("This account is the sender of this BNT/IPT transfer. Use Resend notice (or sync) to re-deliver the notice to the recipient.".to_string())
+            } else {
+                Some("BNT/IPT outputs use derived holder keys rather than your static receive address. Click 'Check inbox & recover' or sync your wallet so the sender's notice can be ingested.".to_string())
+            }
+        } else {
+            None
+        };
         Ok(RecoverScan {
             outputs: find_recoverable_outputs(&txid, &tx, &lock),
+            bnt_outputs,
+            bnt_note,
             txid,
         })
     }
