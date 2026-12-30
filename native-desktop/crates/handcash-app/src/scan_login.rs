@@ -1302,7 +1302,7 @@ mod tests {
         let approver = SecretKeyBytes::random();
         let approver_ik = approver.public_key_hex().unwrap().to_ascii_lowercase();
         {
-            let mut guard = svc.scan_login.active.lock().unwrap();
+            let mut guard = svc.scan_login.inner.lock().unwrap();
             let live = guard.as_mut().unwrap();
             live.approver_key = Some(approver_ik.clone());
             live.confirmed = true;
