@@ -1785,23 +1785,123 @@ textarea,
     line-height: 1.1;
   }}
 }}
+/* Small-phone overrides (`<= 400px`, `<= 360px`, `<= 340px`) for 390px, 360px, and 320px viewports. */
+@media (max-width: 400px) {{
+  .stage {{
+    padding: 6px 8px 8px !important;
+  }}
+  .app-shell[data-aeon-scope="appShell"] > .titlebar.aeon-titlebar,
+  .app-shell[data-aeon-scope="app"] > .titlebar.aeon-titlebar {{
+    padding-left: 8px;
+    padding-right: 8px;
+    gap: 6px;
+  }}
+  .titlebar .brand-name {{
+    font-size: 12px;
+    letter-spacing: 0.04em;
+  }}
+  .titlebar-end {{
+    gap: 4px;
+    min-width: 0;
+  }}
+  .wallet-actions {{
+    gap: 6px !important;
+  }}
+  .wallet-actions .btn {{
+    min-width: 0 !important;
+    padding: 8px 6px !important;
+    gap: 4px !important;
+  }}
+  .wallet-action-label {{
+    font-size: 11px !important;
+    letter-spacing: 0.03em !important;
+  }}
+  .identity-hero {{
+    flex-direction: column;
+    align-items: center;
+  }}
+  .identity-meta {{
+    width: 100%;
+    align-items: stretch;
+  }}
+  .identity-card {{
+    padding: 10px;
+    gap: 8px;
+  }}
+  .identity-list {{
+    grid-template-columns: minmax(0, 1fr);
+  }}
+  .bsv-slide--compact {{
+    gap: 8px !important;
+  }}
+  .bsv-slide--compact > .bsv-asset-row {{
+    flex: 1 1 auto;
+    min-width: 0;
+  }}
+}}
+@media (max-width: 360px) {{
+  .titlebar-action-btn {{
+    width: 30px;
+    height: 30px;
+  }}
+  .bsv-spark--compact {{
+    display: none !important;
+  }}
+  .what-is-bsv--compact {{
+    padding: 8px 10px 6px !important;
+  }}
+  [data-aeon-scope="swap"] [data-aeon-part="leg"] {{
+    padding: 10px;
+  }}
+  [data-aeon-scope="swap"] [data-aeon-part="review"] dl,
+  [data-aeon-scope="swap-offers"] [data-aeon-part="review"] dl,
+  [data-aeon-scope="swap-summary"] {{
+    grid-template-columns: minmax(0, 1fr);
+  }}
+}}
+@media (max-width: 340px) {{
+  .titlebar .brand-name {{
+    font-size: 11px;
+    letter-spacing: 0.02em;
+  }}
+  .wallet-actions {{
+    gap: 4px !important;
+  }}
+  .wallet-actions .btn svg {{
+    width: 16px !important;
+    height: 16px !important;
+  }}
+  .wallet-action-label {{
+    font-size: 10px !important;
+    letter-spacing: 0.02em !important;
+  }}
+}}
 /* Mobile compact ticker strip & attached coin selector inside `WhatIsBsvPanel` */
 .what-is-bsv--compact {{
-  padding: 10px 14px 8px !important;
+  padding: 8px 12px 6px !important;
   min-height: 0 !important;
   height: auto !important;
+}}
+.what-is-bsv--compact .bsv-carousel-frame {{
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  width: 100%;
 }}
 .bsv-slide--compact {{
   display: flex !important;
   flex-direction: row !important;
   align-items: center !important;
   justify-content: space-between !important;
-  gap: 12px !important;
+  gap: 10px !important;
   width: 100%;
+  min-width: 0;
   cursor: pointer;
 }}
 .bsv-slide--compact > .bsv-asset-row {{
-  flex: 0 0 auto;
+  flex: 0 1 auto;
+  min-width: 0;
 }}
 .bsv-spark--compact {{
   flex: 1 1 0;
@@ -4949,6 +5049,38 @@ button.collection-grid-main:active:not(:disabled),
   gap: 8px;
   flex: 1;
   min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+}}
+.identity-profile-row {{
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+}}
+.identity-profile-text {{
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  flex: 1 1 0;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+}}
+.identity-profile-name {{
+  max-width: 100%;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}}
+.identity-profile-bio {{
+  max-width: 100%;
+  overflow: hidden;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }}
 .identity-compose,
 .identity-compose > [data-aeon-part="actions"] {{

@@ -1,7 +1,7 @@
 {
   "group": "screens",
   "themes": ["dark", "light"],
-  "widths": [1120, 420],
+  "widths": [1120, 420, 390, 360, 320],
   "height": 820,
   "fixtures": [
     {

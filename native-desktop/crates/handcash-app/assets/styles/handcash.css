@@ -6475,10 +6475,14 @@ html:is(.platform-mobile, .layout-compact) .wallet-nav-actions-pill:not(.wallet-
   display: flex;
   flex-direction: column;
   gap: 2px;
+  flex: 1 1 0;
   min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
 }
 
 .identity-profile-name {
+  max-width: 100%;
   overflow: hidden;
   font-size: var(--hc-text-lg);
   font-weight: 700;
@@ -6488,11 +6492,12 @@ html:is(.platform-mobile, .layout-compact) .wallet-nav-actions-pill:not(.wallet-
 }
 
 .identity-profile-bio {
+  max-width: 100%;
   overflow: hidden;
   font-size: var(--hc-text-xs);
   color: var(--hc-muted);
-  white-space: nowrap;
-  text-overflow: ellipsis;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 .identity-overview .identity-note {
@@ -20984,7 +20989,7 @@ html[data-aeon-mode='light'] .balance-split-share[data-chain] {
    Density tokens live on the scope so pad/dot/spark tweaks are one override. */
 [data-aeon-scope='what-is-bsv'][data-aeon-shell='compact'] {
   --ticker-pad-x: 16px;
-  --ticker-pad-y: 10px 16px 8px;
+  --ticker-pad-y: 10px 16px 14px;
   --ticker-dot: 4px;
   --ticker-dot-active: 10px;
   --ticker-spark-h: 24px;
@@ -21210,6 +21215,29 @@ html[data-aeon-mode='light']
 
 [data-aeon-scope='what-is-bsv'][data-aeon-shell='compact'] .bsv-carousel-dots button[aria-current='true'] {
   width: var(--ticker-dot-active);
+}
+
+@media (max-width: 400px) {
+  [data-aeon-scope='what-is-bsv'][data-aeon-shell='compact'] .bsv-market-body {
+    column-gap: 8px;
+  }
+}
+
+@media (max-width: 360px) {
+  [data-aeon-scope='what-is-bsv'][data-aeon-shell='compact'] {
+    --ticker-pad-x: 10px;
+    --ticker-pad-y: 8px 10px 14px;
+  }
+  [data-aeon-scope='what-is-bsv'][data-aeon-shell='compact'] .bsv-market-body {
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-areas:
+      'asset price'
+      'asset change';
+  }
+  [data-aeon-scope='what-is-bsv'][data-aeon-shell='compact'] .bsv-spark,
+  [data-aeon-scope='what-is-bsv'][data-aeon-shell='compact'] .bsv-spark-empty {
+    display: none;
+  }
 }
 
 /* Each coin is one full-width slide. */

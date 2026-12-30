@@ -510,10 +510,11 @@ fn eval_shot(
         let in_h_scroller = deck_id.is_some_and(|did| {
             node.id != did && session.tree.ancestors(node.id).contains(&did)
         }) || session.tree.ancestors(node.id).into_iter().any(|anc| {
-            session
-                .tree
-                .get(anc)
-                .is_some_and(|n| n.scroll.max_scroll_x() > 0.0)
+            session.tree.get(anc).is_some_and(|n| {
+                n.scroll.max_scroll_x() > 0.0
+                    || n.attr("data-aeon-scope") == Some("text-overflow")
+                    || n.attr("data-aeon-part") == Some("viewport")
+            })
         });
         let in_clipped_ellipsis = node.tag().is_none()
             && session.tree.ancestors(node.id).into_iter().any(|anc| {
@@ -1675,8 +1676,10 @@ fn eval_screen_shot(
         let in_h_scroller = session.tree.ancestors(node.id).into_iter().any(|anc| {
             session.tree.get(anc).is_some_and(|n| {
                 n.scroll.max_scroll_x() > 0.0
+                    || n.attr("data-aeon-scope") == Some("text-overflow")
+                    || n.attr("data-aeon-part") == Some("viewport")
                     || n.attr("class").is_some_and(|c| {
-                        c.split_whitespace().any(|tok| matches!(tok, "ticker-track" | "ticker-marquee" | "ticker-viewport" | "id-deck" | "wallet-ticker-strip"))
+                        c.split_whitespace().any(|tok| matches!(tok, "ticker-track" | "ticker-marquee" | "ticker-viewport" | "id-deck" | "wallet-ticker-strip" | "text-overflow-carousel"))
                     })
             })
         });
@@ -2155,6 +2158,14 @@ fn eval_screen_shot(
             if child.text().map(str::trim).is_none_or(|t| t.is_empty()) { continue; }
             if !session.tree.ancestors(child.id).contains(&node.id) { continue; }
             if is_ignorable_node(&session, child.id) { continue; }
+            // Intentional horizontal marquee labels inside overflow-clipped buttons (e.g. status pill).
+            let in_marquee_clip = session.tree.ancestors(child.id).into_iter().any(|anc| {
+                session.tree.get(anc).is_some_and(|n| {
+                    n.attr("data-aeon-scope") == Some("text-overflow")
+                        && n.attr("data-aeon-mode") == Some("carousel")
+                })
+            });
+            if in_marquee_clip { continue; }
             let Some(tr) = node_rect(&session, child.id) else { continue; };
             if tr.w <= 1.0 || tr.h <= 1.0 { continue; }
             if (tr.right() > br.right() + 2.0 || tr.x < br.x - 2.0 || tr.bottom() > br.bottom() + 2.0 || tr.y < br.y - 2.0) && component_issues.len() < 20 {
@@ -2728,8 +2739,10 @@ fn eval_permission_shot(
         let in_h_scroller = session.tree.ancestors(node.id).into_iter().any(|anc| {
             session.tree.get(anc).is_some_and(|n| {
                 n.scroll.max_scroll_x() > 0.0
+                    || n.attr("data-aeon-scope") == Some("text-overflow")
+                    || n.attr("data-aeon-part") == Some("viewport")
                     || n.attr("class").is_some_and(|c| {
-                        c.split_whitespace().any(|tok| matches!(tok, "ticker-track" | "ticker-marquee" | "ticker-viewport" | "id-deck" | "wallet-ticker-strip"))
+                        c.split_whitespace().any(|tok| matches!(tok, "ticker-track" | "ticker-marquee" | "ticker-viewport" | "id-deck" | "wallet-ticker-strip" | "text-overflow-carousel"))
                     })
             })
         });
