@@ -2076,6 +2076,49 @@ pub fn parse_brc38_readonly_snapshot(json: &str, _chain: &str) -> Result<WalletS
         }
     }
 
+    let mut output_tags: HashMap<i64, String> = HashMap::new();
+    if let Some(rows) = tables.get("outputTags").and_then(Value::as_array) {
+        for row in rows {
+            let deleted = row.get("isDeleted").and_then(Value::as_bool).unwrap_or(false)
+                || row.get("isDeleted").and_then(Value::as_i64) == Some(1);
+            if deleted {
+                continue;
+            }
+            if let (Some(id), Some(tag)) = (
+                row.get("outputTagId").and_then(Value::as_i64),
+                row.get("tag").and_then(Value::as_str),
+            ) {
+                let t = tag.trim();
+                if !t.is_empty() {
+                    output_tags.insert(id, t.to_string());
+                }
+            }
+        }
+    }
+    let mut tags_by_output_id: HashMap<i64, Vec<String>> = HashMap::new();
+    for map_key in ["outputTagMaps", "outputTagMap", "outputTagsMap"] {
+        if let Some(rows) = tables.get(map_key).and_then(Value::as_array) {
+            for row in rows {
+                let deleted = row.get("isDeleted").and_then(Value::as_bool).unwrap_or(false)
+                    || row.get("isDeleted").and_then(Value::as_i64) == Some(1);
+                if deleted {
+                    continue;
+                }
+                if let (Some(out_id), Some(tag_id)) = (
+                    row.get("outputId").and_then(Value::as_i64),
+                    row.get("outputTagId").and_then(Value::as_i64),
+                ) {
+                    if let Some(tag) = output_tags.get(&tag_id) {
+                        let list = tags_by_output_id.entry(out_id).or_default();
+                        if !list.iter().any(|existing| existing == tag) {
+                            list.push(tag.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     let mut proven_ids: HashSet<i64> = HashSet::new();
     if let Some(rows) = tables.get("provenTxs").and_then(Value::as_array) {
         for row in rows {
@@ -2204,8 +2247,8 @@ pub fn parse_brc38_readonly_snapshot(json: &str, _chain: &str) -> Result<WalletS
             } else if spendable && matches!(basket.as_str(), "1sat" | "bntft" | "bntnft") {
                 let outpoint = format!("{txid}.{vout}");
                 let mut origin_outpoint = outpoint.clone();
-                let mut name = format!("{basket} #{}", idx + 1);
-                let mut mime = "application/octet-stream".to_string();
+                let mut name = String::new();
+                let mut mime = String::new();
                 let mut issuer_key = None;
 
                 if let Some(script_b64) = row.get("lockingScript").and_then(Value::as_str) {
@@ -2241,6 +2284,7 @@ pub fn parse_brc38_readonly_snapshot(json: &str, _chain: &str) -> Result<WalletS
                     }
                 }
 
+                let mut ci_tags: Vec<String> = Vec::new();
                 if let Some(ci) = row.get("customInstructions").and_then(Value::as_str) {
                     // Metadata-only on read-only backup projection: defer BRC-150 BEEF lineage checks.
                     let ex = extract_issuer_metadata_from_custom_instructions(ci);
@@ -2262,6 +2306,107 @@ pub fn parse_brc38_readonly_snapshot(json: &str, _chain: &str) -> Result<WalletS
                             entry.issuer_attested = true;
                         }
                     }
+                    if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(ci) {
+                        if name.is_empty() {
+                            if let Some(n) = map
+                                .get("name")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                name = n.to_string();
+                            } else if let Some(inner) = map
+                                .get("customInstructions")
+                                .and_then(Value::as_str)
+                            {
+                                if let Ok(Value::Object(inner_map)) =
+                                    serde_json::from_str::<Value>(inner)
+                                {
+                                    if let Some(n) = inner_map
+                                        .get("name")
+                                        .and_then(Value::as_str)
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                    {
+                                        name = n.to_string();
+                                    }
+                                }
+                            }
+                        }
+                        if mime.is_empty() {
+                            if let Some(m) = map
+                                .get("contentType")
+                                .or_else(|| map.get("mimeType"))
+                                .or_else(|| map.get("mime"))
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                mime = m.to_string();
+                            }
+                        }
+                        if let Some(tags) = map.get("tags").and_then(Value::as_array) {
+                            for t in tags
+                                .iter()
+                                .filter_map(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                ci_tags.push(t.to_string());
+                            }
+                        }
+                    }
+                }
+
+                let output_id = row.get("outputId").and_then(Value::as_i64).unwrap_or(0);
+                let mapped_tags = tags_by_output_id
+                    .get(&output_id)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                for tag in mapped_tags.iter().chain(ci_tags.iter()) {
+                    if let Some(val) = tag.strip_prefix("name:").map(str::trim).filter(|s| !s.is_empty()) {
+                        if name.is_empty() {
+                            name = val.to_string();
+                        }
+                    } else if let Some(val) = tag.strip_prefix("origin:").map(str::trim).filter(|s| !s.is_empty()) {
+                        if origin_outpoint == outpoint {
+                            origin_outpoint = val.replace('_', ".");
+                        }
+                    } else if let Some(val) = tag
+                        .strip_prefix("type:")
+                        .or_else(|| tag.strip_prefix("mime:"))
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        if mime.is_empty() {
+                            mime = val.to_string();
+                        }
+                    } else if let Some(val) = tag
+                        .strip_prefix("issuer:")
+                        .or_else(|| tag.strip_prefix("creator:"))
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        if issuer_key.is_none() {
+                            issuer_key = Some(val.to_string());
+                        }
+                    }
+                }
+
+                if name.is_empty() {
+                    if let Some(desc) = row
+                        .get("outputDescription")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        name = desc.to_string();
+                    } else {
+                        name = format!("{basket} #{}", idx + 1);
+                    }
+                }
+                if mime.is_empty() {
+                    mime = "application/octet-stream".to_string();
                 }
 
                 items.push(ItemCardRow {
@@ -2277,6 +2422,68 @@ pub fn parse_brc38_readonly_snapshot(json: &str, _chain: &str) -> Result<WalletS
                     art_blob_hash: None,
                     sort_key: idx as i64,
                 });
+            }
+        }
+
+        // Backfill inline ord artwork and MIME for transferred items whose origin output is also
+        // present in the same BRC-38 document (e.g. a spent mint output followed by a P2PKH tip).
+        let needed_origins: HashSet<String> = items
+            .iter()
+            .filter(|it| !item_art.contains_key(&it.outpoint) && it.origin_outpoint != it.outpoint)
+            .map(|it| it.origin_outpoint.clone())
+            .collect();
+        if !needed_origins.is_empty() {
+            let mut origin_art: HashMap<String, (String, Arc<str>)> = HashMap::new();
+            for row in rows {
+                let tx_row_id = row.get("transactionId").and_then(Value::as_i64).unwrap_or(0);
+                let Some(txid) = row
+                    .get("txid")
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .or_else(|| txid_by_row_id.get(&tx_row_id).cloned())
+                else {
+                    continue;
+                };
+                let vout = row.get("vout").and_then(Value::as_u64).unwrap_or(0) as u32;
+                let op = format!("{txid}.{vout}");
+                if !needed_origins.contains(&op) || origin_art.contains_key(&op) {
+                    continue;
+                }
+                if let Some(script_b64) = row.get("lockingScript").and_then(Value::as_str) {
+                    if let Ok(script_bytes) =
+                        base64::engine::general_purpose::STANDARD.decode(script_b64.trim())
+                    {
+                        if let Some(ord) = parse_ord_envelope(&script_bytes) {
+                            let ct = ord.content_type.to_ascii_lowercase();
+                            if ct.starts_with("image/")
+                                && !ord.body.is_empty()
+                                && ord.body.len() <= 262_144
+                            {
+                                let b64 =
+                                    base64::engine::general_purpose::STANDARD.encode(&ord.body);
+                                origin_art.insert(
+                                    op,
+                                    (
+                                        ord.content_type.clone(),
+                                        Arc::from(format!("data:{};base64,{b64}", ord.content_type)),
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            if !origin_art.is_empty() {
+                for item in &mut items {
+                    if !item_art.contains_key(&item.outpoint) {
+                        if let Some((ct, uri)) = origin_art.get(&item.origin_outpoint) {
+                            item_art.insert(item.outpoint.clone(), Arc::clone(uri));
+                            if item.mime == "application/octet-stream" && !ct.is_empty() {
+                                item.mime = ct.clone();
+                            }
+                        }
+                    }
+                }
             }
         }
     }

@@ -6826,6 +6826,89 @@ mod tests {
     }
 
     #[test]
+    fn parse_brc38_readonly_snapshot_recovers_transferred_item_metadata_and_origin_art() {
+        use base64::Engine as _;
+        let origin_tx = "33".repeat(32);
+        let tip_tx = "44".repeat(32);
+        let bnt_tx = "55".repeat(32);
+        let png_bytes = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+        // Build minimal 1Sat ord envelope: OP_FALSE OP_IF "ord" OP_1 "image/png" OP_0 <png_bytes> OP_ENDIF
+        let mut script = vec![0x00, 0x63, 0x03, b'o', b'r', b'd', 0x51, 0x09];
+        script.extend_from_slice(b"image/png");
+        script.push(0x00);
+        script.push(png_bytes.len() as u8);
+        script.extend_from_slice(&png_bytes);
+        script.push(0x68);
+        let script_b64 = base64::engine::general_purpose::STANDARD.encode(&script);
+        let origin_op = format!("{origin_tx}_0");
+        let origin_dot = format!("{origin_tx}.0");
+        let tip_dot = format!("{tip_tx}.1");
+        let bnt_dot = format!("{bnt_tx}.0");
+
+        let brc38 = json!({
+            "tables": {
+                "outputBaskets": [
+                    { "basketId": 1, "name": "1sat" },
+                    { "basketId": 2, "name": "bntnft" }
+                ],
+                "outputTags": [
+                    { "outputTagId": 1, "tag": "name:Candy Cane", "isDeleted": false },
+                    { "outputTagId": 2, "tag": "bntnft:3185ad86a371e7570ad9e0e70356d02115c34892", "isDeleted": false }
+                ],
+                "outputTagMap": [
+                    { "outputId": 3, "outputTagId": 1, "isDeleted": false },
+                    { "outputId": 3, "outputTagId": 2, "isDeleted": false }
+                ],
+                "transactions": [
+                    { "transactionId": 1, "txid": origin_tx, "status": "completed", "isOutgoing": false, "satoshis": 1 },
+                    { "transactionId": 2, "txid": tip_tx, "status": "completed", "isOutgoing": false, "satoshis": 1 },
+                    { "transactionId": 3, "txid": bnt_tx, "status": "completed", "isOutgoing": false, "satoshis": 1 }
+                ],
+                "outputs": [
+                    {
+                        "outputId": 1,
+                        "transactionId": 1,
+                        "vout": 0,
+                        "basketId": 1,
+                        "satoshis": 1,
+                        "spendable": false,
+                        "spentBy": 2,
+                        "lockingScript": script_b64
+                    },
+                    {
+                        "outputId": 2,
+                        "transactionId": 2,
+                        "vout": 1,
+                        "basketId": 1,
+                        "satoshis": 1,
+                        "spendable": true,
+                        "customInstructions": serde_json::json!({ "origin": origin_op, "name": "Reference Robot" }).to_string()
+                    },
+                    {
+                        "outputId": 3,
+                        "transactionId": 3,
+                        "vout": 0,
+                        "basketId": 2,
+                        "satoshis": 1,
+                        "spendable": true
+                    }
+                ]
+            }
+        })
+        .to_string();
+
+        let snap = crate::state::parse_brc38_readonly_snapshot(&brc38, "main").unwrap();
+        assert_eq!(snap.items.len(), 2);
+        let robot = snap.items.iter().find(|i| i.outpoint == tip_dot).unwrap();
+        assert_eq!(robot.name, "Reference Robot");
+        assert_eq!(robot.origin_outpoint, origin_dot);
+        assert_eq!(robot.mime, "image/png");
+        assert!(snap.item_art.contains_key(&tip_dot));
+        let candy = snap.items.iter().find(|i| i.outpoint == bnt_dot).unwrap();
+        assert_eq!(candy.name, "Candy Cane");
+    }
+
+    #[test]
     fn identity_settings_backup_and_imports_carry_over_to_rust_shell_with_zero_url_setup() {
         use std::collections::HashMap;
         use std::sync::{Arc, Mutex};
