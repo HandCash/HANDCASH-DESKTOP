@@ -1676,7 +1676,7 @@ textarea,
 }}
 @media (max-width: {compact_bp}px) {{
   .stage {{
-    padding: 8px 10px 10px !important;
+    padding: 8px 10px 0 !important;
   }}
   .dashboard {{
     display: flex !important;
@@ -1750,7 +1750,7 @@ textarea,
     display: flex !important;
     flex: 0 0 auto;
     width: auto;
-    margin: 0 8px 8px;
+    margin: 0 8px 0;
   }}
   .wallet-nav-bar-track {{
     display: flex;

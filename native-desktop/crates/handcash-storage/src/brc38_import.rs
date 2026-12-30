@@ -913,7 +913,7 @@ pub fn import_brc38_json_authenticated(
                 // Avoid sticky spentBy lockouts (`HC-S07-02`): ignore dangling spentBy references
                 // or spentBy pointing to failed/abandoned/draft transactions.
                 let valid_spent_by = match (spent_by_resolved, spent_by_status) {
-                    (Some(_), Some("abandoned" | "draft")) => None,
+                    (Some(_), Some("abandoned" | "draft" | "proven_rejected" | "rejected" | "invalidated")) => None,
                     (Some(stx), _) => Some(stx),
                     (None, _) => None,
                 };
@@ -986,21 +986,21 @@ pub fn import_brc38_json_authenticated(
                                 utxos.spent_by_txid IS NULL
                                 OR NOT EXISTS (
                                     SELECT 1 FROM transactions t
-                                    WHERE t.txid = utxos.spent_by_txid
-                                      AND t.status IN ('abandoned', 'draft')
+                                    WHERE lower(t.txid) = lower(utxos.spent_by_txid)
+                                      AND lower(t.status) IN ('abandoned', 'draft', 'proven_rejected', 'rejected', 'invalidated')
                                 )
                             ) THEN 'spent'
                             WHEN utxos.state IN ('reserved', 'quarantined', 'double_spent', 'reorg_orphaned') AND excluded.state != 'spent' THEN utxos.state
                             WHEN utxos.state = 'spendable' AND excluded.state = 'unconfirmed_change' THEN 'spendable'
                             WHEN excluded.state = 'unconfirmed_change' AND excluded.spent_by_txid IS NULL AND EXISTS (
                                 SELECT 1 FROM transactions t
-                                WHERE t.txid = excluded.txid
-                                  AND t.status = 'mined'
+                                WHERE lower(t.txid) = lower(excluded.txid)
+                                  AND lower(t.status) = 'mined'
                             ) THEN 'spendable'
                             WHEN utxos.state = 'unconfirmed_change' AND excluded.state = 'spent' AND excluded.spent_by_txid IS NULL AND EXISTS (
                                 SELECT 1 FROM transactions t
-                                WHERE t.txid = excluded.txid
-                                  AND t.status IN ('signed', 'queued', 'accepted', 'seen', 'broadcasting')
+                                WHERE lower(t.txid) = lower(excluded.txid)
+                                  AND lower(t.status) IN ('signed', 'nosend', 'queued', 'accepted', 'broadcast', 'seen', 'broadcasting')
                             ) THEN utxos.state
                             ELSE excluded.state
                         END,
@@ -1011,8 +1011,8 @@ pub fn import_brc38_json_authenticated(
                         spent_by_txid = CASE
                             WHEN utxos.spent_by_txid IS NOT NULL AND EXISTS (
                                 SELECT 1 FROM transactions t
-                                WHERE t.txid = utxos.spent_by_txid
-                                  AND t.status IN ('abandoned', 'draft')
+                                WHERE lower(t.txid) = lower(utxos.spent_by_txid)
+                                  AND lower(t.status) IN ('abandoned', 'draft', 'proven_rejected', 'rejected', 'invalidated')
                             ) THEN excluded.spent_by_txid
                             ELSE COALESCE(utxos.spent_by_txid, excluded.spent_by_txid)
                         END,

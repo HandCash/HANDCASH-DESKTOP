@@ -434,6 +434,28 @@ impl AccountStore {
                )",
             [],
         );
+        // Heal any outputs stuck in `spent` whose `spent_by_txid` points to a non-spending
+        // local transaction (`abandoned`, `draft`, `proven_rejected`, `rejected`, `invalidated`).
+        let _ = writer.execute(
+            "UPDATE utxos
+             SET state = CASE
+                     WHEN is_change = 1 AND EXISTS (
+                         SELECT 1 FROM transactions t
+                         WHERE lower(t.txid) = lower(utxos.txid)
+                           AND lower(t.status) IN ('draft', 'signed', 'nosend', 'queued', 'accepted', 'broadcast', 'seen', 'broadcasting')
+                     ) THEN 'unconfirmed_change'
+                     ELSE 'spendable'
+                 END,
+                 spent_by_txid = NULL
+             WHERE state = 'spent'
+               AND spent_by_txid IS NOT NULL
+               AND EXISTS (
+                   SELECT 1 FROM transactions s
+                   WHERE lower(s.txid) = lower(utxos.spent_by_txid)
+                     AND lower(s.status) IN ('abandoned', 'draft', 'proven_rejected', 'rejected', 'invalidated')
+               )",
+            [],
+        );
 
         #[cfg(unix)]
         {

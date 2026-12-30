@@ -1795,10 +1795,14 @@ pub fn Dashboard(
                                                 if !selected_bnt.peek().is_empty() {
                                                     selected_bnt.set(BTreeSet::new());
                                                 }
-                                                dock_spec.set(None);
+                                                if dock_spec.peek().is_some() {
+                                                    dock_spec.set(None);
+                                                }
                                                 if sec == NavSection::Apps && active_section == NavSection::Apps {
                                                     if browser_foreground {
-                                                        nav_child.set(None);
+                                                        if nav_child.peek().is_some() {
+                                                            nav_child.set(None);
+                                                        }
                                                     } else if !has_stage_child {
                                                         if let Some(tab) = browser_tabs.write().focus_tab(None) {
                                                             nav_child.set(Some(NavChild::AppBrowser {
@@ -1807,12 +1811,16 @@ pub fn Dashboard(
                                                                 url: tab.url,
                                                             }));
                                                         }
-                                                    } else {
+                                                    } else if nav_child.peek().is_some() {
                                                         nav_child.set(None);
                                                     }
                                                 } else {
-                                                    nav_section.set(sec);
-                                                    nav_child.set(None);
+                                                    if *nav_section.peek() != sec {
+                                                        nav_section.set(sec);
+                                                    }
+                                                    if nav_child.peek().is_some() {
+                                                        nav_child.set(None);
+                                                    }
                                                 }
                                             },
                                             match sec {

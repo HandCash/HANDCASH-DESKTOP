@@ -547,7 +547,7 @@ html:is(.platform-mobile, .layout-compact) .wallet-nav-bar {
   box-sizing: border-box;
   flex-shrink: 0;
   width: auto;
-  margin: 0 8px 8px;
+  margin: 0 8px 0;
   /* Soft select plate — idle tabs stay black. */
   --wallet-nav-select: color-mix(in srgb, var(--hc-text) 7%, #0a0a0a);
   --wallet-nav-unselected: #000;
