@@ -91,12 +91,41 @@ fn parse_bytes(body: &Value, field: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// Transport boundary on which a BRC-100 request entered the wallet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransportClass {
+    /// In-process / embedded app view (not reachable from the loopback socket).
+    InApp,
+    /// Local HTTP/HTTPS loopback socket (`:3321` / `:2121`).
+    Loopback,
+    /// Native IPC/binding outside the browser DOM or loopback socket.
+    NativeBound,
+}
+
 pub fn handle_brc100_request(
     services: &AppServices,
     http_method: &str,
     path: &str,
     headers: &HashMap<String, String>,
     body_str: &str,
+) -> BridgeReply {
+    handle_brc100_request_with_transport(
+        services,
+        http_method,
+        path,
+        headers,
+        body_str,
+        TransportClass::Loopback,
+    )
+}
+
+pub fn handle_brc100_request_with_transport(
+    services: &AppServices,
+    http_method: &str,
+    path: &str,
+    headers: &HashMap<String, String>,
+    body_str: &str,
+    transport: TransportClass,
 ) -> BridgeReply {
     if services.is_network_disabled() {
         return err_reply(503, "NETWORK_DISABLED", "Network access is disabled.");
@@ -139,6 +168,22 @@ pub fn handle_brc100_request(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .contains(&session_grant_key);
+    let is_in_app_bound = in_app_origin_grants()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&session_grant_key);
+    // Refuse non-InApp callers for InApp-bound grants without echoing the origin or account.
+    // Return `authenticated: false` on `isAuthenticated` to prevent probing which origins exist.
+    if is_in_app_bound && transport != TransportClass::InApp {
+        if endpoint == "isAuthenticated" {
+            return json_reply(200, json!({ "authenticated": false }));
+        }
+        return err_reply(
+            403,
+            "ORIGIN_BOUND_IN_APP",
+            "Origin is bound to an in-app session.",
+        );
+    }
     let mut persisted_app = if !has_session_grant || endpoint == "internalizeAction" {
         services.find_connected_app_by_host(&origin)
     } else {
@@ -153,7 +198,7 @@ pub fn handle_brc100_request(
     } else {
         match serde_json::from_str(body_str) {
             Ok(v) => v,
-            Err(e) => return err_reply(400, "INVALID_JSON", &format!("Invalid JSON body: {e}")),
+            Err(_) => return err_reply(400, "INVALID_JSON", "Invalid JSON body."),
         }
     };
     if !connected {
@@ -198,6 +243,12 @@ pub fn handle_brc100_request(
             };
             let _ = services.save_connected_app(record.clone());
             persisted_app = Some(record);
+        }
+        if transport == TransportClass::InApp {
+            in_app_origin_grants()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(session_grant_key.clone());
         }
         // Connect explicitly grants CONNECT_GRANTED_SCOPES (including public identity key),
         // so avoid double-prompting on getPublicKey(identityKey: true) right after connect
@@ -2111,6 +2162,28 @@ fn identity_key_grants() -> &'static std::sync::Mutex<std::collections::HashSet<
     GRANTS.get_or_init(Default::default)
 }
 
+fn in_app_origin_grants() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
+    static GRANTS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> = std::sync::OnceLock::new();
+    GRANTS.get_or_init(Default::default)
+}
+
+#[cfg(test)]
+pub(crate) fn mark_in_app_grant_for_test(services: &AppServices, owner: &crate::state::SessionSummary, origin: &str) {
+    let origin_grant_key = canonical_origin_grant_key(origin);
+    let session_grant_key = format!(
+        "{:p}:{}:{}:{}|{}",
+        services, owner.identity_key, owner.account_id, owner.generation, origin_grant_key
+    );
+    connection_grants()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(session_grant_key.clone());
+    in_app_origin_grants()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(session_grant_key);
+}
+
 /// Parse requested `identityScope` from JSON body or `X-HandCash-Identity-Scope` header (#74).
 fn resolve_requested_identity_scope(
     body: &Value,
@@ -2270,6 +2343,10 @@ pub fn revoke_session_grant(origin: &str) {
         .unwrap_or_else(|e| e.into_inner())
         .retain(|k| !k.ends_with(&suffix));
     identity_key_grants()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|k| !k.ends_with(&suffix));
+    in_app_origin_grants()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .retain(|k| !k.ends_with(&suffix));
@@ -14376,5 +14453,88 @@ mod brc100_extended_tests {
         assert!(!super::is_retryable_handle_resolve_status(400));
         assert!(!super::is_retryable_handle_resolve_status(404));
         assert!(!super::is_retryable_handle_resolve_status(410));
+    }
+
+    #[test]
+    fn in_app_grant_refuses_loopback_and_hides_is_authenticated() {
+        let _perm_lock = lock_pending_permissions_for_test();
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("hc-brc100-inapp-{nanos}"));
+        let svc = Arc::new(AppServices::open_in(dir.clone(), false).unwrap());
+        svc.create_vault("inappuser", "password1234", "main").unwrap();
+        let owner = svc.active_display_session_summary().unwrap();
+        let origin = "https://inapp.example";
+        let headers = HashMap::from([("Origin".to_string(), origin.to_string())]);
+
+        super::mark_in_app_grant_for_test(&svc, &owner, origin);
+
+        // InApp transport sees the grant as authenticated.
+        let in_app_auth = super::handle_brc100_request_with_transport(
+            &svc,
+            "POST",
+            "/isAuthenticated",
+            &headers,
+            "{}",
+            TransportClass::InApp,
+        );
+        assert_eq!(in_app_auth.status, 200);
+        assert!(in_app_auth.body.contains("\"authenticated\":true"), "{}", in_app_auth.body);
+
+        // Loopback probe on isAuthenticated returns authenticated: false (no origin existence oracle).
+        let loopback_probe = super::handle_brc100_request_with_transport(
+            &svc,
+            "POST",
+            "/isAuthenticated",
+            &headers,
+            "{}",
+            TransportClass::Loopback,
+        );
+        assert_eq!(loopback_probe.status, 200);
+        assert!(loopback_probe.body.contains("\"authenticated\":false"), "{}", loopback_probe.body);
+        assert!(!loopback_probe.body.contains("ORIGIN_BOUND_IN_APP"), "{}", loopback_probe.body);
+
+        // Loopback and NativeBound RPC calls refuse with 403 ORIGIN_BOUND_IN_APP without leaking origin/account.
+        for transport in [TransportClass::Loopback, TransportClass::NativeBound] {
+            let denied = super::handle_brc100_request_with_transport(
+                &svc,
+                "POST",
+                "/getPublicKey",
+                &headers,
+                "{\"identityKey\":true}",
+                transport,
+            );
+            assert_eq!(denied.status, 403, "{:?}: {}", transport, denied.body);
+            assert!(denied.body.contains("ORIGIN_BOUND_IN_APP"), "{}", denied.body);
+            assert!(!denied.body.contains("inapp.example"), "{}", denied.body);
+            assert!(!denied.body.contains(&owner.account_id), "{}", denied.body);
+        }
+
+        // Malformed JSON does not echo raw payload content.
+        let bad_json = super::handle_brc100_request_with_transport(
+            &svc,
+            "POST",
+            "/getPublicKey",
+            &headers,
+            "{\"tok\":secret-token-xyz}",
+            TransportClass::InApp,
+        );
+        assert_eq!(bad_json.status, 400);
+        assert!(bad_json.body.contains("INVALID_JSON"), "{}", bad_json.body);
+        assert!(!bad_json.body.contains("secret-token-xyz"), "{}", bad_json.body);
+
+        // Revoking the session grant clears the in-app binding cleanly.
+        super::revoke_session_grant(origin);
+        let after_revoke = super::handle_brc100_request_with_transport(
+            &svc,
+            "POST",
+            "/isAuthenticated",
+            &headers,
+            "{}",
+            TransportClass::Loopback,
+        );
+        assert_eq!(after_revoke.status, 200);
+        assert!(after_revoke.body.contains("\"authenticated\":false"), "{}", after_revoke.body);
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

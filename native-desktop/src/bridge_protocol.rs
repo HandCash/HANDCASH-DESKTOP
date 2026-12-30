@@ -476,6 +476,9 @@ pub fn validate_bridge_origin(raw: &str) -> Option<String> {
     }
 }
 
+pub const BRIDGE_ALLOWED_HEADERS: &str = "Content-Type, BRC-185-Epoch, BRC-185-Instance, BRC-185-Key, BRC-185-Context, Originator, X-HandCash-App-Cert, X-HandCash-App-Session, X-HandCash-App-Key, X-HandCash-App-Challenge, X-HandCash-App-Signature";
+pub const DEVICE_PEER_ALLOWED_HEADERS: &str = "Content-Type, Originator, X-HandCash-Device-Auth";
+
 pub fn bridge_cors_headers_for_origin(origin: Option<&str>) -> Vec<(&'static str, String)> {
     let mut headers = vec![
         ("Access-Control-Allow-Private-Network", "true".to_string()),
@@ -483,9 +486,8 @@ pub fn bridge_cors_headers_for_origin(origin: Option<&str>) -> Vec<(&'static str
     ];
     if let Some(o) = origin {
         headers.push(("Access-Control-Allow-Origin", o.to_string()));
-        headers.push(("Access-Control-Allow-Headers", "*".to_string()));
+        headers.push(("Access-Control-Allow-Headers", BRIDGE_ALLOWED_HEADERS.to_string()));
         headers.push(("Access-Control-Allow-Methods", "GET, POST, OPTIONS".to_string()));
-        headers.push(("Access-Control-Expose-Headers", "*".to_string()));
     }
     headers
 }
@@ -586,7 +588,7 @@ pub fn device_peer_cors_headers(origin: Option<&str>) -> Vec<(&'static str, Stri
     }
     vec![
         ("Access-Control-Allow-Origin", o.to_string()),
-        ("Access-Control-Allow-Headers", "*".into()),
+        ("Access-Control-Allow-Headers", DEVICE_PEER_ALLOWED_HEADERS.into()),
         ("Access-Control-Allow-Methods", "GET, POST, OPTIONS".into()),
         ("Access-Control-Allow-Private-Network", "true".into()),
         ("Vary", "Origin".into()),
@@ -791,5 +793,27 @@ mod tests {
         assert!(!body.contains("0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"));
         let parsed: Value = serde_json::from_str(&body).unwrap();
         assert!(parsed["babbage"]["trust"].get("publicKey").is_none());
+    }
+
+    #[test]
+    fn bridge_and_device_peer_cors_use_explicit_allowlist_and_never_allow_credentials() {
+        let b = bridge_cors_headers_for_origin(Some("https://app.example"));
+        assert!(b.iter().any(|(k, v)| *k == "Access-Control-Allow-Origin" && v == "https://app.example"));
+        assert!(b.iter().any(|(k, v)| *k == "Access-Control-Allow-Headers" && v == BRIDGE_ALLOWED_HEADERS));
+        assert!(b.iter().any(|(k, v)| *k == "Vary" && v == "Origin"));
+        assert!(!b.iter().any(|(k, v)| *k == "Access-Control-Allow-Headers" && v == "*"));
+        assert!(!b.iter().any(|(k, v)| *k == "Access-Control-Expose-Headers" && v == "*"));
+        assert!(!b.iter().any(|(k, _)| k.eq_ignore_ascii_case("Access-Control-Allow-Credentials")));
+
+        let no_origin = bridge_cors_headers_for_origin(None);
+        assert!(no_origin.iter().any(|(k, v)| *k == "Vary" && v == "Origin"));
+        assert!(!no_origin.iter().any(|(k, _)| *k == "Access-Control-Allow-Origin"));
+        assert!(!no_origin.iter().any(|(k, _)| k.eq_ignore_ascii_case("Access-Control-Allow-Credentials")));
+
+        let dp = device_peer_cors_headers(Some("https://localhost"));
+        assert!(dp.iter().any(|(k, v)| *k == "Access-Control-Allow-Headers" && v == DEVICE_PEER_ALLOWED_HEADERS));
+        assert!(dp.iter().any(|(k, v)| *k == "Vary" && v == "Origin"));
+        assert!(!dp.iter().any(|(k, v)| *k == "Access-Control-Allow-Headers" && v == "*"));
+        assert!(!dp.iter().any(|(k, _)| k.eq_ignore_ascii_case("Access-Control-Allow-Credentials")));
     }
 }

@@ -40,11 +40,83 @@ pub const BRC100_HTTP_PORT: u16 = 3321;
 pub const BRC100_HTTPS_PORT: u16 = 2121;
 pub const DEVICE_PEER_PORT: u16 = 3340;
 pub const DEFAULT_MAX_CONCURRENT_BRC100_CONNECTIONS: usize = 64;
+pub const MOBILE_MAX_CONCURRENT_BRC100_CONNECTIONS: usize = 16;
 pub const DEFAULT_MAX_CONCURRENT_DEVICE_PEER_CONNECTIONS: usize = 16;
+pub const DESKTOP_MAX_BRC100_BODY_BYTES: usize = 50 * 1024 * 1024;
+pub const MOBILE_MAX_BRC100_BODY_BYTES: usize = 4 * 1024 * 1024;
+pub const DESKTOP_MAX_KEEP_ALIVE_REQUESTS: usize = 256;
+pub const MOBILE_MAX_KEEP_ALIVE_REQUESTS: usize = 32;
 
-const MAX_BRC100_BODY_BYTES: usize = 50 * 1024 * 1024;
 const MAX_DEVICE_PEER_BODY_BYTES: usize = 2 * 1024 * 1024;
-const MAX_KEEP_ALIVE_REQUESTS: usize = 256;
+
+/// Configurable limits and timeouts for the BRC-100 HTTP/HTTPS bridge and LAN device-peer listener.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Brc100ServerConfig {
+    pub max_body_bytes: usize,
+    pub max_brc100_conns: usize,
+    pub max_keep_alive_requests: usize,
+    pub read_timeout: Duration,
+    pub write_timeout: Duration,
+    pub idle_timeout: Duration,
+    pub device_peer_max_body_bytes: usize,
+    pub device_peer_max_conns: usize,
+    pub device_peer_read_timeout: Duration,
+    pub device_peer_write_timeout: Duration,
+}
+
+impl Brc100ServerConfig {
+    /// Desktop defaults: 50 MiB body, 64 concurrent conns, 256 keep-alive requests.
+    pub fn desktop() -> Self {
+        Self {
+            max_body_bytes: DESKTOP_MAX_BRC100_BODY_BYTES,
+            max_brc100_conns: DEFAULT_MAX_CONCURRENT_BRC100_CONNECTIONS,
+            max_keep_alive_requests: DESKTOP_MAX_KEEP_ALIVE_REQUESTS,
+            read_timeout: Duration::from_secs(15),
+            write_timeout: Duration::from_secs(30),
+            idle_timeout: Duration::from_secs(15),
+            device_peer_max_body_bytes: MAX_DEVICE_PEER_BODY_BYTES,
+            device_peer_max_conns: DEFAULT_MAX_CONCURRENT_DEVICE_PEER_CONNECTIONS,
+            device_peer_read_timeout: Duration::from_secs(30),
+            device_peer_write_timeout: Duration::from_secs(30),
+        }
+    }
+
+    /// Mobile defaults: 4 MiB body, 16 concurrent conns, 32 keep-alive requests.
+    pub fn mobile() -> Self {
+        Self {
+            max_body_bytes: MOBILE_MAX_BRC100_BODY_BYTES,
+            max_brc100_conns: MOBILE_MAX_CONCURRENT_BRC100_CONNECTIONS,
+            max_keep_alive_requests: MOBILE_MAX_KEEP_ALIVE_REQUESTS,
+            read_timeout: Duration::from_secs(10),
+            write_timeout: Duration::from_secs(15),
+            idle_timeout: Duration::from_secs(10),
+            device_peer_max_body_bytes: MAX_DEVICE_PEER_BODY_BYTES,
+            device_peer_max_conns: 8,
+            device_peer_read_timeout: Duration::from_secs(15),
+            device_peer_write_timeout: Duration::from_secs(15),
+        }
+    }
+}
+
+impl Default for Brc100ServerConfig {
+    fn default() -> Self {
+        Self::desktop()
+    }
+}
+
+fn log_path(path: &str) -> &str {
+    path.split('?').next().unwrap_or(path)
+}
+
+fn has_json_content_type(headers: &HashMap<String, String>) -> bool {
+    headers
+        .get("content-type")
+        .map(|v| {
+            let media = v.split(';').next().unwrap_or("").trim();
+            media.eq_ignore_ascii_case("application/json")
+        })
+        .unwrap_or(false)
+}
 const RENDERER_READY_WAIT: Duration = Duration::from_secs(8);
 const DEFAULT_MAX_PROMPT_WAIT: Duration = Duration::from_secs(180);
 const DEVICE_PEER_TIMEOUT: Duration = Duration::from_secs(30);
@@ -219,14 +291,25 @@ pub struct Brc100Bridge {
     max_brc100_conns: AtomicUsize,
     active_peer_conns: Arc<AtomicUsize>,
     max_peer_conns: AtomicUsize,
+    config: Brc100ServerConfig,
     max_prompt_wait: Mutex<Duration>,
     request_deadline_override: Mutex<Option<Duration>>,
 }
 
 impl Brc100Bridge {
     pub fn new(user_data_dir: PathBuf, log: Arc<HostLog>) -> Arc<Self> {
+        Self::new_with_config(user_data_dir, log, Brc100ServerConfig::desktop())
+    }
+
+    pub fn new_with_config(
+        user_data_dir: PathBuf,
+        log: Arc<HostLog>,
+        config: Brc100ServerConfig,
+    ) -> Arc<Self> {
         let brc185 = Brc185State::open(user_data_dir.clone());
         let manifest_key = generate_ephemeral_manifest_public_key();
+        let max_brc100_conns = config.max_brc100_conns.max(1);
+        let max_peer_conns = config.device_peer_max_conns.max(1);
         Arc::new(Self {
             user_data_dir,
             log,
@@ -252,12 +335,17 @@ impl Brc100Bridge {
             spend_ledger: SpendLedger::default(),
             manifest_public_key: Mutex::new(manifest_key),
             active_brc100_conns: Arc::new(AtomicUsize::new(0)),
-            max_brc100_conns: AtomicUsize::new(DEFAULT_MAX_CONCURRENT_BRC100_CONNECTIONS),
+            max_brc100_conns: AtomicUsize::new(max_brc100_conns),
             active_peer_conns: Arc::new(AtomicUsize::new(0)),
-            max_peer_conns: AtomicUsize::new(DEFAULT_MAX_CONCURRENT_DEVICE_PEER_CONNECTIONS),
+            max_peer_conns: AtomicUsize::new(max_peer_conns),
+            config,
             max_prompt_wait: Mutex::new(DEFAULT_MAX_PROMPT_WAIT),
             request_deadline_override: Mutex::new(None),
         })
+    }
+
+    pub fn server_config(&self) -> &Brc100ServerConfig {
+        &self.config
     }
 
     /// Configure the identity public key advertised in `/manifest.json` (`HC-S10-03`).
@@ -1008,8 +1096,8 @@ impl Brc100Bridge {
                         thread::spawn(move || {
                             let _permit = permit;
                             let _ = stream.set_nodelay(true);
-                            let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
-                            let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+                            let _ = stream.set_read_timeout(Some(bridge.config.read_timeout));
+                            let _ = stream.set_write_timeout(Some(bridge.config.write_timeout));
                             if let Some(cfg) = tls_cfg {
                                 let Ok(conn) = ServerConnection::new(cfg) else {
                                     return;
@@ -1070,8 +1158,8 @@ impl Brc100Bridge {
                         thread::spawn(move || {
                             let _permit = permit;
                             let _ = stream.set_nodelay(true);
-                            let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
-                            let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+                            let _ = stream.set_read_timeout(Some(bridge.config.device_peer_read_timeout));
+                            let _ = stream.set_write_timeout(Some(bridge.config.device_peer_write_timeout));
                             bridge.handle_device_peer_stream(&mut stream);
                         });
                     }
@@ -1089,12 +1177,14 @@ impl Brc100Bridge {
 
     fn handle_brc100_stream<S: Read + Write>(&self, stream: &mut S, running: &AtomicBool, is_https: bool, local_port: u16) {
         let cors = bridge_cors_headers();
+        let max_keep_alive = self.config.max_keep_alive_requests.max(1);
+        let max_body_bytes = self.config.max_body_bytes;
         let mut reader = BufReader::new(stream);
-        for served in 0..MAX_KEEP_ALIVE_REQUESTS {
+        for served in 0..max_keep_alive {
             if !running.load(Ordering::Relaxed) {
                 return;
             }
-            let req = match read_http_request_from_reader(&mut reader, MAX_BRC100_BODY_BYTES) {
+            let req = match read_http_request_from_reader(&mut reader, max_body_bytes) {
                 Ok(r) => r,
                 Err(ParseError::Eof) => return,
                 Err(ParseError::BodyTooLarge) => {
@@ -1130,30 +1220,32 @@ impl Brc100Bridge {
             };
 
             let keep_alive =
-                req.keep_alive && served + 1 < MAX_KEEP_ALIVE_REQUESTS && running.load(Ordering::Relaxed);
+                req.keep_alive && served + 1 < max_keep_alive && running.load(Ordering::Relaxed);
 
             self.log
-                .append("info", "brc100", &format!("[HTTP] {} {}", req.method, req.path));
+                .append("info", "brc100", &format!("[HTTP] {} {}", req.method, log_path(&req.path)));
 
             let write_res = if Self::is_brc185_path(&req.path) {
                 self.handle_brc185_request(reader.get_mut(), &req, is_https, local_port, keep_alive)
             } else {
                 // Legacy routes enforce loopback Host + exact bound port validation (DNS rebinding
                 // protection) and strict exact-origin CORS reflection (never wildcard `*`, never `null`).
-                if let Err(msg) = validate_loopback_host_header(
+                if validate_loopback_host_header(
                     req.headers.get("host").map(String::as_str),
                     local_port,
                     is_https,
-                ) {
+                )
+                .is_err()
+                {
                     let body = with_wallet_failure(
                         403,
                         &json!({
                             "status": "error",
                             "code": "INVALID_HOST",
-                            "description": msg,
+                            "description": "Host header must be a loopback address matching this listener.",
                         })
                         .to_string(),
-                        &req.path,
+                        log_path(&req.path),
                     );
                     write_http_response_with_connection(
                         reader.get_mut(),
@@ -1245,6 +1337,21 @@ impl Brc100Bridge {
                                     405,
                                     "application/json",
                                     &headers,
+                                    body.as_bytes(),
+                                    keep_alive,
+                                )
+                            } else if !has_json_content_type(&req.headers) {
+                                let body = with_wallet_failure(
+                                    415,
+                                    r#"{"status":"error","code":"UNSUPPORTED_MEDIA_TYPE","description":"Content-Type must be application/json"}"#
+                                    ,
+                                    &req.path,
+                                );
+                                write_http_response_with_connection(
+                                    reader.get_mut(),
+                                    415,
+                                    "application/json",
+                                    &cors_refs,
                                     body.as_bytes(),
                                     keep_alive,
                                 )
@@ -1709,7 +1816,7 @@ impl Brc100Bridge {
                         "brc100",
                         &format!(
                             "[HTTP] request_id={request_id} {} {} repeats a spend that already ran — answering with that run, not paying again",
-                            req.method, req.path
+                            req.method, log_path(&req.path)
                         ),
                     );
                     return reply;
@@ -1720,7 +1827,7 @@ impl Brc100Bridge {
                         "brc100",
                         &format!(
                             "[HTTP] request_id={request_id} {} {} repeats a spend still in the wallet — waiting on that run, not paying again",
-                            req.method, req.path
+                            req.method, log_path(&req.path)
                         ),
                     );
                     let deadline = Duration::from_millis(bridge_deadline_ms(&req.path));
@@ -1750,7 +1857,7 @@ impl Brc100Bridge {
                     &format!(
                         "[HTTP] ← native request_id={request_id} {} {} error: {}",
                         req.method,
-                        req.path,
+                        log_path(&req.path),
                         summarize_error_body(&reply.body)
                     ),
                 );
@@ -1780,7 +1887,7 @@ impl Brc100Bridge {
             "brc100",
             &format!(
                 "[HTTP] → renderer request_id={request_id} {} {}",
-                req.method, req.path
+                req.method, log_path(&req.path)
             ),
         );
 
@@ -1845,7 +1952,7 @@ impl Brc100Bridge {
                                     "brc100",
                                     &format!(
                                         "[HTTP] request_id={request_id} {} deadline extended (max {}s) — a permission prompt is open",
-                                        req.path,
+                                        log_path(&req.path),
                                         max_prompt_wait.as_secs()
                                     ),
                                 );
@@ -1890,7 +1997,7 @@ impl Brc100Bridge {
                         &format!(
                             "[HTTP] ← renderer request_id={request_id} {} {} error: {}",
                             req.method,
-                            req.path,
+                            log_path(&req.path),
                             summarize_error_body(&reply.body)
                         ),
                     );
@@ -1907,7 +2014,8 @@ impl Brc100Bridge {
     }
 
     fn handle_device_peer_stream(&self, stream: &mut TcpStream) {
-        let req = match read_http_request(&mut *stream, MAX_DEVICE_PEER_BODY_BYTES) {
+        let req = match read_http_request(&mut *stream, self.config.device_peer_max_body_bytes) {
+
             Ok(r) => r,
             Err(ParseError::Eof) => return,
             Err(ParseError::BodyTooLarge) => {
@@ -1933,7 +2041,7 @@ impl Brc100Bridge {
             self.log.append(
                 "warn",
                 "device-peer",
-                &format!("refused origin {}", origin.unwrap_or("")),
+                "refused disallowed origin",
             );
             let _ = write_http_response(
                 stream,
@@ -2189,7 +2297,7 @@ mod tests {
         // 3. Renderer round-trip for /getVersion
         let ver = raw_http_request(
             http_addr,
-            &format!("POST /getVersion HTTP/1.1\r\nHost: {http_addr}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"),
+            &format!("POST /getVersion HTTP/1.1\r\nHost: {http_addr}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"),
         );
         assert!(ver.contains("200 OK"), "{ver}");
         assert!(ver.contains(r#""echoPath":"/getVersion""#), "{ver}");
@@ -2348,7 +2456,7 @@ mod tests {
         for i in 0..20 {
             let conn = if i == 19 { "close" } else { "keep-alive" };
             let req = format!(
-                "POST /getPublicKey HTTP/1.1\r\nHost: {http_addr}\r\nConnection: {conn}\r\nContent-Length: 2\r\n\r\n{{}}"
+                "POST /getPublicKey HTTP/1.1\r\nHost: {http_addr}\r\nContent-Type: application/json\r\nConnection: {conn}\r\nContent-Length: 2\r\n\r\n{{}}"
             );
             reader.get_mut().write_all(req.as_bytes()).unwrap();
             reader.get_mut().flush().unwrap();
@@ -2896,7 +3004,7 @@ mod tests {
         let started = Instant::now();
         let res = raw_http_request(
             http_addr,
-            &format!("POST /getVersion HTTP/1.1\r\nHost: {http_addr}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"),
+            &format!("POST /getVersion HTTP/1.1\r\nHost: {http_addr}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"),
         );
         let elapsed = started.elapsed();
         assert!(res.contains("503 Service Unavailable") || res.contains("504") || res.contains("WALLET_BRIDGE_TIMEOUT"), "{res}");
@@ -2944,6 +3052,173 @@ mod tests {
         assert_eq!(bridge.device_peer.lock().unwrap().active_leases, 0);
         assert!(!bridge.is_device_peer_online());
         drop(_lease);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn brc100_server_config_defaults_and_mobile_limits() {
+        let desktop = Brc100ServerConfig::desktop();
+        assert_eq!(desktop, Brc100ServerConfig::default());
+        assert_eq!(desktop.max_body_bytes, 50 * 1024 * 1024);
+        assert_eq!(desktop.max_brc100_conns, 64);
+        assert_eq!(desktop.max_keep_alive_requests, 256);
+
+        let mobile = Brc100ServerConfig::mobile();
+        assert_eq!(mobile.max_body_bytes, 4 * 1024 * 1024);
+        assert_eq!(mobile.max_brc100_conns, 16);
+        assert_eq!(mobile.max_keep_alive_requests, 32);
+    }
+
+    #[test]
+    fn brc100_legacy_post_requires_json_content_type_and_emits_explicit_cors() {
+        let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("hc-brc100-ct-cors-{stamp}"));
+        let log = HostLog::open(dir.join("logs"));
+        let bridge = Brc100Bridge::new_with_config(dir.clone(), log, Brc100ServerConfig::mobile());
+        bridge.set_direct_handler(|_m, _p, _h, _b| BridgeReply {
+            status: 200,
+            body: json!({ "ok": true }).to_string(),
+        });
+        bridge.start_with_ports(0, 0, 0, false);
+        let status = bridge.status_snapshot();
+        let http_addr = status["httpUrl"].as_str().unwrap().trim_start_matches("http://");
+
+        // 1. Missing Content-Type -> 415 UNSUPPORTED_MEDIA_TYPE.
+        let missing_ct = raw_http_request(
+            http_addr,
+            &format!("POST /getVersion HTTP/1.1\r\nHost: {http_addr}\r\nOrigin: https://app.example\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"),
+        );
+        assert!(missing_ct.contains("415 Unsupported Media Type"), "{missing_ct}");
+        assert!(missing_ct.contains("UNSUPPORTED_MEDIA_TYPE"), "{missing_ct}");
+        assert!(missing_ct.contains("Vary: Origin"), "{missing_ct}");
+        assert!(!missing_ct.contains("Access-Control-Allow-Headers: *"), "{missing_ct}");
+        assert!(!missing_ct.contains("Access-Control-Allow-Credentials"), "{missing_ct}");
+
+        // 2. Host spoofing -> 403 INVALID_HOST (and does not echo attacker Host header).
+        let spoofed_host = raw_http_request(
+            http_addr,
+            &format!("POST /getVersion HTTP/1.1\r\nHost: evil.example\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"),
+        );
+        assert!(spoofed_host.contains("403 Forbidden"), "{spoofed_host}");
+        assert!(spoofed_host.contains("INVALID_HOST"), "{spoofed_host}");
+        assert!(!spoofed_host.contains("evil.example"), "{spoofed_host}");
+
+        // 3. Origin: null -> 403 INVALID_ORIGIN (and never reflects Origin).
+        let null_origin = raw_http_request(
+            http_addr,
+            &format!("POST /getVersion HTTP/1.1\r\nHost: {http_addr}\r\nOrigin: null\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"),
+        );
+        assert!(null_origin.contains("403 Forbidden"), "{null_origin}");
+        assert!(null_origin.contains("INVALID_ORIGIN"), "{null_origin}");
+        assert!(!null_origin.contains("Access-Control-Allow-Origin"), "{null_origin}");
+
+        // 4. Valid JSON POST with exact Origin emits explicit CORS allowlist, Vary: Origin, no credentials.
+        let ok = raw_http_request(
+            http_addr,
+            &format!("POST /getVersion HTTP/1.1\r\nHost: {http_addr}\r\nOrigin: https://app.example\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"),
+        );
+        assert!(ok.contains("200 OK"), "{ok}");
+        assert!(ok.contains("Access-Control-Allow-Origin: https://app.example"), "{ok}");
+        assert!(ok.contains(&format!("Access-Control-Allow-Headers: {}", crate::bridge_protocol::BRIDGE_ALLOWED_HEADERS)), "{ok}");
+        assert!(ok.contains("Vary: Origin"), "{ok}");
+        assert!(!ok.contains("Access-Control-Allow-Headers: *"), "{ok}");
+        assert!(!ok.contains("Access-Control-Allow-Credentials"), "{ok}");
+
+        bridge.stop();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn brc100_mobile_config_rejects_body_over_4_mib_with_413() {
+        let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("hc-brc100-413-{stamp}"));
+        let log = HostLog::open(dir.join("logs"));
+        let bridge = Brc100Bridge::new_with_config(dir.clone(), log, Brc100ServerConfig::mobile());
+        bridge.start_with_ports(0, 0, 0, false);
+        let status = bridge.status_snapshot();
+        let http_addr = status["httpUrl"].as_str().unwrap().trim_start_matches("http://");
+
+        let over_limit = MOBILE_MAX_BRC100_BODY_BYTES + 1;
+        let resp = raw_http_request(
+            http_addr,
+            &format!("POST /getVersion HTTP/1.1\r\nHost: {http_addr}\r\nContent-Type: application/json\r\nContent-Length: {over_limit}\r\nConnection: close\r\n\r\n"),
+        );
+        assert!(resp.contains("413 Payload Too Large") || resp.contains("413"), "{resp}");
+        assert!(resp.contains("BODY_TOO_LARGE"), "{resp}");
+
+        bridge.stop();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn brc100_mobile_config_rejects_17th_connection_with_503() {
+        let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("hc-brc100-mob-cap-{stamp}"));
+        let log = HostLog::open(dir.join("logs"));
+        let bridge = Brc100Bridge::new_with_config(dir.clone(), log, Brc100ServerConfig::mobile());
+        bridge.start_with_ports(0, 0, 0, false);
+        let status = bridge.status_snapshot();
+        let http_addr = status["httpUrl"].as_str().unwrap().trim_start_matches("http://");
+
+        let mut held = Vec::with_capacity(MOBILE_MAX_CONCURRENT_BRC100_CONNECTIONS);
+        for _ in 0..MOBILE_MAX_CONCURRENT_BRC100_CONNECTIONS {
+            held.push(TcpStream::connect(http_addr).unwrap());
+        }
+        let wait_start = Instant::now();
+        while bridge.active_brc100_connections() < MOBILE_MAX_CONCURRENT_BRC100_CONNECTIONS
+            && wait_start.elapsed() < Duration::from_secs(2)
+        {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(bridge.active_brc100_connections(), MOBILE_MAX_CONCURRENT_BRC100_CONNECTIONS);
+
+        let overflow = raw_http_request(
+            http_addr,
+            &format!("GET /health HTTP/1.1\r\nHost: {http_addr}\r\nConnection: close\r\n\r\n"),
+        );
+        assert!(overflow.contains("503 Service Unavailable"), "{overflow}");
+        assert!(overflow.contains("BRIDGE_OVERLOADED"), "{overflow}");
+
+        drop(held);
+        bridge.stop();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn brc100_logs_strip_query_and_omit_sensitive_headers() {
+        let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("hc-brc100-privacy-log-{stamp}"));
+        let log_dir = dir.join("logs");
+        let log = HostLog::open(log_dir.clone());
+        let bridge = Brc100Bridge::new_with_config(dir.clone(), log, Brc100ServerConfig::mobile());
+        bridge.set_direct_handler(|_m, _p, _h, _b| BridgeReply {
+            status: 200,
+            body: json!({ "ok": true }).to_string(),
+        });
+        bridge.start_with_ports(0, 0, 0, false);
+        let status = bridge.status_snapshot();
+        let http_addr = status["httpUrl"].as_str().unwrap().trim_start_matches("http://");
+
+        let _ = raw_http_request(
+            http_addr,
+            &format!("POST /getVersion?challenge=secret-query-token HTTP/1.1\r\nHost: {http_addr}\r\nOrigin: https://private-app.example\r\nOriginator: secret-originator.example\r\nX-HandCash-App-Session: secret-session-tok\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"),
+        );
+        bridge.stop();
+
+        let mut combined_logs = String::new();
+        if let Ok(entries) = std::fs::read_dir(&log_dir) {
+            for entry in entries.flatten() {
+                if let Ok(txt) = std::fs::read_to_string(entry.path()) {
+                    combined_logs.push_str(&txt);
+                }
+            }
+        }
+        assert!(combined_logs.contains("/getVersion"), "{combined_logs}");
+        assert!(!combined_logs.contains("secret-query-token"), "{combined_logs}");
+        assert!(!combined_logs.contains("private-app.example"), "{combined_logs}");
+        assert!(!combined_logs.contains("secret-originator.example"), "{combined_logs}");
+        assert!(!combined_logs.contains("secret-session-tok"), "{combined_logs}");
 
         let _ = std::fs::remove_dir_all(dir);
     }
