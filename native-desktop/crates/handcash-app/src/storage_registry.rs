@@ -164,6 +164,7 @@ pub const RUST_STORAGE_REGISTRY: &[RustStorageEntry] = &[
     entry("handcash.brc100.deviceLock.mode", Device, Custody, DeviceOnly("Device-local unlock mode preference")),
     entry("handcash.brc100.deviceId.v1", Device, Custody, DeviceOnly("Unique physical install identifier used for BRC-249 holding and vault links")),
     entry("handcash.brc100.deviceWallets.v1", Device, Custody, DeviceOnly("Device-local paired device-wallet peer list")),
+    entry("handcash.brc100.revokedDevices.v1", Device, Custody, DeviceOnly("Device-local bounded BRC-278 revocation tombstones for removed paired device-wallet peers")),
     entry("handcash.deviceWallets.v1", Device, Custody, DeviceOnly("Legacy device-local paired device-wallet peer key")),
     entry("handcash.brc140.issuedSet.v1:", Device, Custody, DeviceOnly("Device-local BRC-140 split-backup issued share-set metadata")),
     entry("handcash.holding.v1.", Device, Custody, DeviceOnly("Device-local BRC-249 holding freshness timestamp cache; holder.json is remote SSoT")),
