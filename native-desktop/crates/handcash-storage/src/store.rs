@@ -1524,6 +1524,109 @@ impl AccountStore {
         })
     }
 
+    /// Read a key from the per-account `meta` table.
+    pub fn get_meta(&self, key: &str) -> Result<Option<String>, StorageError> {
+        self.with_reader(|conn| {
+            conn.query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| {
+                r.get::<_, String>(0)
+            })
+            .optional()
+            .map_err(Into::into)
+        })
+    }
+
+    /// Write a key into the per-account `meta` table.
+    pub fn set_meta(&self, key: &str, value: &str) -> Result<(), StorageError> {
+        self.with_writer(|conn| {
+            conn.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+                params![key, value],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// List up to `limit` active (spendable / unconfirmed_change) outpoints starting strictly
+    /// after the cursor stored under `cursor_key` in `meta`, wrapping around to the beginning
+    /// so wallets with more active UTXOs than the probe batch eventually check every output.
+    /// Callers advance `cursor_key` to the last actually-probed outpoint (so rate-limited
+    /// responses retry from the right spot).
+    pub fn list_active_outpoints_rotating(
+        &self,
+        cursor_key: &str,
+        limit: usize,
+    ) -> Result<Vec<(String, String, u32)>, StorageError> {
+        let cap = limit.max(1) as i64;
+        self.with_reader(|conn| {
+            let cursor: Option<String> = conn
+                .query_row("SELECT value FROM meta WHERE key = ?1", [cursor_key], |r| {
+                    r.get::<_, String>(0)
+                })
+                .optional()?;
+            let mut out: Vec<(String, String, u32)> = Vec::new();
+            if let Some(after) = cursor.as_deref().filter(|s| !s.is_empty()) {
+                let mut stmt = conn.prepare(
+                    "SELECT outpoint, txid, vout
+                     FROM utxos
+                     WHERE state IN ('spendable', 'unconfirmed_change')
+                       AND outpoint > ?1
+                     ORDER BY outpoint ASC
+                     LIMIT ?2",
+                )?;
+                let rows = stmt.query_map(params![after, cap], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)? as u32,
+                    ))
+                })?;
+                for row in rows {
+                    out.push(row?);
+                }
+                let remaining = cap - out.len() as i64;
+                if remaining > 0 {
+                    let mut wrap_stmt = conn.prepare(
+                        "SELECT outpoint, txid, vout
+                         FROM utxos
+                         WHERE state IN ('spendable', 'unconfirmed_change')
+                           AND outpoint <= ?1
+                         ORDER BY outpoint ASC
+                         LIMIT ?2",
+                    )?;
+                    let wrap_rows = wrap_stmt.query_map(params![after, remaining], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, i64>(2)? as u32,
+                        ))
+                    })?;
+                    for row in wrap_rows {
+                        out.push(row?);
+                    }
+                }
+            } else {
+                let mut stmt = conn.prepare(
+                    "SELECT outpoint, txid, vout
+                     FROM utxos
+                     WHERE state IN ('spendable', 'unconfirmed_change')
+                     ORDER BY outpoint ASC
+                     LIMIT ?1",
+                )?;
+                let rows = stmt.query_map(params![cap], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)? as u32,
+                    ))
+                })?;
+                for row in rows {
+                    out.push(row?);
+                }
+            }
+            Ok(out)
+        })
+    }
+
     /// Mark an active/reserved outpoint as `spent` (e.g. when chain reconciliation confirms
     /// it was spent externally). Immediately removes it from spendable balance and item views.
     pub fn mark_outpoint_spent(
@@ -1554,21 +1657,21 @@ impl AccountStore {
             let (spendable, spendable_count): (i64, i64) = conn.query_row(
                 "SELECT COALESCE(SUM(satoshis), 0), COUNT(*)
                  FROM utxos
-                 WHERE is_change = 1 AND state = 'spendable'",
+                 WHERE is_change = 1 AND basket = 'default' AND satoshis > 1 AND state = 'spendable'",
                 [],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )?;
             let pending_change: i64 = conn.query_row(
                 "SELECT COALESCE(SUM(satoshis), 0)
                  FROM utxos
-                 WHERE is_change = 1 AND state = 'unconfirmed_change'",
+                 WHERE is_change = 1 AND basket = 'default' AND satoshis > 1 AND state = 'unconfirmed_change'",
                 [],
                 |r| r.get(0),
             )?;
             let reserved: i64 = conn.query_row(
                 "SELECT COALESCE(SUM(satoshis), 0)
                  FROM utxos
-                 WHERE is_change = 1 AND state = 'reserved'",
+                 WHERE is_change = 1 AND basket = 'default' AND satoshis > 1 AND state = 'reserved'",
                 [],
                 |r| r.get(0),
             )?;
@@ -1626,21 +1729,21 @@ impl AccountStore {
         }
         let (spendable, spendable_count): (i64, i64) = conn
             .query_row(
-                "SELECT COALESCE(SUM(satoshis), 0), COUNT(*) FROM utxos WHERE is_change = 1 AND state = 'spendable'",
+                "SELECT COALESCE(SUM(satoshis), 0), COUNT(*) FROM utxos WHERE is_change = 1 AND basket = 'default' AND satoshis > 1 AND state = 'spendable'",
                 [],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .ok()?;
         let pending_change: i64 = conn
             .query_row(
-                "SELECT COALESCE(SUM(satoshis), 0) FROM utxos WHERE is_change = 1 AND state = 'unconfirmed_change'",
+                "SELECT COALESCE(SUM(satoshis), 0) FROM utxos WHERE is_change = 1 AND basket = 'default' AND satoshis > 1 AND state = 'unconfirmed_change'",
                 [],
                 |r| r.get(0),
             )
             .ok()?;
         let reserved: i64 = conn
             .query_row(
-                "SELECT COALESCE(SUM(satoshis), 0) FROM utxos WHERE is_change = 1 AND state = 'reserved'",
+                "SELECT COALESCE(SUM(satoshis), 0) FROM utxos WHERE is_change = 1 AND basket = 'default' AND satoshis > 1 AND state = 'reserved'",
                 [],
                 |r| r.get(0),
             )
@@ -6811,6 +6914,66 @@ mod tests {
         let funding_with_scripts = store.list_spendable_funding_utxos_with_scripts().unwrap();
         assert_eq!(funding_with_scripts.len(), 1);
         assert_eq!(funding_with_scripts[0].0.outpoint, valid_op);
+
+        let bal = store.balance_summary().unwrap();
+        assert_eq!(bal.spendable_sats, 5_000, "balance_summary must exclude 1-sat and non-default baskets");
+        assert_eq!(bal.spendable_utxo_count, 1);
+        assert_eq!(bal.displayed_sats, 5_000);
+
+        let ro_bal = AccountStore::balance_summary_readonly(&path).unwrap();
+        assert_eq!(ro_bal.spendable_sats, 5_000);
+        assert_eq!(ro_bal.displayed_sats, 5_000);
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+    }
+
+    #[test]
+    fn rotating_active_outpoints_walks_all_rows_and_wraps() {
+        let path = temp_db("rotating-active-outpoints");
+        let store = AccountStore::open(&path, 1).unwrap();
+        let now = 1_700_000_000_000i64;
+        for i in 0..5u8 {
+            let txid = format!("{i:02x}").repeat(32);
+            store
+                .upsert_utxo(
+                    &UtxoRecord {
+                        outpoint: format!("{txid}.0"),
+                        txid,
+                        vout: 0,
+                        satoshis: 1_000,
+                        basket: "default".into(),
+                        state: UtxoState::Spendable,
+                        is_change: true,
+                        derivation_json: None,
+                        script_blob_hash: None,
+                        spent_by_txid: None,
+                    },
+                    now,
+                )
+                .unwrap();
+        }
+
+        let key = "test_probe_cursor";
+        let b1 = store.list_active_outpoints_rotating(key, 2).unwrap();
+        assert_eq!(b1.len(), 2);
+        store.set_meta(key, &b1.last().unwrap().0).unwrap();
+
+        let b2 = store.list_active_outpoints_rotating(key, 2).unwrap();
+        assert_eq!(b2.len(), 2);
+        store.set_meta(key, &b2.last().unwrap().0).unwrap();
+
+        let b3 = store.list_active_outpoints_rotating(key, 2).unwrap();
+        assert_eq!(b3.len(), 2);
+        // First item of b3 is the 5th outpoint; second wraps back to the 1st.
+        assert_eq!(b3[1].0, b1[0].0);
+
+        let mut seen = std::collections::HashSet::new();
+        for (op, _, _) in b1.into_iter().chain(b2).chain(b3) {
+            seen.insert(op);
+        }
+        assert_eq!(seen.len(), 5, "rotating cursor must visit every active outpoint");
 
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(format!("{}-wal", path.display()));

@@ -310,7 +310,13 @@ pub struct Lane2SyncSummary {
     pub proofs_settled: u64,
     pub address_utxos_ingested: usize,
     pub address_sats_ingested: u64,
+    pub spent_reconciled: u64,
 }
+
+/// Meta key storing the last active outpoint probed for external spends (round-robin cursor).
+pub const SPENT_PROBE_CURSOR_META_KEY: &str = "spent_probe_cursor_outpoint";
+/// Bounded number of active outpoints probed per background Lane 2 sync pass.
+pub const LANE2_SPENT_PROBE_BATCH: usize = 16;
 
 /// Compare a newly verified best-chain header at `verified_header.height` against locally mined
 /// transactions recorded at that height. Refuses to orphan unless `verified_header` passes PoW
@@ -1444,6 +1450,16 @@ pub async fn run_lane2_sync_pass(ctx: &BackgroundContext) -> Lane2SyncSummary {
         out.address_sats_ingested = out.address_sats_ingested.saturating_add(rec.imported_sats);
     }
 
+    // 3d. Bounded round-robin spent-UTXO reconciliation so long-lived wallets eventually probe
+    //     every active outpoint without waiting for a manual full heal.
+    if !ctx.scheduler.is_spend_active() {
+        if let Ok(reconciled) =
+            probe_and_reconcile_spent_utxos_with_context(ctx, LANE2_SPENT_PROBE_BATCH, true).await
+        {
+            out.spent_reconciled = reconciled as u64;
+        }
+    }
+
     if expired_reservations_released > 0
         || out.proofs_settled > 0
         || out.broadcasts_accepted > 0
@@ -1451,6 +1467,7 @@ pub async fn run_lane2_sync_pass(ctx: &BackgroundContext) -> Lane2SyncSummary {
         || out.txs_seen > 0
         || out.txs_orphaned > 0
         || out.address_utxos_ingested > 0
+        || out.spent_reconciled > 0
     {
         let bal = ctx.store.balance_summary().ok();
         ctx.projector.mark_dirty(
@@ -1461,8 +1478,9 @@ pub async fn run_lane2_sync_pass(ctx: &BackgroundContext) -> Lane2SyncSummary {
                     || out.proofs_settled > 0
                     || out.broadcasts_rejected > 0
                     || out.txs_orphaned > 0
-                    || out.address_utxos_ingested > 0,
-                items: false,
+                    || out.address_utxos_ingested > 0
+                    || out.spent_reconciled > 0,
+                items: out.spent_reconciled > 0,
                 activity: true,
                 sync: true,
             },
@@ -1471,6 +1489,115 @@ pub async fn run_lane2_sync_pass(ctx: &BackgroundContext) -> Lane2SyncSummary {
     }
 
     out
+}
+
+/// Probe up to `max_outpoints` active local UTXOs against Bitails spent status using a
+/// persistent round-robin cursor in `meta`, so wallets with >32 active UTXOs eventually verify
+/// every output. Advances the cursor only through outpoints actually attempted (stopping before
+/// the rate-limited outpoint on HTTP 429 so it is retried first next pass).
+pub async fn probe_and_reconcile_spent_utxos_with_context(
+    ctx: &BackgroundContext,
+    max_outpoints: usize,
+    yield_to_spend: bool,
+) -> Result<usize, crate::engine::EngineError> {
+    if ctx.fetcher.is_testnet() {
+        return Ok(0);
+    }
+    let outpoints = ctx
+        .store
+        .list_active_outpoints_rotating(SPENT_PROBE_CURSOR_META_KEY, max_outpoints.clamp(1, 512))?;
+    if outpoints.is_empty() {
+        return Ok(0);
+    }
+    let mut confirmed_spent: Vec<(String, Option<String>)> = Vec::new();
+    let mut last_probed: Option<String> = None;
+    let client = ctx.fetcher.client().clone();
+    let limiter = ctx.fetcher.limiter().clone();
+    for (outpoint, txid, vout) in outpoints {
+        if yield_to_spend && ctx.scheduler.is_spend_active() {
+            break;
+        }
+        let Ok(_permit) = limiter
+            .acquire("api.bitails.io", Duration::from_secs(3))
+            .await
+        else {
+            break;
+        };
+        let url = format!("https://api.bitails.io/tx/{txid}/output/{vout}/status");
+        let Ok(resp) = client
+            .get(&url)
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await
+        else {
+            last_probed = Some(outpoint);
+            continue;
+        };
+        if resp.status().as_u16() == 429 {
+            let retry_after = resp
+                .headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .map(Duration::from_secs);
+            limiter.note_rate_limited("api.bitails.io", retry_after).await;
+            break;
+        }
+        if !resp.status().is_success() {
+            last_probed = Some(outpoint);
+            continue;
+        }
+        limiter.note_success("api.bitails.io").await;
+        let Ok(body) = resp.json::<serde_json::Value>().await else {
+            last_probed = Some(outpoint);
+            continue;
+        };
+        let status_str = body.get("status").and_then(serde_json::Value::as_str);
+        let spent_flag = body.get("spent").and_then(serde_json::Value::as_bool);
+        if handcash_net::chain_probe::classify_bitails_utxo_status(status_str, spent_flag)
+            == handcash_net::chain_probe::OutpointSpentStatus::Spent
+        {
+            let spent_by = body
+                .get("spendingTxid")
+                .or_else(|| body.get("spentTxid"))
+                .and_then(serde_json::Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty());
+            confirmed_spent.push((outpoint.clone(), spent_by));
+        }
+        last_probed = Some(outpoint);
+    }
+    if let Some(ref cursor) = last_probed {
+        let _ = ctx.store.set_meta(SPENT_PROBE_CURSOR_META_KEY, cursor);
+    }
+    if confirmed_spent.is_empty() {
+        return Ok(0);
+    }
+    let now = now_ms();
+    let mut updated = 0usize;
+    for (outpoint, spent_by) in &confirmed_spent {
+        if ctx
+            .store
+            .mark_outpoint_spent(outpoint, spent_by.as_deref(), now)?
+        {
+            updated += 1;
+        }
+    }
+    if updated > 0 {
+        let bal = ctx.store.balance_summary().ok();
+        ctx.projector.mark_dirty(
+            &ctx.account_id,
+            ctx.generation,
+            DirtySlices {
+                balance: true,
+                items: true,
+                activity: false,
+                sync: true,
+            },
+            bal,
+        );
+    }
+    Ok(updated)
 }
 
 /// Verify and persist one discovered receive-address funding output (`satoshis > 1`)

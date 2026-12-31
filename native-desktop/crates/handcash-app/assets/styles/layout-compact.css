@@ -1264,9 +1264,9 @@ html[data-aeon-mode='light']:is(.platform-mobile, .layout-compact)
   > h2:not(.wallet-hero-title):not(.nav-breadcrumb),
 html[data-aeon-mode='light']:is(.platform-mobile, .layout-compact)
   .nav-breadcrumb-head {
-  backdrop-filter: blur(16px) saturate(1.15);
-  -webkit-backdrop-filter: blur(16px) saturate(1.15);
-  background: rgba(255, 255, 255, 0.72);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  background: rgba(255, 255, 255, 0.92);
   border-color: rgba(255, 255, 255, 0.55);
   box-shadow: none;
 }

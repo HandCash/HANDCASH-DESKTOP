@@ -941,7 +941,7 @@ pub fn TopBarPopover(
             "data-aeon-scope": "popover",
             "data-aeon-part": "root",
             "data-aeon-state": if is_open { "open" } else { "closed" },
-            onclick: move |e| { crate::sound::click();
+            onclick: move |e| {
                 e.stop_propagation();
             },
             onkeydown: move |e: KeyboardEvent| {

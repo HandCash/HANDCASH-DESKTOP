@@ -476,7 +476,7 @@ pub fn FiatCurrencyMenu(
             class: "wallet-nav-actions-pill wallet-hero-metric fiat-currency-menu",
             "data-aeon-scope": "fiat-currency",
             "data-aeon-state": if open { "open" } else { "closed" },
-            onclick: move |e| { crate::sound::click();
+            onclick: move |e| {
                 e.stop_propagation();
             },
             onkeydown: move |e: KeyboardEvent| {
@@ -736,7 +736,7 @@ pub fn WalletAccountMenu(
             class: "wallet-account-menu",
                 "data-aeon-scope": "wallet-account-menu",
                 "data-aeon-state": "{state_attr}",
-                onclick: move |e| { crate::sound::click();
+                onclick: move |e| {
                     e.stop_propagation();
                 },
                 onkeydown: move |e: KeyboardEvent| {

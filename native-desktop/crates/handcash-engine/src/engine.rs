@@ -2612,8 +2612,9 @@ impl WalletEngine {
         Ok(updated)
     }
 
-    /// Probe active local UTXOs against chain spent status (Bitails on mainnet) and mark
-    /// confirmed-spent outputs directly in local storage. Fails closed on unknown/network errors.
+    /// Probe active local UTXOs against chain spent status (Bitails on mainnet) using a
+    /// persistent round-robin cursor and mark confirmed-spent outputs directly in local storage.
+    /// Fails closed on unknown/network errors.
     pub async fn probe_and_reconcile_spent_utxos(
         &self,
         account_id: &str,
@@ -2621,61 +2622,12 @@ impl WalletEngine {
         max_outpoints: usize,
     ) -> Result<usize, EngineError> {
         let ctx = self.fenced_context(account_id, generation)?;
-        if ctx.fetcher.is_testnet() {
-            return Ok(0);
-        }
-        let outpoints = ctx.store.list_active_outpoints()?;
-        if outpoints.is_empty() {
-            return Ok(0);
-        }
-        let mut confirmed_spent: Vec<(String, Option<String>)> = Vec::new();
-        let client = ctx.fetcher.client().clone();
-        let limiter = ctx.fetcher.limiter().clone();
-        for (outpoint, txid, vout) in outpoints.into_iter().take(max_outpoints.clamp(1, 512)) {
-            let Ok(_permit) = limiter
-                .acquire("api.bitails.io", std::time::Duration::from_secs(3))
-                .await
-            else {
-                break;
-            };
-            let url = format!("https://api.bitails.io/tx/{txid}/output/{vout}/status");
-            let Ok(resp) = client
-                .get(&url)
-                .timeout(std::time::Duration::from_secs(5))
-                .send()
-                .await
-            else {
-                continue;
-            };
-            if resp.status().as_u16() == 429 {
-                limiter.note_rate_limited("api.bitails.io", None).await;
-                break;
-            }
-            if !resp.status().is_success() {
-                continue;
-            }
-            limiter.note_success("api.bitails.io").await;
-            let Ok(body) = resp.json::<Value>().await else {
-                continue;
-            };
-            let status_str = body.get("status").and_then(Value::as_str);
-            let spent_flag = body.get("spent").and_then(Value::as_bool);
-            if handcash_net::chain_probe::classify_bitails_utxo_status(status_str, spent_flag)
-                == handcash_net::chain_probe::OutpointSpentStatus::Spent
-            {
-                let spent_by = body
-                    .get("spendingTxid")
-                    .or_else(|| body.get("spentTxid"))
-                    .and_then(Value::as_str)
-                    .map(|s| s.trim().to_ascii_lowercase())
-                    .filter(|s| !s.is_empty());
-                confirmed_spent.push((outpoint, spent_by));
-            }
-        }
-        if confirmed_spent.is_empty() {
-            return Ok(0);
-        }
-        self.reconcile_spent_outpoints(account_id, generation, &confirmed_spent)
+        crate::background::probe_and_reconcile_spent_utxos_with_context(
+            &ctx,
+            max_outpoints,
+            false,
+        )
+        .await
     }
 
     /// Phase 2: Seal pending append-only facts into one immutable, tamper-evident segment.
