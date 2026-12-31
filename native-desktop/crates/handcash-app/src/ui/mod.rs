@@ -466,11 +466,12 @@ pub fn HandCashApp() -> Element {
                                 span {
                                     class: "status-pill-sizer",
                                     aria_hidden: true,
-                                    "Synced"
+                                    "Syncing"
                                 }
                                 primitives::TextOverflowCarousel {
                                     label: status_view.label.to_string(),
                                     class: "status-pill-label".to_string(),
+                                    max_fit_chars: 7,
                                     animate_on_aeon: true,
                                 }
                             }
@@ -486,11 +487,12 @@ pub fn HandCashApp() -> Element {
                                 span {
                                     class: "status-pill-sizer",
                                     aria_hidden: true,
-                                    "Synced"
+                                    "Syncing"
                                 }
                                 primitives::TextOverflowCarousel {
                                     label: status_view.label.to_string(),
                                     class: "status-pill-label".to_string(),
+                                    max_fit_chars: 7,
                                     animate_on_aeon: true,
                                 }
                             }

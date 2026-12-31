@@ -1121,6 +1121,7 @@ html, body {{
    tabs sit on top as flat black plates with rounded end-caps (`calc(var(--wallet-nav-pill-radius) - 2px)`). */
 .wallet-nav-titlebar-pill,
 .wallet-nav-bar-track {{
+  box-sizing: border-box;
   padding: 2px;
   border: var(--hc-border-w, 2px) solid var(--hc-border);
   border-top-color: var(--hc-select-3d-top);
@@ -1676,13 +1677,13 @@ textarea,
 }}
 @media (max-width: {compact_bp}px) {{
   .stage {{
-    padding: 8px 10px 0 !important;
+    padding: 10px 12px 0 !important;
   }}
   .dashboard {{
     display: flex !important;
     flex-direction: column !important;
     grid-template-columns: minmax(0, 1fr) !important;
-    gap: 8px !important;
+    gap: 10px !important;
   }}
   .dashboard-main {{
     flex: 1 1 0 !important;
@@ -1690,7 +1691,7 @@ textarea,
     width: 100% !important;
     display: flex !important;
     flex-direction: column !important;
-    gap: 8px !important;
+    gap: 10px !important;
   }}
   .dashboard-side {{
     display: none !important;
@@ -1750,27 +1751,31 @@ textarea,
     display: flex !important;
     flex: 0 0 auto;
     width: auto;
-    margin: 0 8px 0;
+    margin: 0 8px 8px;
+    padding: 0;
+    border: 0;
+    background: transparent;
   }}
   .wallet-nav-bar-track {{
     display: flex;
     flex-direction: row;
     align-items: stretch;
+    box-sizing: border-box;
     width: 100%;
-    min-height: 64px;
+    min-height: 46px;
     border-radius: var(--wallet-nav-pill-radius);
     overflow: hidden;
   }}
   .wallet-nav-bar-track .wallet-nav-tab {{
     flex: 1 1 0;
     min-width: 0;
-    min-height: 56px;
+    min-height: 38px;
     display: inline-flex;
     flex-direction: column;
     align-items: center;
     justify-content: center;
-    gap: 3px;
-    padding: 8px 4px;
+    gap: 2px;
+    padding: 6px 2px;
     border: 0;
     font-size: 11px;
     font-weight: 600;
@@ -1788,7 +1793,7 @@ textarea,
 /* Small-phone overrides (`<= 400px`, `<= 360px`, `<= 340px`) for 390px, 360px, and 320px viewports. */
 @media (max-width: 400px) {{
   .stage {{
-    padding: 6px 8px 8px !important;
+    padding: 10px 12px 0 !important;
   }}
   .app-shell[data-aeon-scope="appShell"] > .titlebar.aeon-titlebar,
   .app-shell[data-aeon-scope="app"] > .titlebar.aeon-titlebar {{
@@ -1878,7 +1883,7 @@ textarea,
 }}
 /* Mobile compact ticker strip & attached coin selector inside `WhatIsBsvPanel` */
 .what-is-bsv--compact {{
-  padding: 8px 12px 6px !important;
+  padding: 10px 14px !important;
   min-height: 0 !important;
   height: auto !important;
 }}
@@ -3586,7 +3591,7 @@ textarea,
   flex-direction: column;
   align-items: stretch;
   gap: 6px;
-  padding: 6px 6px 8px;
+  padding: 8px 8px 10px;
   width: 100%;
   box-sizing: border-box;
   text-align: center;
@@ -3770,7 +3775,7 @@ textarea,
   align-items: center;
   grid-template-columns: auto minmax(0, 1fr) auto;
   gap: 10px;
-  padding: 10px var(--hc-space-3);
+  padding: 12px 14px;
   border: 0;
   background: none;
   color: inherit;

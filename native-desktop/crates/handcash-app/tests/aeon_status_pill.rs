@@ -60,10 +60,11 @@ fn StatusPillHarness(state: WalletStatusState) -> Element {
                                 "data-aeon-state": view.state_attr,
                                 "data-tone": view.tone.as_str(),
                                 span { class: "status-dot", "data-tone": view.tone.as_str() }
-                                span { class: "status-pill-sizer", aria_hidden: true, "Synced" }
+                                span { class: "status-pill-sizer", aria_hidden: true, "Syncing" }
                                 TextOverflowCarousel {
                                     label: view.label.to_string(),
                                     class: "status-pill-label".to_string(),
+                                    max_fit_chars: 7,
                                     animate_on_aeon: true,
                                 }
                             }

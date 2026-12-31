@@ -2688,11 +2688,11 @@ struct CachedToolboxItem {
 }
 
 const MAX_ITEM_ART_MEM_ENTRIES: usize = 512;
-const MAX_ITEM_ART_MEM_BYTES: usize = 16 * 1024 * 1024;
+const MAX_ITEM_ART_MEM_BYTES: usize = 48 * 1024 * 1024;
 const MAX_TOOLBOX_ITEM_CACHE_ENTRIES: usize = 512;
-const MAX_TOOLBOX_ITEM_CACHE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_TOOLBOX_ITEM_CACHE_BYTES: usize = 48 * 1024 * 1024;
 const MAX_ENGINE_BLOB_ART_CACHE_ENTRIES: usize = 256;
-const MAX_ENGINE_BLOB_ART_CACHE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_ENGINE_BLOB_ART_CACHE_BYTES: usize = 48 * 1024 * 1024;
 const MAX_VIEWED_CLOUD_SNAPSHOTS: usize = 4;
 const MAX_BAP_IDENTITY_CACHE_ENTRIES: usize = 64;
 const MAX_META_BACKFILL_ASKED_ENTRIES: usize = 4_096;
@@ -7059,7 +7059,7 @@ impl AppServices {
                         continue;
                     }
                     let txid = txid_str.to_string();
-                    if !by_txid.contains_key(&txid) && by_txid.len() >= 32 {
+                    if !by_txid.contains_key(&txid) && by_txid.len() >= 48 {
                         continue;
                     }
                     if let Some(ref mut inflight) = inflight_guard {
@@ -7080,8 +7080,8 @@ impl AppServices {
             let tx_work: Vec<(String, Vec<(String, u32, Vec<String>)>)> =
                 by_txid.into_iter().collect();
             let mut new_durable: Vec<(String, String, String)> = Vec::new();
-            let mut any_hit = false;
             for chunk in tx_work.chunks(6) {
+                let mut chunk_hit = false;
                 let mut handles = Vec::with_capacity(chunk.len());
                 for (txid, targets) in chunk {
                     let svc_c = Arc::clone(&svc);
@@ -7158,7 +7158,7 @@ impl AppServices {
                                                 .await;
                                         }
                                     }
-                                    any_hit = true;
+                                    chunk_hit = true;
                                 }
                                 None => {
                                     if let Ok(mut mem) = svc.item_art_mem.lock() {
@@ -7180,18 +7180,19 @@ impl AppServices {
                         }
                     }
                 }
+                if chunk_hit {
+                    if !new_durable.is_empty() {
+                        svc.persist_item_art_cache(&new_durable);
+                        new_durable.clear();
+                    }
+                    let next = svc.patch_tx.borrow().wrapping_add(1);
+                    let _ = svc.patch_tx.send(next);
+                }
             }
             if let Ok(mut inf) = svc.item_art_inflight.lock() {
                 for o in &all_origins {
                     inf.remove(o);
                 }
-            }
-            if any_hit {
-                if !new_durable.is_empty() {
-                    svc.persist_item_art_cache(&new_durable);
-                }
-                let next = svc.patch_tx.borrow().wrapping_add(1);
-                let _ = svc.patch_tx.send(next);
             }
         });
     }
@@ -7473,7 +7474,6 @@ impl AppServices {
                     self.0
                         .meta_backfill_running
                         .store(false, std::sync::atomic::Ordering::Release);
-                    self.0.bump_patch();
                 }
             }
             let _meta_backfill_guard = MetaBackfillGuard(Arc::clone(&svc));
@@ -7905,6 +7905,9 @@ impl AppServices {
                     }
                     dirty_since_flush = false;
                     svc.bump_patch();
+                }
+                if chunk_idx + 1 < total_chunks {
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
                 }
             }
             if dirty_since_flush {

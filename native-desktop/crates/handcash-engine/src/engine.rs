@@ -1811,12 +1811,24 @@ impl WalletEngine {
             return Ok(None);
         }
         let store = self.fenced_store(account_id, generation)?;
-        if let Some((kind, bytes)) = store.get_tx_source_bytes(&key)? {
+        let store_read = store.clone();
+        let key_read = key.clone();
+        let local = tokio::task::spawn_blocking(move || store_read.get_tx_source_bytes(&key_read))
+            .await
+            .map_err(|e| EngineError::InvalidParam(format!("hydrate read join error: {e}")))??;
+        if let Some((kind, bytes)) = local {
             return Ok(Some((kind, bytes)));
         }
         match self.fetcher.fetch_raw_tx_direct(&key).await {
             Ok(src) => {
-                let _ = store.upsert_tx_blob(&key, "raw_tx", &src.bytes, now_ms());
+                let store_write = store.clone();
+                let key_write = key.clone();
+                let bytes_write = src.bytes.clone();
+                let ts = now_ms();
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = store_write.upsert_tx_blob(&key_write, "raw_tx", &bytes_write, ts);
+                })
+                .await;
                 Ok(Some(("raw_tx".into(), src.bytes)))
             }
             Err(_) => Ok(None),

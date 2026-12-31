@@ -90,10 +90,67 @@ mod loader {
         static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
         CLIENT.get_or_init(|| {
             reqwest::Client::builder()
-                .timeout(std::time::Duration::from_secs(10))
+                .connect_timeout(std::time::Duration::from_secs(4))
+                .timeout(std::time::Duration::from_secs(8))
                 .build()
                 .expect("artwork http client")
         })
+    }
+
+    fn favicon_http_client() -> &'static reqwest::Client {
+        static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+        CLIENT.get_or_init(|| {
+            reqwest::Client::builder()
+                .connect_timeout(std::time::Duration::from_secs(2))
+                .timeout(std::time::Duration::from_secs(4))
+                .build()
+                .expect("favicon http client")
+        })
+    }
+
+    const MAX_FAILED_CACHE_ENTRIES: usize = 1024;
+    const FAILED_TTL: std::time::Duration = std::time::Duration::from_secs(300);
+
+    static FAILED_CACHE: OnceLock<Mutex<HashMap<CacheKey, std::time::Instant>>> = OnceLock::new();
+    static INFLIGHT: OnceLock<
+        Mutex<HashMap<CacheKey, tokio::sync::broadcast::Sender<Option<DecodedArtwork>>>>,
+    > = OnceLock::new();
+
+    fn failed_cache() -> &'static Mutex<HashMap<CacheKey, std::time::Instant>> {
+        FAILED_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    fn inflight_map() -> &'static Mutex<HashMap<CacheKey, tokio::sync::broadcast::Sender<Option<DecodedArtwork>>>> {
+        INFLIGHT.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    fn is_recently_failed(key: &CacheKey) -> bool {
+        let Ok(mut map) = failed_cache().lock() else {
+            return false;
+        };
+        let Some(&failed_at) = map.get(key) else {
+            return false;
+        };
+        if failed_at.elapsed() < FAILED_TTL {
+            return true;
+        }
+        map.remove(key);
+        false
+    }
+
+    fn record_failed(key: CacheKey) {
+        let Ok(mut map) = failed_cache().lock() else {
+            return;
+        };
+        if !map.contains_key(&key) && map.len() >= MAX_FAILED_CACHE_ENTRIES {
+            map.retain(|_, ts| ts.elapsed() < FAILED_TTL);
+            if map.len() >= MAX_FAILED_CACHE_ENTRIES {
+                if let Some(evict) = map.iter().min_by_key(|(_, ts)| **ts).map(|(k, _)| *k) {
+                    map.remove(&evict);
+                }
+            }
+        }
+        map.insert(key, std::time::Instant::now());
     }
 
     /// Cryptographic SHA-256 cache key over the full URI/data string (`HC-S48-02`).
@@ -112,7 +169,7 @@ mod loader {
         static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
         RT.get_or_init(|| {
             tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(2)
+                .worker_threads(4)
                 .enable_all()
                 .build()
                 .expect("artwork runtime")
@@ -406,7 +463,7 @@ mod loader {
         base.set_query(None);
         base.set_fragment(None);
         let mut candidates: Vec<reqwest::Url> = Vec::new();
-        if let Ok(resp) = http_client().get(base.clone()).send().await {
+        if let Ok(resp) = favicon_http_client().get(base.clone()).send().await {
             if let Ok(mut resp) = resp.error_for_status() {
                 let final_url = resp.url().clone();
                 let mut html_bytes = Vec::new();
@@ -429,7 +486,7 @@ mod loader {
                 }
             }
         }
-        for candidate in candidates {
+        for candidate in candidates.into_iter().take(2) {
             if candidate == *favicon_url {
                 continue;
             }
@@ -446,12 +503,52 @@ mod loader {
             return Some(decoded);
         }
         let key = cache_key(&src, max_dim);
-        static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
-        let _slot = SLOTS.acquire().await.ok()?;
+        if is_recently_failed(&key) {
+            return None;
+        }
+        // Singleflight deduplication: share one decode/fetch across duplicate cards/facepiles.
+        let mut rx_opt = None;
+        let tx_owner = {
+            let mut map = inflight_map().lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = map.get(&key) {
+                rx_opt = Some(existing.subscribe());
+                None
+            } else {
+                let (tx, _) = tokio::sync::broadcast::channel(1);
+                map.insert(key, tx.clone());
+                Some(tx)
+            }
+        };
+        if let Some(mut rx) = rx_opt {
+            return rx.recv().await.ok().flatten();
+        }
+        struct InflightGuard(CacheKey);
+        impl Drop for InflightGuard {
+            fn drop(&mut self) {
+                if let Ok(mut map) = inflight_map().lock() {
+                    map.remove(&self.0);
+                }
+            }
+        }
+        let _inflight_guard = InflightGuard(key);
+
+        let is_data_uri = src.starts_with("data:image/");
+        // Separate local in-memory base64 decoding from slow network fetches so hanging
+        // remote icons/favicons can never stall local collectable artwork.
+        static LOCAL_DECODE_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
+        static NET_FETCH_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(6);
+        let _slot = if is_data_uri {
+            LOCAL_DECODE_SLOTS.acquire().await.ok()?
+        } else {
+            NET_FETCH_SLOTS.acquire().await.ok()?
+        };
         if let Some(decoded) = get_cached_meta(&src, max_dim) {
+            if let Some(tx) = tx_owner {
+                let _ = tx.send(Some(decoded.clone()));
+            }
             return Some(decoded);
         }
-        let decoded = if src.starts_with("data:image/") {
+        let decoded_opt = if is_data_uri {
             let src_bg = Arc::clone(&src);
             tokio::task::spawn_blocking(move || {
                 let (head, body) = src_bg.split_once(',')?;
@@ -462,22 +559,35 @@ mod loader {
                 decode_capped_meta(&bytes, max_dim)
             })
             .await
-            .ok()??
-        } else {
-            let url = reqwest::Url::parse(&src).ok()?;
+            .ok()
+            .flatten()
+        } else if let Ok(url) = reqwest::Url::parse(&src) {
             if !is_allowed_artwork_url(&url) {
-                return None;
+                None
+            } else {
+                match fetch_and_decode(url.clone(), max_dim).await {
+                    Some(decoded) => Some(decoded),
+                    None if url.path() == "/favicon.ico" => fetch_favicon_fallback(&url, max_dim).await,
+                    None => None,
+                }
             }
-            match fetch_and_decode(url.clone(), max_dim).await {
-                Some(decoded) => decoded,
-                None if url.path() == "/favicon.ico" => fetch_favicon_fallback(&url, max_dim).await?,
-                None => return None,
-            }
+        } else {
+            None
         };
-        if let Ok(mut state) = cache().lock() {
-            insert_decoded_lru(&mut state, key, decoded.clone());
+        if let Some(ref decoded) = decoded_opt {
+            if let Ok(mut state) = cache().lock() {
+                insert_decoded_lru(&mut state, key, decoded.clone());
+            }
+            if let Ok(mut failed) = failed_cache().lock() {
+                failed.remove(&key);
+            }
+        } else {
+            record_failed(key);
         }
-        Some(decoded)
+        if let Some(tx) = tx_owner {
+            let _ = tx.send(decoded_opt.clone());
+        }
+        decoded_opt
     }
 }
 

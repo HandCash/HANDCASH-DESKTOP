@@ -521,12 +521,12 @@ html:not(:is(.platform-mobile, .layout-compact)) .titlebar-end > .status-pill .s
 }
 
 html:is(.platform-mobile, .layout-compact) .titlebar-end > .status-pill {
-  max-width: min(5.5rem, calc(100vw - 12.5rem));
+  max-width: min(7.5rem, calc(100vw - 11.5rem));
   height: 34px;
   min-height: 34px;
   max-height: 34px;
-  padding: 0 8px;
-  gap: 4px;
+  padding: 0 10px;
+  gap: 6px;
   font-size: var(--hc-text-xs);
   align-items: center;
   box-sizing: border-box;
