@@ -179,7 +179,7 @@ export interface DevWalletOptions {
   enableMessageboxLookup?: boolean;
   headers?: BlockHeader[];
   allowUnverifiedTestHeaders?: boolean;
-  cryptoBackend?: 'auto' | 'wasm' | 'node';
+  cryptoBackend?: 'auto' | 'wasm' | 'node' | { kind: string; deriveIdentity: (...args: any[]) => any; [key: string]: any };
   fetch?: typeof globalThis.fetch;
 }
 
@@ -286,6 +286,8 @@ export class PostgresWalletStore implements WalletStore {
   close: WalletStore['close'];
 }
 
+export function initWasmBackend(wasmModuleOrBytes?: WebAssembly.Module | ArrayBuffer | Uint8Array | { module: WebAssembly.Module | ArrayBuffer | Uint8Array }): any;
+export function loadCryptoBackend(mode?: 'auto' | 'wasm' | 'node' | { kind: string; deriveIdentity: (...args: any[]) => any; [key: string]: any }): any;
 export function arcadeBroadcaster(opts?: { url?: string; testnet?: boolean; apiKey?: string; timeoutMs?: number; name?: string; fetch?: typeof globalThis.fetch }): Broadcaster;
 export function bitailsBroadcaster(opts?: { url?: string; timeoutMs?: number; name?: string; fetch?: typeof globalThis.fetch }): Broadcaster;
 export function wocBroadcaster(opts?: { url?: string; testnet?: boolean; timeoutMs?: number; name?: string; fetch?: typeof globalThis.fetch }): Broadcaster;

@@ -7,6 +7,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
 import { DevWalletError, ErrorCode } from '../errors.mjs';
+import { createWasmBackend } from './wasm-adapter.mjs';
 import {
   BRC29_PROTOCOL,
   BRC104_AUTH_VERSION,
@@ -34,62 +35,7 @@ import {
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const WASM_ENTRY = path.resolve(__dirname, '../../wasm/handcash_dev_wallet_wasm.js');
 
-function unwrapWasmEnvelope(rawJson) {
-  const parsed = JSON.parse(rawJson);
-  if (!parsed.ok) {
-    throw new DevWalletError(
-      parsed.error?.code || ErrorCode.SPV_VERIFICATION_FAILED,
-      parsed.error?.message || 'WASM call failed',
-    );
-  }
-  return parsed.data;
-}
-
-function createWasmBackend(wasm) {
-  return {
-    kind: 'wasm',
-    deriveIdentity(privateKey, network = 'mainnet') {
-      return unwrapWasmEnvelope(wasm.derive_identity_key_json(JSON.stringify({ privateKey, network })));
-    },
-    deriveBrc29PaymentScript(req) {
-      return unwrapWasmEnvelope(wasm.derive_brc29_payment_script_json(JSON.stringify(req)));
-    },
-    verifyBeefSpv(req) {
-      return unwrapWasmEnvelope(wasm.verify_beef_spv_json(JSON.stringify(req)));
-    },
-    verifyIncomingPayment(req) {
-      return unwrapWasmEnvelope(wasm.verify_incoming_payment_json(JSON.stringify(req)));
-    },
-    buildBrc29Payout(req) {
-      return unwrapWasmEnvelope(wasm.build_brc29_payout_json(JSON.stringify(req)));
-    },
-    encryptPeerPay(req) {
-      return unwrapWasmEnvelope(wasm.encrypt_peerpay_message_json(JSON.stringify(req)));
-    },
-    decryptPeerPay(req) {
-      const payload = typeof req.payload === 'string' ? req.payload : JSON.stringify(req.payload);
-      return unwrapWasmEnvelope(wasm.decrypt_peerpay_message_json(JSON.stringify({ ...req, payload })));
-    },
-    deterministicPeerPayMessageId(req) {
-      return unwrapWasmEnvelope(wasm.deterministic_peerpay_message_id_json(JSON.stringify(req))).messageId;
-    },
-    verifyBrc103InitialResponse(req) {
-      return unwrapWasmEnvelope(wasm.verify_brc103_initial_response_json(JSON.stringify(req)));
-    },
-    signBrc104Request(req) {
-      return unwrapWasmEnvelope(wasm.sign_brc104_request_json(JSON.stringify(req))).headers;
-    },
-    buildBrc33AuthHeaders(req) {
-      return unwrapWasmEnvelope(wasm.build_brc33_auth_headers_json(JSON.stringify(req))).headers;
-    },
-    defaultCheckpoints(network = 'mainnet') {
-      return unwrapWasmEnvelope(wasm.default_checkpoints_json(network));
-    },
-    generateSampleBeefFixtures() {
-      return unwrapWasmEnvelope(wasm.generate_sample_beef_fixtures_json());
-    },
-  };
-}
+export { createWasmBackend } from './wasm-adapter.mjs';
 
 function writeBrc104VarInt(value) {
   if (value < 0) {
@@ -438,6 +384,9 @@ export function createNodeBackend() {
 }
 
 export function loadCryptoBackend(mode = 'auto') {
+  if (mode && typeof mode === 'object' && typeof mode.deriveIdentity === 'function') {
+    return mode;
+  }
   if (mode === 'node') return createNodeBackend();
   if (fs.existsSync(WASM_ENTRY)) {
     const req = createRequire(import.meta.url);

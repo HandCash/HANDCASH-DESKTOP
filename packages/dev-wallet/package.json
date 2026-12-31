@@ -12,7 +12,17 @@
   "exports": {
     ".": {
       "types": "./types/index.d.ts",
+      "workerd": "./src/workers.mjs",
+      "worker": "./src/workers.mjs",
       "import": "./src/index.mjs"
+    },
+    "./workers": {
+      "types": "./types/index.d.ts",
+      "import": "./src/workers.mjs"
+    },
+    "./edge": {
+      "types": "./types/index.d.ts",
+      "import": "./src/workers.mjs"
     },
     "./fixtures": {
       "types": "./types/index.d.ts",
@@ -35,6 +45,7 @@
     "src/",
     "types/",
     "wasm/",
+    "wasm-web/",
     "CHANGELOG.md",
     "README.md"
   ],

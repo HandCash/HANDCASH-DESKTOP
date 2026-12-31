@@ -2,7 +2,7 @@
 // PeerPay (`payment_inbox`) BRC-33 messagebox delivery, BRC-103/104 mutual auth,
 // BRC-2 `[1, "messagebox"]` encryption, and wallet-signed `payment_receipts` verification.
 
-import crypto from 'node:crypto';
+import { randomBase64, randomHex } from './crypto/random.mjs';
 import { DevWalletError, ErrorCode } from './errors.mjs';
 import { BRC104_AUTH_VERSION, KeyDeriver, bytesToHex, hexToBytes } from './crypto/secp256k1.mjs';
 
@@ -143,7 +143,7 @@ export class MessageboxClient {
     if (cached && Date.now() - cached.checkedAtMs < 15 * 60_000) {
       return cached;
     }
-    const clientNonce = crypto.randomBytes(32).toString('base64');
+    const clientNonce = randomBase64(32);
     const id = this.backend.deriveIdentity(privateKey);
     try {
       const res = await this.fetch(`${origin}/.well-known/auth`, {
@@ -187,8 +187,8 @@ export class MessageboxClient {
     const auth = await this.#resolveAuth(privateKey, baseUrl);
     let headers = { 'Content-Type': 'application/json', Accept: 'application/json' };
     if (auth.mode === 'brc104') {
-      const requestNonce = crypto.randomBytes(32).toString('base64');
-      const requestIdBase64 = crypto.randomBytes(32).toString('base64');
+      const requestNonce = randomBase64(32);
+      const requestIdBase64 = randomBase64(32);
       const authHeaders = this.backend.signBrc104Request({
         privateKey,
         peerIdentityKey: auth.session.peerIdentityKey,
@@ -208,7 +208,7 @@ export class MessageboxClient {
         method,
         messageBox,
         timestampMs: Date.now(),
-        nonceHex: crypto.randomBytes(16).toString('hex'),
+        nonceHex: randomHex(16),
       });
       headers = { ...headers, ...legacyHeaders };
     }

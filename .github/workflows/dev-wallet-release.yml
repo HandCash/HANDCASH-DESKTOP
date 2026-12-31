@@ -39,7 +39,7 @@ jobs:
         working-directory: native-desktop/crates/handcash-dev-wallet-wasm
         run: cargo test
 
-      - name: Build WASM bundle for Node 22
+      - name: Build WASM bundles (Node 22 + Web/Workers)
         run: bash scripts/build-dev-wallet-wasm.sh
 
       - name: Run @handcash/dev-wallet tests (WASM + Node backends)
