@@ -468,6 +468,21 @@ pub fn Dashboard(
     } else {
         None
     };
+    let compact_nav_cta_attr = if let Some(ref modal) = pending_perm {
+        let view = match modal {
+            crate::brc100_native::PendingPermissionModal::Connect(v) => v,
+            crate::brc100_native::PendingPermissionModal::Action(v) => v,
+        };
+        perm_nav_bridge
+            .read()
+            .dock
+            .as_ref()
+            .filter(|d| d.request_id == view.id)
+            .map(|d| d.cta)
+            .unwrap_or(Some("primary"))
+    } else {
+        active_dock.as_ref().and_then(|spec| spec.default_cta_attr())
+    };
     let active_filter_count = activity_filters.read().active_count();
 
     let is_taking_viewed = taking_viewed.load(Ordering::Relaxed);
@@ -1750,21 +1765,7 @@ pub fn Dashboard(
                             class: "wallet-nav-bar",
                             aria_label: if pending_perm.is_some() { "Permission decision" } else if active_dock.is_some() { "Wallet action" } else { "Wallet sections" },
                             "data-permission": if pending_perm.is_some() || active_dock.is_some() { Some("") } else { None },
-                            "data-cta": if let Some(ref modal) = pending_perm {
-                                let view = match modal {
-                                    crate::brc100_native::PendingPermissionModal::Connect(v) => v,
-                                    crate::brc100_native::PendingPermissionModal::Action(v) => v,
-                                };
-                                perm_nav_bridge
-                                    .read()
-                                    .dock
-                                    .as_ref()
-                                    .filter(|d| d.request_id == view.id)
-                                    .map(|d| d.cta)
-                                    .unwrap_or(Some("primary"))
-                            } else {
-                                active_dock.as_ref().and_then(|spec| spec.default_cta_attr())
-                            },
+                            "data-cta": compact_nav_cta_attr,
                             div {
                                 class: "wallet-nav-bar-track",
                                 role: if pending_perm.is_some() || active_dock.is_some() { "group" } else { "tablist" },
