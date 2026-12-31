@@ -141,7 +141,7 @@ pub fn activity_network_label(row: &ActivityRow, meta: Option<&ActivityDisplayMe
 pub fn activity_row_subtitle(row: &ActivityRow, meta: Option<&ActivityDisplayMeta>) -> Option<String> {
     let network = activity_network_label(row, meta);
     let is_item = meta.is_some_and(|m| m.is_item);
-    let event = is_event(row) && !is_item;
+    let event = crate::activity_display::is_event_row(row, meta);
     let failed = is_failed(row);
     let state = activity_lifecycle_state(row, meta);
     let detail: Option<String> = if state == "invalidated" {
@@ -178,9 +178,10 @@ pub fn activity_row_subtitle(row: &ActivityRow, meta: Option<&ActivityDisplayMet
     }
 }
 
-/// A wallet event (connect, approve, …) moves no money.
+/// A wallet event (connect, approve, BRC-100 method, …).
+#[allow(dead_code)]
 fn is_event(row: &ActivityRow) -> bool {
-    row.satoshis == 0 && !is_spent(row)
+    crate::activity_display::is_event_method(&row.kind) || (row.satoshis == 0 && !is_spent(row))
 }
 
 /// TS `HistoryActionMarkBadge` (overlay size: glyph 9px).
@@ -853,7 +854,7 @@ pub fn activity_row_title(row: &ActivityRow, meta: Option<&ActivityDisplayMeta>)
     let pending = is_pending(row);
     let is_item = meta.is_some_and(|m| m.is_item);
     let is_token = meta.is_some_and(|m| m.is_token);
-    let event = is_event(row) && !is_item;
+    let event = crate::activity_display::is_event_row(row, meta);
     let is_burn = crate::activity_display::is_burn_activity(row, meta);
     let is_mint = method.contains("mint") || method.contains("issue");
     let item_subject_name = || -> Option<String> {
@@ -1179,7 +1180,7 @@ pub fn signed_amount_label(
     }
     let is_item = meta.is_some_and(|m| m.is_item);
     let is_token = meta.is_some_and(|m| m.is_token);
-    if is_event(row) && !is_item {
+    if crate::activity_display::is_event_row(row, meta) {
         return event_amount_label(row, meta);
     }
     if is_token {

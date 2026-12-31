@@ -1354,7 +1354,7 @@ impl PaymentFilters {
                 dir == "in" || dir == "incoming" || dir == "earned" || row.satoshis > 0
             }
             PaymentKindFilter::Event => {
-                kind == "event"
+                crate::activity_display::is_event_method(&kind)
                     || (row.satoshis == 0
                         && dir != "out"
                         && dir != "outgoing"

@@ -27,8 +27,94 @@ fn is_pending(row: &ActivityRow) -> bool {
     s.contains("pending") || s.contains("unconfirmed") || s.contains("unproven")
 }
 
-fn is_event(row: &ActivityRow) -> bool {
+/// True when a method/kind name identifies a wallet or BRC-100 action/event
+/// rather than a direct BSV/item/token value transfer.
+pub fn is_event_method(method_or_kind: &str) -> bool {
+    let raw = method_or_kind.trim().to_ascii_lowercase();
+    let method = raw.strip_prefix("solana:").unwrap_or(&raw);
+    matches!(
+        method,
+        "event"
+            | "utxo-heal"
+            | "connect"
+            | "approve"
+            | "connect-deny"
+            | "deny"
+            | "disconnect"
+            | "device-removed"
+            | "device-added"
+            | "add-friend"
+            | "forget-collectable"
+            | "index-install"
+            | "index-sync"
+            | "createaction"
+            | "signaction"
+            | "abortaction"
+            | "internalizeaction"
+            | "createsignature"
+            | "verifysignature"
+            | "signmessage"
+            | "createhmac"
+            | "verifyhmac"
+            | "encrypt"
+            | "decrypt"
+            | "acquirecertificate"
+            | "provecertificate"
+            | "relinquishcertificate"
+            | "createadminidentityproof"
+            | "revealcounterpartykeylinkage"
+            | "revealspecifickeylinkage"
+            | "listoutputs"
+            | "relinquishoutput"
+            | "listactions"
+            | "listcertificates"
+            | "listcoins"
+            | "listltcdeposits"
+            | "listarcusd"
+            | "getbalance"
+            | "discoverbyidentitykey"
+            | "discoverbyattributes"
+            | "clearclaimedcloudhandle"
+            | "claimcloudhandle"
+            | "issuehandle"
+            | "getpublickey"
+            | "isauthenticated"
+            | "waitforauthentication"
+            | "getnetwork"
+            | "getversion"
+            | "getheight"
+            | "getheaderforheight"
+            | "market-list"
+            | "direct-offer-list"
+            | "market-cancel"
+            | "direct-offer-cancel"
+            | "createcancelmarketlistingadvert"
+            | "canceldirectoffer"
+            | "createdirectoffer"
+            | "createmarketpurchaseintent"
+    )
+}
+
+/// True when an Activity row should render as a wallet/BRC-100 action rather
+/// than a plain coin transfer — including method rows merged with a txid or
+/// carrying a fee / `out` direction.
+pub fn is_event_row(row: &ActivityRow, meta: Option<&ActivityDisplayMeta>) -> bool {
+    if meta.is_some_and(|m| m.is_item || m.is_token) {
+        return false;
+    }
+    if let Some(method) = meta.and_then(|m| m.method.as_deref()) {
+        if is_event_method(method) {
+            return true;
+        }
+    }
+    if is_event_method(&row.kind) {
+        return true;
+    }
     row.satoshis == 0 && !is_spent(row)
+}
+
+fn is_event(row: &ActivityRow) -> bool {
+    is_event_method(&row.kind) || (row.satoshis == 0 && !is_spent(row))
 }
 
 fn starts_with_burn_verb(text: &str) -> bool {
@@ -311,7 +397,7 @@ pub fn action_mark(row: &ActivityRow, meta: Option<&ActivityDisplayMeta>) -> Opt
         "market-purchase" | "market-purchase-receive" | "direct-offer-buy" => Some("purchase"),
         _ => None,
     };
-    if named.is_none() && is_event(row) && !meta.is_some_and(|m| m.is_item) {
+    if named.is_none() && is_event_row(row, meta) {
         return None;
     }
     if is_failed(row) {
@@ -470,7 +556,7 @@ pub fn activity_network_label(row: &ActivityRow, meta: Option<&ActivityDisplayMe
 pub fn activity_row_subtitle(row: &ActivityRow, meta: Option<&ActivityDisplayMeta>) -> Option<String> {
     let network = activity_network_label(row, meta);
     let is_item = meta.is_some_and(|m| m.is_item);
-    let event = is_event(row) && !is_item;
+    let event = is_event_row(row, meta);
     let failed = is_failed(row);
     let state = activity_lifecycle_state(row, meta);
     let detail: Option<String> = if state == "invalidated" {
@@ -948,7 +1034,7 @@ pub fn activity_row_title(row: &ActivityRow, meta: Option<&ActivityDisplayMeta>)
     let pending = is_pending(row);
     let is_item = meta.is_some_and(|m| m.is_item);
     let is_token = meta.is_some_and(|m| m.is_token);
-    let event = is_event(row) && !is_item;
+    let event = is_event_row(row, meta);
     let is_burn = is_burn_activity(row, meta);
     let is_mint = method.contains("mint") || method.contains("issue");
     let item_subject_name = || -> Option<String> {
@@ -1274,7 +1360,7 @@ pub fn signed_amount_label(
     }
     let is_item = meta.is_some_and(|m| m.is_item);
     let is_token = meta.is_some_and(|m| m.is_token);
-    if is_event(row) && !is_item {
+    if is_event_row(row, meta) {
         return event_amount_label(row, meta);
     }
     if is_token {

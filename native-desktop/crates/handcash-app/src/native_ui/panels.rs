@@ -323,6 +323,107 @@ pub fn read_bnt_holdings(vm: &DashboardViewModel<'_>) -> Vec<BntHoldingSummary> 
 // Collectables (multi-select, send, burn) + BNT Shelf
 // ---------------------------------------------------------------------------
 
+struct PanelCollectablesCacheEntry {
+    items_arc: std::sync::Arc<Vec<handcash_storage::ItemCardRow>>,
+    items_total: u64,
+    meta_arc: std::sync::Arc<HashMap<String, crate::state::ItemDisplayMeta>>,
+    art_arc: std::sync::Arc<HashMap<String, std::sync::Arc<str>>>,
+    query: String,
+    unscanned_count: u64,
+    filtered_empty: bool,
+    grouped: std::sync::Arc<handcash_engine::collectables::Grouped>,
+    by_outpoint: std::sync::Arc<HashMap<String, usize>>,
+}
+
+static PANEL_COLLECTABLES_CACHE:
+    std::sync::OnceLock<std::sync::Mutex<Option<PanelCollectablesCacheEntry>>> =
+    std::sync::OnceLock::new();
+
+fn cached_panel_collectables(
+    snap: &crate::state::WalletSnapshot,
+    q: &str,
+) -> (
+    u64,
+    bool,
+    std::sync::Arc<handcash_engine::collectables::Grouped>,
+    std::sync::Arc<HashMap<String, usize>>,
+) {
+    let lock = PANEL_COLLECTABLES_CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(guard) = lock.lock() {
+        if let Some(e) = guard.as_ref() {
+            if std::sync::Arc::ptr_eq(&e.items_arc, &snap.items)
+                && e.items_total == snap.items_total
+                && std::sync::Arc::ptr_eq(&e.meta_arc, &snap.item_meta)
+                && std::sync::Arc::ptr_eq(&e.art_arc, &snap.item_art)
+                && e.query == q
+            {
+                return (
+                    e.unscanned_count,
+                    e.filtered_empty,
+                    std::sync::Arc::clone(&e.grouped),
+                    std::sync::Arc::clone(&e.by_outpoint),
+                );
+            }
+        }
+    }
+
+    let unscanned_count = crate::ui_helpers::pending_scan_count_for_snapshot(snap);
+    let mut by_outpoint = HashMap::new();
+    let mut projected = Vec::new();
+    for (idx, it) in snap.items.iter().enumerate() {
+        if !crate::ui_helpers::is_item_ready_for_display(it, snap) {
+            continue;
+        }
+        if !q.is_empty() && !it.name.to_ascii_lowercase().contains(q) {
+            continue;
+        }
+        by_outpoint.insert(it.outpoint.clone(), idx);
+        let meta = snap.item_meta.get(&it.outpoint);
+        projected.push(handcash_engine::collectables::Item {
+            outpoint: it.outpoint.clone(),
+            origin: it.origin_outpoint.clone(),
+            name: it.name.clone(),
+            issuer: it.issuer_key.clone().unwrap_or_default(),
+            issuer_attested: meta.is_some_and(|m| m.issuer_attested),
+            bap_id: meta.and_then(|m| m.bap_id.clone()).unwrap_or_default(),
+            collection_id: meta
+                .and_then(|m| m.collection_id.clone())
+                .unwrap_or_default(),
+            app: meta.and_then(|m| m.app.clone()).unwrap_or_default(),
+            signer: meta.and_then(|m| m.signer.clone()).unwrap_or_default(),
+            proven: crate::ui_helpers::authenticity_display(&it.authenticity_status).1 == "brc150",
+            ..handcash_engine::collectables::Item::default()
+        });
+    }
+    let filtered_empty = projected.is_empty();
+    let grouped = std::sync::Arc::new(if filtered_empty {
+        handcash_engine::collectables::Grouped {
+            issuers: Vec::new(),
+            ungrouped: Vec::new(),
+            ungrouped_bnt: Vec::new(),
+        }
+    } else {
+        handcash_engine::collectables::group(&projected, &[])
+    });
+    let by_outpoint = std::sync::Arc::new(by_outpoint);
+
+    if let Ok(mut guard) = lock.lock() {
+        *guard = Some(PanelCollectablesCacheEntry {
+            items_arc: std::sync::Arc::clone(&snap.items),
+            items_total: snap.items_total,
+            meta_arc: std::sync::Arc::clone(&snap.item_meta),
+            art_arc: std::sync::Arc::clone(&snap.item_art),
+            query: q.to_string(),
+            unscanned_count,
+            filtered_empty,
+            grouped: std::sync::Arc::clone(&grouped),
+            by_outpoint: std::sync::Arc::clone(&by_outpoint),
+        });
+    }
+
+    (unscanned_count, filtered_empty, grouped, by_outpoint)
+}
+
 pub fn project_collectables_section(
     builder: &mut TreeBuilder<'_>,
     panel: NodeId,
@@ -331,14 +432,8 @@ pub fn project_collectables_section(
 ) {
     let st = vm.collectables;
     let q = st.search.trim().to_ascii_lowercase();
-    let unscanned_count = crate::ui_helpers::pending_scan_count_for_snapshot(vm.snap);
-    let filtered: Vec<_> = vm
-        .snap
-        .items
-        .iter()
-        .filter(|it| crate::ui_helpers::is_item_ready_for_display(it, vm.snap))
-        .filter(|it| q.is_empty() || it.name.to_ascii_lowercase().contains(&q))
-        .collect();
+    let (unscanned_count, filtered_empty, grouped, by_outpoint) =
+        cached_panel_collectables(vm.snap, &q);
 
     builder
         .div(panel)
@@ -415,7 +510,7 @@ pub fn project_collectables_section(
             });
     }
 
-    if filtered.is_empty() {
+    if filtered_empty {
         builder
             .p(panel)
             .class("empty-state")
@@ -430,39 +525,16 @@ pub fn project_collectables_section(
                 "No collectables match that search.".to_string()
             });
     } else {
-        let by_outpoint: HashMap<&str, &&handcash_storage::ItemCardRow> = filtered
-            .iter()
-            .map(|it| (it.outpoint.as_str(), it))
-            .collect();
-        let projected: Vec<handcash_engine::collectables::Item> = filtered
-            .iter()
-            .map(|it| {
-                let meta = vm.snap.item_meta.get(&it.outpoint);
-                handcash_engine::collectables::Item {
-                    outpoint: it.outpoint.clone(),
-                    origin: it.origin_outpoint.clone(),
-                    name: it.name.clone(),
-                    issuer: it.issuer_key.clone().unwrap_or_default(),
-                    issuer_attested: meta.is_some_and(|m| m.issuer_attested),
-                    bap_id: meta.and_then(|m| m.bap_id.clone()).unwrap_or_default(),
-                    collection_id: meta
-                        .and_then(|m| m.collection_id.clone())
-                        .unwrap_or_default(),
-                    app: meta.and_then(|m| m.app.clone()).unwrap_or_default(),
-                    signer: meta.and_then(|m| m.signer.clone()).unwrap_or_default(),
-                    proven: crate::ui_helpers::authenticity_display(&it.authenticity_status).1 == "brc150",
-                    ..handcash_engine::collectables::Item::default()
-                }
-            })
-            .collect();
-        let grouped = handcash_engine::collectables::group(&projected, &[]);
         let render_item_grid = |b: &mut TreeBuilder<'_>, parent: NodeId, outpoints: &[String], actions: &mut ActionRegistry| {
             b.div(parent)
                 .class("collection-grid collectables-grid")
                 .inline_style("display:grid;grid-template-columns:repeat(auto-fill, minmax(136px, 1fr));gap:10px;width:100%;min-width:0;box-sizing:border-box;")
                 .children(|b, list| {
                     for op in outpoints.iter().take(40) {
-                        let Some(item) = by_outpoint.get(op.as_str()) else {
+                        let Some(&idx) = by_outpoint.get(op.as_str()) else {
+                            continue;
+                        };
+                        let Some(item) = vm.snap.items.get(idx) else {
                             continue;
                         };
                         let is_sel = st.selected.contains(&item.outpoint);

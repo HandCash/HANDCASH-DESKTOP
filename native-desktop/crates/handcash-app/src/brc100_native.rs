@@ -9766,10 +9766,12 @@ mod brc100_extended_tests {
         assert!(!w1.join().unwrap().approved);
         assert!(!w2.join().unwrap().approved);
 
+        let v3_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         let view3 = loop {
             if let Some(PendingPermissionModal::Action(v)) = current_pending_permission() {
                 break v;
             }
+            assert!(std::time::Instant::now() < v3_deadline, "queued action prompt not published");
             std::thread::sleep(std::time::Duration::from_millis(5));
         };
         assert!(*perm_rx.borrow() > rev_before);
@@ -9788,8 +9790,10 @@ mod brc100_extended_tests {
 
         let s1 = Arc::clone(&svc);
         let req1 = std::thread::spawn(move || request_consent(&s1, "https://test.example", "encrypt", &json!({}), true));
+        let v1_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         let view1 = loop {
             if let Some(PendingPermissionModal::Action(view)) = current_pending_permission() { break view; }
+            assert!(std::time::Instant::now() < v1_deadline, "first action prompt not published");
             std::thread::sleep(std::time::Duration::from_millis(5));
         };
         assert_eq!(view1.title, "Encrypt data");
@@ -9804,10 +9808,12 @@ mod brc100_extended_tests {
         assert!(!req1.join().unwrap().approved);
         assert!(!resolve_pending_permission(view1.id, true));
 
+        let v2_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         let view2 = loop {
             if let Some(PendingPermissionModal::Action(view)) = current_pending_permission() {
                 if view.id != view1.id { break view; }
             }
+            assert!(std::time::Instant::now() < v2_deadline, "second action prompt not published");
             std::thread::sleep(std::time::Duration::from_millis(5));
         };
         assert_eq!(view2.title, "Decrypt data");
@@ -9826,8 +9832,10 @@ mod brc100_extended_tests {
         let connect_worker = std::thread::spawn(move || {
             super::handle_brc100_request(&s3, "POST", "/waitForAuthentication", &h3, "{}")
         });
+        let c_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         let connect_id = loop {
             if let Some(PendingPermissionModal::Connect(view)) = current_pending_permission() { break view.id; }
+            assert!(std::time::Instant::now() < c_deadline, "connect prompt not published");
             std::thread::sleep(std::time::Duration::from_millis(5));
         };
         set_pending_grant_duration(connect_id, "week".into());
@@ -10633,6 +10641,7 @@ mod brc100_extended_tests {
 
     #[test]
     fn brc100_list_outputs_internalize_bnt_and_1sat_activity_parity() {
+        let _perm_lock = lock_pending_permissions_for_test();
         use handcash_bitcoin::beef::Beef;
         use handcash_bitcoin::signer::p2pkh_locking_script_from_pubkey;
         use handcash_bitcoin::tx::{Transaction, TxInput, TxOutput};
@@ -10867,6 +10876,7 @@ mod brc100_extended_tests {
 
     #[test]
     fn brc100_countersigned_ipt_dispatch_and_token_activity_icon_image() {
+        let _perm_lock = lock_pending_permissions_for_test();
         let dir = std::env::temp_dir().join(format!(
             "hc-brc100-ipt-{}",
             std::time::SystemTime::now()
@@ -10971,6 +10981,7 @@ mod brc100_extended_tests {
 
     #[test]
     fn brc100_market_list_verify_and_buy_roundtrip() {
+        let _perm_lock = lock_pending_permissions_for_test();
         let dir = std::env::temp_dir().join(format!(
             "hc-brc100-market-{}",
             std::time::SystemTime::now()
@@ -11663,12 +11674,14 @@ mod brc100_extended_tests {
         let worker = std::thread::spawn(move || {
             super::dispatch_brc100_request(&s_worker, "POST", "/completeHandCashImport", &h_worker, &b_worker)
         });
+        let p_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         let prompt_id = loop {
             if let Some(PendingPermissionModal::Action(v)) = current_pending_permission() {
                 assert_eq!(v.method, "completeHandCashImport");
                 assert_eq!(pending_import_reviews().len(), 1);
                 break v.id;
             }
+            assert!(std::time::Instant::now() < p_deadline && !worker.is_finished(), "completeHandCashImport review prompt not published");
             std::thread::sleep(std::time::Duration::from_millis(5));
         };
         assert!(resolve_pending_permission(prompt_id, true));
@@ -11761,8 +11774,10 @@ mod brc100_extended_tests {
         let s2 = Arc::clone(&svc);
         let h2 = headers.clone();
         let w2 = std::thread::spawn(move || super::dispatch_brc100_request(&s2, "POST", "/completeHandCashImport", &h2, &body2));
+        let d2 = std::time::Instant::now() + std::time::Duration::from_secs(5);
         let pid2 = loop {
             if let Some(PendingPermissionModal::Action(v)) = current_pending_permission() { break v.id; }
+            assert!(std::time::Instant::now() < d2 && !w2.is_finished(), "packet_f deny prompt not published");
             std::thread::sleep(std::time::Duration::from_millis(5));
         };
         assert!(resolve_pending_permission(pid2, false));
@@ -11778,10 +11793,12 @@ mod brc100_extended_tests {
         let s3 = Arc::clone(&svc);
         let h3 = headers.clone();
         let w3 = std::thread::spawn(move || super::dispatch_brc100_request(&s3, "POST", "/completeHandCashImport", &h3, &body3));
+        let d3 = std::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {
             if let Some(PendingPermissionModal::Action(v)) = current_pending_permission() {
                 if v.method == "completeHandCashImport" { break; }
             }
+            assert!(std::time::Instant::now() < d3 && !w3.is_finished(), "packet_f revoke prompt not published");
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         revoke_pending_handcash_imports(Some("https://handcash.io"));
@@ -11886,10 +11903,12 @@ mod brc100_extended_tests {
         let worker = std::thread::spawn(move || {
             super::dispatch_brc100_request(&s_worker, "POST", "/completeHandCashImport", &h_worker, &body)
         });
+        let p_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         let pid = loop {
             if let Some(PendingPermissionModal::Action(v)) = current_pending_permission() {
                 if v.method == "completeHandCashImport" { break v.id; }
             }
+            assert!(std::time::Instant::now() < p_deadline && !worker.is_finished(), "completeHandCashImport profile prompt not published");
             std::thread::sleep(std::time::Duration::from_millis(5));
         };
         assert!(resolve_pending_permission(pid, true));
@@ -12025,6 +12044,7 @@ mod brc100_extended_tests {
 
     #[test]
     fn create_admin_identity_proof_enforces_origin_challenge_and_verifiable_signature() {
+        let _perm_lock = lock_pending_permissions_for_test();
         use std::time::{SystemTime, UNIX_EPOCH};
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
         let dir = std::env::temp_dir().join(format!("hc-brc100-admin-proof-{nanos}"));
@@ -12106,6 +12126,7 @@ mod brc100_extended_tests {
 
     #[test]
     fn create_admin_request_signature_enforces_origin_scope_path_and_verifies_round_trip() {
+        let _perm_lock = lock_pending_permissions_for_test();
         use std::time::{SystemTime, UNIX_EPOCH};
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
         let dir = std::env::temp_dir().join(format!("hc-brc100-admin-req-sig-{nanos}"));
@@ -12408,6 +12429,7 @@ mod brc100_extended_tests {
                 &cp_w,
             )
         });
+        let p_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         let pid = loop {
             if let Some(PendingPermissionModal::Action(v)) = current_pending_permission() {
                 if v.method == "issueHandle" {
@@ -12415,6 +12437,7 @@ mod brc100_extended_tests {
                     break v.id;
                 }
             }
+            assert!(std::time::Instant::now() < p_deadline && !worker.is_finished(), "issueHandle prompt not published");
             std::thread::sleep(std::time::Duration::from_millis(5));
         };
         assert!(resolve_pending_permission(pid, true));
@@ -12443,10 +12466,12 @@ mod brc100_extended_tests {
                 &cp_w2,
             )
         });
+        let p2_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         let pid2 = loop {
             if let Some(PendingPermissionModal::Action(v)) = current_pending_permission() {
                 if v.method == "issueHandle" { break v.id; }
             }
+            assert!(std::time::Instant::now() < p2_deadline && !worker2.is_finished(), "issueHandle taken prompt not published");
             std::thread::sleep(std::time::Duration::from_millis(5));
         };
         assert!(resolve_pending_permission(pid2, true));
@@ -12466,6 +12491,7 @@ mod brc100_extended_tests {
 
     #[test]
     fn brc100_claim_cloud_handle_legacy_proof_and_guards() {
+        let _perm_lock = lock_pending_permissions_for_test();
         use std::io::{Read, Write};
         use std::net::TcpListener;
         let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
@@ -12585,6 +12611,7 @@ mod brc100_extended_tests {
 
     #[test]
     fn claimed_handle_iptnft_is_verified_persisted_and_preserved_without_ef_blobs() {
+        let _perm_lock = lock_pending_permissions_for_test();
         use std::io::{Read, Write};
         use std::net::TcpListener;
 
@@ -12841,6 +12868,7 @@ mod brc100_extended_tests {
 
     #[test]
     fn brc100_p0_p1_p2_parity_gates_and_multicoin_endpoints() {
+        let _perm_lock = lock_pending_permissions_for_test();
         let dir = std::env::temp_dir().join(format!(
             "hc-brc100-parity-{}",
             std::time::SystemTime::now()
@@ -13386,10 +13414,12 @@ mod brc100_extended_tests {
         let worker = std::thread::spawn(move || {
             super::handle_brc100_request(&svc_t, "POST", "/signAction", &honest_headers, &tampered_body)
         });
+        let v_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         let view = loop {
             if let Some(PendingPermissionModal::Action(v)) = current_pending_permission() {
                 break v;
             }
+            assert!(std::time::Instant::now() < v_deadline && !worker.is_finished(), "signAction prompt not published");
             std::thread::sleep(std::time::Duration::from_millis(5));
         };
         assert_eq!(view.method, "signAction");
@@ -13420,10 +13450,12 @@ mod brc100_extended_tests {
         let w_brc = std::thread::spawn(move || {
             request_consent(&s1, "https://dapp.example", "waitForAuthentication", &json!({}), false)
         });
+        let brc_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         let v_brc = loop {
             if let Some(PendingPermissionModal::Connect(v)) = current_pending_permission() {
                 break v;
             }
+            assert!(std::time::Instant::now() < brc_deadline, "BRC-100 connect prompt not published");
             std::thread::sleep(std::time::Duration::from_millis(5));
         };
         assert_eq!(v_brc.method, "waitForAuthentication");
@@ -13465,12 +13497,14 @@ mod brc100_extended_tests {
         assert!(resolve_pending_permission(v_brc.id, true));
         assert!(w_brc.join().unwrap().approved);
 
+        let sol_next_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         let v_sol = loop {
             if let Some(PendingPermissionModal::Connect(v)) = current_pending_permission() {
                 if v.id != v_brc.id {
                     break v;
                 }
             }
+            assert!(std::time::Instant::now() < sol_next_deadline, "solana connect prompt not published");
             std::thread::sleep(std::time::Duration::from_millis(5));
         };
         assert_eq!(v_sol.method, "solana:connect");
@@ -13478,22 +13512,26 @@ mod brc100_extended_tests {
         assert!(!w_sol.join().unwrap().approved);
 
         // Resolve remaining two cross-scheme connects with distinct outcomes.
+        let n1_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         let v_next1 = loop {
             if let Some(PendingPermissionModal::Connect(v)) = current_pending_permission() {
                 if v.id != v_sol.id {
                     break v;
                 }
             }
+            assert!(std::time::Instant::now() < n1_deadline, "first cross-scheme connect prompt not published");
             std::thread::sleep(std::time::Duration::from_millis(5));
         };
         let first_is_http = v_next1.origin.starts_with("http://");
         assert!(resolve_pending_permission(v_next1.id, first_is_http));
+        let n2_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         let v_next2 = loop {
             if let Some(PendingPermissionModal::Connect(v)) = current_pending_permission() {
                 if v.id != v_next1.id {
                     break v;
                 }
             }
+            assert!(std::time::Instant::now() < n2_deadline, "second cross-scheme connect prompt not published");
             std::thread::sleep(std::time::Duration::from_millis(5));
         };
         assert_ne!(v_next2.origin, v_next1.origin);
@@ -13934,6 +13972,7 @@ mod brc100_extended_tests {
 
     #[test]
     fn wallet_identity_proof_normalizes_bridge_origin_and_preserves_origin_binding() {
+        let _perm_lock = lock_pending_permissions_for_test();
         assert_eq!(
             super::normalize_identity_proof_origin("https://brc-cloud.bcryderman.workers.dev"),
             "brc-cloud.bcryderman.workers.dev"
@@ -14180,6 +14219,7 @@ mod brc100_extended_tests {
 
     #[test]
     fn multi_handle_ownership_retains_certs_and_resurfaces_overwritten_ipt() {
+        let _perm_lock = lock_pending_permissions_for_test();
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
         let dir = std::env::temp_dir().join(format!("hc-multi-handle-{nanos}"));
         let svc = AppServices::open_in(dir.clone(), false).unwrap();
@@ -14303,6 +14343,7 @@ mod brc100_extended_tests {
 
     #[test]
     fn viewed_wallet_routes_get_public_key_and_fails_closed_on_claim() {
+        let _perm_lock = lock_pending_permissions_for_test();
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
         let dir = std::env::temp_dir().join(format!("hc-viewed-wallet-route-{nanos}"));
         let svc = AppServices::open_in(dir.clone(), false).unwrap();

@@ -1629,10 +1629,9 @@ pub fn Dashboard(
                                     }
                                 }
                             }
-                            // Keep-alive section panels: lightweight tabs stay mounted after first visit
+                            // Keep-alive section panels: visited tabs stay mounted after first visit
                             // and toggle visibility via `[hidden]` (matching `WalletNav.tsx`), avoiding
                             // DOM/component teardown on every tab switch or child Back navigation.
-                            // Collectables unmounts when inactive to release decoded ordinal artwork.
                             div {
                                 class: "wallet-nav-panel",
                                 hidden: stage_child.is_some() || browser_visible,
@@ -1677,12 +1676,12 @@ pub fn Dashboard(
                                         }
                                     }
                                 }
-                                div {
-                                    class: "wallet-nav-slot",
-                                    hidden: active_section != NavSection::Collectables,
-                                    inert: active_section != NavSection::Collectables,
-                                    "aria-hidden": if active_section != NavSection::Collectables { Some("true") } else { None },
-                                    if active_section == NavSection::Collectables && active_child.is_none() {
+                                if (mounted_mask & nav_section_bit(NavSection::Collectables)) != 0 {
+                                    div {
+                                        class: "wallet-nav-slot",
+                                        hidden: active_section != NavSection::Collectables,
+                                        inert: active_section != NavSection::Collectables,
+                                        "aria-hidden": if active_section != NavSection::Collectables { Some("true") } else { None },
                                         collectables::InventoryPanel {
                                             chain: display_profile.chain.clone(),
                                             snap: display_snap.clone(),
@@ -1693,6 +1692,7 @@ pub fn Dashboard(
                                             selected_bnt_ext: Some(selected_bnt),
                                             dock_spec: Some(dock_spec),
                                             dock_trigger: Some(dock_trigger),
+                                            is_visible: active_section == NavSection::Collectables && active_child.is_none(),
                                         }
                                     }
                                 }

@@ -1488,7 +1488,7 @@ mod tests {
         let bad_payload = json!({
             "v": 2,
             "kind": "handcash-brc250-vault",
-            "master": { "keyHex": SecretKeyBytes::random().to_hex() },
+            "master": { "keyHex": SecretKeyBytes::random().to_hex().to_string() },
         });
         let ct = handcash_primitives::keys::brc78_encrypt(
             &serde_json::to_vec(&bad_payload).unwrap(),

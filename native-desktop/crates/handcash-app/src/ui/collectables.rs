@@ -535,19 +535,83 @@ struct GroupedInventory {
     ungrouped_bnt: Vec<BntAssetView>,
 }
 
+fn sample_art_hash(art: &str, h: &mut std::collections::hash_map::DefaultHasher) {
+    use std::hash::Hash;
+    let b = art.as_bytes();
+    b.len().hash(h);
+    if b.len() <= 256 {
+        b.hash(h);
+    } else {
+        b[..64].hash(h);
+        let mid = b.len() / 2;
+        b[mid - 32..mid + 32].hash(h);
+        b[b.len() - 64..].hash(h);
+    }
+}
+
+fn group_input_fingerprint(snap: &WalletSnapshot) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    snap.items.len().hash(&mut h);
+    snap.items_total.hash(&mut h);
+    snap.item_meta.len().hash(&mut h);
+    snap.item_art.len().hash(&mut h);
+    for item in snap.items.iter() {
+        item.outpoint.hash(&mut h);
+        item.origin_outpoint.hash(&mut h);
+        item.name.hash(&mut h);
+        item.issuer_key.hash(&mut h);
+        item.authenticity_status.hash(&mut h);
+        if let Some(m) = snap.item_meta.get(&item.outpoint) {
+            true.hash(&mut h);
+            m.issuer_attested.hash(&mut h);
+            m.bap_id.hash(&mut h);
+            m.collection_id.hash(&mut h);
+            m.app.hash(&mut h);
+            m.signer.hash(&mut h);
+        } else {
+            false.hash(&mut h);
+        }
+        if let Some(art) = snap.item_art.get(&item.outpoint) {
+            true.hash(&mut h);
+            sample_art_hash(art.as_ref(), &mut h);
+        } else {
+            false.hash(&mut h);
+        }
+    }
+    snap.bnt_assets.len().hash(&mut h);
+    for a in snap.bnt_assets.iter() {
+        a.asset_id.hash(&mut h);
+        a.kind.hash(&mut h);
+        a.mode.hash(&mut h);
+        a.sym.hash(&mut h);
+        a.name.hash(&mut h);
+        a.dec.hash(&mut h);
+        a.collection.hash(&mut h);
+        a.issuers.hash(&mut h);
+        a.balance.hash(&mut h);
+        a.locked.hash(&mut h);
+        a.outputs.hash(&mut h);
+        a.authority.hash(&mut h);
+        a.image_url.hash(&mut h);
+    }
+    h.finish()
+}
+
 struct GlobalGroupCacheEntry {
     items_arc: Arc<Vec<ItemCardRow>>,
     items_total: u64,
     meta_arc: Arc<std::collections::HashMap<String, crate::state::ItemDisplayMeta>>,
     art_arc: Arc<std::collections::HashMap<String, Arc<str>>>,
     bnt_arc: Arc<Vec<crate::bnt_native::SnapshotBntAsset>>,
+    fingerprint: u64,
     chain: String,
     query: String,
     grouped: Arc<GroupedInventory>,
 }
 
 impl GlobalGroupCacheEntry {
-    fn matches(&self, snap: &WalletSnapshot, chain: &str, query: &str) -> bool {
+    fn ptrs_match(&self, snap: &WalletSnapshot, chain: &str, query: &str) -> bool {
         Arc::ptr_eq(&self.items_arc, &snap.items)
             && self.items_total == snap.items_total
             && Arc::ptr_eq(&self.meta_arc, &snap.item_meta)
@@ -567,11 +631,24 @@ fn lookup_global_group_cache(
     query: &str,
 ) -> Option<Arc<GroupedInventory>> {
     let lock = GLOBAL_GROUP_CACHE.get_or_init(|| std::sync::Mutex::new(None));
-    let guard = lock.lock().ok()?;
-    guard
-        .as_ref()
-        .filter(|e| e.matches(snap, chain, query))
-        .map(|e| Arc::clone(&e.grouped))
+    let mut guard = lock.lock().ok()?;
+    let entry = guard.as_mut()?;
+    if entry.ptrs_match(snap, chain, query) {
+        return Some(Arc::clone(&entry.grouped));
+    }
+    if entry.chain != chain || entry.query != query || entry.items_total != snap.items_total {
+        return None;
+    }
+    let fp = group_input_fingerprint(snap);
+    if entry.fingerprint == fp {
+        // Refresh stored Arcs so subsequent renders hit the O(1) ptr_eq fast path.
+        entry.items_arc = Arc::clone(&snap.items);
+        entry.meta_arc = Arc::clone(&snap.item_meta);
+        entry.art_arc = Arc::clone(&snap.item_art);
+        entry.bnt_arc = Arc::clone(&snap.bnt_assets);
+        return Some(Arc::clone(&entry.grouped));
+    }
+    None
 }
 
 fn store_global_group_cache(
@@ -580,6 +657,7 @@ fn store_global_group_cache(
     query: String,
     grouped: Arc<GroupedInventory>,
 ) {
+    let fingerprint = group_input_fingerprint(snap);
     let lock = GLOBAL_GROUP_CACHE.get_or_init(|| std::sync::Mutex::new(None));
     if let Ok(mut guard) = lock.lock() {
         *guard = Some(GlobalGroupCacheEntry {
@@ -588,6 +666,7 @@ fn store_global_group_cache(
             meta_arc: Arc::clone(&snap.item_meta),
             art_arc: Arc::clone(&snap.item_art),
             bnt_arc: Arc::clone(&snap.bnt_assets),
+            fingerprint,
             chain,
             query,
             grouped,
@@ -1482,6 +1561,7 @@ pub fn InventoryPanel(
     #[props(default)] selected_bnt_ext: Option<Signal<BTreeSet<String>>>,
     #[props(default)] dock_spec: Option<Signal<Option<DockSpec>>>,
     #[props(default)] dock_trigger: Option<Signal<DockTrigger>>,
+    #[props(default = true)] is_visible: bool,
 ) -> Element {
     let services = use_context::<Arc<AppServices>>();
     let local_query = use_signal(String::new);
@@ -1700,10 +1780,13 @@ pub fn InventoryPanel(
     let total_selected = selected_ordered.len() + selected_bnt_ordered.len();
 
     // Selection dock: Cancel (danger) · Burn (N) · Send (N), matching TS `InventoryPanel.tsx`.
-    if let Some(mut dock) = dock_spec {
-        let desired = selection_dock_spec(total_selected);
-        if *dock.peek() != desired {
-            dock.set(desired);
+    // Only push dock updates while visible so a keep-alive mounted panel never overwrites another tab's dock.
+    if is_visible {
+        if let Some(mut dock) = dock_spec {
+            let desired = selection_dock_spec(total_selected);
+            if *dock.peek() != desired {
+                dock.set(desired);
+            }
         }
     }
     use_effect(move || {

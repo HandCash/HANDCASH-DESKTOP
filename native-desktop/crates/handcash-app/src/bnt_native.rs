@@ -10,7 +10,7 @@ use handcash_primitives::keys::{hash160, Counterparty, KeyDeriver};
 use handcash_shell::bridge_protocol::BridgeReply;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 pub const BNT_MIN_SILENCE_SECONDS: u64 = 604_800;
 pub const BNT_MAX_ICON_BYTES: usize = 96 * 1024;
@@ -7314,7 +7314,8 @@ pub fn read_bnt_assets_for_snapshot(
         .flatten()
         .map(|tb| tb.read_bnt_outputs())
         .unwrap_or_default();
-    // Recover deploy metadata from any BNT/IPT UTXO (including spent deploy outputs)
+    with_ledger(services, summary, |ledger| {
+        // Recover deploy metadata from any BNT/IPT UTXO (including spent deploy outputs)
     // across AccountStore and legacy ToolboxDb so BRC-39 / internalized BNT & IPT items
     // keep their name, issuer identity key, icon image, and embedded GLB model.
     let mut maybe_recover_deploy = |txid: &str, vout: u32, script_bytes: Option<&[u8]>| {
@@ -7432,6 +7433,7 @@ pub fn read_bnt_assets_for_snapshot(
             row.locking_script.as_deref(),
         );
     }
+    });
 
     let mut out: Vec<SnapshotBntAsset> = agg
         .into_values()
