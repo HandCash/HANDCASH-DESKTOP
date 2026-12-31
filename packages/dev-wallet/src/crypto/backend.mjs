@@ -67,7 +67,8 @@ function createWasmBackend(wasm) {
       return unwrapWasmEnvelope(wasm.encrypt_peerpay_message_json(JSON.stringify(req)));
     },
     decryptPeerPay(req) {
-      return unwrapWasmEnvelope(wasm.decrypt_peerpay_message_json(JSON.stringify(req)));
+      const payload = typeof req.payload === 'string' ? req.payload : JSON.stringify(req.payload);
+      return unwrapWasmEnvelope(wasm.decrypt_peerpay_message_json(JSON.stringify({ ...req, payload })));
     },
     deterministicPeerPayMessageId(req) {
       return unwrapWasmEnvelope(wasm.deterministic_peerpay_message_id_json(JSON.stringify(req))).messageId;

@@ -21,5 +21,7 @@ wasm-pack build "$CRATE_DIR" \
   --out-dir "$OUT_DIR" \
   --out-name handcash_dev_wallet_wasm
 
-rm -f "$OUT_DIR/.gitignore" "$OUT_DIR/package.json"
+rm -f "$OUT_DIR/.gitignore"
+printf '{"type":"commonjs"}
+' > "$OUT_DIR/package.json"
 echo "Built WASM bundle into $OUT_DIR"
