@@ -245,6 +245,22 @@ impl DurableStore {
         self.try_get(key).ok().flatten()
     }
 
+    /// Lightweight `(byte_len, modified_unix_nanos)` fingerprint of a durable key's backing file,
+    /// using a single `metadata()` stat syscall without reading or decrypting the payload.
+    pub fn file_fingerprint(&self, key: &str) -> Option<(u64, u128)> {
+        if key.is_empty() {
+            return None;
+        }
+        let meta = fs::metadata(self.file_path(key)).ok()?;
+        let mtime_ns = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        Some((meta.len(), mtime_ns))
+    }
+
     fn try_get_unlocked(&self, key: &str) -> Result<Option<String>, String> {
         if let Ok(cache) = self.cache.lock() {
             if let Some(held) = cache.get(key) {

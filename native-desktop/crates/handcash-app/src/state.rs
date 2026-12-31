@@ -2784,6 +2784,13 @@ pub struct AppServices {
     toolbox_item_cache: Mutex<HashMap<(String, Option<String>), CachedToolboxItem>>,
     /// In-memory session cache of engine-store art blobs (`art_blob_hash -> Option<data_uri>`).
     engine_blob_art_cache: Mutex<HashMap<String, Option<Arc<str>>>>,
+    /// Fingerprint-keyed parsed cache for `handcash.inscriptionResolution.v1` so snapshot
+    /// rebuilds do not re-parse multi-MB JSON when the file is unchanged.
+    inscription_res_cache: Mutex<Option<((u64, u128), Arc<serde_json::Map<String, Value>>)>>,
+    /// Fingerprint-keyed parsed cache for `handcash.itemArt.v1`.
+    item_art_durable_cache: Mutex<Option<((u64, u128), Arc<serde_json::Map<String, Value>>)>>,
+    /// Bounded fingerprint-keyed cache of parsed BNT/IPT native ledgers (`ledger_key -> (fp, Arc)`).
+    bnt_ledger_cache: Mutex<HashMap<String, ((u64, u128), Arc<crate::bnt_native::BntLedger>)>>,
     /// Bounded cache of verified BAP identity packages keyed by `chain:bap_id` and `sha256(raw)`.
     /// Prevents repeated BEEF decode, B:// / ord:// base64 re-encoding, and AIP ECDSA checks
     /// on every render of `WalletAccountMenu` and `IdentityPanel`.
@@ -2972,6 +2979,9 @@ impl AppServices {
             item_art_mem: Mutex::new(HashMap::new()),
             toolbox_item_cache: Mutex::new(HashMap::new()),
             engine_blob_art_cache: Mutex::new(HashMap::new()),
+            inscription_res_cache: Mutex::new(None),
+            item_art_durable_cache: Mutex::new(None),
+            bnt_ledger_cache: Mutex::new(HashMap::new()),
             bap_identity_cache: Mutex::new(HashMap::new()),
             snapshot_cache: Mutex::new(HashMap::new()),
             connected_apps_cache: Mutex::new(None),
@@ -4653,6 +4663,9 @@ impl AppServices {
         if let Ok(mut blob_art) = self.engine_blob_art_cache.lock() {
             blob_art.clear();
         }
+        if let Ok(mut bnt_ledgers) = self.bnt_ledger_cache.lock() {
+            bnt_ledgers.clear();
+        }
         crate::ui::collectables::clear_global_group_cache();
         self.notify_snapshot_changed();
         let log_label = if summary.handle.is_empty() {
@@ -6197,6 +6210,15 @@ impl AppServices {
         if let Ok(mut blob_art) = self.engine_blob_art_cache.lock() {
             blob_art.clear();
         }
+        if let Ok(mut bnt_ledgers) = self.bnt_ledger_cache.lock() {
+            bnt_ledgers.clear();
+        }
+        if let Ok(mut res_cache) = self.inscription_res_cache.lock() {
+            *res_cache = None;
+        }
+        if let Ok(mut art_cache) = self.item_art_durable_cache.lock() {
+            *art_cache = None;
+        }
         if let Ok(mut bap) = self.bap_identity_cache.lock() {
             bap.clear();
         }
@@ -6280,31 +6302,15 @@ impl AppServices {
             {
                 snap.balance = bal.into();
             }
-            let mut all_items = Vec::new();
-            let mut item_cursor: Option<(i64, String)> = None;
-            let mut total_items = 0u64;
-            for _ in 0..200 {
-                let cur = item_cursor.as_ref().map(|(k, op)| (*k, op.as_str()));
-                match self.engine.read_items_page_cursor_sync(
-                    &summary.account_id,
-                    summary.generation,
-                    "1sat",
-                    cur,
-                    100,
-                ) {
-                    Ok(page) => {
-                        total_items = page.total;
-                        all_items.extend(page.items);
-                        item_cursor = page.next_cursor;
-                        if item_cursor.is_none() {
-                            break;
-                        }
-                    }
-                    Err(_) => break,
-                }
+            if let Ok((all_items, total_items)) = self.engine.read_items_all_sync(
+                &summary.account_id,
+                summary.generation,
+                "1sat",
+                20_000,
+            ) {
+                snap.items = Arc::new(all_items);
+                snap.items_total = total_items;
             }
-            snap.items = Arc::new(all_items);
-            snap.items_total = total_items;
             // Item art for the engine-store path: resolve each card's art blob and keep only
             // bounded `image/*` inscriptions, cached in memory by immutable `art_blob_hash`.
             let mut item_art = HashMap::new();
@@ -6356,17 +6362,11 @@ impl AppServices {
             snap.activity_next_cursor = cursor;
         }
 
-        // Parse large durable inscription/art JSON caches ONCE per snapshot (instead of 3x).
-        let res_cache_val = self
-            .durable
-            .get(INSCRIPTION_RESOLUTION_KEY)
-            .and_then(|s| serde_json::from_str::<Value>(&s).ok());
-        let res_cache = res_cache_val.as_ref().and_then(Value::as_object);
-        let art_cache_val = self
-            .durable
-            .get(ITEM_ART_CACHE_KEY)
-            .and_then(|s| serde_json::from_str::<Value>(&s).ok());
-        let art_cache = art_cache_val.as_ref().and_then(Value::as_object);
+        // Reuse fingerprint-keyed parsed inscription/art caches across snapshots.
+        let res_cache_arc = self.read_inscription_res_cache();
+        let res_cache = res_cache_arc.as_deref();
+        let art_cache_arc = self.read_item_art_durable_cache();
+        let art_cache = art_cache_arc.as_deref();
 
         // 2b. Upgrade item authenticity & verified origins from local BRC-150 proven cache,
         //     shared TS collectables list cache, and inscription resolution cache BEFORE art lookup.
@@ -6899,16 +6899,10 @@ impl AppServices {
             }
         }
 
-        let res_cache_val = self
-            .durable
-            .get(INSCRIPTION_RESOLUTION_KEY)
-            .and_then(|s| serde_json::from_str::<Value>(&s).ok());
-        let res_cache = res_cache_val.as_ref().and_then(Value::as_object);
-        let art_cache_val = self
-            .durable
-            .get(ITEM_ART_CACHE_KEY)
-            .and_then(|s| serde_json::from_str::<Value>(&s).ok());
-        let art_cache = art_cache_val.as_ref().and_then(Value::as_object);
+        let res_cache_arc = self.read_inscription_res_cache();
+        let res_cache = res_cache_arc.as_deref();
+        let art_cache_arc = self.read_item_art_durable_cache();
+        let art_cache = art_cache_arc.as_deref();
         {
             let items_mut = Arc::make_mut(&mut snap.items);
             let meta_mut = Arc::make_mut(&mut snap.item_meta);
@@ -7229,6 +7223,9 @@ impl AppServices {
         }
         if !body.is_empty() {
             let _ = self.durable.set(ITEM_ART_CACHE_KEY, &body, false);
+            if let Ok(mut guard) = self.item_art_durable_cache.lock() {
+                *guard = None;
+            }
         }
     }
 
@@ -7900,8 +7897,11 @@ impl AppServices {
                             break;
                         }
                     }
-                    if let Ok(body) = serde_json::to_string(&Value::Object(cache.clone())) {
+                    if let Ok(body) = serde_json::to_string(&cache) {
                         let _ = svc.durable.set(INSCRIPTION_RESOLUTION_KEY, &body, false);
+                        if let Ok(mut guard) = svc.inscription_res_cache.lock() {
+                            *guard = None;
+                        }
                     }
                     dirty_since_flush = false;
                     svc.bump_patch();
@@ -7918,8 +7918,11 @@ impl AppServices {
                         break;
                     }
                 }
-                if let Ok(body) = serde_json::to_string(&Value::Object(cache)) {
+                if let Ok(body) = serde_json::to_string(&cache) {
                     let _ = svc.durable.set(INSCRIPTION_RESOLUTION_KEY, &body, false);
+                    if let Ok(mut guard) = svc.inscription_res_cache.lock() {
+                        *guard = None;
+                    }
                 }
                 svc.bump_patch();
             }
@@ -8653,11 +8656,11 @@ impl AppServices {
         if txids.is_empty() {
             return;
         }
-        let Ok(lifecycle_map) = self.engine.block_on(self.engine.read_tx_lifecycle_map(
+        let Ok(lifecycle_map) = self.engine.read_tx_lifecycle_map_sync(
             &summary.account_id,
             summary.generation,
-            txids,
-        )) else {
+            &txids,
+        ) else {
             return;
         };
         if lifecycle_map.is_empty() {
@@ -8878,11 +8881,11 @@ impl AppServices {
         if txids.is_empty() {
             return;
         }
-        let Ok(ledger_assets) = self.engine.block_on(self.engine.read_activity_tx_assets(
+        let Ok(ledger_assets) = self.engine.read_activity_tx_assets_sync(
             &summary.account_id,
             summary.generation,
-            txids,
-        )) else {
+            &txids,
+        ) else {
             return;
         };
         if ledger_assets.is_empty() {
@@ -9235,6 +9238,77 @@ impl AppServices {
         }
     }
 
+    fn read_inscription_res_cache(&self) -> Option<Arc<serde_json::Map<String, Value>>> {
+        let fp = self.durable.file_fingerprint(INSCRIPTION_RESOLUTION_KEY)?;
+        if let Ok(guard) = self.inscription_res_cache.lock() {
+            if let Some((cached_fp, ref map)) = *guard {
+                if cached_fp == fp {
+                    return Some(Arc::clone(map));
+                }
+            }
+        }
+        let parsed = self
+            .durable
+            .get(INSCRIPTION_RESOLUTION_KEY)
+            .and_then(|s| serde_json::from_str::<serde_json::Map<String, Value>>(&s).ok())
+            .map(Arc::new)?;
+        if let Ok(mut guard) = self.inscription_res_cache.lock() {
+            *guard = Some((fp, Arc::clone(&parsed)));
+        }
+        Some(parsed)
+    }
+
+    fn read_item_art_durable_cache(&self) -> Option<Arc<serde_json::Map<String, Value>>> {
+        let fp = self.durable.file_fingerprint(ITEM_ART_CACHE_KEY)?;
+        if let Ok(guard) = self.item_art_durable_cache.lock() {
+            if let Some((cached_fp, ref map)) = *guard {
+                if cached_fp == fp {
+                    return Some(Arc::clone(map));
+                }
+            }
+        }
+        let parsed = self
+            .durable
+            .get(ITEM_ART_CACHE_KEY)
+            .and_then(|s| serde_json::from_str::<serde_json::Map<String, Value>>(&s).ok())
+            .map(Arc::new)?;
+        if let Ok(mut guard) = self.item_art_durable_cache.lock() {
+            *guard = Some((fp, Arc::clone(&parsed)));
+        }
+        Some(parsed)
+    }
+
+    pub(crate) fn cached_bnt_ledger(
+        &self,
+        key: &str,
+        fp: (u64, u128),
+    ) -> Option<Arc<crate::bnt_native::BntLedger>> {
+        let guard = self.bnt_ledger_cache.lock().ok()?;
+        let (cached_fp, ref ledger) = guard.get(key)?;
+        if *cached_fp == fp {
+            Some(Arc::clone(ledger))
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn store_bnt_ledger(
+        &self,
+        key: &str,
+        fp: (u64, u128),
+        ledger: Arc<crate::bnt_native::BntLedger>,
+    ) {
+        if let Ok(mut guard) = self.bnt_ledger_cache.lock() {
+            insert_bounded(&mut guard, 4, key.to_string(), (fp, ledger));
+        }
+    }
+
+    pub(crate) fn invalidate_bnt_ledger(&self, key: &str) {
+        if let Ok(mut guard) = self.bnt_ledger_cache.lock() {
+            guard.remove(key);
+        }
+    }
+
     fn resolve_blob_art_cached(
         &self,
         account_id: &str,
@@ -9249,7 +9323,12 @@ impl AppServices {
         }
         let resolved: Option<Arc<str>> = self
             .engine
-            .read_blob_sync(account_id, generation, hash)
+            .read_blob_capped_sync(
+                account_id,
+                generation,
+                hash,
+                crate::bnt_native::BNT_MAX_CONTENT_BYTES + 64 * 1024,
+            )
             .ok()
             .flatten()
             .and_then(|bytes| decode_engine_art_blob(&bytes, mime_hint))

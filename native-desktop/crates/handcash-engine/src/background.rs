@@ -1702,7 +1702,7 @@ fn recover_legacy_self_peerpay_utxos_inner(
 
         let tx = match store.get_tx_raw_bytes(&txid_low) {
             Ok(Some(raw)) => handcash_bitcoin::tx::Transaction::from_bytes(&raw).ok(),
-            _ => match store.get_tx_source_bytes(&txid_low) {
+            _ => match store.get_tx_source_bytes_capped(&txid_low, MAX_BG_BEEF_BYTES) {
                 Ok(Some((kind, bytes))) if kind == "beef" => Beef::from_bytes(&bytes)
                     .ok()
                     .and_then(|b| b.find_tx(&txid_low).cloned()),
@@ -2554,8 +2554,8 @@ async fn hydrate_tx_into_beef(
 ) -> bool {
     let mut local_raw_fallback: Option<Vec<u8>> = None;
 
-    // 1. Try local SQLite cold blob store first (microseconds).
-    if let Ok(Some((kind, bytes))) = ctx.store.get_tx_source_bytes(txid) {
+    // 1. Try local SQLite cold blob store first (microseconds), capped to avoid RSS spikes.
+    if let Ok(Some((kind, bytes))) = ctx.store.get_tx_source_bytes_capped(txid, MAX_BG_BEEF_BYTES) {
         if kind == "beef" {
             if let Ok(parsed) = Beef::from_bytes(&bytes) {
                 beef.merge_beef(parsed);

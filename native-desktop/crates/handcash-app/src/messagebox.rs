@@ -7194,13 +7194,21 @@ pub async fn poll_active_account_ipt_inbox(services: &AppServices) -> usize {
         let Some((inner, _sealed)) = open_peer_message(root, body, Some(&sender)) else {
             continue;
         };
-        match crate::bnt_native::handle_inbound_ipt_wire(
+        let (outcome, replies) = crate::bnt_native::handle_inbound_ipt_wire_with_replies(
             services,
             &summary,
             &deriver,
             &sender,
             &inner,
-        ) {
+        );
+        if !replies.is_empty() && !services.is_network_disabled() {
+            for (to_ik, wire) in replies {
+                if let Ok(json_str) = serde_json::to_string(&wire) {
+                    let _ = send_ipt_wire_message(services, root, &to_ik, &json_str, None).await;
+                }
+            }
+        }
+        match outcome {
             crate::bnt_native::IptInboundOutcome::Handled => {
                 handled += 1;
                 if let Some(id) = msg_id {

@@ -679,6 +679,70 @@ impl WalletEngine {
         store.get_blob(sha256_hex).map_err(EngineError::Storage)
     }
 
+    /// Direct synchronous WAL read for one content-addressed blob capped at `max_bytes`.
+    pub fn read_blob_capped_sync(
+        &self,
+        account_id: &str,
+        generation: u64,
+        sha256_hex: &str,
+        max_bytes: usize,
+    ) -> Result<Option<Vec<u8>>, EngineError> {
+        let store = self.fenced_store(account_id, generation)?;
+        store
+            .get_blob_capped(sha256_hex, max_bytes)
+            .map_err(EngineError::Storage)
+    }
+
+    /// Direct synchronous single-query WAL read for an account's item catalog snapshot.
+    pub fn read_items_all_sync(
+        &self,
+        account_id: &str,
+        generation: u64,
+        basket: &str,
+        max_rows: usize,
+    ) -> Result<(Vec<handcash_storage::ItemCardRow>, u64), EngineError> {
+        let store = self.fenced_store(account_id, generation)?;
+        store
+            .read_items_all_for_basket(basket, max_rows)
+            .map_err(EngineError::Storage)
+    }
+
+    /// Direct synchronous WAL read for BNT/IPT basket UTXOs without nested `block_on`.
+    pub fn list_all_bnt_basket_utxos_sync(
+        &self,
+        account_id: &str,
+        generation: u64,
+    ) -> Result<Vec<(handcash_storage::UtxoRecord, Option<Vec<u8>>)>, EngineError> {
+        let store = self.fenced_store(account_id, generation)?;
+        store.list_all_bnt_basket_utxos().map_err(EngineError::Storage)
+    }
+
+    /// Direct synchronous WAL read for activity tx assets without nested `block_on`.
+    pub fn read_activity_tx_assets_sync(
+        &self,
+        account_id: &str,
+        generation: u64,
+        txids: &[String],
+    ) -> Result<Vec<handcash_storage::ActivityTxAsset>, EngineError> {
+        let store = self.fenced_store(account_id, generation)?;
+        store
+            .read_activity_tx_assets(txids)
+            .map_err(EngineError::Storage)
+    }
+
+    /// Direct synchronous WAL read for transaction lifecycle metadata without nested `block_on`.
+    pub fn read_tx_lifecycle_map_sync(
+        &self,
+        account_id: &str,
+        generation: u64,
+        txids: &[String],
+    ) -> Result<HashMap<String, TxLifecycleMeta>, EngineError> {
+        let store = self.fenced_store(account_id, generation)?;
+        store
+            .list_tx_lifecycle_map(txids)
+            .map_err(EngineError::Storage)
+    }
+
     /// Lane 1 interactive WAL read: cursor-paged item cards (clamped <= 100 rows, <1 ms).
     pub async fn read_items_page(
         &self,
@@ -1813,9 +1877,16 @@ impl WalletEngine {
         let store = self.fenced_store(account_id, generation)?;
         let store_read = store.clone();
         let key_read = key.clone();
-        let local = tokio::task::spawn_blocking(move || store_read.get_tx_source_bytes(&key_read))
-            .await
-            .map_err(|e| EngineError::InvalidParam(format!("hydrate read join error: {e}")))??;
+        let local = tokio::task::spawn_blocking(move || {
+            // Prefer raw_tx first (single tx, never an oversized ancestor BEEF) and cap BEEF fallback
+            // so a 100+ MB BEEF blob cannot spike RSS during art/metadata prefetch.
+            if let Some(raw) = store_read.get_tx_raw_bytes(&key_read)? {
+                return Ok(Some(("raw_tx".to_string(), raw)));
+            }
+            store_read.get_tx_source_bytes_capped(&key_read, crate::send::MAX_SPEND_BEEF_BYTES)
+        })
+        .await
+        .map_err(|e| EngineError::InvalidParam(format!("hydrate read join error: {e}")))??;
         if let Some((kind, bytes)) = local {
             return Ok(Some((kind, bytes)));
         }

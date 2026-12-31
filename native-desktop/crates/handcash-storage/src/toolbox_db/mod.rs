@@ -580,6 +580,9 @@ impl ToolboxDb {
                     .map_err(|e| e.to_string())?
                     .filter_map(Result::ok)
                     .collect();
+                const MAX_BNT_SCRIPT_BYTES: usize = 2 * 1024 * 1024;
+                const MAX_TOTAL_BNT_SCRIPT_BYTES: usize = 32 * 1024 * 1024;
+                let mut total_script_bytes: usize = 0;
                 let mut out = Vec::with_capacity(raw.len());
                 for (output_id, txid, vout, basket, custom_instructions, script_hash) in raw {
                     let mut tags = Vec::new();
@@ -588,14 +591,25 @@ impl ToolboxDb {
                             tags.extend(tr.filter_map(Result::ok));
                         }
                     }
-                    let locking_script = script_hash.as_deref().and_then(|h| {
-                        conn.query_row(
-                            "SELECT data FROM cold_blobs WHERE hash = ?1",
-                            [h],
-                            |r| r.get::<_, Vec<u8>>(0),
-                        )
-                        .ok()
-                    });
+                    let locking_script = if total_script_bytes < MAX_TOTAL_BNT_SCRIPT_BYTES {
+                        script_hash.as_deref().and_then(|h| {
+                            let bytes = conn
+                                .query_row(
+                                    "SELECT data FROM cold_blobs WHERE hash = ?1 AND length(data) <= ?2",
+                                    rusqlite::params![h, MAX_BNT_SCRIPT_BYTES as i64],
+                                    |r| r.get::<_, Vec<u8>>(0),
+                                )
+                                .ok()?;
+                            if total_script_bytes.saturating_add(bytes.len()) <= MAX_TOTAL_BNT_SCRIPT_BYTES {
+                                total_script_bytes = total_script_bytes.saturating_add(bytes.len());
+                                Some(bytes)
+                            } else {
+                                None
+                            }
+                        })
+                    } else {
+                        None
+                    };
                     let txid_clean = txid.trim().to_ascii_lowercase();
                     let outpoint = if txid_clean.is_empty() {
                         format!("out-{output_id}.{vout}")

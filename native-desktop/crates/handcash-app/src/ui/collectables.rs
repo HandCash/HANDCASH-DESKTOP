@@ -1500,6 +1500,7 @@ pub fn InventoryPanel(
     type GroupCacheKey = (usize, u64, usize, usize, usize, String, String);
     let last_grouped =
         use_hook(|| std::rc::Rc::new(std::cell::RefCell::new(Option::<Arc<GroupedInventory>>::None)));
+    let last_grouped_gen = use_hook(|| std::rc::Rc::new(std::cell::Cell::new(0u64)));
     let last_seq = use_hook(|| {
         std::rc::Rc::new(std::cell::Cell::new(
             dock_trigger.map(|t| t.peek().seq).unwrap_or_default(),
@@ -1588,6 +1589,10 @@ pub fn InventoryPanel(
             .map(|(_, g)| Arc::clone(g))
     });
 
+    if !has_any_assets || last_grouped_gen.get() != snap.engine_generation {
+        *last_grouped.borrow_mut() = None;
+        last_grouped_gen.set(snap.engine_generation);
+    }
     if let Some(ref g) = resolved_grouped {
         *last_grouped.borrow_mut() = Some(Arc::clone(g));
     }

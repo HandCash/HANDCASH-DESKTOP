@@ -525,8 +525,9 @@ pub(crate) fn delegated_issuer_root(
     if summary.chain != chain {
         return None;
     }
-    let ledger = load_ledger(services, &summary);
-    ledger.delegated_issuers.get(&target).cloned()
+    with_ledger(services, &summary, |ledger| {
+        ledger.delegated_issuers.get(&target).cloned()
+    })
 }
 
 fn is_compressed_pubkey_hex(s: &str) -> bool {
@@ -3045,12 +3046,36 @@ fn ledger_key(summary: &SessionSummary) -> String {
     )
 }
 
-pub(crate) fn load_ledger(services: &AppServices, summary: &SessionSummary) -> BntLedger {
-    services
+pub(crate) fn with_ledger<R>(
+    services: &AppServices,
+    summary: &SessionSummary,
+    f: impl FnOnce(&BntLedger) -> R,
+) -> R {
+    let key = ledger_key(summary);
+    if let Some(fp) = services.durable.file_fingerprint(&key) {
+        if let Some(cached) = services.cached_bnt_ledger(&key, fp) {
+            return f(&cached);
+        }
+        let parsed = std::sync::Arc::new(
+            services
+                .durable
+                .get(&key)
+                .and_then(|raw| serde_json::from_str::<BntLedger>(&raw).ok())
+                .unwrap_or_default(),
+        );
+        services.store_bnt_ledger(&key, fp, std::sync::Arc::clone(&parsed));
+        return f(&parsed);
+    }
+    let ledger = services
         .durable
-        .get(&ledger_key(summary))
+        .get(&key)
         .and_then(|raw| serde_json::from_str::<BntLedger>(&raw).ok())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    f(&ledger)
+}
+
+pub(crate) fn load_ledger(services: &AppServices, summary: &SessionSummary) -> BntLedger {
+    with_ledger(services, summary, Clone::clone)
 }
 
 fn format_bnt_scan_amount(amount: u64, dec: u8) -> String {
@@ -3221,9 +3246,15 @@ fn upsert_deploy_and_mark_spent(
             .find(|r| normalize_outpoint_key(&r.outpoint) == norm)
         {
             existing.spent = true;
+            if existing.form != "deploy" {
+                existing.locking_script_hex.clear();
+            }
         } else {
             let mut recorded = spent_row.clone();
             recorded.spent = true;
+            if recorded.form != "deploy" {
+                recorded.locking_script_hex.clear();
+            }
             ledger.rows.push(recorded);
         }
     }
@@ -3625,10 +3656,7 @@ pub(crate) fn load_effective_ledger(
     let engine_bnt_rows = if engine_has_state {
         services
             .engine
-            .block_on(services.engine.list_all_bnt_basket_utxos(
-                &summary.account_id,
-                summary.generation,
-            ))
+            .list_all_bnt_basket_utxos_sync(&summary.account_id, summary.generation)
             .unwrap_or_default()
     } else {
         Vec::new()
@@ -3777,14 +3805,27 @@ where
     F: FnOnce(&mut BntLedger) -> Result<R, String>,
 {
     let key = ledger_key(summary);
-    let out = services.durable.update_json(&key, BntLedger::default, f)?;
+    let out = services.durable.update_json(&key, BntLedger::default, |ledger| {
+        let res = f(ledger)?;
+        // Reclaim dead multi-KB/MB script hex left on spent non-deploy rows (deploy scripts
+        // remain intact for handle/model lookups).
+        for row in &mut ledger.rows {
+            if row.spent && row.form != "deploy" && !row.locking_script_hex.is_empty() {
+                row.locking_script_hex.clear();
+            }
+        }
+        Ok(res)
+    })?;
+    services.invalidate_bnt_ledger(&key);
     services.notify_snapshot_changed();
     Ok(out)
 }
 
 pub(crate) fn save_ledger(services: &AppServices, summary: &SessionSummary, ledger: &BntLedger) {
+    let key = ledger_key(summary);
     if let Ok(raw) = serde_json::to_string(ledger) {
-        if services.durable.try_set(&ledger_key(summary), &raw, false).is_ok() {
+        if services.durable.try_set(&key, &raw, false).is_ok() {
+            services.invalidate_bnt_ledger(&key);
             services.notify_snapshot_changed();
         }
     }
@@ -4986,6 +5027,9 @@ pub fn mint_bnt_asset(
             if normalize_outpoint_key(&row.outpoint) == auth_norm {
                 row.authority = false;
                 row.spent = true;
+                if row.form != "deploy" {
+                    row.locking_script_hex.clear();
+                }
                 found_auth = true;
             }
         }
@@ -4993,6 +5037,9 @@ pub fn mint_bnt_asset(
             let mut spent_auth = authority.clone();
             spent_auth.authority = false;
             spent_auth.spent = true;
+            if spent_auth.form != "deploy" {
+                spent_auth.locking_script_hex.clear();
+            }
             ledger.rows.push(spent_auth);
         }
         ledger.rows.push(StoredBntRow {
@@ -6754,6 +6801,9 @@ pub fn drop_bnt_asset(
             let row_id = normalize_bnt_asset_key(&row.asset_id);
             if !row.spent && target_ids.contains(&row_id) {
                 row.spent = true;
+                if row.form != "deploy" {
+                    row.locking_script_hex.clear();
+                }
                 dropped_outpoints.insert(normalize_outpoint_key(&row.outpoint));
                 dropped_rows += 1;
             }
@@ -6770,10 +6820,7 @@ pub fn drop_bnt_asset(
     if engine_has_state {
         let engine_bnt_rows = services
             .engine
-            .block_on(services.engine.list_all_bnt_basket_utxos(
-                &summary.account_id,
-                summary.generation,
-            ))
+            .list_all_bnt_basket_utxos_sync(&summary.account_id, summary.generation)
             .unwrap_or_default();
         for (utxo, script_bytes) in engine_bnt_rows {
             if !matches!(
@@ -7149,92 +7196,103 @@ pub fn read_bnt_assets_for_snapshot(
     services: &AppServices,
     summary: &SessionSummary,
 ) -> Vec<SnapshotBntAsset> {
-    let ledger = load_ledger(services, summary);
-    let dropped_set: HashSet<String> = ledger
-        .dropped_assets
-        .iter()
-        .map(|id| normalize_bnt_asset_key(id))
-        .collect();
-    let mut agg: std::collections::BTreeMap<String, AggBntAsset> = std::collections::BTreeMap::new();
-    let mut seen_outpoints: HashSet<String> = HashSet::new();
-
-    // Track every outpoint already represented (including spent rows) in the native ledger
-    // so spent ledger rows are never resurrected from a lagging cache.
-    for row in &ledger.rows {
-        seen_outpoints.insert(normalize_outpoint_key(&row.outpoint));
-    }
-
-    // 1. Native durable BNT/IPT ledger rows.
-    for deploy in &ledger.deploys {
-        if dropped_set.contains(&normalize_bnt_asset_key(&deploy.asset_id)) {
-            continue;
-        }
-        let active_rows: Vec<&StoredBntRow> = ledger
-            .rows
+    let (mut agg, mut seen_outpoints, dropped_set) = with_ledger(services, summary, |ledger| {
+        let dropped_set: HashSet<String> = ledger
+            .dropped_assets
             .iter()
-            .filter(|r| {
-                !r.spent
-                    && r.asset_id.eq_ignore_ascii_case(&deploy.asset_id)
-                    && r.basket != "direct-offers"
-            })
+            .map(|id| normalize_bnt_asset_key(id))
             .collect();
-        if active_rows.is_empty() {
-            continue;
+        let mut agg: std::collections::BTreeMap<String, AggBntAsset> = std::collections::BTreeMap::new();
+        let mut seen_outpoints: HashSet<String> = HashSet::with_capacity(ledger.rows.len());
+        let mut active_by_asset: HashMap<String, Vec<&StoredBntRow>> = HashMap::new();
+
+        // Track every outpoint already represented (including spent rows) in the native ledger
+        // so spent ledger rows are never resurrected from a lagging cache, and index active rows
+        // once to avoid O(deploys * rows) scans on heavy token accounts.
+        for row in &ledger.rows {
+            seen_outpoints.insert(normalize_outpoint_key(&row.outpoint));
+            if !row.spent && row.basket != "direct-offers" {
+                active_by_asset
+                    .entry(row.asset_id.to_ascii_lowercase())
+                    .or_default()
+                    .push(row);
+            }
         }
-        let balance: u128 = active_rows
-            .iter()
-            .filter(|r| r.form != "authority")
-            .map(|r| r.amount as u128)
-            .sum();
-        let has_authority = active_rows.iter().any(|r| r.authority);
-        let issued = active_rows.iter().find_map(|r| r.issued);
-        let (supply_policy, supply_max, supply_size) = if !deploy.fields.auth {
-            ("fixed".to_string(), None, None)
-        } else if deploy.fields.max.is_none() && deploy.fields.size.is_none() {
-            ("open".to_string(), None, None)
-        } else {
-            (
-                "capped".to_string(),
-                deploy.fields.max.map(|m| m.to_string()),
-                deploy.fields.size.map(|s| s.to_string()),
-            )
-        };
-        let id_low = deploy.asset_id.to_ascii_lowercase();
-        let (ipt_phase, ipt_status, ipt_pending_count, ipt_is_issuer, ipt_beacon_tip) =
-            if deploy.fields.mode == BntMode::Countersign || deploy.countersigned {
-                compute_ipt_snapshot_status(services, summary, deploy)
-            } else {
-                (None, None, 0, false, None)
+
+        let mut ipt_beacon_store: Option<IptBeaconStore> = None;
+        let mut ipt_proposals: Option<Vec<IptPendingProposal>> = None;
+
+        // 1. Native durable BNT/IPT ledger rows.
+        for deploy in &ledger.deploys {
+            if dropped_set.contains(&normalize_bnt_asset_key(&deploy.asset_id)) {
+                continue;
+            }
+            let id_low = deploy.asset_id.to_ascii_lowercase();
+            let Some(active_rows) = active_by_asset.get(&id_low) else {
+                continue;
             };
-        agg.insert(
-            id_low.clone(),
-            AggBntAsset {
-                asset_id: id_low,
-                kind: deploy.fields.kind.as_str().to_string(),
-                mode: deploy.fields.mode.as_str().to_string(),
-                sym: deploy.fields.sym.clone(),
-                name: deploy.fields.name.clone(),
-                dec: deploy.fields.dec.unwrap_or(0),
-                collection: deploy.fields.col.clone(),
-                issuers: deploy.fields.iss.clone(),
-                balance,
-                outputs: active_rows.len(),
-                authority: has_authority,
-                deploy: format!("{}_{}", deploy.txid, deploy.vout),
-                image_url: bnt_activity_image_url(&deploy.fields),
-                supply_policy,
-                supply_max,
-                supply_size,
-                supply_issued_units: issued.map(|i| i.units.to_string()),
-                supply_issued_members: issued.map(|i| i.members.to_string()),
-                ipt_phase,
-                ipt_status,
-                ipt_pending_count,
-                ipt_is_issuer,
-                ipt_beacon_tip,
-            },
-        );
-    }
+            if active_rows.is_empty() {
+                continue;
+            }
+            let balance: u128 = active_rows
+                .iter()
+                .filter(|r| r.form != "authority")
+                .map(|r| r.amount as u128)
+                .sum();
+            let has_authority = active_rows.iter().any(|r| r.authority);
+            let issued = active_rows.iter().find_map(|r| r.issued);
+            let (supply_policy, supply_max, supply_size) = if !deploy.fields.auth {
+                ("fixed".to_string(), None, None)
+            } else if deploy.fields.max.is_none() && deploy.fields.size.is_none() {
+                ("open".to_string(), None, None)
+            } else {
+                (
+                    "capped".to_string(),
+                    deploy.fields.max.map(|m| m.to_string()),
+                    deploy.fields.size.map(|s| s.to_string()),
+                )
+            };
+            let (ipt_phase, ipt_status, ipt_pending_count, ipt_is_issuer, ipt_beacon_tip) =
+                if deploy.fields.mode == BntMode::Countersign || deploy.countersigned {
+                    let beacons = ipt_beacon_store
+                        .get_or_insert_with(|| load_ipt_beacon_store(services, summary));
+                    let proposals = ipt_proposals
+                        .get_or_insert_with(|| load_pending_ipt_proposals(services, summary));
+                    compute_ipt_snapshot_status_with_stores(summary, deploy, beacons, proposals)
+                } else {
+                    (None, None, 0, false, None)
+                };
+            agg.insert(
+                id_low.clone(),
+                AggBntAsset {
+                    asset_id: id_low,
+                    kind: deploy.fields.kind.as_str().to_string(),
+                    mode: deploy.fields.mode.as_str().to_string(),
+                    sym: deploy.fields.sym.clone(),
+                    name: deploy.fields.name.clone(),
+                    dec: deploy.fields.dec.unwrap_or(0),
+                    collection: deploy.fields.col.clone(),
+                    issuers: deploy.fields.iss.clone(),
+                    balance,
+                    outputs: active_rows.len(),
+                    authority: has_authority,
+                    deploy: format!("{}_{}", deploy.txid, deploy.vout),
+                    image_url: bnt_activity_image_url(&deploy.fields),
+                    supply_policy,
+                    supply_max,
+                    supply_size,
+                    supply_issued_units: issued.map(|i| i.units.to_string()),
+                    supply_issued_members: issued.map(|i| i.members.to_string()),
+                    ipt_phase,
+                    ipt_status,
+                    ipt_pending_count,
+                    ipt_is_issuer,
+                    ipt_beacon_tip,
+                },
+            );
+        }
+        (agg, seen_outpoints, dropped_set)
+    });
 
     let mut recovered_deploys: Vec<StoredBntDeploy> = Vec::new();
     let engine_has_state = services
@@ -7244,10 +7302,7 @@ pub fn read_bnt_assets_for_snapshot(
     let engine_bnt_rows = if engine_has_state {
         services
             .engine
-            .block_on(services.engine.list_all_bnt_basket_utxos(
-                &summary.account_id,
-                summary.generation,
-            ))
+            .list_all_bnt_basket_utxos_sync(&summary.account_id, summary.generation)
             .unwrap_or_default()
     } else {
         Vec::new()
@@ -10388,23 +10443,37 @@ fn ipt_beacon_key(summary: &SessionSummary) -> String {
     format!("{IPT_BEACON_STORE_PREFIX}:{}:{}", summary.chain, summary.identity_key.to_ascii_lowercase())
 }
 
+fn load_ipt_beacon_store(services: &AppServices, summary: &SessionSummary) -> IptBeaconStore {
+    services
+        .durable
+        .get(&ipt_beacon_key(summary))
+        .and_then(|raw| serde_json::from_str::<IptBeaconStore>(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn lookup_ipt_beacon_in_store<'a>(
+    store: &'a IptBeaconStore,
+    deploy: &StoredBntDeploy,
+) -> Option<&'a StoredIptBeacon> {
+    if let Some(ref bcn) = deploy.fields.bcn {
+        let norm = bcn.trim().to_ascii_lowercase().replace('.', "_");
+        if let Some(rec) = store.beacons.get(&norm) {
+            return Some(rec);
+        }
+    }
+    store
+        .beacons
+        .values()
+        .find(|b| deploy_matches_asset_id(deploy, &b.asset_id))
+}
+
 pub(crate) fn load_ipt_beacon_for_deploy(
     services: &AppServices,
     summary: &SessionSummary,
     deploy: &StoredBntDeploy,
 ) -> Option<StoredIptBeacon> {
-    let store = services
-        .durable
-        .get(&ipt_beacon_key(summary))
-        .and_then(|raw| serde_json::from_str::<IptBeaconStore>(&raw).ok())
-        .unwrap_or_default();
-    if let Some(ref bcn) = deploy.fields.bcn {
-        let norm = bcn.trim().to_ascii_lowercase().replace('.', "_");
-        if let Some(rec) = store.beacons.get(&norm) {
-            return Some(rec.clone());
-        }
-    }
-    store.beacons.values().find(|b| deploy_matches_asset_id(deploy, &b.asset_id)).cloned()
+    let store = load_ipt_beacon_store(services, summary);
+    lookup_ipt_beacon_in_store(&store, deploy).cloned()
 }
 
 pub fn upsert_ipt_beacon(services: &AppServices, summary: &SessionSummary, mut record: StoredIptBeacon) {
@@ -10944,27 +11013,27 @@ pub fn verify_ipt_beacon_release_chain(
     Err(BntRefusal::new("incomplete-proof", "Beacon chain has no release spend."))
 }
 
-/// Compute IPT snapshot badge/status metadata for `SnapshotBntAsset` and `listCountersignedAssets`.
-pub(crate) fn compute_ipt_snapshot_status(
-    services: &AppServices,
+/// Compute IPT snapshot badge/status metadata using preloaded beacon and proposal stores.
+fn compute_ipt_snapshot_status_with_stores(
     summary: &SessionSummary,
     deploy: &StoredBntDeploy,
+    beacon_store: &IptBeaconStore,
+    proposals: &[IptPendingProposal],
 ) -> (Option<String>, Option<String>, usize, bool, Option<String>) {
     let is_issuer = deploy
         .fields
         .iss
         .iter()
         .any(|k| k.eq_ignore_ascii_case(&summary.identity_key));
-    let beacon = load_ipt_beacon_for_deploy(services, summary, deploy);
+    let beacon = lookup_ipt_beacon_in_store(beacon_store, deploy);
     let beacon_tip = beacon
-        .as_ref()
         .map(|b| b.tip_outpoint.clone())
         .or_else(|| deploy.fields.bcn.clone());
     let now_sec = (now_ms().max(0) as u64) / 1000;
     let sil = deploy.fields.sil.unwrap_or(BNT_MIN_SILENCE_SECONDS);
-    let phase = if deploy.phase.as_deref() == Some("released") || beacon.as_ref().is_some_and(|b| b.released) {
+    let phase = if deploy.phase.as_deref() == Some("released") || beacon.is_some_and(|b| b.released) {
         "released".to_string()
-    } else if let Some(ref b) = beacon {
+    } else if let Some(b) = beacon {
         let obs = [IptBeaconObservation {
             mined_at: Some(b.tip_time_sec),
             retired: b.retired,
@@ -10977,7 +11046,6 @@ pub(crate) fn compute_ipt_snapshot_status(
         "unknown".to_string()
     };
 
-    let proposals = load_pending_ipt_proposals(services, summary);
     let matching: Vec<&IptPendingProposal> = proposals
         .iter()
         .filter(|p| deploy_matches_asset_id(deploy, &p.asset_id))
@@ -10997,6 +11065,17 @@ pub(crate) fn compute_ipt_snapshot_status(
         "issuer-accepted"
     };
     (Some(phase), Some(status.to_string()), pending_count, is_issuer, beacon_tip)
+}
+
+/// Compute IPT snapshot badge/status metadata for `SnapshotBntAsset` and `listCountersignedAssets`.
+pub(crate) fn compute_ipt_snapshot_status(
+    services: &AppServices,
+    summary: &SessionSummary,
+    deploy: &StoredBntDeploy,
+) -> (Option<String>, Option<String>, usize, bool, Option<String>) {
+    let beacon_store = load_ipt_beacon_store(services, summary);
+    let proposals = load_pending_ipt_proposals(services, summary);
+    compute_ipt_snapshot_status_with_stores(summary, deploy, &beacon_store, &proposals)
 }
 
 // ── EF Prevout Parsing, Sender-Funded Proposals, Acceptance Validation & Multisig Assembly ──
@@ -11665,6 +11744,9 @@ fn finalize_accepted_ipt_proposal(
             for row in &mut ledger.rows {
                 if normalize_outpoint_key(&row.outpoint) == norm {
                     row.spent = true;
+                    if row.form != "deploy" {
+                        row.locking_script_hex.clear();
+                    }
                 }
             }
         }

@@ -1365,7 +1365,7 @@ impl AccountStore {
                 "SELECT u.outpoint, u.txid, u.vout, u.satoshis, u.basket, u.state, u.is_change,
                         u.derivation_json, u.script_blob_hash, u.spent_by_txid, b.data
                  FROM utxos u
-                 LEFT JOIN blobs b ON b.sha256 = u.script_blob_hash
+                 LEFT JOIN blobs b ON b.sha256 = u.script_blob_hash AND b.byte_len <= 2097152
                  WHERE u.basket IN ('bntft', 'bntnft', 'iptft', 'iptnft', 'bnt')
                  ORDER BY u.created_at_ms DESC, u.outpoint DESC",
             )?;
@@ -1900,6 +1900,42 @@ impl AccountStore {
                 next_cursor,
                 total: total.max(0) as u64,
             })
+        })
+    }
+
+    /// Single-query bounded item catalog read for snapshot hydration (avoids repeating
+    /// `SELECT COUNT(*)` JOINs across dozens of 100-row pages on heavy accounts).
+    pub fn read_items_all_for_basket(
+        &self,
+        basket: &str,
+        max_rows: usize,
+    ) -> Result<(Vec<ItemCardRow>, u64), StorageError> {
+        let limit = max_rows.clamp(1, 50_000) as i64;
+        self.with_reader(|conn| {
+            let total: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM items i
+                 JOIN utxos u ON u.outpoint = i.outpoint
+                 WHERE i.basket = ?1 AND u.state IN ('spendable', 'reserved', 'unconfirmed_change')",
+                [basket],
+                |r| r.get(0),
+            )?;
+            let mut stmt = conn.prepare(
+                "SELECT i.outpoint, i.origin_outpoint, i.basket, i.authenticity_status,
+                        i.authenticity_reason, i.verified_at_ms, i.issuer_key,
+                        i.name, i.mime, i.art_blob_hash, i.sort_key
+                 FROM items i
+                 JOIN utxos u ON u.outpoint = i.outpoint
+                 WHERE i.basket = ?1
+                   AND u.state IN ('spendable', 'reserved', 'unconfirmed_change')
+                 ORDER BY i.sort_key DESC, i.outpoint DESC
+                 LIMIT ?2",
+            )?;
+            let mut rows_out = Vec::with_capacity((total.max(0) as usize).min(limit as usize));
+            let iter = stmt.query_map(params![basket, limit], map_item_row)?;
+            for row in iter {
+                rows_out.push(row?);
+            }
+            Ok((rows_out, total.max(0) as u64))
         })
     }
 
