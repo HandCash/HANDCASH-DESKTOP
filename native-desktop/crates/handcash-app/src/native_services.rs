@@ -3470,14 +3470,12 @@ async fn release_account_record_with_fallbacks(
     debug_assert!(!bases.is_empty());
     let mut primary_err: Option<String> = None;
     for (idx, base) in bases.iter().enumerate() {
-        let has_next = idx + 1 < bases.len();
         match release_account_record(client, base, root, device_id, local_seq).await {
             Ok(holding) => return Ok(holding),
             Err(err) => {
-                let retryable = has_next
-                    && (err.starts_with("Could not reach backup host to release:")
-                        || err.starts_with("Could not publish release record:")
-                        || err.starts_with("Backup host does not support holder records."));
+                let retryable = err.starts_with("Could not reach backup host to release:")
+                    || err.starts_with("Could not publish release record:")
+                    || err.starts_with("Backup host does not support holder records.");
                 if !retryable {
                     return Err(err);
                 }
@@ -3502,8 +3500,7 @@ async fn read_holder_record_with_fallbacks(
     for offset in 0..bases.len() {
         let idx = (start + offset) % bases.len();
         let res = read_holder_record(client, &bases[idx], root).await;
-        let should_fallback = offset + 1 < bases.len()
-            && matches!(&res, HolderRead::Unreachable(_) | HolderRead::Unsupported);
+        let should_fallback = matches!(&res, HolderRead::Unreachable(_) | HolderRead::Unsupported);
         if !should_fallback {
             return (res, idx);
         }
@@ -3528,15 +3525,13 @@ async fn take_account_record_with_fallbacks(
     let mut primary_err: Option<String> = None;
     for offset in 0..bases.len() {
         let idx = (start + offset) % bases.len();
-        let has_next = offset + 1 < bases.len();
         let read = initial_read.take();
         match take_account_record_from_read(client, &bases[idx], root, device_id, force, read).await {
             Ok(record) => return Ok((record, idx)),
             Err(err) => {
-                let retryable = has_next
-                    && (err.starts_with("Could not reach backup host:")
-                        || err.starts_with("Could not update holder record:")
-                        || err.starts_with("Your backup host cannot record"));
+                let retryable = err.starts_with("Could not reach backup host:")
+                    || err.starts_with("Could not update holder record:")
+                    || err.starts_with("Your backup host cannot record");
                 if !retryable {
                     return Err(err);
                 }

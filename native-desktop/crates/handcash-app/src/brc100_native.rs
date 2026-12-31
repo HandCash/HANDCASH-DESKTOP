@@ -5102,6 +5102,7 @@ pub(crate) struct ConsentOutcome {
 
 struct QueuedPrompt {
     id: u64,
+    owner: Option<usize>,
     origin_host: String,
     origin_key: String,
     method: String,
@@ -5225,6 +5226,7 @@ pub fn enqueue_demo_permission(modal: PendingPermissionModal) {
     let mut state = permission_queue().lock().unwrap_or_else(|e| e.into_inner());
     state.queue.push_back(QueuedPrompt {
         id,
+        owner: None,
         origin_host,
         origin_key,
         method,
@@ -5286,6 +5288,43 @@ pub fn cancel_all_pending_permissions() {
     set_pending_permission(None);
     connection_grants().lock().unwrap_or_else(|e| e.into_inner()).clear();
     identity_key_grants().lock().unwrap_or_else(|e| e.into_inner()).clear();
+}
+
+#[cfg(test)]
+pub fn cancel_pending_permissions_for_owner(owner: usize) {
+    let mut state = permission_queue().lock().unwrap_or_else(|e| e.into_inner());
+    let denied = ConsentOutcome { approved: false, grant_duration: None };
+    let mut changed = false;
+    if state.current.as_ref().is_some_and(|q| q.owner == Some(owner)) {
+        if let Some(cur) = state.current.take() {
+            for tx in cur.waiters {
+                let _ = tx.send(denied.clone());
+            }
+            changed = true;
+        }
+    }
+    let mut kept = std::collections::VecDeque::with_capacity(state.queue.len());
+    while let Some(item) = state.queue.pop_front() {
+        if item.owner == Some(owner) {
+            for tx in item.waiters {
+                let _ = tx.send(denied.clone());
+            }
+            changed = true;
+        } else {
+            kept.push_back(item);
+        }
+    }
+    state.queue = kept;
+    let still_open = if changed {
+        pump_permission_queue_locked(&mut state);
+        state.current.is_some()
+    } else {
+        true
+    };
+    drop(state);
+    if changed && !still_open {
+        crate::platform::set_prompt_window_dominant(false);
+    }
 }
 
 pub fn set_pending_permission(modal: Option<PendingPermissionModal>) {
@@ -5972,6 +6011,7 @@ fn request_consent_bounded_with_cap(
 ) -> (ConsentOutcome, bool) {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+    let owner = services as *const AppServices as usize;
     let origin_host = normalize_origin_host(origin);
     let origin_key = canonical_origin_grant_key(origin);
     let method_owned = method.to_string();
@@ -5983,14 +6023,19 @@ fn request_consent_bounded_with_cap(
         // nor across http:// vs https:// or originator: vs browser Origin).
         if !action {
             if let Some(cur) = state.current.as_mut() {
-                if !cur.is_action && cur.origin_key == origin_key && cur.method == method_owned {
+                if !cur.is_action
+                    && cur.owner == Some(owner)
+                    && cur.origin_key == origin_key
+                    && cur.method == method_owned
+                {
                     cur.waiters.push(tx);
                     (cur.id, false)
-                } else if let Some(queued) = state
-                    .queue
-                    .iter_mut()
-                    .find(|q| !q.is_action && q.origin_key == origin_key && q.method == method_owned)
-                {
+                } else if let Some(queued) = state.queue.iter_mut().find(|q| {
+                    !q.is_action
+                        && q.owner == Some(owner)
+                        && q.origin_key == origin_key
+                        && q.method == method_owned
+                }) {
                     queued.waiters.push(tx);
                     (queued.id, false)
                 } else {
@@ -5999,6 +6044,7 @@ fn request_consent_bounded_with_cap(
                     view.monthly_cap = monthly_cap.clone();
                     state.queue.push_back(QueuedPrompt {
                         id,
+                        owner: Some(owner),
                         origin_host,
                         origin_key,
                         method: method_owned,
@@ -6015,6 +6061,7 @@ fn request_consent_bounded_with_cap(
                 view.monthly_cap = monthly_cap;
                 state.queue.push_back(QueuedPrompt {
                     id,
+                    owner: Some(owner),
                     origin_host,
                     origin_key,
                     method: method_owned,
@@ -6031,6 +6078,7 @@ fn request_consent_bounded_with_cap(
             let view = build_prompt_view(services, id, origin, method, body, true);
             state.queue.push_back(QueuedPrompt {
                 id,
+                owner: Some(owner),
                 origin_host,
                 origin_key,
                 method: method_owned,
@@ -6134,6 +6182,7 @@ pub fn request_wallet_payment_consent_with_preview(
         };
         state.queue.push_back(QueuedPrompt {
             id,
+            owner: Some(services as *const AppServices as usize),
             origin_host: "handcash.io".into(),
             origin_key: "https://handcash.io".into(),
             method: "walletPayment".into(),

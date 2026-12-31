@@ -6237,6 +6237,8 @@ impl AppServices {
             .store(false, std::sync::atomic::Ordering::SeqCst);
         #[cfg(not(test))]
         crate::brc100_native::cancel_all_pending_permissions();
+        #[cfg(test)]
+        crate::brc100_native::cancel_pending_permissions_for_owner(self as *const Self as usize);
         crate::brc100_native::revoke_pending_handcash_imports(None);
         crate::legacy_import::clear_pending_import_intent();
         self.notify_snapshot_changed();
