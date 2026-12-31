@@ -78,6 +78,28 @@ pub fn injected_android_paths() -> Option<AndroidAppPaths> {
     injected_paths_slot().read().ok().and_then(|g| g.clone())
 }
 
+/// Lazily synthesize and cache 6x boosted WAV bytes per [`handcash_app::sound::WalletSound`]
+/// so Android `SoundPool` clicks never re-synthesize PCM buffers on every tap.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(crate) fn cached_mobile_wav(kind: handcash_app::sound::WalletSound) -> &'static [u8] {
+    use handcash_app::sound::WalletSound;
+    static CACHE: [OnceLock<Vec<u8>>; 9] = [const { OnceLock::new() }; 9];
+    let idx = match kind {
+        WalletSound::Success => 0,
+        WalletSound::Error => 1,
+        WalletSound::Copy => 2,
+        WalletSound::Connect => 3,
+        WalletSound::Approve => 4,
+        WalletSound::Deny => 5,
+        WalletSound::Unlock => 6,
+        WalletSound::Receive => 7,
+        WalletSound::Soft => 8,
+    };
+    CACHE[idx]
+        .get_or_init(|| handcash_app::sound::synthesize_wav_with_gain(kind, 6.0))
+        .as_slice()
+}
+
 /// Resolve Android `AppPaths`, preferring explicit JNI `getFilesDir()` / `getNoBackupFilesDir()`
 /// and falling back to `AndroidApp::internal_data_path()` (`getFilesDir()`). Fails closed when
 /// neither is present so Rust never invents a desktop or external-storage path on Android.
@@ -294,8 +316,8 @@ mod android_entry {
         handcash_platform::register_file_dialogs(file_dialogs.clone() as Arc<dyn FileDialogs>);
         handcash_app::sound::register_platform_player(Arc::new(move |kind| {
             // Boost subtle desktop SFX (-28 dBFS) so SoundPool playback is clearly audible on phone speakers.
-            let wav = handcash_app::sound::synthesize_wav_with_gain(kind, 6.0);
-            sound_player.play(kind.slug(), &wav);
+            let wav = crate::cached_mobile_wav(kind);
+            sound_player.play(kind.slug(), wav);
         }));
         log_info("[handcash-mobile] registered Android SoundPool SFX player");
         aeon_native::set_clipboard_provider(Arc::new(
@@ -542,5 +564,17 @@ mod tests {
 
         clear_mobile_paths();
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cached_mobile_wav_reuses_boosted_buffers_for_all_sounds() {
+        for kind in handcash_app::sound::WalletSound::ALL {
+            let first = cached_mobile_wav(kind);
+            let second = cached_mobile_wav(kind);
+            assert!(std::ptr::eq(first.as_ptr(), second.as_ptr()));
+            assert_eq!(first.len(), second.len());
+            assert_eq!(&first[0..4], b"RIFF");
+            assert_eq!(first, handcash_app::sound::synthesize_wav_with_gain(kind, 6.0).as_slice());
+        }
     }
 }

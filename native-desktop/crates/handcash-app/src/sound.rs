@@ -9,11 +9,11 @@
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-#[cfg(all(not(test), any(target_os = "linux", target_os = "macos", target_os = "windows", target_os = "android", target_os = "ios")))]
-use std::sync::mpsc::{self, RecvTimeoutError};
+#[cfg(any(test, target_os = "linux", target_os = "macos", target_os = "windows", target_os = "android", target_os = "ios"))]
+use std::sync::mpsc::{self, RecvTimeoutError, TryRecvError};
 use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, OnceLock, RwLock};
-#[cfg(all(not(test), any(target_os = "linux", target_os = "macos", target_os = "windows", target_os = "android", target_os = "ios")))]
+#[cfg(any(test, target_os = "linux", target_os = "macos", target_os = "windows", target_os = "android", target_os = "ios"))]
 use std::time::Duration;
 
 const SAMPLE_RATE: u32 = 44_100;
@@ -283,28 +283,65 @@ fn audio_sender() -> Option<&'static SyncSender<WalletSound>> {
         .as_ref()
 }
 
+#[cfg(any(test, target_os = "linux", target_os = "macos", target_os = "windows", target_os = "android", target_os = "ios"))]
+fn coalesce_soft_sound(
+    rx: &mpsc::Receiver<WalletSound>,
+    window: Duration,
+) -> Option<WalletSound> {
+    // Collapse any already-queued Soft ticks immediately and promote a queued semantic sound.
+    loop {
+        match rx.try_recv() {
+            Ok(WalletSound::Soft) => continue,
+            Ok(semantic) => return Some(semantic),
+            Err(TryRecvError::Empty) => break,
+            Err(TryRecvError::Disconnected) => return None,
+        }
+    }
+    let deadline = std::time::Instant::now() + window;
+    loop {
+        let rem = deadline.saturating_duration_since(std::time::Instant::now());
+        if rem.is_zero() {
+            return Some(WalletSound::Soft);
+        }
+        match rx.recv_timeout(rem) {
+            Ok(WalletSound::Soft) => {
+                // Keep coalescing rapid duplicate soft ticks.
+            }
+            Ok(semantic) => return Some(semantic),
+            Err(RecvTimeoutError::Timeout) => return Some(WalletSound::Soft),
+            Err(RecvTimeoutError::Disconnected) => return None,
+        }
+    }
+}
+
+/// Drop stale `Soft` ticks that queued up while the previous sound was playing,
+/// returning the first queued semantic sound (if any) so it plays next.
+#[cfg(any(test, target_os = "linux", target_os = "macos", target_os = "windows", target_os = "android", target_os = "ios"))]
+fn drain_stale_soft_ticks(rx: &mpsc::Receiver<WalletSound>) -> Option<WalletSound> {
+    loop {
+        match rx.try_recv() {
+            Ok(WalletSound::Soft) => continue,
+            Ok(semantic) => return Some(semantic),
+            Err(TryRecvError::Empty | TryRecvError::Disconnected) => return None,
+        }
+    }
+}
+
 #[cfg(all(not(test), any(target_os = "linux", target_os = "macos", target_os = "windows", target_os = "android", target_os = "ios")))]
 fn run_audio_worker(rx: mpsc::Receiver<WalletSound>) {
-    while let Ok(first) = rx.recv() {
+    let mut carry: Option<WalletSound> = None;
+    loop {
+        let first = match carry.take() {
+            Some(sound) => sound,
+            None => match rx.recv() {
+                Ok(sound) => sound,
+                Err(_) => return,
+            },
+        };
         let chosen = if first == WalletSound::Soft {
-            let deadline = std::time::Instant::now() + Duration::from_millis(SOFT_COALESCE_MS);
-            let mut pending = WalletSound::Soft;
-            loop {
-                let rem = deadline.saturating_duration_since(std::time::Instant::now());
-                if rem.is_zero() {
-                    break pending;
-                }
-                match rx.recv_timeout(rem) {
-                    Ok(WalletSound::Soft) => {
-                        // Keep coalescing rapid duplicate soft ticks.
-                    }
-                    Ok(semantic) => {
-                        pending = semantic;
-                        break pending;
-                    }
-                    Err(RecvTimeoutError::Timeout) => break pending,
-                    Err(RecvTimeoutError::Disconnected) => return,
-                }
+            match coalesce_soft_sound(&rx, Duration::from_millis(SOFT_COALESCE_MS)) {
+                Some(sound) => sound,
+                None => return,
             }
         } else {
             first
@@ -314,6 +351,7 @@ fn run_audio_worker(rx: mpsc::Receiver<WalletSound>) {
         } else {
             play_wav_on_os(chosen);
         }
+        carry = drain_stale_soft_ticks(&rx);
     }
 }
 
@@ -569,5 +607,25 @@ mod tests {
         assert_eq!(*recorded.lock().unwrap(), vec![WalletSound::Receive, WalletSound::Soft]);
 
         set_test_hook(None);
+    }
+
+    #[test]
+    fn coalesces_queued_soft_ticks_and_preserves_semantic_sounds() {
+        let (tx, rx) = mpsc::sync_channel::<WalletSound>(8);
+        tx.send(WalletSound::Soft).unwrap();
+        tx.send(WalletSound::Soft).unwrap();
+        tx.send(WalletSound::Success).unwrap();
+        assert_eq!(
+            coalesce_soft_sound(&rx, Duration::from_millis(50)),
+            Some(WalletSound::Success)
+        );
+
+        let (tx2, rx2) = mpsc::sync_channel::<WalletSound>(8);
+        tx2.send(WalletSound::Soft).unwrap();
+        tx2.send(WalletSound::Soft).unwrap();
+        tx2.send(WalletSound::Copy).unwrap();
+        tx2.send(WalletSound::Soft).unwrap();
+        assert_eq!(drain_stale_soft_ticks(&rx2), Some(WalletSound::Copy));
+        assert_eq!(drain_stale_soft_ticks(&rx2), None);
     }
 }

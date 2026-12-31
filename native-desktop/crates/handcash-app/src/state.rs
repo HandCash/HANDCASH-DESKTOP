@@ -938,6 +938,18 @@ impl<'a> IssuerDisplayContext<'a> {
                     issuer_attested,
                 }
             }
+        } else if norm_key.eq_ignore_ascii_case(
+            handcash_bitcoin::issuer::HANDCASH_VERIFIED_ISSUERS_CERTIFIER,
+        ) {
+            let profile_id = norm_key.clone();
+            ResolvedIssuerDisplay {
+                identity_key: norm_key,
+                label: "HandCash".to_string(),
+                state: "listed",
+                profile_id: Some(profile_id),
+                image_url: None,
+                issuer_attested: true,
+            }
         } else {
             ResolvedIssuerDisplay {
                 identity_key: norm_key,
@@ -7496,7 +7508,14 @@ impl AppServices {
                         .is_some_and(|src| src.starts_with("data:"));
                     let needs_media_meta = !has_local_art
                         && meta.is_none_or(|m| m.media_origin.is_none());
-                    if has_attribution && !is_bare_item_name(item) && !needs_media_meta {
+                    let needs_issuer_attestation = !meta.is_some_and(|m| m.issuer_attested)
+                        && (item.issuer_key.is_some()
+                            || meta.is_some_and(|m| m.signer.is_some() || m.bap_id.is_some()));
+                    if has_attribution
+                        && !needs_issuer_attestation
+                        && !is_bare_item_name(item)
+                        && !needs_media_meta
+                    {
                         continue;
                     }
                     let tip_us = origin_art_key(&item.outpoint);
@@ -7761,6 +7780,10 @@ impl AppServices {
                     || o.get("collectionId").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty())
             }
 
+            fn record_is_attested(v: &Value) -> bool {
+                v.get("issuerAttested").and_then(Value::as_bool) == Some(true)
+            }
+
             let mut cache = svc
                 .durable
                 .get(INSCRIPTION_RESOLUTION_KEY)
@@ -7881,7 +7904,10 @@ impl AppServices {
                     for (k, v) in updates {
                         let should_write = match cache.get(&k) {
                             None => true,
-                            Some(existing) => !record_has_attribution(existing) && record_has_attribution(&v),
+                            Some(existing) => {
+                                (!record_has_attribution(existing) && record_has_attribution(&v))
+                                    || (!record_is_attested(existing) && record_is_attested(&v))
+                            }
                         };
                         if should_write {
                             cache.insert(k, v);

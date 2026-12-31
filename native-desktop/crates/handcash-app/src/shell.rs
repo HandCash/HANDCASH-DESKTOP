@@ -215,12 +215,12 @@ pub fn build_shell_reservation_css(darwin_titlebar_inset: bool) -> String {
   [data-aeon-scope="appShell"][data-aeon-part="root"].app-shell[data-app-state="ready"] > [data-aeon-part="content"].stage {{
     padding-left: calc(12px + env(safe-area-inset-left, 0px)) !important;
     padding-right: calc(12px + env(safe-area-inset-right, 0px)) !important;
-    padding-bottom: 0 !important;
+    padding-bottom: env(safe-area-inset-bottom, 0px) !important;
   }}
   [data-aeon-scope="appShell"][data-aeon-part="root"].app-shell .wallet-nav-bar {{
-    margin-right: calc(8px + env(safe-area-inset-right, 0px));
-    margin-bottom: calc(8px + env(safe-area-inset-bottom, 0px)) !important;
-    margin-left: calc(8px + env(safe-area-inset-left, 0px));
+    margin-right: 8px;
+    margin-bottom: 8px !important;
+    margin-left: 8px;
   }}
   [data-aeon-scope="toast"][data-aeon-part="viewport"].update-toast-viewport,
   [data-aeon-scope="toast"][data-aeon-part="viewport"].screenshot-toast-viewport {{

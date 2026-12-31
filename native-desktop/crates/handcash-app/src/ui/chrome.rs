@@ -160,6 +160,32 @@ impl DockSpec {
         actions.push(clean_prim);
         actions
     }
+
+    pub fn default_highlighted_idx(&self, actions: &[DockActionSpec]) -> Option<usize> {
+        // Prefer the primary CTA when enabled; danger secondaries/tertiaries never rest highlighted.
+        if !self.primary.disabled {
+            actions.len().checked_sub(1)
+        } else {
+            actions
+                .iter()
+                .enumerate()
+                .rev()
+                .skip(1)
+                .find(|(_, a)| !a.disabled && a.tone != ActionTone::Danger)
+                .map(|(i, _)| i)
+        }
+    }
+
+    pub fn default_cta_attr(&self) -> Option<&'static str> {
+        let actions = self.actions();
+        self.default_highlighted_idx(&actions).map(|i| {
+            if actions[i].tone == ActionTone::Danger {
+                "danger"
+            } else {
+                "primary"
+            }
+        })
+    }
 }
 
 /// Monotonic CTA dispatch event (`(sequence, action_id)`).
@@ -297,18 +323,7 @@ pub fn WalletActionBarFooter(
     let mut hovered_idx = use_signal(|| Option::<usize>::None);
     let actions = spec.actions();
 
-    // Prefer the primary CTA when enabled; danger secondaries/tertiaries never rest highlighted.
-    let fallback_idx: Option<usize> = if !spec.primary.disabled {
-        Some(actions.len() - 1)
-    } else {
-        actions
-            .iter()
-            .enumerate()
-            .rev()
-            .skip(1)
-            .find(|(_, a)| !a.disabled && a.tone != ActionTone::Danger)
-            .map(|(i, _)| i)
-    };
+    let fallback_idx: Option<usize> = spec.default_highlighted_idx(&actions);
 
     let cur_hover = (*hovered_idx.read()).filter(|&i| actions.get(i).is_some_and(|a| !a.disabled));
     let highlighted_idx = cur_hover.or(fallback_idx);

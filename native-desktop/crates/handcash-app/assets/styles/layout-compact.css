@@ -136,7 +136,7 @@ html:is(.platform-mobile, .layout-compact) .dashboard {
   min-height: 100%;
   gap: 8px;
   overflow: hidden;
-  padding-bottom: env(safe-area-inset-bottom, 0px);
+  padding-bottom: 0;
   box-sizing: border-box;
 }
 

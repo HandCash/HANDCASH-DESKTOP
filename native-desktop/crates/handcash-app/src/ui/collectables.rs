@@ -1588,6 +1588,8 @@ pub fn InventoryPanel(
     });
     let selected_bnt_ordered_ref =
         use_hook(|| std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new())));
+    let is_visible_ref = use_hook(|| std::rc::Rc::new(std::cell::Cell::new(is_visible)));
+    is_visible_ref.set(is_visible);
 
     // Trigger bounded background prefetch only when the item list changes, never on
     // every thumbnail arrival, keystroke, shelf toggle, or checkbox click.
@@ -1798,6 +1800,9 @@ pub fn InventoryPanel(
             return;
         }
         last_seq.set(trig.seq);
+        if !is_visible_ref.get() {
+            return;
+        }
         let all: Vec<String> = selected_ordered_ref.borrow().clone();
         let all_bnt: Vec<String> = selected_bnt_ordered_ref.borrow().clone();
         match trig.action_id {
@@ -4253,6 +4258,30 @@ mod burn_economics_ts_port_tests {
         assert_eq!(core_resolved.label, "Core Studio");
         assert_eq!(core_resolved.identity_key, core_owner);
         assert_eq!(core_resolved.profile_id.as_deref(), Some(core_owner.as_str()));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn handcash_root_issuer_resolves_without_local_profile_only_when_attested() {
+        let tmp = std::env::temp_dir().join(format!(
+            "hc-root-issuer-display-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let services = AppServices::open_in(tmp.clone(), false).expect("open test services");
+        let root = handcash_bitcoin::issuer::HANDCASH_VERIFIED_ISSUERS_CERTIFIER;
+
+        let attested = services.resolve_issuer_display("main", root, None, true);
+        assert_eq!(attested.label, "HandCash");
+        assert_eq!(attested.state, "listed");
+        assert_eq!(attested.profile_id.as_deref(), Some(root));
+        assert!(attested.issuer_attested);
+
+        let unattested = services.resolve_issuer_display("main", root, None, false);
+        assert_eq!(unattested.state, "claim");
+        assert_eq!(unattested.profile_id, None);
+        assert!(!unattested.issuer_attested);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
