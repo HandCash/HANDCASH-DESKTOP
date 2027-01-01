@@ -653,24 +653,10 @@ enum SwapAsyncEvent {
     ResumeHandlePurchasesDone { issued: Vec<String>, errors: Vec<String> },
     HandleCardPreviewLoaded { gen: u64, handle: String, glb: Vec<u8> },
     LegacyImportScanDone(Result<String, String>),
-<<<<<<< HEAD
-=======
-<<<<<<< HEAD
-<<<<<<< HEAD
->>>>>>> 59eac55e (Mobile boot sync audit)
     DeviceUnlockDone(Result<SessionSummary, String>),
     OnboardProtectDone(Result<(), String>),
     SettingsDeviceAuthDone(Result<String, String>),
     LegacyCoinSweepDone(Result<String, String>),
-<<<<<<< HEAD
-=======
->>>>>>> aa8166c9 (feat(native-ui): update onboarding and legacy import flow)
-=======
-    DeviceUnlockDone(Result<SessionSummary, String>),
-    OnboardProtectDone(Result<(), String>),
-    SettingsDeviceAuthDone(Result<String, String>),
->>>>>>> 0feab99f (Fix Desktop/Android boot sync, canonical metadata keys, profile sync, and loading indicators)
->>>>>>> 59eac55e (Mobile boot sync audit)
 }
 
 impl HandCashTreeApp {
@@ -1928,13 +1914,6 @@ impl HandCashTreeApp {
                         Err(err) => err,
                     });
                 }
-<<<<<<< HEAD
-=======
-<<<<<<< HEAD
-<<<<<<< HEAD
-=======
->>>>>>> 0feab99f (Fix Desktop/Android boot sync, canonical metadata keys, profile sync, and loading indicators)
->>>>>>> 59eac55e (Mobile boot sync audit)
                 SwapAsyncEvent::DeviceUnlockDone(res) => match res {
                     Ok(summary) => {
                         crate::platform::release_unlock_window_dominance();
@@ -1994,7 +1973,6 @@ impl HandCashTreeApp {
                             self.settings_sub.device_auth_status = Some(msg.clone());
                             self.toast = Some(ToastNotice {
                                 title: "Device unlock".into(),
-<<<<<<< HEAD
                                 body: Some(msg),
                                 tone: "success",
                             });
@@ -2009,10 +1987,6 @@ impl HandCashTreeApp {
                         }
                     }
                 }
-=======
-<<<<<<< HEAD
-=======
->>>>>>> 59eac55e (Mobile boot sync audit)
                 SwapAsyncEvent::LegacyCoinSweepDone(res) => {
                     self.legacy_import.busy = false;
                     self.legacy_import.pending_coin_sweep_confirm = None;
@@ -2030,38 +2004,14 @@ impl HandCashTreeApp {
                             self.legacy_import.status = Some(msg.clone());
                             self.toast = Some(ToastNotice {
                                 title: "Coins imported".into(),
-<<<<<<< HEAD
-=======
->>>>>>> aa8166c9 (feat(native-ui): update onboarding and legacy import flow)
-=======
->>>>>>> 0feab99f (Fix Desktop/Android boot sync, canonical metadata keys, profile sync, and loading indicators)
->>>>>>> 59eac55e (Mobile boot sync audit)
                                 body: Some(msg),
                                 tone: "success",
                             });
                         }
                         Err(err) => {
-<<<<<<< HEAD
                             self.legacy_import.status = Some(err.clone());
                             self.toast = Some(ToastNotice {
                                 title: "Coin import failed".into(),
-=======
-<<<<<<< HEAD
-<<<<<<< HEAD
-                            self.settings_sub.device_auth_status = Some(err.clone());
-                            self.toast = Some(ToastNotice {
-                                title: "Device unlock".into(),
-=======
-                            self.legacy_import.status = Some(err.clone());
-                            self.toast = Some(ToastNotice {
-                                title: "Coin import failed".into(),
->>>>>>> aa8166c9 (feat(native-ui): update onboarding and legacy import flow)
-=======
-                            self.settings_sub.device_auth_status = Some(err.clone());
-                            self.toast = Some(ToastNotice {
-                                title: "Device unlock".into(),
->>>>>>> 0feab99f (Fix Desktop/Android boot sync, canonical metadata keys, profile sync, and loading indicators)
->>>>>>> 59eac55e (Mobile boot sync audit)
                                 body: Some(err),
                                 tone: "error",
                             });
