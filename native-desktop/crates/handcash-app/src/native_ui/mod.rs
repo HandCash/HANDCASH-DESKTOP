@@ -293,6 +293,11 @@ pub enum TreeAction {
     SetHistoryBackupFileOnly,
     SetHistoryBackupCloudDefault,
     UploadHistoryBackupNow,
+    ExportHistoryBackupLocal,
+    ImportHistoryBackupLocal,
+    RestoreHistoryBackupFromCloud,
+    RestoreLocalHistorySnapshot(String),
+    ConfirmHistoryBackupSaved,
     CheckRecoverTx,
     ResendBrc29Notice(String),
     RefreshDependencyHealth,
@@ -623,6 +628,15 @@ enum SwapAsyncEvent {
     RecoverTxFailed(String),
     HistoryUploadDone(String),
     HistoryUploadFailed(String),
+    HistoryLocalActionCancelled,
+    HistoryLocalActionDone {
+        title: &'static str,
+        message: String,
+    },
+    HistoryLocalActionFailed {
+        title: &'static str,
+        error: String,
+    },
     ResendNoticeDone(String),
     ResendNoticeFailed(String),
     CpfpDone(Result<handcash_engine::CpfpResult, String>),
@@ -1600,6 +1614,30 @@ impl HandCashTreeApp {
                     self.toast = Some(ToastNotice {
                         title: "Cloud upload failed".into(),
                         body: Some(err),
+                        tone: "error",
+                    });
+                }
+                SwapAsyncEvent::HistoryLocalActionCancelled => {
+                    self.settings_sub.history_local_busy = false;
+                }
+                SwapAsyncEvent::HistoryLocalActionDone { title, message } => {
+                    self.settings_sub.history_local_busy = false;
+                    self.settings_sub.history_status = Some(message.clone());
+                    if let Some(ref svc) = self.services {
+                        self.snap = svc.read_snapshot();
+                    }
+                    self.toast = Some(ToastNotice {
+                        title: title.into(),
+                        body: Some(message),
+                        tone: "success",
+                    });
+                }
+                SwapAsyncEvent::HistoryLocalActionFailed { title, error } => {
+                    self.settings_sub.history_local_busy = false;
+                    self.settings_sub.history_status = Some(error.clone());
+                    self.toast = Some(ToastNotice {
+                        title: title.into(),
+                        body: Some(error),
                         tone: "error",
                     });
                 }
@@ -4553,7 +4591,7 @@ impl HandCashTreeApp {
                 true
             }
             TreeAction::UploadHistoryBackupNow => {
-                if self.settings_sub.history_upload_busy {
+                if self.settings_sub.history_upload_busy || self.settings_sub.history_local_busy {
                     return false;
                 }
                 let Some(svc) = self.services.clone() else {
@@ -4599,6 +4637,207 @@ impl HandCashTreeApp {
                     if let Some(w) = wake {
                         w.wake();
                     }
+                });
+                true
+            }
+            TreeAction::ExportHistoryBackupLocal => {
+                if self.settings_sub.history_upload_busy || self.settings_sub.history_local_busy {
+                    return false;
+                }
+                let Some(svc) = self.services.clone() else {
+                    return false;
+                };
+                let default_filename = svc
+                    .current_session_summary()
+                    .map(|s| {
+                        let prefix: String = s.identity_key.chars().take(10).collect();
+                        format!("handcash-history-{prefix}.brc39")
+                    })
+                    .unwrap_or_else(|| "handcash-history.brc39".to_string());
+                self.settings_sub.history_local_busy = true;
+                self.settings_sub.history_status =
+                    Some("Choose where to save your encrypted local backup…".to_string());
+                let tx = self.swap_async_tx.clone();
+                let wake = self.wake_handle.clone();
+                let svc_run = Arc::clone(&svc);
+                svc.engine.runtime_handle().spawn(async move {
+                    let Some(path) = crate::platform::save_file_async(
+                        &default_filename,
+                        Some("BRC-39 History Backup"),
+                        &["brc39"],
+                    )
+                    .await
+                    else {
+                        let _ = tx.send(SwapAsyncEvent::HistoryLocalActionCancelled);
+                        if let Some(w) = wake {
+                            w.wake();
+                        }
+                        return;
+                    };
+                    let res: Result<String, String> = async {
+                        let bytes = svc_run.create_brc39_backup_bytes_async().await?;
+                        let write_path = path.clone();
+                        tokio::task::spawn_blocking(move || std::fs::write(&write_path, &bytes))
+                            .await
+                            .map_err(|e| format!("Save task failed: {e}"))?
+                            .map_err(|e| format!("Save failed: {e}"))?;
+                        svc_run.mark_history_backup_confirmed();
+                        let msg = format!("Saved local backup to {}.", path.display());
+                        svc_run.host_log.append("info", "history-backup", &msg);
+                        Ok(msg)
+                    }
+                    .await;
+                    let ev = match res {
+                        Ok(message) => SwapAsyncEvent::HistoryLocalActionDone {
+                            title: "Local backup saved",
+                            message,
+                        },
+                        Err(error) => SwapAsyncEvent::HistoryLocalActionFailed {
+                            title: "Local backup failed",
+                            error,
+                        },
+                    };
+                    let _ = tx.send(ev);
+                    if let Some(w) = wake {
+                        w.wake();
+                    }
+                });
+                true
+            }
+            TreeAction::ImportHistoryBackupLocal => {
+                if self.settings_sub.history_upload_busy || self.settings_sub.history_local_busy {
+                    return false;
+                }
+                let Some(svc) = self.services.clone() else {
+                    return false;
+                };
+                self.settings_sub.history_local_busy = true;
+                self.settings_sub.history_status =
+                    Some("Choose a .brc39 or .json backup file to merge…".to_string());
+                let tx = self.swap_async_tx.clone();
+                let wake = self.wake_handle.clone();
+                let svc_run = Arc::clone(&svc);
+                svc.engine.runtime_handle().spawn(async move {
+                    let Some(path) = crate::platform::pick_file_async(
+                        Some("History Backup (.brc39 / .json)"),
+                        &["brc39", "json"],
+                    )
+                    .await
+                    else {
+                        let _ = tx.send(SwapAsyncEvent::HistoryLocalActionCancelled);
+                        if let Some(w) = wake {
+                            w.wake();
+                        }
+                        return;
+                    };
+                    let res: Result<String, String> = async {
+                        let bytes = tokio::task::spawn_blocking(move || std::fs::read(&path))
+                            .await
+                            .map_err(|e| format!("Read task failed: {e}"))?
+                            .map_err(|e| format!("Read failed: {e}"))?;
+                        svc_run.restore_brc39_backup_bytes_async(&bytes, None).await
+                    }
+                    .await;
+                    let ev = match res {
+                        Ok(message) => SwapAsyncEvent::HistoryLocalActionDone {
+                            title: "History merged",
+                            message,
+                        },
+                        Err(error) => SwapAsyncEvent::HistoryLocalActionFailed {
+                            title: "Restore failed",
+                            error,
+                        },
+                    };
+                    let _ = tx.send(ev);
+                    if let Some(w) = wake {
+                        w.wake();
+                    }
+                });
+                true
+            }
+            TreeAction::RestoreHistoryBackupFromCloud => {
+                if self.settings_sub.history_upload_busy || self.settings_sub.history_local_busy {
+                    return false;
+                }
+                let Some(svc) = self.services.clone() else {
+                    return false;
+                };
+                self.settings_sub.history_local_busy = true;
+                self.settings_sub.history_status =
+                    Some("Downloading and merging cloud history backup…".to_string());
+                let tx = self.swap_async_tx.clone();
+                let wake = self.wake_handle.clone();
+                let svc_run = Arc::clone(&svc);
+                svc.engine.runtime_handle().spawn(async move {
+                    let res: Result<String, String> = async {
+                        let bytes = crate::native_services::download_brc39_cloud(&svc_run).await?;
+                        svc_run.restore_brc39_backup_bytes_async(&bytes, None).await
+                    }
+                    .await;
+                    let ev = match res {
+                        Ok(message) => SwapAsyncEvent::HistoryLocalActionDone {
+                            title: "Cloud history merged",
+                            message,
+                        },
+                        Err(error) => SwapAsyncEvent::HistoryLocalActionFailed {
+                            title: "Cloud restore failed",
+                            error,
+                        },
+                    };
+                    let _ = tx.send(ev);
+                    if let Some(w) = wake {
+                        w.wake();
+                    }
+                });
+                true
+            }
+            TreeAction::RestoreLocalHistorySnapshot(snapshot_id) => {
+                if self.settings_sub.history_upload_busy || self.settings_sub.history_local_busy {
+                    return false;
+                }
+                let Some(svc) = self.services.clone() else {
+                    return false;
+                };
+                self.settings_sub.history_local_busy = true;
+                self.settings_sub.history_status =
+                    Some(format!("Merging snapshot {snapshot_id}…"));
+                let tx = self.swap_async_tx.clone();
+                let wake = self.wake_handle.clone();
+                let svc_run = Arc::clone(&svc);
+                svc.engine.runtime_handle().spawn(async move {
+                    let res = tokio::task::spawn_blocking(move || {
+                        svc_run.restore_local_brc39_snapshot(&snapshot_id, None)
+                    })
+                    .await
+                    .unwrap_or_else(|e| Err(format!("Snapshot restore task failed: {e}")));
+                    let ev = match res {
+                        Ok(message) => SwapAsyncEvent::HistoryLocalActionDone {
+                            title: "Snapshot merged",
+                            message,
+                        },
+                        Err(error) => SwapAsyncEvent::HistoryLocalActionFailed {
+                            title: "Restore failed",
+                            error,
+                        },
+                    };
+                    let _ = tx.send(ev);
+                    if let Some(w) = wake {
+                        w.wake();
+                    }
+                });
+                true
+            }
+            TreeAction::ConfirmHistoryBackupSaved => {
+                let Some(ref svc) = self.services else {
+                    return false;
+                };
+                svc.mark_history_backup_confirmed();
+                self.settings_sub.history_status =
+                    Some("History backup confirmed on this device.".to_string());
+                self.toast = Some(ToastNotice {
+                    title: "History backup confirmed".into(),
+                    body: None,
+                    tone: "success",
                 });
                 true
             }
@@ -7128,6 +7367,15 @@ mod tests {
         click_node(&mut host, file_btn);
         assert_eq!(crate::native_services::resolved_history_base_url(&svc), None);
         assert!(tree_contains_text(&host, "File-only (no cloud backup)"));
+
+        // Local backup controls are rendered alongside cloud settings (merge-only).
+        assert!(tree_contains_text(&host, "Local backup (.brc39)"));
+        assert!(tree_contains_text(&host, "Save local backup"));
+        assert!(tree_contains_text(&host, "Import backup file"));
+        assert!(tree_contains_text(&host, "On-device snapshots"));
+        let mark_btn = find_button_by_text(&host, "Mark backup saved");
+        click_node(&mut host, mark_btn);
+        assert!(svc.is_history_backup_confirmed());
 
         svc.lock();
         let _ = std::fs::remove_dir_all(&dir);

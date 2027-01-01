@@ -209,6 +209,7 @@ pub struct SettingsSubState {
     pub history_url_draft: String,
     pub history_status: Option<String>,
     pub history_upload_busy: bool,
+    pub history_local_busy: bool,
     pub recover_tx_input: String,
     pub recover_busy: bool,
     pub recover_status: Option<String>,
@@ -240,6 +241,7 @@ impl std::fmt::Debug for SettingsSubState {
             .field("history_url_draft", &self.history_url_draft)
             .field("history_status", &self.history_status)
             .field("history_upload_busy", &self.history_upload_busy)
+            .field("history_local_busy", &self.history_local_busy)
             .field("recover_tx_input", &self.recover_tx_input)
             .field("recover_busy", &self.recover_busy)
             .field("recover_status", &self.recover_status)
@@ -3125,15 +3127,17 @@ pub fn project_setting_subpage(
             let prefs = vm.services.load_history_backup_prefs();
             let archives = vm.services.list_local_brc39_archive();
             let cloud_enabled = prefs.is_cloud_enabled();
-            builder
-                .h2(panel)
-                .inline_style("margin:0;font-size:16px;")
-                .text("History backup (BRC-39)");
-            builder.p(panel).text(if prefs.base_url.is_empty() {
-                "Mode: File-only (no cloud backup)".to_string()
+            let confirmed = vm.services.is_history_backup_confirmed();
+            let busy = vm.settings_sub.history_upload_busy || vm.settings_sub.history_local_busy;
+            let state_attr = if busy {
+                "busy"
+            } else if confirmed {
+                "confirmed"
+            } else if !cloud_enabled {
+                "file-only"
             } else {
-                format!("Configured URL: {}", prefs.base_url)
-            });
+                "idle"
+            };
             let cloud_status_line = if !cloud_enabled {
                 "Cloud status: File-only (disabled)".to_string()
             } else if let Some(err) = prefs.last_error.as_deref().filter(|e| !e.trim().is_empty()) {
@@ -3151,65 +3155,227 @@ pub fn project_setting_subpage(
             } else {
                 "Cloud status: Not uploaded".to_string()
             };
-            builder.p(panel).text(cloud_status_line);
+            const SECTION_STYLE: &str = "display:flex;flex-direction:column;gap:8px;margin-top:4px;padding:12px;border-radius:10px;border:1px solid var(--hc-border,rgba(255,255,255,0.12));background:var(--hc-surface-soft,rgba(255,255,255,0.03));width:100%;min-width:0;box-sizing:border-box;";
+            const HEADING_STYLE: &str = "margin:0;font-size:12px;font-weight:600;text-transform:uppercase;letter-spacing:0.04em;opacity:0.72;";
+            const ROW_STYLE: &str = "display:flex;flex-wrap:wrap;gap:8px;align-items:center;width:100%;min-width:0;";
             builder
-                .p(panel)
-                .text(format!("Local BRC-39 snapshots: {}", archives.len()));
-            if cloud_enabled {
-                let upload_btn = builder
-                    .button(panel)
-                    .class("btn btn-primary")
-                    .clickable()
-                    .text(if vm.settings_sub.history_upload_busy {
-                        "Uploading…"
-                    } else {
-                        "Upload to cloud now"
-                    })
-                    .finish();
-                actions.on_click(upload_btn, TreeAction::UploadHistoryBackupNow);
-            }
-            let file_only_btn = builder
-                .button(panel)
-                .class(if prefs.base_url.is_empty() {
-                    "btn btn-primary"
-                } else {
-                    "btn btn-ghost"
-                })
-                .clickable()
-                .text("File-only (no cloud)")
-                .finish();
-            actions.on_click(file_only_btn, TreeAction::SetHistoryBackupFileOnly);
-            let cloud_btn = builder
-                .button(panel)
-                .class(if prefs.base_url == crate::state::SUGGESTED_HISTORY_BACKUP_BASE_URL {
-                    "btn btn-primary"
-                } else {
-                    "btn btn-ghost"
-                })
-                .clickable()
-                .text("Use HandCash cloud")
-                .finish();
-            actions.on_click(cloud_btn, TreeAction::SetHistoryBackupCloudDefault);
-            let url_in = builder
-                .input(panel)
-                .class("field-input")
-                .attr("type", "text")
-                .attr("placeholder", "Custom history backup URL")
-                .attr("aria-label", "History backup URL")
-                .input_value(vm.settings_sub.history_url_draft.clone())
-                .listener("input")
-                .finish();
-            actions.on_input(url_in, InputField::HistoryBackupUrl);
-            if let Some(ref msg) = vm.settings_sub.history_status {
-                builder.p(panel).text(msg.clone());
-            }
-            let save_id = builder
-                .button(panel)
-                .class("btn btn-primary")
-                .clickable()
-                .text("Save backup URL")
-                .finish();
-            actions.on_click(save_id, TreeAction::SaveHistoryBackupUrl);
+                .div(panel)
+                .scope("history-backup")
+                .state(state_attr)
+                .inline_style("display:flex;flex-direction:column;gap:12px;width:100%;min-width:0;")
+                .children(|builder, body| {
+                    builder
+                        .h2(body)
+                        .inline_style("margin:0;font-size:16px;")
+                        .text("History backup (BRC-39)");
+                    builder
+                        .p(body)
+                        .class("settings-row-desc")
+                        .inline_style("margin:0;")
+                        .text("Encrypted history bundles save your payment notes, contacts, and 1Sat provenance sealed to your wallet root key. Restoring always merges into this account.");
+                    if let Some(ref msg) = vm.settings_sub.history_status {
+                        builder
+                            .p(body)
+                            .class("settings-row-desc")
+                            .attr("role", "status")
+                            .inline_style("margin:0;")
+                            .text(msg.clone());
+                    }
+                    builder
+                        .div(body)
+                        .attr("data-aeon-part", "local-backup")
+                        .inline_style(SECTION_STYLE)
+                        .children(|b, sec| {
+                            b.h3(sec).inline_style(HEADING_STYLE).text("Local backup (.brc39)");
+                            b.p(sec)
+                                .class("settings-row-desc")
+                                .inline_style("margin:0;")
+                                .text("Save an encrypted backup file on this device or import a .brc39 / .json file without replacing existing records.");
+                            b.div(sec).inline_style(ROW_STYLE).children(|b, row| {
+                                let mut export_btn = b
+                                    .button(row)
+                                    .class("btn btn-primary")
+                                    .text(if vm.settings_sub.history_local_busy {
+                                        "Working…"
+                                    } else {
+                                        "Save local backup"
+                                    });
+                                if busy {
+                                    export_btn = export_btn.attr("aria-disabled", "true");
+                                } else {
+                                    export_btn = export_btn.clickable();
+                                }
+                                let export_id = export_btn.finish();
+                                if !busy {
+                                    actions.on_click(export_id, TreeAction::ExportHistoryBackupLocal);
+                                }
+                                let mut import_btn = b
+                                    .button(row)
+                                    .class("btn btn-secondary")
+                                    .text("Import backup file");
+                                if busy {
+                                    import_btn = import_btn.attr("aria-disabled", "true");
+                                } else {
+                                    import_btn = import_btn.clickable();
+                                }
+                                let import_id = import_btn.finish();
+                                if !busy {
+                                    actions.on_click(import_id, TreeAction::ImportHistoryBackupLocal);
+                                }
+                                if !confirmed {
+                                    let confirm_id = b
+                                        .button(row)
+                                        .class("btn btn-ghost")
+                                        .clickable()
+                                        .text("Mark backup saved")
+                                        .finish();
+                                    actions.on_click(confirm_id, TreeAction::ConfirmHistoryBackupSaved);
+                                }
+                            });
+                        });
+                    builder
+                        .div(body)
+                        .attr("data-aeon-part", "history-host")
+                        .inline_style(SECTION_STYLE)
+                        .children(|b, sec| {
+                            b.h3(sec).inline_style(HEADING_STYLE).text("Cloud backup");
+                            b.p(sec)
+                                .inline_style("margin:0;font-size:13px;")
+                                .text(if prefs.base_url.is_empty() {
+                                    "Mode: File-only (no cloud backup)".to_string()
+                                } else {
+                                    format!("Configured URL: {}", prefs.base_url)
+                                });
+                            b.p(sec)
+                                .class("settings-row-desc")
+                                .inline_style("margin:0;")
+                                .text(cloud_status_line);
+                            b.div(sec).inline_style(ROW_STYLE).children(|b, row| {
+                                if cloud_enabled {
+                                    let mut upload_btn = b
+                                        .button(row)
+                                        .class("btn btn-primary")
+                                        .text(if vm.settings_sub.history_upload_busy {
+                                            "Uploading…"
+                                        } else {
+                                            "Upload to cloud now"
+                                        });
+                                    if busy {
+                                        upload_btn = upload_btn.attr("aria-disabled", "true");
+                                    } else {
+                                        upload_btn = upload_btn.clickable();
+                                    }
+                                    let upload_id = upload_btn.finish();
+                                    if !busy {
+                                        actions.on_click(upload_id, TreeAction::UploadHistoryBackupNow);
+                                    }
+                                    let mut restore_btn = b
+                                        .button(row)
+                                        .class("btn btn-secondary")
+                                        .text("Restore from cloud");
+                                    if busy {
+                                        restore_btn = restore_btn.attr("aria-disabled", "true");
+                                    } else {
+                                        restore_btn = restore_btn.clickable();
+                                    }
+                                    let restore_id = restore_btn.finish();
+                                    if !busy {
+                                        actions.on_click(restore_id, TreeAction::RestoreHistoryBackupFromCloud);
+                                    }
+                                }
+                                let file_only_btn = b
+                                    .button(row)
+                                    .class(if prefs.base_url.is_empty() {
+                                        "btn btn-primary"
+                                    } else {
+                                        "btn btn-ghost"
+                                    })
+                                    .clickable()
+                                    .text("File-only (no cloud)")
+                                    .finish();
+                                actions.on_click(file_only_btn, TreeAction::SetHistoryBackupFileOnly);
+                                let cloud_btn = b
+                                    .button(row)
+                                    .class(if prefs.base_url == crate::state::SUGGESTED_HISTORY_BACKUP_BASE_URL {
+                                        "btn btn-primary"
+                                    } else {
+                                        "btn btn-ghost"
+                                    })
+                                    .clickable()
+                                    .text("Use HandCash cloud")
+                                    .finish();
+                                actions.on_click(cloud_btn, TreeAction::SetHistoryBackupCloudDefault);
+                            });
+                            let url_in = b
+                                .input(sec)
+                                .class("field-input")
+                                .attr("type", "text")
+                                .attr("placeholder", "Custom history backup URL")
+                                .attr("aria-label", "History backup URL")
+                                .input_value(vm.settings_sub.history_url_draft.clone())
+                                .listener("input")
+                                .finish();
+                            actions.on_input(url_in, InputField::HistoryBackupUrl);
+                            let save_id = b
+                                .button(sec)
+                                .class("btn btn-ghost")
+                                .inline_style("align-self:flex-start;")
+                                .clickable()
+                                .text("Save backup URL")
+                                .finish();
+                            actions.on_click(save_id, TreeAction::SaveHistoryBackupUrl);
+                        });
+                    builder
+                        .div(body)
+                        .attr("data-aeon-part", "local-archive")
+                        .inline_style(SECTION_STYLE)
+                        .children(|b, sec| {
+                            b.h3(sec).inline_style(HEADING_STYLE).text("On-device snapshots");
+                            b.p(sec)
+                                .class("settings-row-desc")
+                                .inline_style("margin:0;")
+                                .text(format!("Local BRC-39 snapshots: {}", archives.len()));
+                            if archives.is_empty() {
+                                b.p(sec)
+                                    .class("settings-row-desc")
+                                    .inline_style("margin:0;font-size:12px;")
+                                    .text("No on-device snapshots yet. Saving a local backup or healing UTXOs writes a write-once snapshot to your local archive.");
+                            } else {
+                                for entry in &archives {
+                                    let sid = entry.id.clone();
+                                    let bytes_len = entry.bytes;
+                                    b.div(sec)
+                                        .inline_style("display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;padding:8px 10px;border-radius:8px;border:1px solid var(--hc-border,rgba(255,255,255,0.08));width:100%;min-width:0;box-sizing:border-box;")
+                                        .children(|b, row| {
+                                            b.div(row)
+                                                .inline_style("display:flex;flex-direction:column;gap:2px;min-width:0;flex:1 1 auto;")
+                                                .children(|b, meta| {
+                                                    b.span(meta)
+                                                        .inline_style("font-size:12px;font-weight:600;word-break:break-all;")
+                                                        .text(sid.clone());
+                                                    b.span(meta)
+                                                        .class("settings-row-desc")
+                                                        .inline_style("margin:0;font-size:11px;")
+                                                        .text(format!("{bytes_len} bytes · write-once archive"));
+                                                });
+                                            let mut snap_btn = b
+                                                .button(row)
+                                                .class("btn btn-ghost")
+                                                .text("Restore");
+                                            if busy {
+                                                snap_btn = snap_btn.attr("aria-disabled", "true");
+                                            } else {
+                                                snap_btn = snap_btn.clickable();
+                                            }
+                                            let snap_id = snap_btn.finish();
+                                            if !busy {
+                                                actions.on_click(snap_id, TreeAction::RestoreLocalHistorySnapshot(sid));
+                                            }
+                                        });
+                                }
+                            }
+                        });
+                });
         }
         SettingSubpage::HandCashRecovery => {
             builder
