@@ -598,10 +598,13 @@ fn app_launcher_icons_stay_centered_when_sibling_is_open() {
                     let cr = cl.abs_rect;
                     let dx = (cr.x + cr.width / 2.0) - (tr.x + tr.width / 2.0);
                     let dy = (cr.y + cr.height / 2.0) - (tr.y + tr.height / 2.0);
-                    eprintln!("[{phase}] tile={:?} ({:.1},{:.1} {:.1}x{:.1}) disp={:?} jc={:?} ai={:?} bw={:?} child={:?} class={:?} ({:.1},{:.1} {:.1}x{:.1}) c_disp={:?} c_m={:?} c_ma={:?} dx={dx:.2} dy={dy:.2}",
-                        n.attr("title"), tr.x, tr.y, tr.width, tr.height,
-                        tl.style.display, tl.style.justify_content, tl.style.align_items, tl.style.border_widths,
-                        child.tag(), child.attr("class"), cr.x, cr.y, cr.width, cr.height,
+                    eprintln!("[{phase}] tile={:?} id={:?} loc=({:.1},{:.1} {:.1}x{:.1}) abs=({:.1},{:.1} {:.1}x{:.1}) cw={:.1} w={:?} h={:?} pad={:?} disp={:?} fd={:?} jc={:?} ai={:?} bw={:?} | cell_abs={:?} | child={:?} class={:?} c_loc=({:.1},{:.1} {:.1}x{:.1}) c_abs=({:.1},{:.1} {:.1}x{:.1}) c_w={:?} c_h={:?} c_disp={:?} c_m={:?} c_ma={:?} dx={dx:.2} dy={dy:.2}",
+                        n.attr("title"), n.id, tl.local_rect.x, tl.local_rect.y, tl.local_rect.width, tl.local_rect.height,
+                        tr.x, tr.y, tr.width, tr.height, tl.content_width, tl.style.width, tl.style.height, tl.style.padding,
+                        tl.style.display, tl.style.flex_direction, tl.style.justify_content, tl.style.align_items, tl.style.border_widths,
+                        n.parent.and_then(|pid| s.layout.get(pid)).map(|pl| (pl.local_rect.x, pl.local_rect.y, pl.local_rect.width, pl.local_rect.height, pl.style.display, pl.style.width, pl.style.height)),
+                        child.tag(), child.attr("class"), cl.local_rect.x, cl.local_rect.y, cl.local_rect.width, cl.local_rect.height,
+                        cr.x, cr.y, cr.width, cr.height, cl.style.width, cl.style.height,
                         cl.style.display, cl.style.margin, cl.style.margin_auto);
                     offsets.push((n.attr("title").unwrap_or("").to_string(), dx, dy));
                 }

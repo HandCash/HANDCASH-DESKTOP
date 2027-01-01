@@ -461,6 +461,9 @@ pub fn TextOverflowCarousel(
         }
 
         use_future(move || async move {
+            if tokio::runtime::Handle::try_current().is_err() {
+                return;
+            }
             loop {
                 let cur = marquee.read().active_label.clone();
                 let len = cur.chars().count();
@@ -540,6 +543,9 @@ fn AnimatedTextOverflowCarousel(
     // runner (`runtime.rs`) never invokes `MotionEngine::apply` / `advance_motion_live`
     // inside `WindowEvent::RedrawRequested`, leaving CSS `@keyframes` frozen.
     use_future(move || async move {
+        if tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
         // Match the 9s linear 0% -> -50% CSS marquee loop.
         const TICK_MS: u64 = 33;
         const LOOP_MS: f64 = 9_000.0;

@@ -161,6 +161,18 @@ async fn complete_create_onboarding_is_reachable() {
         }
         let finish = action_in(&session, "onboard-protect-actions");
         click(&mut session, finish, height);
+        // `apply_onboard_lock` runs in `spawn_blocking`; poll until the completion future drains.
+        for _ in 0..120 {
+            session.sync();
+            if services.has_memorable_password()
+                && !session.tree.nodes.iter().flatten().any(|n| {
+                    n.attr("data-aeon-scope") == Some("onboard-protect")
+                })
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
         assert!(services.has_memorable_password(), "protection must persist");
         assert!(!session.tree.nodes.iter().flatten().any(|n| {
             n.attr("data-aeon-scope") == Some("onboard-protect")
