@@ -1383,9 +1383,19 @@ fn evaluate_layout_and_invariants(
                                     | "ticker-viewport"
                                     | "id-deck"
                                     | "wallet-ticker-strip"
+                                    | "text-overflow-carousel"
                             )
                         })
                     })
+                    || (matches!(
+                        n.attr("data-aeon-scope"),
+                        Some("text-overflow")
+                    ) || n.attr("data-aeon-part") == Some("viewport"))
+                        && session.layout.get(anc).is_some_and(|c| {
+                            c.style.overflow_x != aeon_native::style::Overflow::Visible
+                        })
+                        && node_rect(session, anc)
+                            .is_some_and(|ar| ar.x >= -2.0 && ar.right() <= width as f32 + 2.0)
             })
         });
         let clipped_nowrap_text = node.text().is_some()
