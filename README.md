@@ -109,4 +109,4 @@ Licensed under the [Apache License, Version 2.0](LICENSE). Third-party dependenc
 
 ## Acknowledgements
 
-- **[BMX-Casey94](https://github.com/BMX-Casey94)** — Thanks for their independent Rust security audit ([`BMX-Casey94/HC-Rust-Audit`](https://github.com/BMX-Casey94/HC-Rust-Audit)), whose findings helped harden the native Rust workspace. See [`SECURITY.md`](SECURITY.md) for security reporting.
+- **[BMX-Casey94](https://github.com/BMX-Casey94)** — Thanks for their independent Rust security audit ([`BMX-Casey94/HC-Rust-Audit`](https://github.com/BMX-Casey94/HC-Rust-Audit)), whose findings helped harden the native Rust workspace. See [`SECURITY.md`](SECURITY.md) or email **b.cryderman@handcash.io** for security reporting.

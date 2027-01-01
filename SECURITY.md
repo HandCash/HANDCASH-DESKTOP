@@ -13,7 +13,7 @@ HandCash Desktop is a self-custodial wallet. We take security reports covering v
 
 **Please do not report security vulnerabilities through public GitHub issues, discussions, or pull requests.**
 
-Report vulnerabilities privately by emailing **security@handcash.io**.
+Report vulnerabilities privately by emailing **b.cryderman@handcash.io**.
 
 To help us triage and fix the issue quickly, please include:
 
