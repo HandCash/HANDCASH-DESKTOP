@@ -689,6 +689,15 @@ impl aeon_native::ClipboardProvider for PlatformClipboardProvider {
     }
 }
 
+/// True when this platform can launch external URLs in the system browser.
+pub fn can_open_external_url() -> bool {
+    if cfg!(any(target_os = "linux", target_os = "macos", target_os = "windows")) {
+        true
+    } else {
+        handcash_platform::registered_external_launcher().is_some()
+    }
+}
+
 /// Open an external URL in the OS default browser.
 /// Refuses `mailto:` URLs carrying BRC-140 Shamir share material (HC-S38-03).
 pub fn open_external_url(url: &str) -> Result<(), String> {
@@ -709,8 +718,9 @@ pub fn open_external_url(url: &str) -> Result<(), String> {
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     {
-        let _ = url;
-        Err("Opening external URLs is not available on this platform".into())
+        handcash_platform::registered_external_launcher()
+            .ok_or_else(|| "Opening external URLs is not available on this platform".to_string())?
+            .open_url(url)
     }
 }
 

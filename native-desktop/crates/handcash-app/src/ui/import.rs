@@ -37,6 +37,7 @@ pub fn ImportSourceIcon(
                 class: "import-source-mark",
                 "data-kind": kind.as_str(),
                 "data-size": "{size}",
+                "data-fallback": "true",
                 aria_hidden: "true",
                 DeferredImage {
                     src: None,
@@ -1422,7 +1423,7 @@ pub fn ImportPanel() -> Element {
                     }
                 }
             }
-            if crate::platform::IS_DESKTOP {
+            if crate::platform::IS_DESKTOP || crate::platform::can_open_external_url() {
                 div { class: "actions",
                     button::Root {
                         variant: button::ButtonVariant::Solid,

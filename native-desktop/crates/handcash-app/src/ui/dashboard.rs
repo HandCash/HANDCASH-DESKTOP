@@ -695,7 +695,7 @@ pub fn Dashboard(
                         }
                         div {
                             class: "mono",
-                            style: "padding: 12px; border-radius: 10px; border: 1px solid var(--hc-border); background: var(--hc-field); line-height: 1.6;",
+                            style: "padding: 12px; border-radius: 10px; border: 1px solid var(--hc-border); background: var(--hc-field); line-height: 1.6; overflow-wrap: normal; word-break: normal;",
                             "{phrase}"
                         }
                         div { class: "actions",

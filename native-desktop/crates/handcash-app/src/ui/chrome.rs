@@ -162,17 +162,11 @@ impl DockSpec {
     }
 
     pub fn default_highlighted_idx(&self, actions: &[DockActionSpec]) -> Option<usize> {
-        // Prefer the primary CTA when enabled; danger secondaries/tertiaries never rest highlighted.
+        // Prefer the primary CTA when enabled; never promote Cancel/secondary into a green resting highlight.
         if !self.primary.disabled {
             actions.len().checked_sub(1)
         } else {
-            actions
-                .iter()
-                .enumerate()
-                .rev()
-                .skip(1)
-                .find(|(_, a)| !a.disabled && a.tone != ActionTone::Danger)
-                .map(|(i, _)| i)
+            None
         }
     }
 
@@ -1366,4 +1360,40 @@ pub fn TickerCoinSelector(
 pub fn AppToastHost(toast: Signal<Option<ToastNotice>>) -> Element {
     let _ = toast;
     rsx! {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_highlighted_idx_does_not_highlight_cancel_when_primary_disabled() {
+        let spec = DockSpec {
+            aria_label: "Confirm password to wipe wallet",
+            secondary: Some(DockActionSpec::new(
+                "cancel",
+                "Cancel",
+                ActionTone::Secondary,
+                ActionIcon::Close,
+            )),
+            primary: DockActionSpec::new(
+                "verify",
+                "Continue",
+                ActionTone::Primary,
+                ActionIcon::Check,
+            )
+            .disabled(true),
+        };
+        let actions = spec.actions();
+        assert_eq!(spec.default_highlighted_idx(&actions), None);
+        assert_eq!(spec.default_cta_attr(), None);
+
+        let enabled_spec = DockSpec {
+            primary: spec.primary.clone().disabled(false),
+            ..spec
+        };
+        let enabled_actions = enabled_spec.actions();
+        assert_eq!(enabled_spec.default_highlighted_idx(&enabled_actions), Some(1));
+        assert_eq!(enabled_spec.default_cta_attr(), Some("primary"));
+    }
 }

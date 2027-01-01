@@ -518,36 +518,55 @@ pub fn WhatIsBsvPanel(
                             },
 
                             div { class: "bsv-asset-row",
-                                button {
-                                    r#type: "button",
-                                    class: "bsv-asset-trigger",
-                                    "data-aeon-part": "coin-trigger",
-                                    aria_haspopup: "listbox",
-                                    disabled: !multi_coin,
-                                    title: "Choose the coin shown here",
-                                    onclick: move |evt| { crate::sound::click();
-                                        evt.stop_propagation();
-                                        if multi_coin {
+                                if multi_coin {
+                                    button {
+                                        r#type: "button",
+                                        class: "bsv-asset-trigger",
+                                        "data-aeon-part": "coin-trigger",
+                                        aria_haspopup: "listbox",
+                                        title: "Choose the coin shown here",
+                                        onclick: move |evt| { crate::sound::click();
+                                            evt.stop_propagation();
                                             ticker.send(TickerEvent::Choose);
                                             if let Some(cb) = on_open_in_main {
                                                 cb.call(());
                                             }
-                                        }
-                                    },
-                                    span { class: "bsv-logo-btn", aria_hidden: true,
-                                        if current_coin == MarketCoin::Bsv {
-                                            span { class: "bsv-logo-stack",
-                                                BsvLogoMark { size: 32 }
+                                        },
+                                        span { class: "bsv-logo-btn", aria_hidden: true,
+                                            if current_coin == MarketCoin::Bsv {
+                                                span { class: "bsv-logo-stack",
+                                                    BsvLogoMark { size: 32 }
+                                                }
+                                            } else {
+                                                TickerCoinMark { coin: current_coin.as_str(), size: 32 }
                                             }
-                                        } else {
-                                            TickerCoinMark { coin: current_coin.as_str(), size: 32 }
+                                        }
+                                        div { class: "bsv-asset-text",
+                                            span { "data-aeon-part": "coin-name",
+                                                strong { "{current_coin.name()}" }
+                                                span { "data-aeon-part": "caret", aria_hidden: true,
+                                                    ExpandMoreIcon { size: 16 }
+                                                }
+                                            }
                                         }
                                     }
-                                    div { class: "bsv-asset-text",
-                                        span { "data-aeon-part": "coin-name",
-                                            strong { "{current_coin.name()}" }
-                                            span { "data-aeon-part": "caret", aria_hidden: true,
-                                                ExpandMoreIcon { size: 16 }
+                                } else {
+                                    div {
+                                        class: "bsv-asset-trigger bsv-asset-trigger--static",
+                                        "data-aeon-part": "coin-trigger",
+                                        "data-static": "true",
+                                        span { class: "bsv-logo-btn", aria_hidden: true,
+                                            if current_coin == MarketCoin::Bsv {
+                                                span { class: "bsv-logo-stack",
+                                                    BsvLogoMark { size: 32 }
+                                                }
+                                            } else {
+                                                TickerCoinMark { coin: current_coin.as_str(), size: 32 }
+                                            }
+                                        }
+                                        div { class: "bsv-asset-text",
+                                            span { "data-aeon-part": "coin-name",
+                                                strong { "{current_coin.name()}" }
                                             }
                                         }
                                     }
@@ -610,33 +629,52 @@ pub fn WhatIsBsvPanel(
                     div { class: "bsv-carousel", role: "region", aria_label: "Coin prices",
                         div { class: "bsv-market-body bsv-slide", "data-coin": current_coin.as_str(),
                             div { class: "bsv-asset-row",
-                                button {
-                                    r#type: "button",
-                                    class: "bsv-asset-trigger",
-                                    "data-aeon-part": "coin-trigger",
-                                    aria_haspopup: "listbox",
-                                    aria_label: "{current_coin.name()}. Choose the coin shown here",
-                                    title: "Choose the coin shown here",
-                                    disabled: !multi_coin,
-                                    onclick: move |_| { crate::sound::click();
-                                        if multi_coin {
+                                if multi_coin {
+                                    button {
+                                        r#type: "button",
+                                        class: "bsv-asset-trigger",
+                                        "data-aeon-part": "coin-trigger",
+                                        aria_haspopup: "listbox",
+                                        aria_label: "{current_coin.name()}. Choose the coin shown here",
+                                        title: "Choose the coin shown here",
+                                        onclick: move |_| { crate::sound::click();
                                             ticker.send(TickerEvent::Choose);
-                                        }
-                                    },
-                                    span { class: "bsv-logo-btn", aria_hidden: true,
-                                        if current_coin == MarketCoin::Bsv {
-                                            span { class: "bsv-logo-stack",
-                                                BsvLogoMark { size: 32 }
+                                        },
+                                        span { class: "bsv-logo-btn", aria_hidden: true,
+                                            if current_coin == MarketCoin::Bsv {
+                                                span { class: "bsv-logo-stack",
+                                                    BsvLogoMark { size: 32 }
+                                                }
+                                            } else {
+                                                TickerCoinMark { coin: current_coin.as_str(), size: 32 }
                                             }
-                                        } else {
-                                            TickerCoinMark { coin: current_coin.as_str(), size: 32 }
+                                        }
+                                        div { class: "bsv-asset-text",
+                                            span { "data-aeon-part": "coin-name",
+                                                strong { "{current_coin.name()}" }
+                                                span { "data-aeon-part": "caret", aria_hidden: true,
+                                                    ExpandMoreIcon { size: 16 }
+                                                }
+                                            }
                                         }
                                     }
-                                    div { class: "bsv-asset-text",
-                                        span { "data-aeon-part": "coin-name",
-                                            strong { "{current_coin.name()}" }
-                                            span { "data-aeon-part": "caret", aria_hidden: true,
-                                                ExpandMoreIcon { size: 16 }
+                                } else {
+                                    div {
+                                        class: "bsv-asset-trigger bsv-asset-trigger--static",
+                                        "data-aeon-part": "coin-trigger",
+                                        "data-static": "true",
+                                        span { class: "bsv-logo-btn", aria_hidden: true,
+                                            if current_coin == MarketCoin::Bsv {
+                                                span { class: "bsv-logo-stack",
+                                                    BsvLogoMark { size: 32 }
+                                                }
+                                            } else {
+                                                TickerCoinMark { coin: current_coin.as_str(), size: 32 }
+                                            }
+                                        }
+                                        div { class: "bsv-asset-text",
+                                            span { "data-aeon-part": "coin-name",
+                                                strong { "{current_coin.name()}" }
                                             }
                                         }
                                     }

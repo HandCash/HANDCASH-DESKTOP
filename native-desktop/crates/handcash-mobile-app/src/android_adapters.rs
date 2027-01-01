@@ -13,7 +13,7 @@
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
-use handcash_platform::{Clipboard, DeviceAuth, DeviceAuthStatus, FileDialogs, KeychainSealer};
+use handcash_platform::{Clipboard, DeviceAuth, DeviceAuthStatus, ExternalLauncher, FileDialogs, KeychainSealer};
 use handcash_shell::seal::{register_seal_key_provider, SealKeyProvider, SEALED_PREFIX};
 use rand::rngs::OsRng;
 use rand::RngCore;
@@ -236,6 +236,28 @@ impl Clipboard for AndroidClipboard {
 
     fn read_text(&self) -> Result<String, String> {
         self.backend.get_text()
+    }
+}
+
+/// Low-level Android external URL launcher bridge implemented by JNI on device and mocks in unit tests.
+pub trait ExternalLauncherBackend: Send + Sync {
+    fn open_url(&self, url: &str) -> Result<(), String>;
+}
+
+/// `ExternalLauncher` implementation delegating to Android `Intent.ACTION_VIEW` via JNI.
+pub struct AndroidExternalLauncher {
+    backend: Arc<dyn ExternalLauncherBackend>,
+}
+
+impl AndroidExternalLauncher {
+    pub fn new(backend: Arc<dyn ExternalLauncherBackend>) -> Self {
+        Self { backend }
+    }
+}
+
+impl ExternalLauncher for AndroidExternalLauncher {
+    fn open_url(&self, url: &str) -> Result<(), String> {
+        self.backend.open_url(url)
     }
 }
 
@@ -570,6 +592,49 @@ pub mod jni_bridge {
                 .map_err(|e| format!("clipboardGetText string read failed: {e}"))?
                 .into();
             Ok(s)
+        }
+    }
+
+    /// Calls `openExternalUrl(String)Z` on `HandCashActivity`.
+    pub struct JniExternalLauncherBackend {
+        vm: JavaVM,
+        host_ref: GlobalRef,
+    }
+
+    impl JniExternalLauncherBackend {
+        pub fn new(vm: JavaVM, host_ref: GlobalRef) -> Self {
+            Self { vm, host_ref }
+        }
+    }
+
+    impl ExternalLauncherBackend for JniExternalLauncherBackend {
+        fn open_url(&self, url: &str) -> Result<(), String> {
+            let mut env = self
+                .vm
+                .attach_current_thread()
+                .map_err(|e| format!("JNI attach failed: {e}"))?;
+            let jurl = env
+                .new_string(url)
+                .map_err(|e| format!("openExternalUrl string alloc failed: {e}"))?;
+            let val = match env.call_method(
+                self.host_ref.as_obj(),
+                "openExternalUrl",
+                "(Ljava/lang/String;)Z",
+                &[JValue::Object(&jurl)],
+            ) {
+                Ok(v) => v,
+                Err(e) => {
+                    if env.exception_check().unwrap_or(false) {
+                        let _ = env.exception_clear();
+                    }
+                    return Err(format!("openExternalUrl JNI call failed: {e}"));
+                }
+            };
+            if val.z().unwrap_or(false) {
+                Ok(())
+            } else {
+                Err("Android could not open URL".into())
+            }
         }
     }
 
@@ -941,5 +1006,25 @@ mod tests {
         sfx.play("soft", b"");
         sfx.play("soft", b"RIFFWAVE");
         assert_eq!(*sound_log.0.lock().unwrap(), vec![("soft".to_string(), 8)]);
+
+        struct MockLauncher(Mutex<Vec<String>>);
+        impl ExternalLauncherBackend for MockLauncher {
+            fn open_url(&self, url: &str) -> Result<(), String> {
+                if url.starts_with("https://") {
+                    self.0.lock().unwrap().push(url.to_string());
+                    Ok(())
+                } else {
+                    Err("unsupported".into())
+                }
+            }
+        }
+        let launch_log = Arc::new(MockLauncher(Mutex::new(Vec::new())));
+        let launcher = AndroidExternalLauncher::new(launch_log.clone());
+        launcher.open_url("https://handcash.io/migrate").expect("launch");
+        assert!(launcher.open_url("javascript:alert(1)").is_err());
+        assert_eq!(
+            *launch_log.0.lock().unwrap(),
+            vec!["https://handcash.io/migrate".to_string()]
+        );
     }
 }

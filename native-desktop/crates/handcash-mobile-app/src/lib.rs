@@ -10,8 +10,8 @@
 
 pub mod android_adapters;
 
-use android_adapters::{AndroidClipboard, AndroidDeviceAuth, AndroidFileDialogs, AndroidKeychainSealer, AndroidSoftKeyboard, AndroidSoundPlayer};
-use handcash_platform::{AppPaths, Clipboard, DeviceAuth, FileDialogs, KeychainSealer, PlatformHost};
+use android_adapters::{AndroidClipboard, AndroidDeviceAuth, AndroidExternalLauncher, AndroidFileDialogs, AndroidKeychainSealer, AndroidSoftKeyboard, AndroidSoundPlayer};
+use handcash_platform::{AppPaths, Clipboard, DeviceAuth, ExternalLauncher, FileDialogs, KeychainSealer, PlatformHost};
 use handcash_shell::paths::{set_mobile_paths, MobilePathOverrides};
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock, RwLock};
@@ -285,12 +285,14 @@ mod android_entry {
         let Ok(kb_vm) = env.get_java_vm() else { return };
         let Ok(pick_vm) = env.get_java_vm() else { return };
         let Ok(sound_vm) = env.get_java_vm() else { return };
+        let Ok(launch_vm) = env.get_java_vm() else { return };
         let Ok(seal_ref) = env.new_global_ref(&host_obj) else { return };
         let Ok(auth_ref) = env.new_global_ref(&host_obj) else { return };
         let Ok(clip_ref) = env.new_global_ref(&host_obj) else { return };
         let Ok(kb_ref) = env.new_global_ref(&host_obj) else { return };
         let Ok(pick_ref) = env.new_global_ref(&host_obj) else { return };
         let Ok(sound_ref) = env.new_global_ref(&host_obj) else { return };
+        let Ok(launch_ref) = env.new_global_ref(&host_obj) else { return };
 
         let sealer = Arc::new(AndroidKeychainSealer::new(Arc::new(
             android_adapters::jni_bridge::JniSealKeyProvider::new(seal_vm, seal_ref),
@@ -310,10 +312,14 @@ mod android_entry {
         let sound_player = Arc::new(AndroidSoundPlayer::new(Arc::new(
             android_adapters::jni_bridge::JniSoundBackend::new(sound_vm, sound_ref),
         )));
+        let external_launcher = Arc::new(AndroidExternalLauncher::new(Arc::new(
+            android_adapters::jni_bridge::JniExternalLauncherBackend::new(launch_vm, launch_ref),
+        )));
         sealer.register_with_shell_seal();
         handcash_platform::register_device_auth(device_auth.clone() as Arc<dyn DeviceAuth>);
         handcash_platform::register_clipboard(clipboard.clone() as Arc<dyn Clipboard>);
         handcash_platform::register_file_dialogs(file_dialogs.clone() as Arc<dyn FileDialogs>);
+        handcash_platform::register_external_launcher(external_launcher.clone() as Arc<dyn ExternalLauncher>);
         handcash_app::sound::register_platform_player(Arc::new(move |kind| {
             // Boost subtle desktop SFX (-28 dBFS) so SoundPool playback is clearly audible on phone speakers.
             let wav = crate::cached_mobile_wav(kind);
@@ -329,6 +335,7 @@ mod android_entry {
             let mut host = install_android_host(paths, sealer, device_auth);
             host.clipboard = clipboard as Arc<dyn Clipboard>;
             host.file_dialogs = file_dialogs as Arc<dyn FileDialogs>;
+            host.launcher = external_launcher as Arc<dyn ExternalLauncher>;
             if let Ok(mut guard) = platform_host_slot().write() {
                 *guard = Some(host);
             }

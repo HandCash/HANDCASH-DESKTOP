@@ -1598,15 +1598,16 @@ pub fn AuthFlow(
                             let c = chain.read().clone();
                             match svc_submit.create_vault_onboard(&eff_handle, &c) {
                                 Ok((sum, phrase, wrap_pw)) => {
-                                    fresh_mnemonic.set(phrase.clone());
                                     phrase_copied.set(false);
                                     saved_slices.set(BTreeSet::new());
                                     match svc_submit.load_or_issue_brc140_set() {
                                         Ok(set) => {
+                                            fresh_mnemonic.set(None);
                                             onboard_shares.set(Some(set));
                                             backup_kind.set("split");
                                         }
                                         Err(_) => {
+                                            fresh_mnemonic.set(phrase.clone());
                                             onboard_shares.set(None);
                                             backup_kind.set("phrase");
                                         }

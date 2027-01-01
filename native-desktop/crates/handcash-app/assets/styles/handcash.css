@@ -793,6 +793,7 @@ html:not([data-aeon-mode='light']) .auth-shell-scrim {
   margin: 0 auto;
   min-height: 0;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   align-content: center;
   gap: 1.25rem;
   animation: rise 420ms cubic-bezier(0.22, 1, 0.36, 1) both;
@@ -1051,6 +1052,7 @@ html:not([data-aeon-mode='light']) .auth-shell-scrim {
 .wallet-setup-option-body {
   display: flex;
   flex-direction: column;
+  min-width: 0;
   gap: 0.25rem;
   font-size: var(--hc-text-md);
   color: var(--hc-muted);
@@ -4616,9 +4618,11 @@ li[data-aeon-state='failed'] .history-progress-range {
   box-sizing: border-box;
 }
 
+[data-aeon-scope='listRow'][data-aeon-part='leading'].key-slice-leading,
 .key-slice-leading {
-  display: grid;
-  place-items: center;
+  display: flex;
+  align-items: center;
+  justify-content: center;
   flex: 0 0 28px;
   width: 28px;
   height: 28px;
@@ -4627,6 +4631,7 @@ li[data-aeon-state='failed'] .history-progress-range {
   font-size: var(--hc-text-sm);
   font-weight: 700;
   color: var(--hc-muted);
+  text-align: center;
 }
 
 .key-slice-row-text {
@@ -9902,6 +9907,9 @@ html[data-aeon-mode='light']
   display: flex;
   flex-direction: column;
   align-items: stretch;
+  min-width: 0;
+  overflow: hidden;
+  box-sizing: border-box;
   gap: 0.7rem;
   padding: 0.9rem 1rem;
 }
@@ -10180,7 +10188,7 @@ html:is(.platform-mobile, .layout-compact)
 @media (max-width: 520px) {
   .recovery-phrase-grid,
   .recovery-phrase-grid[data-words='24'] {
-    grid-template-columns: repeat(3, minmax(0, 1fr));
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
 
@@ -10211,10 +10219,13 @@ html:is(.platform-mobile, .layout-compact)
 }
 
 .recovery-phrase-word {
+  flex: 1 1 auto;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  overflow-wrap: normal;
+  word-break: normal;
 }
 
 /* Compact backup sheet: head + scroll body + sticky foot. */
@@ -10249,19 +10260,31 @@ html:is(.platform-mobile, .layout-compact)
   gap: 6px;
 }
 
+@media (max-width: 520px) {
+  .keys-backup-tabs {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
 .keys-backup-tab {
   width: 100%;
+  min-width: 0;
   justify-content: center;
   padding-block: 8px;
+  padding-inline: 10px;
+  white-space: nowrap;
+  text-align: center;
+  line-height: 1.25;
 }
 
 .keys-backup-body {
   flex: 1 1 auto;
   width: 100%;
   min-width: 0;
-  min-height: 0;
+  min-height: 120px;
   box-sizing: border-box;
-  overflow: auto;
+  overflow-x: hidden;
+  overflow-y: auto;
   overscroll-behavior: contain;
   -webkit-overflow-scrolling: touch;
   padding-right: 2px;
@@ -10281,6 +10304,16 @@ html:is(.platform-mobile, .layout-compact)
 .keys-backup-foot .btn {
   width: 100%;
   justify-content: center;
+}
+
+[data-aeon-scope='what-is-bsv'] .bsv-asset-trigger--static,
+[data-aeon-scope='what-is-bsv'] .bsv-asset-trigger--static:hover {
+  cursor: default;
+  background: transparent;
+}
+
+[data-aeon-scope='what-is-bsv'] .bsv-asset-trigger.bsv-asset-trigger--static:active {
+  opacity: 1;
 }
 
 .settings-row {
@@ -19514,6 +19547,7 @@ html[data-aeon-mode='light']:not(.platform-mobile):not(.layout-compact)
 
 .import-source-mark[data-kind='handcash'] {
   background: #000;
+  color: #fff;
 }
 
 .import-source-mark[data-kind='handcash'] img {
@@ -19523,11 +19557,17 @@ html[data-aeon-mode='light']:not(.platform-mobile):not(.layout-compact)
 
 .import-source-mark[data-kind='yours'] {
   background: #fff;
+  color: #111;
 }
 
 .import-source-mark[data-kind='yours'] img {
   width: 70%;
   height: 70%;
+}
+
+.import-source-mark[data-fallback='true'] {
+  background: color-mix(in srgb, hsl(var(--foreground)) 8%, transparent);
+  color: hsl(var(--foreground));
 }
 
 .import-source-mark[data-size='lg'],

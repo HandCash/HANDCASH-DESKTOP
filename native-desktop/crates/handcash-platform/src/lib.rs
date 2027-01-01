@@ -170,6 +170,31 @@ pub trait ExternalLauncher: Send + Sync {
     fn open_url(&self, url: &str) -> Result<(), String>;
 }
 
+fn external_launcher_slot() -> &'static RwLock<Option<Arc<dyn ExternalLauncher>>> {
+    static SLOT: OnceLock<RwLock<Option<Arc<dyn ExternalLauncher>>>> = OnceLock::new();
+    SLOT.get_or_init(|| RwLock::new(None))
+}
+
+/// Register the host platform's concrete [`ExternalLauncher`] adapter (e.g. Android
+/// `Intent.ACTION_VIEW` or iOS `UIApplication.openURL`) so shared app layers can open links.
+pub fn register_external_launcher(launcher: Arc<dyn ExternalLauncher>) {
+    if let Ok(mut guard) = external_launcher_slot().write() {
+        *guard = Some(launcher);
+    }
+}
+
+/// Clear any registered [`ExternalLauncher`] adapter (primarily for unit tests).
+pub fn clear_registered_external_launcher() {
+    if let Ok(mut guard) = external_launcher_slot().write() {
+        *guard = None;
+    }
+}
+
+/// Return the registered [`ExternalLauncher`] adapter, if the host shell wired one.
+pub fn registered_external_launcher() -> Option<Arc<dyn ExternalLauncher>> {
+    external_launcher_slot().read().ok().and_then(|g| g.clone())
+}
+
 /// Native file open/save dialogs (desktop-focused; mobile adapters return `None`).
 pub trait FileDialogs: Send + Sync {
     fn pick_file(&self, filter_name: Option<&str>, extensions: &[&str]) -> Option<PathBuf>;
@@ -412,10 +437,23 @@ mod tests {
         }
         clear_registered_clipboard();
         clear_registered_file_dialogs();
+        clear_registered_external_launcher();
         assert!(registered_clipboard().is_none());
         assert!(registered_file_dialogs().is_none());
+        assert!(registered_external_launcher().is_none());
+        struct MemLauncher;
+        impl ExternalLauncher for MemLauncher {
+            fn open_url(&self, url: &str) -> Result<(), String> {
+                if url.starts_with("https://") {
+                    Ok(())
+                } else {
+                    Err("unsupported".into())
+                }
+            }
+        }
         register_clipboard(Arc::new(MemClip));
         register_file_dialogs(Arc::new(MemDialogs));
+        register_external_launcher(Arc::new(MemLauncher));
         assert_eq!(
             registered_clipboard().unwrap().read_text().unwrap(),
             "pasted"
@@ -424,7 +462,12 @@ mod tests {
             registered_file_dialogs().unwrap().pick_file(None, &[]),
             Some(PathBuf::from("/tmp/picked.bin"))
         );
+        assert!(registered_external_launcher()
+            .unwrap()
+            .open_url("https://handcash.io/migrate")
+            .is_ok());
         clear_registered_clipboard();
         clear_registered_file_dialogs();
+        clear_registered_external_launcher();
     }
 }
