@@ -413,15 +413,16 @@ impl AccountStore {
         if has_proof_requests {
             let _ = writer.execute(
                 "DELETE FROM proof_requests
-                 WHERE lower(txid) IN (
-                     SELECT lower(txid) FROM transactions
-                     WHERE lower(status) IN ('mined', 'invalidated', 'proven_rejected', 'rejected', 'abandoned')
+                 WHERE txid IN (
+                     SELECT txid FROM transactions
+                     WHERE status IN ('mined', 'invalidated', 'proven_rejected', 'rejected', 'abandoned')
                  )",
                 [],
             );
         }
         // Heal any unspent change outputs regressed to `unconfirmed_change` while their
         // creating transaction is already `mined` (e.g. from older stale BRC-38 merges).
+        // Uses `idx_utxos_unconfirmed_change` and exact PK lookup on `transactions(txid)`.
         let _ = writer.execute(
             "UPDATE utxos
              SET state = 'spendable'
@@ -429,30 +430,30 @@ impl AccountStore {
                AND spent_by_txid IS NULL
                AND EXISTS (
                    SELECT 1 FROM transactions t
-                   WHERE lower(t.txid) = lower(utxos.txid)
-                     AND lower(t.status) = 'mined'
+                   WHERE t.txid = utxos.txid
+                     AND t.status = 'mined'
                )",
             [],
         );
         // Heal any outputs stuck in `spent` whose `spent_by_txid` points to a non-spending
         // local transaction (`abandoned`, `draft`, `proven_rejected`, `rejected`, `invalidated`).
+        // Driven from `idx_transactions_status` + `idx_utxos_spent_by` to avoid O(utxos * txs) scans.
         let _ = writer.execute(
             "UPDATE utxos
              SET state = CASE
                      WHEN is_change = 1 AND EXISTS (
                          SELECT 1 FROM transactions t
-                         WHERE lower(t.txid) = lower(utxos.txid)
-                           AND lower(t.status) IN ('draft', 'signed', 'nosend', 'queued', 'accepted', 'broadcast', 'seen', 'broadcasting')
+                         WHERE t.txid = utxos.txid
+                           AND t.status IN ('draft', 'signed', 'nosend', 'queued', 'accepted', 'broadcast', 'seen', 'broadcasting')
                      ) THEN 'unconfirmed_change'
                      ELSE 'spendable'
                  END,
                  spent_by_txid = NULL
              WHERE state = 'spent'
                AND spent_by_txid IS NOT NULL
-               AND EXISTS (
-                   SELECT 1 FROM transactions s
-                   WHERE lower(s.txid) = lower(utxos.spent_by_txid)
-                     AND lower(s.status) IN ('abandoned', 'draft', 'proven_rejected', 'rejected', 'invalidated')
+               AND spent_by_txid IN (
+                   SELECT txid FROM transactions
+                   WHERE status IN ('abandoned', 'draft', 'proven_rejected', 'rejected', 'invalidated')
                )",
             [],
         );
@@ -490,8 +491,15 @@ impl AccountStore {
         &self,
         f: impl FnOnce(&Connection) -> Result<T, StorageError>,
     ) -> Result<T, StorageError> {
-        let idx = self.next_reader.fetch_add(1, Ordering::Relaxed) % self.readers.len();
-        let conn = self.readers[idx]
+        let len = self.readers.len();
+        let start = self.next_reader.fetch_add(1, Ordering::Relaxed) % len;
+        for offset in 0..len {
+            let idx = (start + offset) % len;
+            if let Ok(conn) = self.readers[idx].try_lock() {
+                return f(&conn);
+            }
+        }
+        let conn = self.readers[start]
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         f(&conn)
@@ -562,22 +570,12 @@ impl AccountStore {
         sha256_hex: &str,
         max_bytes: usize,
     ) -> Result<Option<Vec<u8>>, StorageError> {
+        let cap_i64 = i64::try_from(max_bytes).unwrap_or(i64::MAX);
         self.with_reader(|conn| {
-            let within_cap = conn
-                .query_row(
-                    "SELECT length(data) FROM blobs WHERE sha256 = ?1",
-                    [sha256_hex],
-                    |row| row.get::<_, i64>(0),
-                )
-                .optional()?
-                .is_some_and(|len| len >= 0 && (len as usize) <= max_bytes);
-            if !within_cap {
-                return Ok(None);
-            }
             let bytes = conn
                 .query_row(
-                    "SELECT data FROM blobs WHERE sha256 = ?1",
-                    [sha256_hex],
+                    "SELECT data FROM blobs WHERE sha256 = ?1 AND byte_len >= 0 AND byte_len <= ?2",
+                    params![sha256_hex, cap_i64],
                     |row| row.get::<_, Vec<u8>>(0),
                 )
                 .optional()?;
@@ -2015,13 +2013,6 @@ impl AccountStore {
     ) -> Result<(Vec<ItemCardRow>, u64), StorageError> {
         let limit = max_rows.clamp(1, 50_000) as i64;
         self.with_reader(|conn| {
-            let total: i64 = conn.query_row(
-                "SELECT COUNT(*) FROM items i
-                 JOIN utxos u ON u.outpoint = i.outpoint
-                 WHERE i.basket = ?1 AND u.state IN ('spendable', 'reserved', 'unconfirmed_change')",
-                [basket],
-                |r| r.get(0),
-            )?;
             let mut stmt = conn.prepare(
                 "SELECT i.outpoint, i.origin_outpoint, i.basket, i.authenticity_status,
                         i.authenticity_reason, i.verified_at_ms, i.issuer_key,
@@ -2033,12 +2024,24 @@ impl AccountStore {
                  ORDER BY i.sort_key DESC, i.outpoint DESC
                  LIMIT ?2",
             )?;
-            let mut rows_out = Vec::with_capacity((total.max(0) as usize).min(limit as usize));
+            let mut rows_out = Vec::new();
             let iter = stmt.query_map(params![basket, limit], map_item_row)?;
             for row in iter {
                 rows_out.push(row?);
             }
-            Ok((rows_out, total.max(0) as u64))
+            let total: u64 = if (rows_out.len() as i64) < limit {
+                rows_out.len() as u64
+            } else {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM items i
+                     JOIN utxos u ON u.outpoint = i.outpoint
+                     WHERE i.basket = ?1 AND u.state IN ('spendable', 'reserved', 'unconfirmed_change')",
+                    [basket],
+                    |r| r.get::<_, i64>(0),
+                )?
+                .max(0) as u64
+            };
+            Ok((rows_out, total))
         })
     }
 
@@ -2133,7 +2136,7 @@ impl AccountStore {
                      FROM utxos u
                      LEFT JOIN items i ON i.outpoint = u.outpoint
                      WHERE u.basket IN ('1sat', 'bsv21', 'bnt', 'bntft', 'bntnft', 'iptft', 'iptnft')
-                       AND (LOWER(u.txid) IN ({placeholders}) OR LOWER(u.spent_by_txid) IN ({placeholders}))
+                       AND (u.txid IN ({placeholders}) OR u.spent_by_txid IN ({placeholders}))
                      ORDER BY u.created_at_ms ASC, u.vout ASC"
                 );
                 let mut stmt = conn.prepare(&sql)?;
@@ -2425,6 +2428,23 @@ impl AccountStore {
     /// `lock_expires_at_ms <= now_ms`), restoring each UTXO to `'spendable'`,
     /// `'unconfirmed_change'`, or `'quarantined'` according to its creating tx status.
     pub fn release_expired_reservations(&self, now_ms: i64) -> Result<usize, StorageError> {
+        let has_expired = self.with_reader(|conn| {
+            let found: i64 = conn.query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM utxos
+                    WHERE state = 'reserved'
+                      AND lock_expires_at_ms IS NOT NULL
+                      AND lock_expires_at_ms <= ?1
+                    LIMIT 1
+                )",
+                [now_ms],
+                |r| r.get(0),
+            )?;
+            Ok(found != 0)
+        })?;
+        if !has_expired {
+            return Ok(0);
+        }
         self.with_writer(|conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let changed = Self::release_expired_reservations_in_tx(&tx, now_ms)?;

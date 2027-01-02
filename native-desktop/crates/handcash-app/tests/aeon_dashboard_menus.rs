@@ -569,3 +569,171 @@ fn apps_focused_tile_panel_and_app_details_are_visible_across_viewports() {
         let _ = std::fs::remove_dir_all(dir);
     }
 }
+
+#[test]
+fn dashboard_preserves_child_dock_actions_after_effects_settle() {
+    use handcash_app::state::{ConnectedAppRecord, ItemCardRow};
+    use std::sync::Arc;
+
+    let dir = std::env::temp_dir().join(format!(
+        "hc-aeon-dock-persist-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let services = AppServices::open_in(dir.clone(), false).expect("open test services");
+    services.set_network_disabled(true);
+    let (_a0, _) = services
+        .create_vault("alice", "TestPass123!", "main")
+        .expect("create vault");
+    services
+        .save_connected_app(ConnectedAppRecord {
+            origin: "https://market.handcash.io".into(),
+            name: "HandCash Market".into(),
+            connected_at: 1_700_000_000_000,
+            accept_incoming_funds: Some(true),
+            expires_at: None,
+            origin_bound_in_app: false,
+        })
+        .expect("save connected app");
+
+    let op = format!("{:064x}.0", 1);
+    let mut snap = WalletSnapshot::default();
+    snap.items = Arc::new(vec![ItemCardRow {
+        outpoint: op.clone(),
+        origin_outpoint: op.clone(),
+        basket: "1sat".into(),
+        name: "Golden Ticket".into(),
+        mime: "image/png".into(),
+        authenticity_status: "brc150".into(),
+        authenticity_reason: None,
+        verified_at_ms: Some(0),
+        issuer_key: None,
+        art_blob_hash: None,
+        sort_key: 1,
+    }]);
+
+    #[derive(Clone, PartialEq)]
+    struct DockPersistProps {
+        snap: WalletSnapshot,
+        op: String,
+    }
+
+    #[component]
+    fn DockPersistHarness(props: DockPersistProps) -> Element {
+        let app_machine = use_aeon_machine::<AppMachine>();
+        let snapshot = use_signal(|| props.snap.clone());
+        let nav_section = use_signal(|| NavSection::Collectables);
+        let mut nav_child = use_signal(|| Option::<NavChild>::None);
+        let currency = use_signal(|| DisplayCurrency::Usd);
+        let fiat_code = use_signal(|| FiatCode::Usd);
+        let fx_rates = use_signal(FxRates::default);
+        let accepted_coins = use_signal(|| AcceptedCoins::Bitcoin);
+        let appearance = use_signal(|| AppearancePreference::Dark);
+        let toast = use_signal(|| Option::<ToastNotice>::None);
+        let fresh_mnemonic = use_signal(|| Option::<String>::None);
+        let css = &*SCOPED_SHEETS;
+        let theme = build_theme_override_css(&ResolvedTheme::dark_handcash());
+        let op_open = props.op.clone();
+        let op_send = props.op.clone();
+
+        rsx! {
+            HandCashThemeProvider {
+                mode: ResolvedTheme::dark_handcash().mode,
+                style { "{css}" }
+                style { "{theme}" }
+                div {
+                    class: ROOT_CLASSES,
+                    "data-hc": "",
+                    "data-aeon-mode": "dark",
+                    "data-aeon-platform": PLATFORM,
+                    div {
+                        class: "app-shell",
+                        style: "width: 1120px; height: 760px; display: flex; flex-direction: column;",
+                        div { style: "display: flex; gap: 4px; height: 24px;",
+                            button {
+                                id: "open-item",
+                                onclick: move |_| nav_child.set(Some(NavChild::CollectableDetails(op_open.clone()))),
+                                "Open Item"
+                            }
+                            button {
+                                id: "open-send",
+                                onclick: move |_| nav_child.set(Some(NavChild::SendCollectable(op_send.clone()))),
+                                "Open Send"
+                            }
+                            button {
+                                id: "open-app",
+                                onclick: move |_| nav_child.set(Some(NavChild::AppDetails("https://market.handcash.io".into()))),
+                                "Open App"
+                            }
+                        }
+                        Dashboard {
+                            profile: sample_profile(0, "main:02account0", "acct0"),
+                            app_machine,
+                            snapshot,
+                            nav_section,
+                            nav_child,
+                            currency,
+                            fiat_code,
+                            fx_rates,
+                            accepted_coins,
+                            appearance,
+                            toast,
+                            fresh_mnemonic,
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let dom = VirtualDom::new_with_props(DockPersistHarness, DockPersistProps { snap, op });
+    dom.provide_root_context(services);
+    let mut session = AeonNativeSession::from_virtual_dom(dom, 1120.0, 760.0);
+    for _ in 0..4 {
+        session.sync();
+    }
+
+    let has_group = |s: &AeonNativeSession, label: &str| -> bool {
+        s.tree.nodes.iter().flatten().any(|n| {
+            n.attr("role") == Some("group") && n.attr("aria-label") == Some(label)
+        })
+    };
+
+    // 1. Open CollectableDetails: Burn / Send actions must stay mounted after effects settle.
+    let open_item = find_by_id(&session, "open-item").expect("open-item button");
+    click_node(&mut session, open_item);
+    for _ in 0..6 {
+        session.sync();
+    }
+    assert!(
+        has_group(&session, "Collectable actions"),
+        "CollectableDetails dock actions must survive Dashboard effects"
+    );
+
+    // 2. Switch directly to another docked child (SendCollectable): Cancel / Review must survive.
+    let open_send = find_by_id(&session, "open-send").expect("open-send button");
+    click_node(&mut session, open_send);
+    for _ in 0..6 {
+        session.sync();
+    }
+    assert!(
+        has_group(&session, "Collectable send actions"),
+        "SendCollectable dock actions must survive Dashboard effects"
+    );
+
+    // 3. Switch to AppDetails: Open / Disconnect actions must survive.
+    let open_app = find_by_id(&session, "open-app").expect("open-app button");
+    click_node(&mut session, open_app);
+    for _ in 0..6 {
+        session.sync();
+    }
+    assert!(
+        has_group(&session, "App actions"),
+        "AppDetails dock actions must survive Dashboard effects"
+    );
+
+    let _ = std::fs::remove_dir_all(dir);
+}

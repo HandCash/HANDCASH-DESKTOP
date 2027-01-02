@@ -333,42 +333,38 @@ pub fn Dashboard(
     }
 
     // Collect's root selection dock (Cancel · Burn · Send) while 1Sat or BNT items/tokens are selected.
-    let collect_selection_dock = active_child.is_none()
-        && active_section == NavSection::Collectables
-        && (!selected_collectables.read().is_empty() || !selected_bnt.read().is_empty());
+    let has_collect_selection =
+        !selected_collectables.read().is_empty() || !selected_bnt.read().is_empty();
     // Apps root selection dock (Cancel · [Manage] · Open) while an app tile is focused.
-    let apps_selection_dock = active_child.is_none()
-        && active_section == NavSection::Apps
-        && apps_focused_tile.read().is_some();
-    let dock_allowed = child_supports_dock_for(&active_child, active_section, !selected_collectables.peek().is_empty() || !selected_bnt.peek().is_empty(), apps_focused_tile.peek().is_some());
-    {
-        let last_dock_eff = std::rc::Rc::clone(&last_dock_child);
-        use_effect(move || {
-            let child_now = nav_child.read().clone();
-            let raw_sec = *nav_section.read();
-            let target_sec = child_now
-                .as_ref()
-                .map(NavChild::parent_section)
-                .unwrap_or(raw_sec);
-            if target_sec != raw_sec {
-                nav_section.set(target_sec);
-            }
-            if *last_dock_eff.borrow() != child_now {
-                *last_dock_eff.borrow_mut() = child_now.clone();
-                if dock_spec.peek().is_some() {
-                    dock_spec.set(None);
-                }
-            }
-            let has_collect_sel =
-                !selected_collectables.read().is_empty() || !selected_bnt.read().is_empty();
-            let has_app_focus = apps_focused_tile.read().is_some();
-            let allowed = child_supports_dock_for(&child_now, target_sec, has_collect_sel, has_app_focus);
-            if !allowed && dock_spec.peek().is_some() {
-                dock_spec.set(None);
-            }
-        });
+    let has_app_focus = apps_focused_tile.read().is_some();
+    // Clear stale docked CTAs BEFORE child panels render so a newly opened child's
+    // synchronous dock registration is never overwritten by a post-render Dashboard effect.
+    if *last_dock_child.borrow() != active_child {
+        *last_dock_child.borrow_mut() = active_child.clone();
+        if dock_spec.peek().is_some() {
+            dock_spec.set(None);
+        }
     }
-    let _ = (collect_selection_dock, apps_selection_dock);
+    let dock_allowed = child_supports_dock_for(
+        &active_child,
+        active_section,
+        has_collect_selection,
+        has_app_focus,
+    );
+    if !dock_allowed && dock_spec.peek().is_some() {
+        dock_spec.set(None);
+    }
+    use_effect(move || {
+        let child_now = nav_child.read().clone();
+        let raw_sec = *nav_section.read();
+        let target_sec = child_now
+            .as_ref()
+            .map(NavChild::parent_section)
+            .unwrap_or(raw_sec);
+        if target_sec != raw_sec {
+            nav_section.set(target_sec);
+        }
+    });
     let active_dock = if dock_allowed {
         dock_spec.read().clone()
     } else {

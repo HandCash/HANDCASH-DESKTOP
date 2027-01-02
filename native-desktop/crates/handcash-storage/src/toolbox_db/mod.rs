@@ -320,15 +320,6 @@ impl ToolboxDb {
                 )
                 .map_err(|e| format!("toolbox items prepare: {e}"))?;
 
-            let mut tag_stmt = conn
-                .prepare(
-                    "SELECT t.tag
-                     FROM output_tags_map m
-                     JOIN output_tags t ON t.output_tag_id = m.output_tag_id
-                     WHERE m.output_id = ?1 AND m.is_deleted = 0 AND t.is_deleted = 0",
-                )
-                .ok();
-
             let raw_items: Vec<(i64, String, i64, String, String, String, Option<String>)> =
                 item_stmt
                     .query_map([items_limit.max(1)], |row| {
@@ -345,6 +336,29 @@ impl ToolboxDb {
                     .map_err(|e| format!("toolbox items query: {e}"))?
                     .filter_map(Result::ok)
                     .collect();
+
+            let mut tags_by_output: HashMap<i64, Vec<String>> = HashMap::new();
+            if !raw_items.is_empty() {
+                for chunk in raw_items.chunks(500) {
+                    let placeholders = std::iter::repeat_n("?", chunk.len()).collect::<Vec<_>>().join(",");
+                    let sql = format!(
+                        "SELECT m.output_id, t.tag
+                         FROM output_tags_map m
+                         JOIN output_tags t ON t.output_tag_id = m.output_tag_id
+                         WHERE m.output_id IN ({placeholders}) AND m.is_deleted = 0 AND t.is_deleted = 0"
+                    );
+                    if let Ok(mut stmt) = conn.prepare(&sql) {
+                        let params: Vec<i64> = chunk.iter().map(|r| r.0).collect();
+                        if let Ok(rows) = stmt.query_map(rusqlite::params_from_iter(params.iter()), |r| {
+                            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+                        }) {
+                            for (oid, tag) in rows.filter_map(Result::ok) {
+                                tags_by_output.entry(oid).or_default().push(tag);
+                            }
+                        }
+                    }
+                }
+            }
 
             let mut items = Vec::with_capacity(raw_items.len());
             for (output_id, txid, vout, basket, desc, custom_instructions, locking_script_hash) in
@@ -405,29 +419,27 @@ impl ToolboxDb {
                     }
                 }
 
-                if let Some(ref mut stmt) = tag_stmt {
-                    if let Ok(rows) = stmt.query_map([output_id], |r| r.get::<_, String>(0)) {
-                        for tag in rows.filter_map(Result::ok) {
-                            if let Some(val) = tag.strip_prefix("origin:") {
-                                let clean = val.trim();
-                                if !clean.is_empty() && origin_outpoint == outpoint {
-                                    origin_outpoint = clean.replace('_', ".");
-                                }
-                            } else if let Some(val) = tag.strip_prefix("name:") {
-                                let clean = val.trim();
-                                if !clean.is_empty() && name.is_empty() {
-                                    name = clean.to_string();
-                                }
-                            } else if let Some(val) = tag.strip_prefix("type:") {
-                                let clean = val.trim();
-                                if !clean.is_empty() && mime.is_empty() {
-                                    mime = clean.to_string();
-                                }
-                            } else if let Some(val) = tag.strip_prefix("issuer:") {
-                                let clean = val.trim();
-                                if !clean.is_empty() && issuer_key.is_none() {
-                                    issuer_key = Some(clean.to_string());
-                                }
+                if let Some(tags) = tags_by_output.remove(&output_id) {
+                    for tag in tags {
+                        if let Some(val) = tag.strip_prefix("origin:") {
+                            let clean = val.trim();
+                            if !clean.is_empty() && origin_outpoint == outpoint {
+                                origin_outpoint = clean.replace('_', ".");
+                            }
+                        } else if let Some(val) = tag.strip_prefix("name:") {
+                            let clean = val.trim();
+                            if !clean.is_empty() && name.is_empty() {
+                                name = clean.to_string();
+                            }
+                        } else if let Some(val) = tag.strip_prefix("type:") {
+                            let clean = val.trim();
+                            if !clean.is_empty() && mime.is_empty() {
+                                mime = clean.to_string();
+                            }
+                        } else if let Some(val) = tag.strip_prefix("issuer:") {
+                            let clean = val.trim();
+                            if !clean.is_empty() && issuer_key.is_none() {
+                                issuer_key = Some(clean.to_string());
                             }
                         }
                     }
@@ -558,14 +570,6 @@ impl ToolboxDb {
                          ORDER BY o.output_id DESC",
                     )
                     .map_err(|e| e.to_string())?;
-                let mut tag_stmt = conn
-                    .prepare(
-                        "SELECT t.tag
-                         FROM output_tags_map m
-                         JOIN output_tags t ON t.output_tag_id = m.output_tag_id
-                         WHERE m.output_id = ?1 AND m.is_deleted = 0 AND t.is_deleted = 0",
-                    )
-                    .ok();
                 let raw: Vec<(i64, String, i64, String, String, Option<String>)> = stmt
                     .query_map([], |row| {
                         Ok((
@@ -580,17 +584,34 @@ impl ToolboxDb {
                     .map_err(|e| e.to_string())?
                     .filter_map(Result::ok)
                     .collect();
+                let mut tags_by_output: HashMap<i64, Vec<String>> = HashMap::new();
+                if !raw.is_empty() {
+                    for chunk in raw.chunks(500) {
+                        let placeholders = std::iter::repeat_n("?", chunk.len()).collect::<Vec<_>>().join(",");
+                        let sql = format!(
+                            "SELECT m.output_id, t.tag
+                             FROM output_tags_map m
+                             JOIN output_tags t ON t.output_tag_id = m.output_tag_id
+                             WHERE m.output_id IN ({placeholders}) AND m.is_deleted = 0 AND t.is_deleted = 0"
+                        );
+                        if let Ok(mut ts) = conn.prepare(&sql) {
+                            let params: Vec<i64> = chunk.iter().map(|r| r.0).collect();
+                            if let Ok(rows) = ts.query_map(rusqlite::params_from_iter(params.iter()), |r| {
+                                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+                            }) {
+                                for (oid, tag) in rows.filter_map(Result::ok) {
+                                    tags_by_output.entry(oid).or_default().push(tag);
+                                }
+                            }
+                        }
+                    }
+                }
                 const MAX_BNT_SCRIPT_BYTES: usize = 2 * 1024 * 1024;
                 const MAX_TOTAL_BNT_SCRIPT_BYTES: usize = 32 * 1024 * 1024;
                 let mut total_script_bytes: usize = 0;
                 let mut out = Vec::with_capacity(raw.len());
                 for (output_id, txid, vout, basket, custom_instructions, script_hash) in raw {
-                    let mut tags = Vec::new();
-                    if let Some(ref mut ts) = tag_stmt {
-                        if let Ok(tr) = ts.query_map([output_id], |r| r.get::<_, String>(0)) {
-                            tags.extend(tr.filter_map(Result::ok));
-                        }
-                    }
+                    let tags = tags_by_output.remove(&output_id).unwrap_or_default();
                     let locking_script = if total_script_bytes < MAX_TOTAL_BNT_SCRIPT_BYTES {
                         script_hash.as_deref().and_then(|h| {
                             let bytes = conn
@@ -641,6 +662,22 @@ impl ToolboxDb {
                     .map_err(|e| e.to_string())?;
                 let bytes: Vec<u8> = stmt
                     .query_row([hash], |r| r.get(0))
+                    .map_err(|e| e.to_string())?;
+                Ok(bytes)
+            })
+            .ok()
+    }
+
+    /// Read raw bytes from `cold_blobs` only when `length(data) <= max_bytes`.
+    pub fn read_cold_blob_capped(&self, hash: &str, max_bytes: usize) -> Option<Vec<u8>> {
+        let cap_i64 = i64::try_from(max_bytes).unwrap_or(i64::MAX);
+        self.readers
+            .with_conn(|conn| {
+                let mut stmt = conn
+                    .prepare("SELECT data FROM cold_blobs WHERE hash = ?1 AND length(data) <= ?2")
+                    .map_err(|e| e.to_string())?;
+                let bytes: Vec<u8> = stmt
+                    .query_row(rusqlite::params![hash, cap_i64], |r| r.get(0))
                     .map_err(|e| e.to_string())?;
                 Ok(bytes)
             })

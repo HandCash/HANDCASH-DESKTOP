@@ -3,7 +3,7 @@
 
 use rusqlite::Connection;
 
-pub const CURRENT_SCHEMA_VERSION: u32 = 5;
+pub const CURRENT_SCHEMA_VERSION: u32 = 6;
 
 /// Apply high-concurrency WAL pragmas for a writer connection.
 /// Uses `synchronous = FULL` (HC-S06-01) so point-of-no-return spend commits
@@ -84,9 +84,17 @@ pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
         );
         CREATE INDEX IF NOT EXISTS idx_utxos_balance
             ON utxos (is_change, state) WHERE state IN ('spendable', 'unconfirmed_change');
+        CREATE INDEX IF NOT EXISTS idx_utxos_balance_v2
+            ON utxos (basket, state, is_change) WHERE state IN ('spendable', 'unconfirmed_change', 'reserved') AND is_change = 1;
         CREATE INDEX IF NOT EXISTS idx_utxos_basket_state
             ON utxos (basket, state, created_at_ms DESC, outpoint DESC);
         CREATE INDEX IF NOT EXISTS idx_utxos_txid ON utxos (txid);
+        CREATE INDEX IF NOT EXISTS idx_utxos_spent_by
+            ON utxos (spent_by_txid) WHERE spent_by_txid IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS idx_utxos_reserved_expiry
+            ON utxos (lock_expires_at_ms) WHERE state = 'reserved';
+        CREATE INDEX IF NOT EXISTS idx_utxos_unconfirmed_change
+            ON utxos (txid) WHERE state = 'unconfirmed_change' AND spent_by_txid IS NULL;
         CREATE INDEX IF NOT EXISTS idx_utxos_lock ON utxos (lock_owner) WHERE lock_owner IS NOT NULL;
 
         -- Hot transaction lifecycle table.
