@@ -58,10 +58,14 @@ pub fn FriendsPanel(
     let local_query = use_signal(String::new);
     let mut query = query_ext.unwrap_or(local_query);
     let mut live_rev = use_signal(current_friends_rev);
+    let visible_flag = use_hook(|| std::rc::Rc::new(std::cell::Cell::new(is_visible)));
+    visible_flag.set(is_visible);
     {
         let svc_sub = Arc::clone(&services);
+        let visible_sub = std::rc::Rc::clone(&visible_flag);
         use_future(move || {
             let svc = Arc::clone(&svc_sub);
+            let visible = std::rc::Rc::clone(&visible_sub);
             async move {
                 let mut fr_rx = subscribe_friends_rev();
                 let mut patch_rx = svc.subscribe_patches();
@@ -69,12 +73,22 @@ pub fn FriendsPanel(
                     tokio::select! {
                         res = fr_rx.changed() => {
                             if res.is_err() { break; }
-                            live_rev.set(*fr_rx.borrow());
+                            live_rev.set(*fr_rx.borrow_and_update());
                         }
                         res = patch_rx.changed() => {
                             if res.is_err() { break; }
-                            let _ = *patch_rx.borrow();
-                            live_rev.set(current_friends_rev().wrapping_add(*patch_rx.borrow()));
+                            // Coalesce bursty wallet patches and skip re-rendering while hidden.
+                            let _ = svc
+                                .engine
+                                .runtime_handle()
+                                .spawn(async {
+                                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                                })
+                                .await;
+                            let patch_rev = *patch_rx.borrow_and_update();
+                            if visible.get() {
+                                live_rev.set(current_friends_rev().wrapping_add(patch_rev));
+                            }
                         }
                     }
                 }

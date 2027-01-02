@@ -116,12 +116,19 @@ pub fn Dashboard(
     let account_chart = use_aeon_machine::<WalletAccountMenuMachine>();
     use_hook(|| {
         if let Some(saved_viewed) = services.persisted_viewed_account_index() {
-            if matches!(account_chart.state(), WalletAccountMenuState::Closed) {
-                account_chart.send(WalletAccountMenuEvent::Toggle);
+            let signing_index = services
+                .current_session_summary()
+                .map(|s| s.account_index)
+                .unwrap_or(profile.account_index);
+            let exists = services
+                .list_vault_accounts()
+                .iter()
+                .any(|a| a.index == saved_viewed);
+            if saved_viewed != signing_index && exists {
+                account_chart.send(WalletAccountMenuEvent::View {
+                    account_index: Some(saved_viewed),
+                });
             }
-            account_chart.send(WalletAccountMenuEvent::View {
-                account_index: Some(saved_viewed),
-            });
         }
     });
     let mut open_menu = use_signal(|| Option::<&'static str>::None);
@@ -157,6 +164,8 @@ pub fn Dashboard(
     let mounted_sections = use_hook(|| std::rc::Rc::new(std::cell::Cell::new(nav_section_bit(*nav_section.peek()))));
     let last_display_account =
         use_hook(|| std::rc::Rc::new(std::cell::RefCell::new(profile.account_id.clone())));
+    let last_readonly_fetch =
+        use_hook(|| std::rc::Rc::new(std::cell::RefCell::new(Option::<u32>::None)));
     let taking_viewed = use_hook(|| Arc::new(AtomicBool::new(false)));
     let auto_lock_tracker = use_hook(|| {
         Arc::new(std::sync::Mutex::new(crate::state::AutoLockTracker::new(
@@ -210,60 +219,96 @@ pub fn Dashboard(
     let is_viewing = viewed_profile.is_some();
     let display_profile = viewed_profile.unwrap_or_else(|| live_profile.clone());
 
-    // Clear ephemeral per-account UI selections/filters whenever the displayed account changes.
-    if *last_display_account.borrow() != display_profile.account_id {
-        *last_display_account.borrow_mut() = display_profile.account_id.clone();
-        if !selected_collectables.peek().is_empty() {
-            selected_collectables.set(BTreeSet::new());
-        }
-        if !selected_bnt.peek().is_empty() {
-            selected_bnt.set(BTreeSet::new());
-        }
-        if apps_focused_tile.peek().is_some() {
-            apps_focused_tile.set(None);
-        }
-        if dock_spec.peek().is_some() {
-            dock_spec.set(None);
-        }
-        if *activity_filters_open.peek() {
-            activity_filters_open.set(false);
-        }
-        if activity_filters.peek().active_count() > 0 {
-            activity_filters.set(PaymentFilters::default());
-        }
-        section_queries.clear_all();
-        if open_menu.peek().is_some() {
-            open_menu.set(None);
-        }
-    }
     let active_held_here = !snap
         .vault_accounts
         .iter()
         .any(|r| r.index == live_profile.account_index && !r.held_here);
     let (display_snap, balance_known) = if is_viewing || !active_held_here {
-        let (vs, known) = crate::native_services::read_viewed_account_snapshot_with_overlay(
+        crate::native_services::read_viewed_account_snapshot_with_overlay(
             &services,
             &display_profile,
             &snap,
-        );
-        crate::native_services::spawn_fetch_viewed_account_readonly_snapshot(
-            &services,
-            display_profile.account_index,
-            false,
-        );
-        (vs, known)
+        )
     } else {
         (snap.clone(), snap.sync.balance_known)
     };
+    // Keep per-account resets and read-only view fetches in effects rather than mutating
+    // signals or spawning background work synchronously during render.
+    {
+        let svc_eff = Arc::clone(&services);
+        let last_display_eff = std::rc::Rc::clone(&last_display_account);
+        let last_fetch_eff = std::rc::Rc::clone(&last_readonly_fetch);
+        let profile_fallback = profile.clone();
+        use_effect(move || {
+            let snap_now = snapshot.read();
+            let viewed_now = account_chart.context().viewed_account_index;
+            let live_now = svc_eff
+                .current_session_summary()
+                .unwrap_or_else(|| profile_fallback.clone());
+            let valid_viewed = viewed_now.filter(|&idx| {
+                svc_eff.persisted_viewed_account_index() == Some(idx)
+                    && idx != live_now.account_index
+            });
+            let viewed_prof = valid_viewed.and_then(|idx| svc_eff.view_account_summary(idx));
+            let viewing_now = viewed_prof.is_some();
+            let disp_now = viewed_prof.unwrap_or_else(|| live_now.clone());
+            let held_now = !snap_now
+                .vault_accounts
+                .iter()
+                .any(|r| r.index == live_now.account_index && !r.held_here);
+
+            if *last_display_eff.borrow() != disp_now.account_id {
+                *last_display_eff.borrow_mut() = disp_now.account_id.clone();
+                if !selected_collectables.peek().is_empty() {
+                    selected_collectables.set(BTreeSet::new());
+                }
+                if !selected_bnt.peek().is_empty() {
+                    selected_bnt.set(BTreeSet::new());
+                }
+                if apps_focused_tile.peek().is_some() {
+                    apps_focused_tile.set(None);
+                }
+                if dock_spec.peek().is_some() {
+                    dock_spec.set(None);
+                }
+                if *activity_filters_open.peek() {
+                    activity_filters_open.set(false);
+                }
+                if activity_filters.peek().active_count() > 0 {
+                    activity_filters.set(PaymentFilters::default());
+                }
+                section_queries.clear_all();
+                if open_menu.peek().is_some() {
+                    open_menu.set(None);
+                }
+            }
+
+            if viewing_now || !held_now {
+                let idx = disp_now.account_index;
+                if *last_fetch_eff.borrow() != Some(idx) {
+                    *last_fetch_eff.borrow_mut() = Some(idx);
+                    crate::native_services::spawn_fetch_viewed_account_readonly_snapshot(
+                        &svc_eff,
+                        idx,
+                        false,
+                    );
+                }
+            } else if last_fetch_eff.borrow().is_some() {
+                *last_fetch_eff.borrow_mut() = None;
+            }
+        });
+    }
     let pending_perm = permissions::use_pending_permission();
     let local_approval_req = local_approval.request.read().clone();
     let perm_nav_bridge = permissions::use_permission_nav_bridge();
     let cur = *currency.read();
     let accepted_now = *accepted_coins.read();
     let multi_coin = accepted_now == AcceptedCoins::All;
-    if !multi_coin && *active_coin.peek() != MarketCoin::Bsv {
-        active_coin.set(MarketCoin::Bsv);
-    }
+    use_effect(move || {
+        if *accepted_coins.read() != AcceptedCoins::All && *active_coin.peek() != MarketCoin::Bsv {
+            active_coin.set(MarketCoin::Bsv);
+        }
+    });
     let solana_enabled = multi_coin;
     let selected_coin = if multi_coin {
         let c = *active_coin.read();
@@ -281,50 +326,12 @@ pub fn Dashboard(
         .as_ref()
         .map(NavChild::parent_section)
         .unwrap_or(raw_section);
-    if active_section != raw_section {
-        nav_section.set(active_section);
-    }
     let active_section_bit = nav_section_bit(active_section);
     let mounted_mask = mounted_sections.get() | active_section_bit;
     if mounted_mask != mounted_sections.get() {
         mounted_sections.set(mounted_mask);
     }
 
-    // Clear docked CTAs whenever the active child panel changes so stale actions never bleed across flows.
-    if *last_dock_child.borrow() != active_child {
-        *last_dock_child.borrow_mut() = active_child.clone();
-        if dock_spec.peek().is_some() {
-            dock_spec.set(None);
-        }
-    }
-
-    // Clear docked CTAs whenever no child panel is active (or a non-docked child is open).
-    let child_supports_dock = matches!(
-        active_child,
-        Some(
-            NavChild::Send(_)
-                | NavChild::Swap
-                | NavChild::SwapOffers
-                | NavChild::SwapDetail(_)
-                | NavChild::CollectableDetails(_)
-                | NavChild::BntAssetDetails(_)
-                | NavChild::SendCollectable(_)
-                | NavChild::SendCollectables(_)
-                | NavChild::SendBnt(_)
-                | NavChild::BurnAsset(_)
-                | NavChild::BurnCollectables(_)
-                | NavChild::BurnBnt(_)
-                | NavChild::AddFriend
-                | NavChild::FriendDetails(_)
-                | NavChild::AppDetails(_)
-                | NavChild::AppLaunch { .. }
-                | NavChild::Notes
-                | NavChild::Setting(
-                    crate::machines::SettingSubpage::Import
-                        | crate::machines::SettingSubpage::WipeWallet
-                )
-        )
-    );
     // Collect's root selection dock (Cancel · Burn · Send) while 1Sat or BNT items/tokens are selected.
     let collect_selection_dock = active_child.is_none()
         && active_section == NavSection::Collectables
@@ -333,10 +340,35 @@ pub fn Dashboard(
     let apps_selection_dock = active_child.is_none()
         && active_section == NavSection::Apps
         && apps_focused_tile.read().is_some();
-    let dock_allowed = child_supports_dock || collect_selection_dock || apps_selection_dock;
-    if !dock_allowed && dock_spec.peek().is_some() {
-        dock_spec.set(None);
+    let dock_allowed = child_supports_dock_for(&active_child, active_section, !selected_collectables.peek().is_empty() || !selected_bnt.peek().is_empty(), apps_focused_tile.peek().is_some());
+    {
+        let last_dock_eff = std::rc::Rc::clone(&last_dock_child);
+        use_effect(move || {
+            let child_now = nav_child.read().clone();
+            let raw_sec = *nav_section.read();
+            let target_sec = child_now
+                .as_ref()
+                .map(NavChild::parent_section)
+                .unwrap_or(raw_sec);
+            if target_sec != raw_sec {
+                nav_section.set(target_sec);
+            }
+            if *last_dock_eff.borrow() != child_now {
+                *last_dock_eff.borrow_mut() = child_now.clone();
+                if dock_spec.peek().is_some() {
+                    dock_spec.set(None);
+                }
+            }
+            let has_collect_sel =
+                !selected_collectables.read().is_empty() || !selected_bnt.read().is_empty();
+            let has_app_focus = apps_focused_tile.read().is_some();
+            let allowed = child_supports_dock_for(&child_now, target_sec, has_collect_sel, has_app_focus);
+            if !allowed && dock_spec.peek().is_some() {
+                dock_spec.set(None);
+            }
+        });
     }
+    let _ = (collect_selection_dock, apps_selection_dock);
     let active_dock = if dock_allowed {
         dock_spec.read().clone()
     } else {
@@ -554,7 +586,7 @@ pub fn Dashboard(
                         div { class: "wallet-nav-actions-pill wallet-hero-identity-chrome",
                             chrome::WalletAccountMenu {
                                 chart: account_chart,
-                                profile: profile.clone(),
+                                profile: live_profile.clone(),
                                 app_machine,
                                 snapshot,
                                 nav_section,
@@ -1865,6 +1897,46 @@ pub fn Dashboard(
 /// Move an elsewhere-held viewed account quietly before opening a spend flow.
 /// Fails closed: if move or switch fails, the active signing session stays untouched
 /// and the spend panel does not open.
+fn child_supports_dock_for(
+    active_child: &Option<NavChild>,
+    active_section: NavSection,
+    has_collect_selection: bool,
+    has_app_focus: bool,
+) -> bool {
+    let child_supports_dock = matches!(
+        active_child,
+        Some(
+            NavChild::Send(_)
+                | NavChild::Swap
+                | NavChild::SwapOffers
+                | NavChild::SwapDetail(_)
+                | NavChild::CollectableDetails(_)
+                | NavChild::BntAssetDetails(_)
+                | NavChild::SendCollectable(_)
+                | NavChild::SendCollectables(_)
+                | NavChild::SendBnt(_)
+                | NavChild::BurnAsset(_)
+                | NavChild::BurnCollectables(_)
+                | NavChild::BurnBnt(_)
+                | NavChild::AddFriend
+                | NavChild::FriendDetails(_)
+                | NavChild::AppDetails(_)
+                | NavChild::AppLaunch { .. }
+                | NavChild::Notes
+                | NavChild::Setting(
+                    crate::machines::SettingSubpage::Import
+                        | crate::machines::SettingSubpage::WipeWallet
+                )
+        )
+    );
+    let collect_selection_dock = active_child.is_none()
+        && active_section == NavSection::Collectables
+        && has_collect_selection;
+    let apps_selection_dock =
+        active_child.is_none() && active_section == NavSection::Apps && has_app_focus;
+    child_supports_dock || collect_selection_dock || apps_selection_dock
+}
+
 #[allow(clippy::too_many_arguments)]
 fn start_spend_from_view(
     viewed_index: Option<u32>,
@@ -1887,36 +1959,42 @@ fn start_spend_from_view(
     spawn(async move {
         match services.take_viewed_account_for_spend(idx).await {
             Ok(next_profile) => {
-                let next_snap = services.fast_switch_snapshot(&next_profile);
-                let sats = next_snap.balance.displayed_sats;
                 let expected_id = next_profile.account_id.clone();
+                let expected_gen = next_profile.generation;
+                let svc_snap = Arc::clone(&services);
+                let next_prof_snap = next_profile.clone();
+                let Ok(next_snap) = services
+                    .engine
+                    .runtime_handle()
+                    .spawn_blocking(move || svc_snap.fast_switch_snapshot(&next_prof_snap))
+                    .await
+                else {
+                    toast.set(Some(ToastNotice {
+                        title: "Move wallet".into(),
+                        body: Some("Snapshot task failed after switching wallet.".into()),
+                        tone: "error",
+                    }));
+                    taking_viewed.store(false, Ordering::SeqCst);
+                    return;
+                };
+                let still_current = services
+                    .current_session_summary()
+                    .is_some_and(|s| s.account_id == expected_id && s.generation == expected_gen);
+                if !still_current {
+                    taking_viewed.store(false, Ordering::SeqCst);
+                    return;
+                }
+                let sats = next_snap.balance.displayed_sats;
                 snapshot.set(next_snap);
                 app_machine.send(AppEvent::AccountSwitched {
                     profile: session_to_wallet_profile(&next_profile),
                     balance_sats: sats,
                 });
-                if matches!(account_chart.state(), WalletAccountMenuState::Closed) {
-                    account_chart.send(WalletAccountMenuEvent::Toggle);
-                }
                 account_chart.send(WalletAccountMenuEvent::View {
                     account_index: None,
                 });
-                services.spawn_sync_identities_from_peers();
                 nav_child.set(Some(target));
-                let svc_snap = Arc::clone(&services);
-                if let Ok(full_snap) = services
-                    .engine
-                    .runtime_handle()
-                    .spawn_blocking(move || svc_snap.read_snapshot())
-                    .await
-                {
-                    if services
-                        .current_session_summary()
-                        .is_some_and(|s| s.account_id == expected_id)
-                    {
-                        snapshot.set(full_snap);
-                    }
-                }
+                services.spawn_post_switch_reconcile(expected_id, expected_gen);
             }
             Err(e) => {
                 toast.set(Some(ToastNotice {

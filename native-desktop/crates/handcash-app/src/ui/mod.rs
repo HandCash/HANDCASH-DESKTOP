@@ -232,14 +232,36 @@ pub fn HandCashApp() -> Element {
                         nav_child.set(Some(NavChild::Setting(crate::machines::SettingSubpage::Import)));
                     }
                     let svc_bg = Arc::clone(&svc);
-                    let Ok(next) = svc
+                    let Ok((gen_before, next)) = svc
                         .engine
                         .runtime_handle()
-                        .spawn_blocking(move || svc_bg.read_snapshot())
+                        .spawn_blocking(move || {
+                            let before = svc_bg
+                                .current_session_summary()
+                                .map(|s| (s.account_id, s.generation));
+                            let snap = svc_bg.read_snapshot();
+                            (before, snap)
+                        })
                         .await
                     else {
                         continue;
                     };
+                    let gen_after = svc
+                        .current_session_summary()
+                        .map(|s| (s.account_id, s.generation));
+                    if gen_before != gen_after {
+                        if gen_after.is_none()
+                            && app_machine.peek_snapshot().value == AppState::Ready
+                        {
+                            auth_mode.set(if svc.load_vault_record().is_some() {
+                                AuthFormMode::Unlock
+                            } else {
+                                AuthFormMode::Entry
+                            });
+                            app_machine.send(AppEvent::Lock);
+                        }
+                        continue;
+                    }
                     let prev = snapshot.peek();
                     let prev_online = prev.bridge_online;
                     let prev_sats = prev.balance.displayed_sats;

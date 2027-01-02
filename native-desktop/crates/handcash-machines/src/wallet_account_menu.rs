@@ -112,7 +112,9 @@ impl HandCashChart for WalletAccountMenuMachine {
             (snapshot.value, event),
             (
                 WalletAccountMenuState::Closed,
-                WalletAccountMenuEvent::Toggle | WalletAccountMenuEvent::Displaced { .. }
+                WalletAccountMenuEvent::Toggle
+                    | WalletAccountMenuEvent::View { .. }
+                    | WalletAccountMenuEvent::Displaced { .. }
             ) | (
                 WalletAccountMenuState::Open,
                 WalletAccountMenuEvent::Toggle
@@ -162,7 +164,10 @@ impl HandCashChart for WalletAccountMenuMachine {
                 Self::settle_displacement(&mut ctx, &mut effects);
                 WalletAccountMenuState::Closed
             }
-            (WalletAccountMenuState::Open, WalletAccountMenuEvent::View { account_index }) => {
+            (
+                WalletAccountMenuState::Closed | WalletAccountMenuState::Open,
+                WalletAccountMenuEvent::View { account_index },
+            ) => {
                 ctx.viewed_account_index = account_index;
                 ctx.target_account_index = None;
                 ctx.error = None;
@@ -358,6 +363,25 @@ mod tests {
         });
         assert_eq!(actor.context().viewed_account_index, None);
         assert_eq!(actor.context().target_account_index, None);
+        assert_eq!(count(&actor, WalletAccountMenuEffect::ViewAccount), 2);
+    }
+
+    #[test]
+    fn viewing_from_closed_updates_viewed_index_and_stays_closed() {
+        let mut actor = EffectActor::<WalletAccountMenuMachine>::default();
+        assert_eq!(actor.state_attr(), "closed");
+        actor.send(WalletAccountMenuEvent::View {
+            account_index: Some(4),
+        });
+        assert_eq!(actor.state_attr(), "closed");
+        assert_eq!(actor.context().viewed_account_index, Some(4));
+        assert_eq!(actor.context().target_account_index, None);
+        assert_eq!(count(&actor, WalletAccountMenuEffect::ViewAccount), 1);
+        actor.send(WalletAccountMenuEvent::View {
+            account_index: None,
+        });
+        assert_eq!(actor.state_attr(), "closed");
+        assert_eq!(actor.context().viewed_account_index, None);
         assert_eq!(count(&actor, WalletAccountMenuEffect::ViewAccount), 2);
     }
 

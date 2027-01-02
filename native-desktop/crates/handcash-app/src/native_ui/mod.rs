@@ -5925,10 +5925,20 @@ impl AeonTreeApp for HandCashTreeApp {
                     }
                 });
             }
+            let stop_perm = Arc::clone(&self.watcher_stop);
             let perm_wake = ctx.wake_handle();
             let mut perm_rx = subscribe_permissions();
             handle.spawn(async move {
-                while perm_rx.changed().await.is_ok() {
+                loop {
+                    if stop_perm.load(std::sync::atomic::Ordering::Acquire) {
+                        break;
+                    }
+                    if perm_rx.changed().await.is_err() {
+                        break;
+                    }
+                    if stop_perm.load(std::sync::atomic::Ordering::Acquire) {
+                        break;
+                    }
                     perm_wake.wake();
                 }
             });
