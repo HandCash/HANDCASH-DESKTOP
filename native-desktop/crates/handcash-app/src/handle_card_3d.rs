@@ -13,11 +13,22 @@ use flate2::write::ZlibEncoder;
 use flate2::Compression;
 use serde_json::Value;
 use std::io::Write as _;
+use std::sync::Arc;
 
 pub const HANDLE_CARD_ICON_TYPE: &str = "image/svg+xml";
 const GLB_MAGIC: [u8; 4] = *b"glTF";
 const CHUNK_JSON: u32 = 0x4E4F_534A;
 const CHUNK_BIN: u32 = 0x004E_4942;
+const MAX_ACCESSOR_COUNT: usize = 500_000;
+const MAX_GLB_IMAGE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_GLB_TEXTURE_DIM: u32 = 2048;
+const MAX_GLB_TEXTURE_ALLOC_BYTES: u64 = 16 * 1024 * 1024;
+#[cfg(feature = "aeon")]
+const MAX_PNG_DATA_URI_BYTES: usize = 4 * 1024 * 1024;
+#[cfg(feature = "aeon")]
+const MAX_PNG_PREVIEW_DIM: u32 = 1024;
+#[cfg(feature = "aeon")]
+const MAX_PNG_PREVIEW_ALLOC_BYTES: u64 = 8 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FetchedHandleCardAssets {
@@ -163,7 +174,6 @@ pub async fn fetch_handle_card_assets(
 
 // ── glTF 2.0 (.glb) parser & pure-Rust PBR 3D software rasterizer ──
 
-#[derive(Clone)]
 struct RgbaTexture {
     width: u32,
     height: u32,
@@ -211,7 +221,7 @@ struct GlbPrimitive {
 /// Pre-parsed and normalized glTF 2.0 scene ready for fast repeated orbit/zoom rendering.
 pub struct ParsedGlbScene {
     primitives: Vec<GlbPrimitive>,
-    textures: Vec<Option<RgbaTexture>>,
+    textures: Vec<Option<Arc<RgbaTexture>>>,
     center: [f32; 3],
     inv_scale: f32,
 }
@@ -231,179 +241,296 @@ fn read_u16_le(bytes: &[u8], off: usize) -> Option<u16> {
     Some(u16::from_le_bytes([s[0], s[1]]))
 }
 
-fn accessor_slice<'a>(gltf: &'a Value, bin: &'a [u8], acc_idx: usize) -> Option<(&'a [u8], usize, usize, u64, &'a str)> {
-    let acc = gltf.get("accessors")?.as_array()?.get(acc_idx)?;
-    let bv_idx = acc.get("bufferView")?.as_u64()? as usize;
-    let bv = gltf.get("bufferViews")?.as_array()?.get(bv_idx)?;
-    let bv_off = bv.get("byteOffset").and_then(Value::as_u64).unwrap_or(0) as usize;
-    let bv_len = bv.get("byteLength")?.as_u64()? as usize;
-    let acc_off = acc.get("byteOffset").and_then(Value::as_u64).unwrap_or(0) as usize;
-    let count = acc.get("count")?.as_u64()? as usize;
-    let comp_type = acc.get("componentType")?.as_u64()?;
+fn accessor_slice<'a>(
+    gltf: &'a Value,
+    bin: &'a [u8],
+    acc_idx: usize,
+) -> Result<(&'a [u8], usize, usize, u64, &'a str), &'static str> {
+    let acc = gltf
+        .get("accessors")
+        .and_then(Value::as_array)
+        .and_then(|a| a.get(acc_idx))
+        .ok_or("Missing accessor")?;
+    let bv_idx = usize::try_from(acc.get("bufferView").and_then(Value::as_u64).ok_or("Missing bufferView")?)
+        .map_err(|_| "Invalid bufferView index")?;
+    let bv = gltf
+        .get("bufferViews")
+        .and_then(Value::as_array)
+        .and_then(|a| a.get(bv_idx))
+        .ok_or("BufferView index out of bounds")?;
+    let bv_off = usize::try_from(bv.get("byteOffset").and_then(Value::as_u64).unwrap_or(0))
+        .map_err(|_| "BufferView byteOffset overflow")?;
+    let bv_len = usize::try_from(bv.get("byteLength").and_then(Value::as_u64).ok_or("Missing bufferView byteLength")?)
+        .map_err(|_| "BufferView byteLength overflow")?;
+    let acc_off = usize::try_from(acc.get("byteOffset").and_then(Value::as_u64).unwrap_or(0))
+        .map_err(|_| "Accessor byteOffset overflow")?;
+    let count = usize::try_from(acc.get("count").and_then(Value::as_u64).ok_or("Missing accessor count")?)
+        .map_err(|_| "Accessor count overflow")?;
+    let comp_type = acc.get("componentType").and_then(Value::as_u64).ok_or("Missing componentType")?;
     let acc_type = acc.get("type").and_then(Value::as_str).unwrap_or("SCALAR");
-    let stride = bv.get("byteStride").and_then(Value::as_u64).unwrap_or(0) as usize;
-    let start = bv_off.checked_add(acc_off)?;
-    let end = bv_off.checked_add(bv_len)?;
+    let stride = usize::try_from(bv.get("byteStride").and_then(Value::as_u64).unwrap_or(0))
+        .map_err(|_| "BufferView byteStride overflow")?;
+    let start = bv_off.checked_add(acc_off).ok_or("Accessor byte range overflow")?;
+    let end = bv_off.checked_add(bv_len).ok_or("BufferView byte range overflow")?;
     if end > bin.len() || start > end {
-        return None;
+        return Err("Accessor bufferView out of bounds");
     }
-    Some((&bin[start..end], count, stride, comp_type, acc_type))
+    Ok((&bin[start..end], count, stride, comp_type, acc_type))
 }
 
-fn read_vec3_accessor(gltf: &Value, bin: &[u8], acc_idx: usize) -> Option<Vec<[f32; 3]>> {
+fn validate_accessor_bounds(
+    slice_len: usize,
+    count: usize,
+    stride: usize,
+    elem_size: usize,
+) -> Result<usize, &'static str> {
+    if count > MAX_ACCESSOR_COUNT {
+        return Err("Accessor count exceeds maximum allowed elements");
+    }
+    let step = if stride == 0 { elem_size } else { stride };
+    if step < elem_size {
+        return Err("Accessor byteStride smaller than element size");
+    }
+    if count > 0 {
+        let required = (count - 1)
+            .checked_mul(step)
+            .and_then(|off| off.checked_add(elem_size))
+            .ok_or("Accessor byte range overflow")?;
+        if required > slice_len {
+            return Err("Accessor count exceeds bufferView length");
+        }
+    }
+    Ok(step)
+}
+
+fn read_vec3_accessor(gltf: &Value, bin: &[u8], acc_idx: usize) -> Result<Vec<[f32; 3]>, &'static str> {
     let (slice, count, stride, comp_type, _) = accessor_slice(gltf, bin, acc_idx)?;
     if comp_type != 5126 {
-        return None;
+        return Err("Unsupported VEC3 componentType");
     }
-    let step = if stride == 0 { 12 } else { stride };
+    let step = validate_accessor_bounds(slice.len(), count, stride, 12)?;
     let mut out = Vec::with_capacity(count);
     for i in 0..count {
-        let base = i.checked_mul(step)?;
-        let x = read_f32_le(slice, base)?;
-        let y = read_f32_le(slice, base + 4)?;
-        let z = read_f32_le(slice, base + 8)?;
+        let base = i.checked_mul(step).ok_or("Accessor offset overflow")?;
+        let x = read_f32_le(slice, base).ok_or("Truncated VEC3 x")?;
+        let y = read_f32_le(slice, base + 4).ok_or("Truncated VEC3 y")?;
+        let z = read_f32_le(slice, base + 8).ok_or("Truncated VEC3 z")?;
         if !x.is_finite() || !y.is_finite() || !z.is_finite() {
-            return None;
+            return Err("Non-finite VEC3 value");
         }
         out.push([x, y, z]);
     }
-    Some(out)
+    Ok(out)
 }
 
-fn read_vec2_accessor(gltf: &Value, bin: &[u8], acc_idx: usize) -> Option<Vec<[f32; 2]>> {
+fn read_vec2_accessor(gltf: &Value, bin: &[u8], acc_idx: usize) -> Result<Vec<[f32; 2]>, &'static str> {
     let (slice, count, stride, comp_type, _) = accessor_slice(gltf, bin, acc_idx)?;
-    let mut out = Vec::with_capacity(count);
     match comp_type {
         5126 => {
-            let step = if stride == 0 { 8 } else { stride };
+            let step = validate_accessor_bounds(slice.len(), count, stride, 8)?;
+            let mut out = Vec::with_capacity(count);
             for i in 0..count {
-                let base = i.checked_mul(step)?;
-                let u = read_f32_le(slice, base)?;
-                let v = read_f32_le(slice, base + 4)?;
+                let base = i.checked_mul(step).ok_or("Accessor offset overflow")?;
+                let u = read_f32_le(slice, base).ok_or("Truncated VEC2 u")?;
+                let v = read_f32_le(slice, base + 4).ok_or("Truncated VEC2 v")?;
                 out.push([if u.is_finite() { u } else { 0.0 }, if v.is_finite() { v } else { 0.0 }]);
             }
+            Ok(out)
         }
         5121 => {
-            let step = if stride == 0 { 2 } else { stride };
+            let step = validate_accessor_bounds(slice.len(), count, stride, 2)?;
+            let mut out = Vec::with_capacity(count);
             for i in 0..count {
-                let base = i.checked_mul(step)?;
-                let u = *slice.get(base)? as f32 / 255.0;
-                let v = *slice.get(base + 1)? as f32 / 255.0;
+                let base = i.checked_mul(step).ok_or("Accessor offset overflow")?;
+                let u = *slice.get(base).ok_or("Truncated VEC2 u")? as f32 / 255.0;
+                let v = *slice.get(base + 1).ok_or("Truncated VEC2 v")? as f32 / 255.0;
                 out.push([u, v]);
             }
+            Ok(out)
         }
         5123 => {
-            let step = if stride == 0 { 4 } else { stride };
+            let step = validate_accessor_bounds(slice.len(), count, stride, 4)?;
+            let mut out = Vec::with_capacity(count);
             for i in 0..count {
-                let base = i.checked_mul(step)?;
-                let u = read_u16_le(slice, base)? as f32 / 65535.0;
-                let v = read_u16_le(slice, base + 2)? as f32 / 65535.0;
+                let base = i.checked_mul(step).ok_or("Accessor offset overflow")?;
+                let u = read_u16_le(slice, base).ok_or("Truncated VEC2 u")? as f32 / 65535.0;
+                let v = read_u16_le(slice, base + 2).ok_or("Truncated VEC2 v")? as f32 / 65535.0;
                 out.push([u, v]);
             }
+            Ok(out)
         }
-        _ => return None,
+        _ => Err("Unsupported VEC2 componentType"),
     }
-    Some(out)
 }
 
-fn read_color_accessor(gltf: &Value, bin: &[u8], acc_idx: usize) -> Option<Vec<[f32; 4]>> {
+fn read_color_accessor(gltf: &Value, bin: &[u8], acc_idx: usize) -> Result<Vec<[f32; 4]>, &'static str> {
     let (slice, count, stride, comp_type, acc_type) = accessor_slice(gltf, bin, acc_idx)?;
     let comps = match acc_type {
         "VEC3" => 3usize,
         "VEC4" => 4usize,
-        _ => return None,
+        _ => return Err("Unsupported COLOR accessor type"),
     };
-    let mut out = Vec::with_capacity(count);
     match comp_type {
         5126 => {
-            let step = if stride == 0 { comps * 4 } else { stride };
+            let step = validate_accessor_bounds(slice.len(), count, stride, comps * 4)?;
+            let mut out = Vec::with_capacity(count);
             for i in 0..count {
-                let base = i.checked_mul(step)?;
-                let r = read_f32_le(slice, base)?;
-                let g = read_f32_le(slice, base + 4)?;
-                let b = read_f32_le(slice, base + 8)?;
-                let a = if comps == 4 { read_f32_le(slice, base + 12)? } else { 1.0 };
+                let base = i.checked_mul(step).ok_or("Accessor offset overflow")?;
+                let r = read_f32_le(slice, base).ok_or("Truncated COLOR r")?;
+                let g = read_f32_le(slice, base + 4).ok_or("Truncated COLOR g")?;
+                let b = read_f32_le(slice, base + 8).ok_or("Truncated COLOR b")?;
+                let a = if comps == 4 { read_f32_le(slice, base + 12).ok_or("Truncated COLOR a")? } else { 1.0 };
                 out.push([r.clamp(0.0, 1.0), g.clamp(0.0, 1.0), b.clamp(0.0, 1.0), a.clamp(0.0, 1.0)]);
             }
+            Ok(out)
         }
         5121 => {
-            let step = if stride == 0 { comps } else { stride };
+            let step = validate_accessor_bounds(slice.len(), count, stride, comps)?;
+            let mut out = Vec::with_capacity(count);
             for i in 0..count {
-                let base = i.checked_mul(step)?;
-                let r = *slice.get(base)? as f32 / 255.0;
-                let g = *slice.get(base + 1)? as f32 / 255.0;
-                let b = *slice.get(base + 2)? as f32 / 255.0;
-                let a = if comps == 4 { *slice.get(base + 3)? as f32 / 255.0 } else { 1.0 };
+                let base = i.checked_mul(step).ok_or("Accessor offset overflow")?;
+                let r = *slice.get(base).ok_or("Truncated COLOR r")? as f32 / 255.0;
+                let g = *slice.get(base + 1).ok_or("Truncated COLOR g")? as f32 / 255.0;
+                let b = *slice.get(base + 2).ok_or("Truncated COLOR b")? as f32 / 255.0;
+                let a = if comps == 4 { *slice.get(base + 3).ok_or("Truncated COLOR a")? as f32 / 255.0 } else { 1.0 };
                 out.push([r, g, b, a]);
             }
+            Ok(out)
         }
         5123 => {
-            let step = if stride == 0 { comps * 2 } else { stride };
+            let step = validate_accessor_bounds(slice.len(), count, stride, comps * 2)?;
+            let mut out = Vec::with_capacity(count);
             for i in 0..count {
-                let base = i.checked_mul(step)?;
-                let r = read_u16_le(slice, base)? as f32 / 65535.0;
-                let g = read_u16_le(slice, base + 2)? as f32 / 65535.0;
-                let b = read_u16_le(slice, base + 4)? as f32 / 65535.0;
-                let a = if comps == 4 { read_u16_le(slice, base + 6)? as f32 / 65535.0 } else { 1.0 };
+                let base = i.checked_mul(step).ok_or("Accessor offset overflow")?;
+                let r = read_u16_le(slice, base).ok_or("Truncated COLOR r")? as f32 / 65535.0;
+                let g = read_u16_le(slice, base + 2).ok_or("Truncated COLOR g")? as f32 / 65535.0;
+                let b = read_u16_le(slice, base + 4).ok_or("Truncated COLOR b")? as f32 / 65535.0;
+                let a = if comps == 4 { read_u16_le(slice, base + 6).ok_or("Truncated COLOR a")? as f32 / 65535.0 } else { 1.0 };
                 out.push([r, g, b, a]);
             }
+            Ok(out)
         }
-        _ => return None,
+        _ => Err("Unsupported COLOR componentType"),
     }
-    Some(out)
 }
 
-fn read_indices_accessor(gltf: &Value, bin: &[u8], acc_idx: usize) -> Option<Vec<u32>> {
+fn read_indices_accessor(gltf: &Value, bin: &[u8], acc_idx: usize) -> Result<Vec<u32>, &'static str> {
     let (slice, count, stride, comp_type, _) = accessor_slice(gltf, bin, acc_idx)?;
-    let mut out = Vec::with_capacity(count);
     match comp_type {
         5121 => {
-            let step = if stride == 0 { 1 } else { stride };
+            let step = validate_accessor_bounds(slice.len(), count, stride, 1)?;
+            let mut out = Vec::with_capacity(count);
             for i in 0..count {
-                out.push(*slice.get(i.checked_mul(step)?)? as u32);
+                let idx = i.checked_mul(step).ok_or("Accessor offset overflow")?;
+                out.push(*slice.get(idx).ok_or("Truncated index")? as u32);
             }
+            Ok(out)
         }
         5123 => {
-            let step = if stride == 0 { 2 } else { stride };
+            let step = validate_accessor_bounds(slice.len(), count, stride, 2)?;
+            let mut out = Vec::with_capacity(count);
             for i in 0..count {
-                out.push(read_u16_le(slice, i.checked_mul(step)?)? as u32);
+                let idx = i.checked_mul(step).ok_or("Accessor offset overflow")?;
+                out.push(read_u16_le(slice, idx).ok_or("Truncated index")? as u32);
             }
+            Ok(out)
         }
         5125 => {
-            let step = if stride == 0 { 4 } else { stride };
+            let step = validate_accessor_bounds(slice.len(), count, stride, 4)?;
+            let mut out = Vec::with_capacity(count);
             for i in 0..count {
-                out.push(read_u32_le(slice, i.checked_mul(step)?)?);
+                let idx = i.checked_mul(step).ok_or("Accessor offset overflow")?;
+                out.push(read_u32_le(slice, idx).ok_or("Truncated index")?);
             }
+            Ok(out)
         }
-        _ => return None,
+        _ => Err("Unsupported index componentType"),
     }
-    Some(out)
 }
 
-fn decode_glb_textures(gltf: &Value, bin: &[u8]) -> Vec<Option<RgbaTexture>> {
+fn decode_base64_bounded(payload: &str, max_decoded_bytes: usize) -> Result<Vec<u8>, &'static str> {
+    let max_encoded_len = max_decoded_bytes.div_ceil(3).saturating_mul(4);
+    if payload.len() > max_encoded_len {
+        return Err("Base64 payload exceeds maximum allowed size");
+    }
+    let pad = payload.bytes().rev().take(2).filter(|&b| b == b'=').count();
+    let decoded_est = (payload.len() / 4).saturating_mul(3).saturating_sub(pad);
+    if decoded_est > max_decoded_bytes {
+        return Err("Decoded base64 payload exceeds maximum allowed size");
+    }
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(payload)
+        .map_err(|_| "Invalid base64 payload")?;
+    if decoded.len() > max_decoded_bytes {
+        return Err("Decoded base64 payload exceeds maximum allowed size");
+    }
+    Ok(decoded)
+}
+
+#[cfg(any(feature = "aeon", feature = "desktop"))]
+fn decode_image_rgba_with_limits(
+    bytes: &[u8],
+    format: Option<image::ImageFormat>,
+    max_dim: u32,
+    max_alloc_bytes: u64,
+) -> Option<(u32, u32, Vec<u8>)> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(max_dim);
+    limits.max_image_height = Some(max_dim);
+    limits.max_alloc = Some(max_alloc_bytes);
+    let cursor = std::io::Cursor::new(bytes);
+    let mut reader = match format {
+        Some(fmt) => image::ImageReader::with_format(cursor, fmt),
+        None => image::ImageReader::new(cursor).with_guessed_format().ok()?,
+    };
+    reader.limits(limits);
+    let dyn_img = reader.decode().ok()?;
+    let (w, h) = (dyn_img.width(), dyn_img.height());
+    if w == 0 || h == 0 || w > max_dim || h > max_dim {
+        return None;
+    }
+    let rgba_bytes = u64::from(w).checked_mul(u64::from(h))?.checked_mul(4)?;
+    if rgba_bytes > max_alloc_bytes {
+        return None;
+    }
+    let rgba = dyn_img.to_rgba8();
+    let (rw, rh) = rgba.dimensions();
+    if rw == 0 || rh == 0 || rw > max_dim || rh > max_dim {
+        return None;
+    }
+    Some((rw, rh, rgba.into_raw()))
+}
+
+fn decode_glb_textures(gltf: &Value, bin: &[u8]) -> Vec<Option<Arc<RgbaTexture>>> {
     let Some(textures) = gltf.get("textures").and_then(Value::as_array) else {
         return Vec::new();
     };
     let images = gltf.get("images").and_then(Value::as_array);
     let buffer_views = gltf.get("bufferViews").and_then(Value::as_array);
-    let mut decoded_images: Vec<Option<RgbaTexture>> = Vec::new();
+    let mut decoded_images: Vec<Option<Arc<RgbaTexture>>> = Vec::new();
     if let Some(imgs) = images {
         decoded_images.reserve(imgs.len());
         for img in imgs {
             let raw_owned: Option<Vec<u8>>;
             let raw: Option<&[u8]> = if let Some(bv_idx) = img.get("bufferView").and_then(Value::as_u64) {
-                buffer_views
-                    .and_then(|bvs| bvs.get(bv_idx as usize))
+                usize::try_from(bv_idx)
+                    .ok()
+                    .and_then(|idx| buffer_views.and_then(|bvs| bvs.get(idx)))
                     .and_then(|bv| {
-                        let off = bv.get("byteOffset").and_then(Value::as_u64).unwrap_or(0) as usize;
-                        let len = bv.get("byteLength")?.as_u64()? as usize;
+                        let off = usize::try_from(bv.get("byteOffset").and_then(Value::as_u64).unwrap_or(0)).ok()?;
+                        let len = usize::try_from(bv.get("byteLength")?.as_u64()?).ok()?;
+                        if len > MAX_GLB_IMAGE_BYTES {
+                            return None;
+                        }
                         bin.get(off..off.checked_add(len)?)
                     })
             } else if let Some(uri) = img.get("uri").and_then(Value::as_str) {
                 if let Some(comma) = uri.find(',') {
                     if uri[..comma].contains("base64") {
-                        use base64::Engine as _;
-                        raw_owned = base64::engine::general_purpose::STANDARD.decode(&uri[comma + 1..]).ok();
+                        raw_owned = decode_base64_bounded(&uri[comma + 1..], MAX_GLB_IMAGE_BYTES).ok();
                         raw_owned.as_deref()
                     } else {
                         None
@@ -416,20 +543,20 @@ fn decode_glb_textures(gltf: &Value, bin: &[u8]) -> Vec<Option<RgbaTexture>> {
             };
             #[cfg(any(feature = "aeon", feature = "desktop"))]
             let tex = raw.and_then(|bytes| {
-                let dyn_img = image::load_from_memory(bytes).ok()?;
-                let rgba = dyn_img.to_rgba8();
-                let (w, h) = rgba.dimensions();
-                if w == 0 || h == 0 || w > 4096 || h > 4096 {
-                    return None;
-                }
-                Some(RgbaTexture {
-                    width: w,
-                    height: h,
-                    pixels: rgba.into_raw(),
-                })
+                let (width, height, pixels) = decode_image_rgba_with_limits(
+                    bytes,
+                    None,
+                    MAX_GLB_TEXTURE_DIM,
+                    MAX_GLB_TEXTURE_ALLOC_BYTES,
+                )?;
+                Some(Arc::new(RgbaTexture {
+                    width,
+                    height,
+                    pixels,
+                }))
             });
             #[cfg(not(any(feature = "aeon", feature = "desktop")))]
-            let tex: Option<RgbaTexture> = {
+            let tex: Option<Arc<RgbaTexture>> = {
                 let _ = raw;
                 None
             };
@@ -439,8 +566,8 @@ fn decode_glb_textures(gltf: &Value, bin: &[u8]) -> Vec<Option<RgbaTexture>> {
     textures
         .iter()
         .map(|t| {
-            let src = t.get("source").and_then(Value::as_u64)? as usize;
-            decoded_images.get(src).cloned().flatten()
+            let src = usize::try_from(t.get("source").and_then(Value::as_u64)?).ok()?;
+            decoded_images.get(src).and_then(Option::as_ref).map(Arc::clone)
         })
         .collect()
 }
@@ -792,7 +919,7 @@ pub fn parse_glb_scene(glb: &[u8]) -> Result<ParsedGlbScene, String> {
             let Some(pos_idx) = attrs.get("POSITION").and_then(Value::as_u64).map(|v| v as usize) else {
                 continue;
             };
-            let Some(raw_positions) = read_vec3_accessor(&gltf, bin, pos_idx) else {
+            let Ok(raw_positions) = read_vec3_accessor(&gltf, bin, pos_idx) else {
                 continue;
             };
             let positions: Vec<[f32; 3]> = raw_positions
@@ -802,7 +929,7 @@ pub fn parse_glb_scene(glb: &[u8]) -> Result<ParsedGlbScene, String> {
             let raw_indices = prim
                 .get("indices")
                 .and_then(Value::as_u64)
-                .and_then(|idx| read_indices_accessor(&gltf, bin, idx as usize))
+                .and_then(|idx| read_indices_accessor(&gltf, bin, idx as usize).ok())
                 .unwrap_or_else(|| (0..positions.len() as u32).collect());
             let indices = match mode {
                 4 => raw_indices,
@@ -831,19 +958,19 @@ pub fn parse_glb_scene(glb: &[u8]) -> Result<ParsedGlbScene, String> {
             let normals = attrs
                 .get("NORMAL")
                 .and_then(Value::as_u64)
-                .and_then(|idx| read_vec3_accessor(&gltf, bin, idx as usize))
+                .and_then(|idx| read_vec3_accessor(&gltf, bin, idx as usize).ok())
                 .filter(|n| n.len() == positions.len())
                 .map(|raw_n| raw_n.into_iter().map(|n| mat3_transform_normal(&cof, n)).collect())
                 .unwrap_or_else(|| compute_smooth_normals(&positions, &indices));
             let uvs = attrs
                 .get("TEXCOORD_0")
                 .and_then(Value::as_u64)
-                .and_then(|idx| read_vec2_accessor(&gltf, bin, idx as usize))
+                .and_then(|idx| read_vec2_accessor(&gltf, bin, idx as usize).ok())
                 .filter(|u| u.len() == positions.len());
             let colors = attrs
                 .get("COLOR_0")
                 .and_then(Value::as_u64)
-                .and_then(|idx| read_color_accessor(&gltf, bin, idx as usize))
+                .and_then(|idx| read_color_accessor(&gltf, bin, idx as usize).ok())
                 .filter(|c| c.len() == positions.len());
             let material = parse_material(
                 &gltf,
@@ -1129,9 +1256,9 @@ fn rasterize_parsed_glb_orbit(
 
     for prim in &scene.primitives {
         let mat = prim.material;
-        let base_tex = mat.base_color_tex.and_then(|i| scene.textures.get(i)).and_then(Option::as_ref);
-        let mr_tex = mat.mr_tex.and_then(|i| scene.textures.get(i)).and_then(Option::as_ref);
-        let em_tex = mat.emissive_tex.and_then(|i| scene.textures.get(i)).and_then(Option::as_ref);
+        let base_tex = mat.base_color_tex.and_then(|i| scene.textures.get(i)).and_then(Option::as_deref);
+        let mr_tex = mat.mr_tex.and_then(|i| scene.textures.get(i)).and_then(Option::as_deref);
+        let em_tex = mat.emissive_tex.and_then(|i| scene.textures.get(i)).and_then(Option::as_deref);
         let has_uvs = prim.uvs.is_some();
         let has_colors = prim.colors.is_some();
 
@@ -1530,10 +1657,14 @@ pub fn render_svg_to_image_attr(svg: &str, max_dim: u32) -> Option<aeon_native::
 #[cfg(feature = "aeon")]
 pub fn decode_png_data_uri_to_image_attr(data_uri: &str) -> Option<aeon_native::ImageAttr> {
     let b64 = data_uri.strip_prefix("data:image/png;base64,")?;
-    let bytes = base64::engine::general_purpose::STANDARD.decode(b64).ok()?;
-    let decoded = image::load_from_memory(&bytes).ok()?.to_rgba8();
-    let (w, h) = decoded.dimensions();
-    let pixels = aeon_native::ImagePixels::rgba8(w, h, decoded.into_raw()).ok()?;
+    let bytes = decode_base64_bounded(b64, MAX_PNG_DATA_URI_BYTES).ok()?;
+    let (w, h, rgba) = decode_image_rgba_with_limits(
+        &bytes,
+        Some(image::ImageFormat::Png),
+        MAX_PNG_PREVIEW_DIM,
+        MAX_PNG_PREVIEW_ALLOC_BYTES,
+    )?;
+    let pixels = aeon_native::ImagePixels::rgba8(w, h, rgba).ok()?;
     Some(aeon_native::ImageAttr::new(pixels))
 }
 
@@ -1755,5 +1886,126 @@ mod tests {
         }
         #[cfg(not(any(feature = "aeon", feature = "desktop")))]
         let _ = rgba;
+    }
+
+    #[test]
+    fn rejects_oversized_or_invalid_accessor_counts_without_oom() {
+        let bin = vec![0u8; 16];
+        let make_gltf = |count: u64, stride: u64, comp_type: u64, acc_type: &str| {
+            serde_json::json!({
+                "bufferViews": [{ "buffer": 0, "byteOffset": 0, "byteLength": 16, "byteStride": stride }],
+                "accessors": [{ "bufferView": 0, "componentType": comp_type, "count": count, "type": acc_type }]
+            })
+        };
+
+        // Count exceeds bufferView length (even when below MAX_ACCESSOR_COUNT).
+        assert!(read_vec3_accessor(&make_gltf(10, 0, 5126, "VEC3"), &bin, 0).is_err());
+        assert!(read_vec2_accessor(&make_gltf(10, 0, 5126, "VEC2"), &bin, 0).is_err());
+        assert!(read_color_accessor(&make_gltf(10, 0, 5126, "VEC4"), &bin, 0).is_err());
+        assert!(read_indices_accessor(&make_gltf(10, 0, 5123, "SCALAR"), &bin, 0).is_err());
+
+        // Huge/overflowing count rejected before allocation.
+        assert!(read_vec3_accessor(&make_gltf(u64::MAX, 0, 5126, "VEC3"), &bin, 0).is_err());
+        assert!(read_indices_accessor(&make_gltf((MAX_ACCESSOR_COUNT + 1) as u64, 0, 5121, "SCALAR"), &bin, 0).is_err());
+
+        // Stride smaller than element size rejected.
+        assert!(read_vec3_accessor(&make_gltf(1, 4, 5126, "VEC3"), &bin, 0).is_err());
+
+        // Full GLB with oversized POSITION count fails cleanly.
+        let gltf = serde_json::json!({
+            "asset": { "version": "2.0" },
+            "scene": 0,
+            "scenes": [{ "nodes": [0] }],
+            "nodes": [{ "mesh": 0 }],
+            "buffers": [{ "byteLength": bin.len() }],
+            "bufferViews": [{ "buffer": 0, "byteOffset": 0, "byteLength": bin.len() }],
+            "accessors": [{ "bufferView": 0, "componentType": 5126, "count": 1_000_000_000u64, "type": "VEC3" }],
+            "meshes": [{ "primitives": [{ "attributes": { "POSITION": 0 } }] }]
+        });
+        let mut json_bytes = serde_json::to_vec(&gltf).unwrap();
+        while json_bytes.len() % 4 != 0 { json_bytes.push(b' '); }
+        let total_len = 12 + 8 + json_bytes.len() + 8 + bin.len();
+        let mut glb = Vec::with_capacity(total_len);
+        glb.extend_from_slice(&GLB_MAGIC);
+        glb.extend_from_slice(&2u32.to_le_bytes());
+        glb.extend_from_slice(&(total_len as u32).to_le_bytes());
+        glb.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&CHUNK_JSON.to_le_bytes());
+        glb.extend_from_slice(&json_bytes);
+        glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&CHUNK_BIN.to_le_bytes());
+        glb.extend_from_slice(&bin);
+        assert!(parse_glb_scene(&glb).is_err());
+    }
+
+    #[test]
+    fn rejects_oversized_base64_uri_before_decode() {
+        let oversized_encoded = "A".repeat(MAX_GLB_IMAGE_BYTES.div_ceil(3) * 4 + 4);
+        assert!(decode_base64_bounded(&oversized_encoded, MAX_GLB_IMAGE_BYTES).is_err());
+
+        // Exact decoded-byte boundary check (4 bytes base64 -> 3 bytes vs limit 2).
+        assert!(decode_base64_bounded("QUJD", 2).is_err());
+        assert_eq!(decode_base64_bounded("QUJD", 3).unwrap(), b"ABC");
+        assert_eq!(decode_base64_bounded("QUI=", 2).unwrap(), b"AB");
+
+        let gltf = serde_json::json!({
+            "images": [{ "uri": format!("data:image/png;base64,{oversized_encoded}") }],
+            "textures": [{ "source": 0 }]
+        });
+        let textures = decode_glb_textures(&gltf, &[]);
+        assert_eq!(textures.len(), 1);
+        assert!(textures[0].is_none());
+    }
+
+    #[cfg(any(feature = "aeon", feature = "desktop"))]
+    #[test]
+    fn enforces_image_dimension_and_alloc_limits_and_shares_texture_arc() {
+        // 2049x1 PNG exceeds MAX_GLB_TEXTURE_DIM (2048).
+        let wide_rgba = vec![255u8; 2049 * 4];
+        let wide_png = encode_rgba_png(2049, 1, &wide_rgba).unwrap();
+        assert!(decode_image_rgba_with_limits(
+            &wide_png,
+            Some(image::ImageFormat::Png),
+            MAX_GLB_TEXTURE_DIM,
+            MAX_GLB_TEXTURE_ALLOC_BYTES,
+        )
+        .is_none());
+
+        // Tiny 4x4 PNG (64 bytes RGBA) rejected when max_alloc is 32 bytes.
+        let small_rgba = vec![128u8; 4 * 4 * 4];
+        let small_png = encode_rgba_png(4, 4, &small_rgba).unwrap();
+        assert!(decode_image_rgba_with_limits(&small_png, Some(image::ImageFormat::Png), 64, 32).is_none());
+        assert!(decode_image_rgba_with_limits(&small_png, Some(image::ImageFormat::Png), 64, 1024).is_some());
+
+        // Multiple textures referencing the same image share a single Arc<RgbaTexture>.
+        let gltf = serde_json::json!({
+            "images": [
+                { "bufferView": 0, "mimeType": "image/png" },
+                { "bufferView": 1, "mimeType": "image/png" }
+            ],
+            "bufferViews": [
+                { "buffer": 0, "byteOffset": 0, "byteLength": small_png.len() },
+                { "buffer": 0, "byteOffset": small_png.len(), "byteLength": wide_png.len() }
+            ],
+            "textures": [{ "source": 0 }, { "source": 0 }, { "source": 1 }]
+        });
+        let mut bin = Vec::with_capacity(small_png.len() + wide_png.len());
+        bin.extend_from_slice(&small_png);
+        bin.extend_from_slice(&wide_png);
+        let decoded = decode_glb_textures(&gltf, &bin);
+        assert_eq!(decoded.len(), 3);
+        let t0 = decoded[0].as_ref().expect("valid 4x4 texture should decode");
+        let t1 = decoded[1].as_ref().expect("shared texture entry should be present");
+        assert!(Arc::ptr_eq(t0, t1), "textures sharing an image source must share Arc");
+        assert!(decoded[2].is_none(), "2049x1 texture must be rejected by dimension limit");
+
+        #[cfg(feature = "aeon")]
+        {
+            let wide_uri = format!(
+                "data:image/png;base64,{}",
+                base64::engine::general_purpose::STANDARD.encode(&wide_png)
+            );
+            assert!(decode_png_data_uri_to_image_attr(&wide_uri).is_none());
+        }
     }
 }

@@ -707,7 +707,11 @@ impl HandleMarketProvider for WalletHandleMarketProvider {
             .ok()
             .and_then(Result::ok)
             .unwrap_or_else(crate::handle_card_3d::build_minimal_card_glb);
-            let preview_uri = crate::handle_card_3d::render_glb_to_png_data_uri(&glb_bytes, 320, 200, 22.0, -10.0).ok();
+            let preview_uri = tokio::task::spawn_blocking(move || {
+                crate::handle_card_3d::render_glb_to_png_data_uri(&glb_bytes, 320, 200, 22.0, -10.0).ok()
+            })
+            .await
+            .map_err(|e| format!("3D preview render task failed: {e}"))?;
             let item_name = Some(format!("${handle} 3D Handle IPT"));
             let preview_kind = Some("handle-card-3d".to_string());
             tokio::task::spawn_blocking(move || {
