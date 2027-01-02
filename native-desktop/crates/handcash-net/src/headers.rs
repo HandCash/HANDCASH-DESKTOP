@@ -109,32 +109,35 @@ impl HeaderFetcher {
 
     pub async fn fetch_tip_header_quorum(&self) -> Result<BlockHeader, HeaderQuorumError> {
         let net = self.network();
-        let mut candidates: Vec<(&'static str, BlockHeader)> = Vec::new();
-
-        // 1. Arcade V2 Chaintracks tip
         let arcade_url = format!("{}/chaintracks/v2/tip", self.arcade_base());
-        if let Some(val) = self.fetch_json(self.arcade_host(), &arcade_url).await {
+        let woc_chain = if self.testnet { "test" } else { "main" };
+        let woc_url = format!("https://api.whatsonchain.com/v1/bsv/{woc_chain}/block/headers");
+
+        let arcade_fut = self.fetch_json(self.arcade_host(), &arcade_url);
+        let bitails_fut = async {
+            if self.testnet {
+                None
+            } else {
+                self.fetch_json("api.bitails.io", "https://api.bitails.io/block/latest")
+                    .await
+            }
+        };
+        let woc_fut = self.fetch_json("api.whatsonchain.com", &woc_url);
+
+        let (arcade_val, bitails_val, woc_val) = tokio::join!(arcade_fut, bitails_fut, woc_fut);
+
+        let mut candidates: Vec<(&'static str, BlockHeader)> = Vec::new();
+        if let Some(val) = arcade_val {
             if let Some(h) = parse_and_verify_header_for_network(&val, None, net) {
                 candidates.push(("arcade", h));
             }
         }
-
-        // 2. Bitails latest block (mainnet)
-        if !self.testnet {
-            if let Some(val) = self
-                .fetch_json("api.bitails.io", "https://api.bitails.io/block/latest")
-                .await
-            {
-                if let Some(h) = parse_and_verify_header_for_network(&val, None, net) {
-                    candidates.push(("bitails", h));
-                }
+        if let Some(val) = bitails_val {
+            if let Some(h) = parse_and_verify_header_for_network(&val, None, net) {
+                candidates.push(("bitails", h));
             }
         }
-
-        // 3. WhatsOnChain latest headers (both mainnet and testnet)
-        let woc_chain = if self.testnet { "test" } else { "main" };
-        let woc_url = format!("https://api.whatsonchain.com/v1/bsv/{woc_chain}/block/headers");
-        if let Some(val) = self.fetch_json("api.whatsonchain.com", &woc_url).await {
+        if let Some(val) = woc_val {
             let latest = val.as_array().and_then(|arr| arr.first()).unwrap_or(&val);
             if let Some(h) = parse_and_verify_header_for_network(latest, None, net) {
                 candidates.push(("whatsonchain", h));
@@ -169,28 +172,33 @@ impl HeaderFetcher {
             "{}/chaintracks/v2/header/height/{height}",
             self.arcade_base()
         );
-        if let Some(val) = self.fetch_json(self.arcade_host(), &arcade_url).await {
+        let woc_chain = if self.testnet { "test" } else { "main" };
+        let woc_url = format!("https://api.whatsonchain.com/v1/bsv/{woc_chain}/block/{height}/header");
+
+        let arcade_fut = self.fetch_json(self.arcade_host(), &arcade_url);
+        let bitails_fut = async {
+            if self.testnet {
+                None
+            } else {
+                let bitails_url = format!("https://api.bitails.io/block/height/{height}");
+                self.fetch_json("api.bitails.io", &bitails_url).await
+            }
+        };
+        let woc_fut = self.fetch_json("api.whatsonchain.com", &woc_url);
+
+        let (arcade_val, bitails_val, woc_val) = tokio::join!(arcade_fut, bitails_fut, woc_fut);
+
+        if let Some(val) = arcade_val {
             if let Some(h) = parse_and_verify_header_for_network(&val, Some(height), net) {
                 candidates.push(("arcade", h));
             }
         }
-
-        if !self.testnet {
-            let bitails_url = format!("https://api.bitails.io/block/height/{height}");
-            if let Some(val) = self.fetch_json("api.bitails.io", &bitails_url).await {
-                if let Some(h) = parse_and_verify_header_for_network(&val, Some(height), net) {
-                    candidates.push(("bitails", h));
-                }
-            }
-            // Fail closed immediately on conflict; return early only when quorum is already met.
-            if candidates.len() >= DEFAULT_HEADER_QUORUM {
-                return select_agreed_header(&candidates, net, DEFAULT_HEADER_QUORUM);
+        if let Some(val) = bitails_val {
+            if let Some(h) = parse_and_verify_header_for_network(&val, Some(height), net) {
+                candidates.push(("bitails", h));
             }
         }
-
-        let woc_chain = if self.testnet { "test" } else { "main" };
-        let woc_url = format!("https://api.whatsonchain.com/v1/bsv/{woc_chain}/block/{height}/header");
-        if let Some(val) = self.fetch_json("api.whatsonchain.com", &woc_url).await {
+        if let Some(val) = woc_val {
             if let Some(h) = parse_and_verify_header_for_network(&val, Some(height), net) {
                 candidates.push(("whatsonchain", h));
             }

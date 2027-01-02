@@ -2379,6 +2379,13 @@ pub fn upsert_asset_notice(
     }
     let mut map = load_asset_notice_map(services, chain, own_ik);
     if let Some(existing) = map.get(&notice.txid) {
+        // Never let a generic BRC-29 `bsv` notice clobber an existing `bnt` / `ipt` asset notice
+        // (prevents leaked payment-notice saves from corrupting BNT/IPT ownership metadata).
+        if matches!(existing.kind.to_ascii_lowercase().as_str(), "bnt" | "ipt")
+            && !matches!(notice.kind.to_ascii_lowercase().as_str(), "bnt" | "ipt")
+        {
+            return;
+        }
         // Never regress a recipient ACK or lose retry history.
         if existing.recipient_acked_at_ms.is_some() {
             notice.recipient_acked_at_ms = existing.recipient_acked_at_ms;
@@ -5372,6 +5379,18 @@ pub async fn flush_pending_brc29_payment_notices_with_options(
         // Never recreate a canceled payment from its journal. A retry may
         // bypass the timer, but must retain each channel's receipt.
         let asset_meta_map = load_asset_notice_map(services, &chain, &account_ik);
+        let mut bnt_ipt_txids: HashSet<String> = asset_meta_map
+            .iter()
+            .filter(|(_, m)| matches!(m.kind.to_ascii_lowercase().as_str(), "bnt" | "ipt"))
+            .map(|(k, _)| k.trim().to_ascii_lowercase())
+            .collect();
+        // Also include txids marked `bnt`/`ipt` in the durable notice journal so existing
+        // wallets whose `asset_notice_map` was previously overwritten to `bsv` still skip them.
+        for e in &owed_entries {
+            if matches!(e.asset_kind.as_deref(), Some("bnt") | Some("ipt")) {
+                bnt_ipt_txids.insert(e.txid.trim().to_ascii_lowercase());
+            }
+        }
         let saved = load_notice_map(services, &chain, &account_ik);
         let mut covered_txids: HashSet<String> = saved.keys().cloned().collect();
         let pending: Vec<StoredPeerBrc29Notice> = saved
@@ -5381,6 +5400,9 @@ pub async fn flush_pending_brc29_payment_notices_with_options(
                     return false;
                 }
                 let tx_low = n.txid.trim().to_ascii_lowercase();
+                if bnt_ipt_txids.contains(&tx_low) {
+                    return false;
+                }
                 let meta = asset_meta_map.get(&tx_low);
                 if meta.is_some_and(|m| m.recipient_acked_at_ms.is_some() || m.status == "acked") {
                     return false;
@@ -5402,6 +5424,9 @@ pub async fn flush_pending_brc29_payment_notices_with_options(
                         return false;
                     }
                     let tx_low = n.txid.trim().to_ascii_lowercase();
+                    if bnt_ipt_txids.contains(&tx_low) {
+                        return false;
+                    }
                     let meta = asset_meta_map.get(&tx_low);
                     if meta.is_some_and(|m| m.recipient_acked_at_ms.is_some() || m.status == "acked") {
                         return false;
@@ -5468,6 +5493,13 @@ pub async fn flush_pending_brc29_payment_notices_with_options(
         let mut orphan_journal_by_txid: std::collections::BTreeMap<String, Vec<JournalOwedOutput>> =
             std::collections::BTreeMap::new();
         for e in owed_entries {
+            // BNT/IPT transfers use `bnt holder`/`ipt holder` derivation and are owned by
+            // `asset_notice_map` (`bnt`/`ipt` boxes); never emit bogus BRC-29 payment notices for them.
+            if matches!(e.asset_kind.as_deref(), Some("bnt") | Some("ipt"))
+                || bnt_ipt_txids.contains(&e.txid)
+            {
+                continue;
+            }
             if !covered_txids.contains(&e.txid) {
                 orphan_journal_by_txid
                     .entry(e.txid.clone())
@@ -5850,6 +5882,37 @@ pub async fn ingest_same_vault_pending_brc29_notices_with_options(
         let sibling_held = sibling.held_here;
         let sibling_account_id = format!("{}:{sibling_ik}", summary.chain);
 
+        let sibling_journal_entries = crate::native_services::notice_journal_entries(
+            services,
+            &summary.chain,
+            &sibling_ik,
+        );
+        let mut sibling_bnt_ipt_txids: HashSet<String> =
+            load_asset_notice_map(services, &summary.chain, &sibling_ik)
+                .into_iter()
+                .filter(|(_, m)| matches!(m.kind.to_ascii_lowercase().as_str(), "bnt" | "ipt"))
+                .map(|(k, _)| k.trim().to_ascii_lowercase())
+                .collect();
+        for entry in &sibling_journal_entries {
+            if matches!(
+                entry
+                    .get("assetKind")
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .as_deref(),
+                Some("bnt") | Some("ipt")
+            ) {
+                if let Some(txid) = entry
+                    .get("op")
+                    .and_then(Value::as_str)
+                    .and_then(|op| op.split_once('.'))
+                    .map(|(t, _)| t.trim().to_ascii_lowercase())
+                {
+                    sibling_bnt_ipt_txids.insert(txid);
+                }
+            }
+        }
+
         // 1. Payment notices saved in sibling's local durable notice map.
         //    Reading local durable notices/tx blobs is strictly read-only; mutations
         //    (status/journal updates) are gated on `sibling_held` per BRC-249.
@@ -5857,7 +5920,9 @@ pub async fn ingest_same_vault_pending_brc29_notices_with_options(
             load_notice_map(services, &summary.chain, &sibling_ik)
                 .into_values()
                 .filter(|n| {
-                    (n.status != "void" || include_unrejected_voids)
+                    let tx_low = n.txid.trim().to_ascii_lowercase();
+                    !sibling_bnt_ipt_txids.contains(&tx_low)
+                        && (n.status != "void" || include_unrejected_voids)
                         && n.recipient_identity_key
                             .trim()
                             .eq_ignore_ascii_case(&active_ik)
@@ -5981,12 +6046,18 @@ pub async fn ingest_same_vault_pending_brc29_notices_with_options(
         }
 
         // 2. Owed entries in sibling's durable notice journal not already covered above.
-        for entry in crate::native_services::notice_journal_entries(
-            services,
-            &summary.chain,
-            &sibling_ik,
-        ) {
+        for entry in sibling_journal_entries {
             if entry.get("k").and_then(Value::as_str) != Some("owed") {
+                continue;
+            }
+            if matches!(
+                entry
+                    .get("assetKind")
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .as_deref(),
+                Some("bnt") | Some("ipt")
+            ) {
                 continue;
             }
             let Some(payee) = entry.get("payee").and_then(Value::as_str) else {
@@ -6005,7 +6076,7 @@ pub async fn ingest_same_vault_pending_brc29_notices_with_options(
             let Ok(output_index) = raw_vout.trim().parse::<u32>() else {
                 continue;
             };
-            if seen_payment_txids.contains(&txid) {
+            if seen_payment_txids.contains(&txid) || sibling_bnt_ipt_txids.contains(&txid) {
                 continue;
             }
             let Some(prefix) = entry
@@ -6317,6 +6388,12 @@ pub async fn ingest_inbound_brc29_payment(
                 .map(|(idx, o)| (idx as u32, o.satoshis))
         });
     let Some((vout, satoshis)) = matched else {
+        if parsed_tx
+            .txid_hex()
+            .is_ok_and(|h| h.eq_ignore_ascii_case(&payment.txid))
+        {
+            return Err("PERMANENT_REJECTED: No output in transaction matches derived BRC-29 script".into());
+        }
         return Err("No output in transaction matches derived BRC-29 script".into());
     };
 
@@ -7047,22 +7124,31 @@ pub async fn poll_active_account_bnt_inbox(services: &AppServices) -> usize {
         } else {
             "bnt-transfer"
         };
-        let ingest_res = if is_handle_delivery {
-            crate::handle_market_native::ingest_inbound_handle_delivery_wire(
-                services,
-                &summary,
-                &deriver,
-                &sender,
-                &inner,
-            )
+        let run_ingest = || {
+            if is_handle_delivery {
+                crate::handle_market_native::ingest_inbound_handle_delivery_wire(
+                    services,
+                    &summary,
+                    &deriver,
+                    &sender,
+                    &inner,
+                )
+            } else {
+                crate::bnt_native::ingest_inbound_bnt_transfer_wire(
+                    services,
+                    &summary,
+                    &deriver,
+                    &sender,
+                    &inner,
+                )
+            }
+        };
+        let ingest_res = if tokio::runtime::Handle::try_current()
+            .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+        {
+            tokio::task::block_in_place(run_ingest)
         } else {
-            crate::bnt_native::ingest_inbound_bnt_transfer_wire(
-                services,
-                &summary,
-                &deriver,
-                &sender,
-                &inner,
-            )
+            run_ingest()
         };
         match ingest_res {
             Ok(newly_added) => {
@@ -7113,8 +7199,11 @@ pub async fn poll_active_account_bnt_inbox(services: &AppServices) -> usize {
     if !ack_ids.is_empty() {
         acknowledge_messages(&client, &base_url, root, BNT_BOX, &ack_ids).await;
     }
+    if ingested > 0 {
+        services.bump_patch();
+    }
     let ipt_handled = poll_active_account_ipt_inbox(services).await;
-    if ingested > 0 || ipt_handled > 0 {
+    if ipt_handled > 0 {
         services.bump_patch();
     }
     ingested + ipt_handled
@@ -10087,6 +10176,168 @@ mod tests {
         );
         let after = load_asset_notice(&svc, "main", &own_ik, &txid).unwrap();
         assert_eq!(after.wire_body.as_deref(), Some(compacted.as_str()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bnt_and_ipt_owed_journal_entries_never_leak_into_brc29_payment_notices_and_mismatch_is_permanent() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let dir = temp_dir("bnt-no-brc29-leak");
+        let svc = AppServices::open_in(dir.clone(), false).unwrap();
+        let phrase = "absurd avoid scissors anxiety gather lottery category door army half long cage bachelor another expect people blade school educate curtain scrub monitor lady beyond";
+        let sum_a = svc
+            .restore_vault(
+                "alice",
+                phrase,
+                "",
+                "Pass1234!",
+                "main",
+                handcash_primitives::keys::MnemonicScheme::Brc157,
+            )
+            .unwrap();
+        let (_row_b, sum_b) = svc.create_vault_account().unwrap();
+        let deriver_a = svc.session.lock().unwrap().as_ref().unwrap().deriver.clone();
+        let bnt_txid = "55".repeat(32);
+        let ipt_txid = "66".repeat(32);
+        // Point messagebox at a closed loopback port so this test never touches live handcash.io.
+        let _ = svc.durable.set(
+            "handcash.walletConfig.v1",
+            &serde_json::json!({ "messageboxUrl": "http://127.0.0.1:1/v1/messagebox" }).to_string(),
+            false,
+        );
+
+        // Record owed journal entries with explicit bnt/ipt assetKind and a leaked brc29 notice for bnt_txid.
+        assert!(crate::native_services::journal_owed_notice_typed(
+            &svc,
+            &sum_a.chain,
+            &sum_a.identity_key,
+            &bnt_txid,
+            0,
+            1,
+            &sum_b.identity_key,
+            "pfx-bnt",
+            "sfx-bnt",
+            None,
+            Some("bnt"),
+        ));
+        assert!(crate::native_services::journal_owed_notice_typed(
+            &svc,
+            &sum_a.chain,
+            &sum_a.identity_key,
+            &ipt_txid,
+            0,
+            1,
+            &sum_b.identity_key,
+            "pfx-ipt",
+            "sfx-ipt",
+            None,
+            Some("ipt"),
+        ));
+        upsert_asset_notice(
+            &svc,
+            &sum_a.chain,
+            &sum_a.identity_key,
+            StoredAssetNotice {
+                txid: bnt_txid.clone(),
+                kind: "bnt".into(),
+                box_name: BNT_BOX.into(),
+                recipient_identity_key: sum_b.identity_key.clone(),
+                messagebox: None,
+                label: "Golden Ladybug (BNT)".into(),
+                status: "delivered".into(),
+                created_at_ms: 1_000,
+                delivered_at_ms: Some(2_000),
+                recipient_acked_at_ms: None,
+                attempts: 0,
+                next_retry_at_ms: None,
+                last_error: None,
+                auto_resent_after_delivery: false,
+                wire_body: None,
+            },
+        );
+        save_brc29_payment_notice(
+            &svc,
+            &sum_a.chain,
+            &sum_a.identity_key,
+            StoredPeerBrc29Notice {
+                txid: bnt_txid.clone(),
+                output_index: 0,
+                satoshis: 1,
+                recipient_identity_key: sum_b.identity_key.clone(),
+                derivation_prefix: "pfx-bnt".into(),
+                derivation_suffix: "sfx-bnt".into(),
+                messagebox: None,
+                memo: String::new(),
+                status: "pending".into(),
+                created_at_ms: 1_000,
+                delivered_at_ms: None,
+            },
+        );
+
+        // Verify save_brc29_payment_notice did not overwrite the existing `bnt` asset notice kind.
+        assert_eq!(
+            load_asset_notice(&svc, &sum_a.chain, &sum_a.identity_key, &bnt_txid)
+                .unwrap()
+                .kind,
+            "bnt"
+        );
+        // Also simulate an already-corrupted legacy record where asset_notice_map kind became `bsv`:
+        // the owed journal entry's `assetKind: "bnt"` must still prevent flush and same-vault ingest.
+        let mut corrupted = load_asset_notice_map(&svc, &sum_a.chain, &sum_a.identity_key);
+        if let Some(entry) = corrupted.get_mut(&bnt_txid) {
+            entry.kind = "bsv".into();
+            entry.box_name = "inbox".into();
+        }
+        persist_asset_notice_map(&svc, &sum_a.chain, &sum_a.identity_key, &corrupted);
+
+        // Even with a dead/unroutable messagebox, flushing must emit 0 deliveries for bnt/ipt entries.
+        let flushed = rt.block_on(flush_pending_brc29_payment_notices_with_options(&svc, true));
+        assert_eq!(flushed, 0);
+
+        // Switch to recipient account #1: same-vault ingest must skip both bnt/ipt owed entries and leaked notice.
+        let _ = svc.switch_vault_account(1).unwrap();
+        let same_vault = rt.block_on(ingest_same_vault_pending_brc29_notices(&svc));
+        assert_eq!(same_vault, 0);
+
+        // An immutable raw tx matching payment.txid with no matching BRC-29 script must return PERMANENT_REJECTED.
+        let other_tx = handcash_bitcoin::tx::Transaction {
+            version: 1,
+            inputs: vec![handcash_bitcoin::tx::TxInput {
+                prev_txid: "aa".repeat(32),
+                prev_vout: 0,
+                unlocking_script: vec![0x51],
+                sequence: 0xffff_ffff,
+            }],
+            outputs: vec![handcash_bitcoin::tx::TxOutput {
+                satoshis: 1,
+                locking_script: vec![0x6a, 0x03, b'b', b'n', b't'],
+            }],
+            lock_time: 0,
+        };
+        let other_raw = other_tx.to_bytes().unwrap();
+        let other_txid = other_tx.txid_hex().unwrap();
+        let mismatch_err = rt
+            .block_on(ingest_inbound_brc29_payment(
+                &svc,
+                &sum_b,
+                &deriver_a,
+                &sum_a.identity_key,
+                &InboundBrc29Payment {
+                    txid: other_txid,
+                    satoshis: Some(1),
+                    derivation_prefix: "pfx-bnt".into(),
+                    derivation_suffix: "sfx-bnt".into(),
+                    output_index: 0,
+                    beef_bytes: Some(other_raw),
+                    memo: None,
+                },
+                false,
+            ))
+            .unwrap_err();
+        assert!(
+            mismatch_err.starts_with("PERMANENT_REJECTED:"),
+            "expected PERMANENT_REJECTED prefix, got: {mismatch_err}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

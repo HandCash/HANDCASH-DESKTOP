@@ -5064,40 +5064,110 @@ impl AppServices {
                 crate::native_services::reconcile_vault_holdings(&svc).await;
             }
             let mut tick: u64 = 0;
+            let mut ticker = tokio::time::interval(std::time::Duration::from_millis(
+                crate::native_services::HOLDING_SERVE_MS,
+            ));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let aux_poll_inflight = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let meta_refresh_inflight = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let holding_reconcile_inflight = Arc::new(std::sync::atomic::AtomicBool::new(false));
             while svc
                 .holding_service_running
                 .load(std::sync::atomic::Ordering::SeqCst)
                 && svc.current_session_summary().is_some()
             {
+                ticker.tick().await;
+                if !svc
+                    .holding_service_running
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                    || svc.current_session_summary().is_none()
+                {
+                    break;
+                }
                 if !svc.is_network_disabled() {
                     crate::native_services::serve_holding_channels_once(&svc).await;
-                    // Poll incoming BRC-29 payment notices, BNT transfers, swap-settle HTLC box, and Exolix swap status.
-                    if tick % 3 == 0 {
-                        let _ = crate::messagebox::flush_pending_brc29_payment_notices(&svc).await;
-                        let _ = crate::messagebox::poll_active_account_brc29_inbox(&svc).await;
-                        let _ = crate::messagebox::poll_active_account_bnt_inbox(&svc).await;
-                        if svc.lab_enabled(LabFeature::P2pChatCalls) {
-                            let _ = crate::p2p_chat_calls::poll_chat_inbox_once(&svc).await;
-                            let _ = crate::p2p_chat_calls::poll_call_signals_once(&svc).await;
-                        }
-                        let _ = crate::swap_service::refresh_exolix_swap_records(&svc).await;
-                        if svc.lab_enabled(LabFeature::P2pAtomicSwaps) {
-                            crate::swap_settle::serve_swap_settle(&svc, false).await;
+                    // Poll incoming BRC-29 payment notices and BNT/IPT transfers in parallel every 10 s
+                    // (tick % 2 == 0) using a fixed-rate interval so slow calls do not compound sleep drift.
+                    if tick % 2 == 0 {
+                        let (_, _, _) = tokio::join!(
+                            crate::messagebox::flush_pending_brc29_payment_notices(&svc),
+                            crate::messagebox::poll_active_account_brc29_inbox(&svc),
+                            crate::messagebox::poll_active_account_bnt_inbox(&svc),
+                        );
+                        // Keep chat/call, swap status, and HTLC polling off the inbox critical path.
+                        if aux_poll_inflight
+                            .compare_exchange(
+                                false,
+                                true,
+                                std::sync::atomic::Ordering::SeqCst,
+                                std::sync::atomic::Ordering::SeqCst,
+                            )
+                            .is_ok()
+                        {
+                            let svc_aux = Arc::clone(&svc);
+                            let flag = Arc::clone(&aux_poll_inflight);
+                            svc.engine.runtime_handle().spawn(async move {
+                                if !svc_aux.is_network_disabled() && svc_aux.current_session_summary().is_some() {
+                                    if svc_aux.lab_enabled(LabFeature::P2pChatCalls) {
+                                        let (_, _) = tokio::join!(
+                                            crate::p2p_chat_calls::poll_chat_inbox_once(&svc_aux),
+                                            crate::p2p_chat_calls::poll_call_signals_once(&svc_aux),
+                                        );
+                                    }
+                                    let _ = crate::swap_service::refresh_exolix_swap_records(&svc_aux).await;
+                                    if svc_aux.lab_enabled(LabFeature::P2pAtomicSwaps) {
+                                        crate::swap_settle::serve_swap_settle(&svc_aux, false).await;
+                                    }
+                                }
+                                flag.store(false, std::sync::atomic::Ordering::SeqCst);
+                            });
                         }
                     }
-                    // Refresh live non-BSV UTXO/Arc USDC balances, metadata, and peer identities every ~60 s.
-                    if tick % 12 == 0 {
-                        if tick > 0 {
-                            let _coin_guard = svc.begin_sync_scope(false, false, false, false, true);
-                            crate::coin_wallet::refresh_all_coin_wallets(&svc).await;
-                            let _ = crate::native_services::sync_identity_metadata_now(&svc).await;
-                            let _ = crate::device_peer::sync_identities_from_connected_peers(&svc).await;
+                    // Refresh live non-BSV UTXO/Arc USDC balances, metadata, and peer identities every ~60 s off-loop.
+                    if tick % 12 == 0 && tick > 0 {
+                        if meta_refresh_inflight
+                            .compare_exchange(
+                                false,
+                                true,
+                                std::sync::atomic::Ordering::SeqCst,
+                                std::sync::atomic::Ordering::SeqCst,
+                            )
+                            .is_ok()
+                        {
+                            let svc_meta = Arc::clone(&svc);
+                            let flag = Arc::clone(&meta_refresh_inflight);
+                            svc.engine.runtime_handle().spawn(async move {
+                                if !svc_meta.is_network_disabled() && svc_meta.current_session_summary().is_some() {
+                                    let _coin_guard = svc_meta.begin_sync_scope(false, false, false, false, true);
+                                    crate::coin_wallet::refresh_all_coin_wallets(&svc_meta).await;
+                                    let _ = crate::native_services::sync_identity_metadata_now(&svc_meta).await;
+                                    let _ = crate::device_peer::sync_identities_from_connected_peers(&svc_meta).await;
+                                }
+                                flag.store(false, std::sync::atomic::Ordering::SeqCst);
+                            });
                         }
                     }
                     tick = tick.wrapping_add(1);
-                    // Re-check holder.json roughly every 5 minutes (60 * 5 s = HOLDING_WATCH_MS).
+                    // Re-check holder.json roughly every 5 minutes (60 * 5 s = HOLDING_WATCH_MS) off-loop.
                     if tick % 60 == 0 {
-                        crate::native_services::reconcile_vault_holdings(&svc).await;
+                        if holding_reconcile_inflight
+                            .compare_exchange(
+                                false,
+                                true,
+                                std::sync::atomic::Ordering::SeqCst,
+                                std::sync::atomic::Ordering::SeqCst,
+                            )
+                            .is_ok()
+                        {
+                            let svc_hold = Arc::clone(&svc);
+                            let flag = Arc::clone(&holding_reconcile_inflight);
+                            svc.engine.runtime_handle().spawn(async move {
+                                if !svc_hold.is_network_disabled() && svc_hold.current_session_summary().is_some() {
+                                    crate::native_services::reconcile_vault_holdings(&svc_hold).await;
+                                }
+                                flag.store(false, std::sync::atomic::Ordering::SeqCst);
+                            });
+                        }
                     }
                     if svc
                         .history_backup_dirty
@@ -5106,10 +5176,6 @@ impl AppServices {
                         svc.schedule_history_backup_upload(45_000, true);
                     }
                 }
-                tokio::time::sleep(std::time::Duration::from_millis(
-                    crate::native_services::HOLDING_SERVE_MS,
-                ))
-                .await;
             }
             svc.holding_service_running
                 .store(false, std::sync::atomic::Ordering::SeqCst);
