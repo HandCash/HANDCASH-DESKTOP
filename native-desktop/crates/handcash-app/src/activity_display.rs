@@ -95,25 +95,54 @@ pub fn is_event_method(method_or_kind: &str) -> bool {
     )
 }
 
+/// True when a BRC-100 method can legitimately carry a non-zero BSV transfer
+/// (payment or receive) rather than being purely a wallet action/event.
+pub fn is_value_transfer_method(method_or_kind: &str) -> bool {
+    let raw = method_or_kind.trim().to_ascii_lowercase();
+    let method = raw.strip_prefix("solana:").unwrap_or(&raw);
+    matches!(method, "internalizeaction" | "createaction" | "signaction")
+}
+
 /// True when an Activity row should render as a wallet/BRC-100 action rather
-/// than a plain coin transfer — including method rows merged with a txid or
-/// carrying a fee / `out` direction.
+/// than a plain coin transfer — including non-transfer method rows merged with
+/// a txid or carrying a fee / `out` direction.
+///
+/// Value-transfer BRC-100 methods (`internalizeAction`, `createAction`,
+/// `signAction`) with non-zero satoshis are money movements and must show
+/// their currency/amount rather than collapsing to `"Accepted"` / `"Created"` /
+/// `"Signed"`.
 pub fn is_event_row(row: &ActivityRow, meta: Option<&ActivityDisplayMeta>) -> bool {
     if meta.is_some_and(|m| m.is_item || m.is_token) {
         return false;
     }
-    if let Some(method) = meta.and_then(|m| m.method.as_deref()) {
-        if is_event_method(method) {
-            return true;
-        }
+    let method_opt = meta
+        .and_then(|m| m.method.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let method_is_event = method_opt.is_some_and(is_event_method);
+    let kind_is_event = is_event_method(&row.kind);
+    if method_is_event && !is_value_transfer_method(method_opt.unwrap_or_default()) {
+        return true;
     }
-    if is_event_method(&row.kind) {
+    if kind_is_event && !is_value_transfer_method(&row.kind) {
+        return true;
+    }
+    if row.satoshis != 0
+        && (method_opt.is_some_and(is_value_transfer_method)
+            || is_value_transfer_method(&row.kind))
+    {
+        return false;
+    }
+    if method_is_event || kind_is_event {
         return true;
     }
     row.satoshis == 0 && !is_spent(row)
 }
 
 fn is_event(row: &ActivityRow) -> bool {
+    if row.satoshis != 0 && is_value_transfer_method(&row.kind) {
+        return false;
+    }
     is_event_method(&row.kind) || (row.satoshis == 0 && !is_spent(row))
 }
 
@@ -1744,5 +1773,98 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(activity_status_label(&mint, Some(&mint_meta)), "Unconfirmed");
+    }
+
+    #[test]
+    fn value_transfer_brc100_rows_show_currency_and_amount_not_accepted_or_created() {
+        let fx = FxRates {
+            usd_per_bsv: 50.0,
+            ..Default::default()
+        };
+        let expected_in_usd = format!("+{}", fx.format_sats(2_000_000, FiatCode::Usd).unwrap());
+        let expected_out_usd = format!("−{}", fx.format_sats(2_000_000, FiatCode::Usd).unwrap());
+
+        // internalizeAction with credited sats shows amount/currency instead of "Accepted".
+        let internalize_row = mk_row("internalizeAction", "in", 2_000_000, "complete", "Daily reward", None);
+        let internalize_meta = ActivityDisplayMeta {
+            method: Some("internalizeAction".into()),
+            ..Default::default()
+        };
+        assert!(!is_event_row(&internalize_row, Some(&internalize_meta)));
+        assert_eq!(
+            signed_amount_label(&internalize_row, Some(&internalize_meta), DisplayCurrency::Usd, FiatCode::Usd, &fx),
+            expected_in_usd
+        );
+        assert_eq!(
+            signed_amount_label(&internalize_row, Some(&internalize_meta), DisplayCurrency::Bsv, FiatCode::Usd, &fx),
+            "+0.02 BSV"
+        );
+        assert_eq!(action_mark(&internalize_row, Some(&internalize_meta)), Some("receive"));
+        assert_eq!(activity_row_subtitle(&internalize_row, Some(&internalize_meta)), None);
+
+        // createAction and signAction with non-zero sats also show amount/currency.
+        let create_row = mk_row("createAction", "out", -2_000_000, "complete", "Tip jar", None);
+        let create_meta = ActivityDisplayMeta {
+            method: Some("createAction".into()),
+            ..Default::default()
+        };
+        assert!(!is_event_row(&create_row, Some(&create_meta)));
+        assert_eq!(
+            signed_amount_label(&create_row, Some(&create_meta), DisplayCurrency::Usd, FiatCode::Usd, &fx),
+            expected_out_usd
+        );
+        assert_eq!(action_mark(&create_row, Some(&create_meta)), Some("send"));
+
+        let sign_row = mk_row("signAction", "out", -980, "complete", "App spend", None);
+        let sign_meta = ActivityDisplayMeta {
+            method: Some("signAction".into()),
+            ..Default::default()
+        };
+        assert!(!is_event_row(&sign_row, Some(&sign_meta)));
+        assert_eq!(
+            signed_amount_label(&sign_row, Some(&sign_meta), DisplayCurrency::Bsv, FiatCode::Usd, &fx),
+            "−980 sats"
+        );
+
+        // Zero-sat BRC-100 rows remain event actions with verb labels.
+        let zero_int = mk_row("internalizeAction", "in", 0, "complete", "Accept", None);
+        assert!(is_event_row(&zero_int, Some(&internalize_meta)));
+        assert_eq!(
+            signed_amount_label(&zero_int, Some(&internalize_meta), DisplayCurrency::Usd, FiatCode::Usd, &fx),
+            "Accepted"
+        );
+        let zero_create = mk_row("createAction", "out", 0, "complete", "Create", None);
+        assert!(is_event_row(&zero_create, Some(&create_meta)));
+        assert_eq!(
+            signed_amount_label(&zero_create, Some(&create_meta), DisplayCurrency::Usd, FiatCode::Usd, &fx),
+            "Created"
+        );
+
+        // Pure non-transfer events with a fee stay events, even if merged with createAction.
+        let list_row = mk_row("market-list", "out", -15, "complete", "Listed item", None);
+        assert!(is_event_row(&list_row, Some(&create_meta)));
+        assert_eq!(
+            signed_amount_label(&list_row, Some(&create_meta), DisplayCurrency::Usd, FiatCode::Usd, &fx),
+            "Created"
+        );
+        let list_only_meta = ActivityDisplayMeta {
+            method: Some("market-list".into()),
+            ..Default::default()
+        };
+        assert!(is_event_row(&list_row, Some(&list_only_meta)));
+        assert_eq!(
+            signed_amount_label(&list_row, Some(&list_only_meta), DisplayCurrency::Usd, FiatCode::Usd, &fx),
+            "Listed"
+        );
+
+        // PaymentKindFilter::Event excludes value-transfer BRC-100 rows with non-zero sats.
+        let event_filter = crate::machines::PaymentFilters {
+            kind: crate::machines::PaymentKindFilter::Event,
+            ..Default::default()
+        };
+        assert!(!event_filter.matches(&internalize_row, 1_750_000_000_000));
+        assert!(!event_filter.matches(&create_row, 1_750_000_000_000));
+        assert!(event_filter.matches(&zero_int, 1_750_000_000_000));
+        assert!(event_filter.matches(&list_row, 1_750_000_000_000));
     }
 }

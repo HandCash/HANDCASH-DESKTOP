@@ -178,9 +178,12 @@ pub fn activity_row_subtitle(row: &ActivityRow, meta: Option<&ActivityDisplayMet
     }
 }
 
-/// A wallet event (connect, approve, BRC-100 method, …).
+/// A wallet event (connect, approve, non-transfer BRC-100 method, …).
 #[allow(dead_code)]
 fn is_event(row: &ActivityRow) -> bool {
+    if row.satoshis != 0 && crate::activity_display::is_value_transfer_method(&row.kind) {
+        return false;
+    }
     crate::activity_display::is_event_method(&row.kind) || (row.satoshis == 0 && !is_spent(row))
 }
 
@@ -4274,6 +4277,8 @@ mod activity_subcomponent_tests {
         assert_eq!(signed_amount_label(&row("proveCertificate", "event", 0, "confirmed", "", None, Some("app.io")), None, DisplayCurrency::Usd, FiatCode::Usd, &FxRates::default()), "Proof");
         assert_eq!(signed_amount_label(&row("createSignature", "event", 0, "confirmed", "", None, Some("app.io")), None, DisplayCurrency::Usd, FiatCode::Usd, &FxRates::default()), "Signed");
         assert_eq!(signed_amount_label(&row("solana:signMessage", "event", 0, "confirmed", "", None, Some("app.io")), None, DisplayCurrency::Usd, FiatCode::Usd, &FxRates::default()), "Signed");
+        assert_eq!(signed_amount_label(&row("internalizeAction", "in", 980, "complete", "Daily reward", None, Some("app.io")), None, DisplayCurrency::Bsv, FiatCode::Usd, &FxRates::default()), "+980 sats");
+        assert_eq!(signed_amount_label(&row("internalizeAction", "in", 0, "complete", "Accept", None, Some("app.io")), None, DisplayCurrency::Usd, FiatCode::Usd, &FxRates::default()), "Accepted");
         assert_eq!(activity_row_title(&row("connect", "event", 0, "confirmed", "", None, Some("https://market.example")), None), "Connected market.example");
         assert_eq!(activity_row_title(&row("proveCertificate", "event", 0, "confirmed", "Action", None, Some("https://market.example")), None), "Proved certificate");
         assert_eq!(activity_row_title(&row("device-added", "event", 0, "confirmed", "", None, None), None), "Added device");
