@@ -321,6 +321,7 @@ mod tests {
             "handcash.mobile.HandCashActivity.onResume",
             "handcash.mobile.HandCashRustPlugin",
             "handcash.brc39.v2",
+            "handcash.backup-log.v1",
             "handcash.brc100.",
             "handcash.brc100.vault",
             "handcash.http.brc105.v1",

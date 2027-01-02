@@ -679,9 +679,9 @@ mod tests {
         assert!(device_peer_origin_allowed(Some("https://localhost")));
         assert!(device_peer_origin_allowed(Some("capacitor://localhost")));
         assert!(!device_peer_origin_allowed(Some("null")));
-        assert!(device_peer_cors_headers(Some("null")).is_empty());
+        assert_eq!(device_peer_cors_headers(Some("null")), vec![("Vary", "Origin".into())]);
         assert!(!device_peer_origin_allowed(Some("https://evil.example")));
-        assert!(device_peer_cors_headers(Some("https://evil.example")).is_empty());
+        assert_eq!(device_peer_cors_headers(Some("https://evil.example")), vec![("Vary", "Origin".into())]);
         // Dev Vite origin is only allowed when debug_assertions or dev-origins feature is active.
         assert!(device_peer_origin_allowed_with_dev(Some("http://localhost:5173"), true));
         assert!(!device_peer_origin_allowed_with_dev(Some("http://localhost:5173"), false));
@@ -691,7 +691,7 @@ mod tests {
             assert!(!device_peer_cors_headers(Some("http://localhost:5173")).is_empty());
         } else {
             assert!(!device_peer_origin_allowed(Some("http://localhost:5173")));
-            assert!(device_peer_cors_headers(Some("http://localhost:5173")).is_empty());
+            assert_eq!(device_peer_cors_headers(Some("http://localhost:5173")), vec![("Vary", "Origin".into())]);
         }
     }
 
