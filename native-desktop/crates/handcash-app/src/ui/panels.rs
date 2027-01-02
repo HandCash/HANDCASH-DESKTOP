@@ -1117,24 +1117,36 @@ pub fn IdentityPanel(
     let resume_action = use_aeon_machine::<AsyncActionMachine>();
     let _ = *rev.read();
 
-    let details = services.load_identity_details(&profile);
-    let cached_prof = services.account_profile_for(&profile.chain, profile.account_index, &profile.identity_key);
+    let pub_view = services.list_public_identities_view(&profile);
     let current_prof = match snap.own_profile.clone() {
         Some(mut prof) => {
             if prof.image_data_url.as_deref().is_none_or(|u| u.trim().is_empty()) {
-                prof.image_data_url = cached_prof.and_then(|c| c.image_data_url);
+                prof.image_data_url = services
+                    .account_profile_for(&profile.chain, profile.account_index, &profile.identity_key)
+                    .and_then(|c| c.image_data_url);
             }
             Some(prof)
         }
-        None => cached_prof,
+        None => services.account_profile_for(
+            &profile.chain,
+            profile.account_index,
+            &profile.identity_key,
+        ),
     };
     let cards = services.build_identity_cards(&profile);
     let qr_data = use_memo(use_reactive((&profile.identity_key,), |(ik,)| {
-        let svg = crate::scan_login::render_qr_svg_data_uri(&ik);
         #[cfg(feature = "aeon")]
         let pixels = crate::scan_login::render_qr_aeon_image_attr(&ik, 112);
         #[cfg(not(feature = "aeon"))]
         let pixels: Option<()> = None;
+        #[cfg(feature = "aeon")]
+        let svg = if pixels.is_some() {
+            String::new()
+        } else {
+            crate::scan_login::render_qr_svg_data_uri(&ik)
+        };
+        #[cfg(not(feature = "aeon"))]
+        let svg = crate::scan_login::render_qr_svg_data_uri(&ik);
         (svg, pixels)
     }));
     let (qr_src, qr_pixels) = {
@@ -1145,12 +1157,15 @@ pub fn IdentityPanel(
         let attr: Option<dioxus::dioxus_core::AttributeValue> = None;
         (q.0.clone(), attr)
     };
-    let has_claimed_handle = services
-        .claimed_handle_for(&profile.chain, profile.account_index, &profile.identity_key)
-        .is_some();
+    let has_claimed_handle = cards.iter().any(|c| c.kind == "handle");
     let pending_purchases =
         crate::handle_market_native::list_pending_handle_purchases(&services, &profile);
-    let bap_profile_id = details.bap_profile_id.clone();
+    let bap_profile_id = pub_view
+        .rows
+        .iter()
+        .find(|r| r.bap_published)
+        .map(|r| r.bap_id.clone())
+        .or_else(|| services.load_identity_details(&profile).bap_profile_id);
     let has_resumable_paid = pending_purchases
         .iter()
         .any(|p| p.state == handcash_engine::handle_market::HandlePurchaseState::Paid);
@@ -1378,6 +1393,7 @@ pub fn IdentityPanel(
                     profile: profile.clone(),
                     rev,
                     toast,
+                    preloaded_view: Some(pub_view),
                 }
             }
         }
@@ -1399,12 +1415,26 @@ fn issuer_image_to_data_url(img: &IssuerIdentityImage) -> String {
     format!("data:{};base64,{b64}", img.content_type)
 }
 
+/// Sniff image MIME type from file header magic bytes instead of trusting file extensions.
+fn sniff_profile_image_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        Some("image/png")
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("image/jpeg")
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else {
+        None
+    }
+}
+
 /// 1:1 port of `src/components/PublicIdentitiesPanel.tsx`.
 #[component]
 pub fn PublicIdentitiesPanel(
     profile: SessionSummary,
     mut rev: Signal<u64>,
     mut toast: Signal<Option<ToastNotice>>,
+    #[props(default)] preloaded_view: Option<crate::state::PublicIdentitiesView>,
 ) -> Element {
     let services = use_context::<Arc<AppServices>>();
     let _ = *rev.read();
@@ -1414,11 +1444,18 @@ pub fn PublicIdentitiesPanel(
     let mut row_menu_key = use_signal(|| Option::<String>::None);
     let mut import_key_input = use_signal(String::new);
     let mut status_err = use_signal(|| Option::<String>::None);
+    let compose_img_cache = use_hook(|| {
+        std::rc::Rc::new(std::cell::RefCell::new(Option::<(
+            IssuerIdentityImage,
+            String,
+        )>::None))
+    });
 
     let pub_state = pub_chart.state();
     let pub_ctx = pub_chart.context();
     let pub_state_attr = pub_chart.state_attr();
-    let view = services.list_public_identities_view(&profile);
+    let view = preloaded_view
+        .unwrap_or_else(|| services.list_public_identities_view(&profile));
     let signs = view.signs_issuance;
 
     let svc_export = Arc::clone(&services);
@@ -1502,7 +1539,13 @@ pub fn PublicIdentitiesPanel(
                                                     )
                                                     .await
                                                     {
-                                                        match std::fs::write(&path, json_str) {
+                                                        let write_path = path.clone();
+                                                        let write_res = tokio::task::spawn_blocking(move || {
+                                                            std::fs::write(&write_path, json_str)
+                                                        })
+                                                        .await
+                                                        .unwrap_or_else(|e| Err(std::io::Error::other(e.to_string())));
+                                                        match write_res {
                                                             Ok(()) => toast.set(Some(ToastNotice {
                                                                 title: "Issuer backup saved".into(),
                                                                 body: Some(path.display().to_string()),
@@ -1533,10 +1576,19 @@ pub fn PublicIdentitiesPanel(
                                             )
                                             .await
                                             {
-                                                match std::fs::read_to_string(&path)
-                                                    .map_err(|e| e.to_string())
-                                                    .and_then(|raw| svc_restore.restore_public_identities_backup_json(&prof_restore, &raw))
-                                                {
+                                                let svc_work = Arc::clone(&svc_restore);
+                                                let prof_work = prof_restore.clone();
+                                                let restore_res = svc_restore
+                                                    .engine
+                                                    .runtime_handle()
+                                                    .spawn_blocking(move || {
+                                                        std::fs::read_to_string(&path)
+                                                            .map_err(|e| e.to_string())
+                                                            .and_then(|raw| svc_work.restore_public_identities_backup_json(&prof_work, &raw))
+                                                    })
+                                                    .await
+                                                    .unwrap_or_else(|e| Err(format!("Restore task failed: {e}")));
+                                                match restore_res {
                                                     Ok(msg) => {
                                                         status_err.set(None);
                                                         let n = *rev.read() + 1;
@@ -1863,7 +1915,13 @@ pub fn PublicIdentitiesPanel(
                                                                             )
                                                                             .await
                                                                             {
-                                                                                match std::fs::write(&path, card_json) {
+                                                                                let write_path = path.clone();
+                                                                                let write_res = tokio::task::spawn_blocking(move || {
+                                                                                    std::fs::write(&write_path, card_json)
+                                                                                })
+                                                                                .await
+                                                                                .unwrap_or_else(|e| Err(std::io::Error::other(e.to_string())));
+                                                                                match write_res {
                                                                                     Ok(()) => toast.set(Some(ToastNotice {
                                                                                         title: "Identity card saved".into(),
                                                                                         body: Some(path.display().to_string()),
@@ -2008,7 +2066,28 @@ pub fn PublicIdentitiesPanel(
                             .find(|r| r.identity_key == target_ik)
                             .and_then(|r| r.profile_source.as_deref())
                             == Some("identity-key");
-                        let cur_img = pub_ctx.image.as_ref().map(issuer_image_to_data_url);
+                        let cur_img = match pub_ctx.image.as_ref() {
+                            Some(img) => {
+                                let mut cache = compose_img_cache.borrow_mut();
+                                if let Some((ref prev, ref url)) = *cache {
+                                    if prev == img {
+                                        Some(url.clone())
+                                    } else {
+                                        let url = issuer_image_to_data_url(img);
+                                        *cache = Some((img.clone(), url.clone()));
+                                        Some(url)
+                                    }
+                                } else {
+                                    let url = issuer_image_to_data_url(img);
+                                    *cache = Some((img.clone(), url.clone()));
+                                    Some(url)
+                                }
+                            }
+                            None => {
+                                *compose_img_cache.borrow_mut() = None;
+                                None
+                            }
+                        };
                         let draft_name_val = pub_ctx.fields.name.clone();
                         let draft_bio_val = pub_ctx.fields.description.clone();
                         let name_empty = draft_name_val.trim().is_empty();
@@ -2039,21 +2118,20 @@ pub fn PublicIdentitiesPanel(
                                                 )
                                                 .await
                                                 {
-                                                    match std::fs::read(&path) {
+                                                    let read_res = tokio::task::spawn_blocking(move || {
+                                                        std::fs::read(&path)
+                                                    })
+                                                    .await
+                                                    .unwrap_or_else(|e| Err(std::io::Error::other(e.to_string())));
+                                                    match read_res {
                                                         Ok(bytes) => {
                                                             if bytes.len() > 65_536 {
                                                                 status_err.set(Some("Choose an image 64 KB or smaller.".into()));
                                                                 return;
                                                             }
-                                                            let ext = path
-                                                                .extension()
-                                                                .and_then(|e| e.to_str())
-                                                                .unwrap_or("png")
-                                                                .to_ascii_lowercase();
-                                                            let mime = match ext.as_str() {
-                                                                "jpg" | "jpeg" => "image/jpeg",
-                                                                "webp" => "image/webp",
-                                                                _ => "image/png",
+                                                            let Some(mime) = sniff_profile_image_mime(&bytes) else {
+                                                                status_err.set(Some("Choose a valid PNG, JPEG, or WebP image.".into()));
+                                                                return;
                                                             };
                                                             pub_chart.send(PublicIdentitiesEvent::Image {
                                                                 image: IssuerIdentityImage {
@@ -7603,5 +7681,35 @@ pub fn ChartAppsPanel(
                     }
                 }
             }
+    }
+}
+
+#[cfg(test)]
+mod profile_image_tests {
+    use super::sniff_profile_image_mime;
+
+    #[test]
+    fn sniffs_valid_image_magic_bytes() {
+        assert_eq!(
+            sniff_profile_image_mime(b"\x89PNG\r\n\x1a\nrest"),
+            Some("image/png")
+        );
+        assert_eq!(
+            sniff_profile_image_mime(b"\xFF\xD8\xFF\xE0rest"),
+            Some("image/jpeg")
+        );
+        assert_eq!(
+            sniff_profile_image_mime(b"RIFF\x10\x00\x00\x00WEBPextra"),
+            Some("image/webp")
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_or_spoofed_image_headers() {
+        assert_eq!(sniff_profile_image_mime(b""), None);
+        assert_eq!(sniff_profile_image_mime(b"<svg></svg>"), None);
+        assert_eq!(sniff_profile_image_mime(b"RIFF\x00\x00\x00\x00WAVE"), None);
+        assert_eq!(sniff_profile_image_mime(b"\x89PNG"), None);
+        assert_eq!(sniff_profile_image_mime(b"\xFF\xD8"), None);
     }
 }

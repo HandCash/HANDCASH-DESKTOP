@@ -32,7 +32,7 @@ pub struct SendDraft {
     pub busy: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct IdentityHandleDraft {
     pub input: String,
     pub busy: bool,
@@ -40,6 +40,7 @@ pub struct IdentityHandleDraft {
     pub error: Option<String>,
     pub preview_handle: Option<String>,
     pub preview_glb: Option<Vec<u8>>,
+    pub preview_scene: Option<std::sync::Arc<crate::handle_card_3d::ParsedGlbScene>>,
     pub preview_image: Option<ImageAttr>,
     pub preview_yaw_deg: f32,
     pub preview_pitch_deg: f32,
@@ -55,6 +56,30 @@ pub struct IdentityHandleDraft {
     pub pinned_card_order: Option<Vec<String>>,
 }
 
+impl std::fmt::Debug for IdentityHandleDraft {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IdentityHandleDraft")
+            .field("input", &self.input)
+            .field("busy", &self.busy)
+            .field("status", &self.status)
+            .field("error", &self.error)
+            .field("preview_handle", &self.preview_handle)
+            .field("preview_glb_len", &self.preview_glb.as_ref().map(Vec::len))
+            .field("preview_scene_cached", &self.preview_scene.is_some())
+            .field("preview_image_cached", &self.preview_image.is_some())
+            .field("preview_yaw_deg", &self.preview_yaw_deg)
+            .field("preview_pitch_deg", &self.preview_pitch_deg)
+            .field("preview_zoom", &self.preview_zoom)
+            .field("preview_dragging", &self.preview_dragging)
+            .field("preview_drag_last_xy", &self.preview_drag_last_xy)
+            .field("preview_last_click_ms", &self.preview_last_click_ms)
+            .field("preview_loading", &self.preview_loading)
+            .field("preview_gen", &self.preview_gen)
+            .field("pinned_card_order", &self.pinned_card_order)
+            .finish()
+    }
+}
+
 impl Default for IdentityHandleDraft {
     fn default() -> Self {
         Self {
@@ -64,6 +89,7 @@ impl Default for IdentityHandleDraft {
             error: None,
             preview_handle: None,
             preview_glb: None,
+            preview_scene: None,
             preview_image: None,
             preview_yaw_deg: crate::handle_card_3d::DEFAULT_ORBIT_YAW_DEG,
             preview_pitch_deg: crate::handle_card_3d::DEFAULT_ORBIT_PITCH_DEG,
@@ -1675,12 +1701,12 @@ fn project_section(
             }
         }
         NavSection::Identity => {
-            let claimed_handles = vm.services.claimed_handles_for(
-                &vm.profile.chain,
-                vm.profile.account_index,
-                &vm.profile.identity_key,
-            );
             let mut identity_cards = vm.services.build_identity_cards(vm.profile);
+            let claimed_handle_names: Vec<String> = identity_cards
+                .iter()
+                .filter(|c| c.kind == "handle")
+                .filter_map(|c| c.handle.clone())
+                .collect();
             if let Some(ref pinned) = vm.identity_handle.pinned_card_order {
                 let mut key_cards = Vec::new();
                 let mut handle_cards = Vec::new();
@@ -1704,12 +1730,12 @@ fn project_section(
                 vm.services,
                 vm.profile,
             );
-            let handle_display = if claimed_handles.is_empty() {
+            let handle_display = if claimed_handle_names.is_empty() {
                 "No handle claimed yet".to_string()
             } else {
-                claimed_handles
+                claimed_handle_names
                     .iter()
-                    .map(|h| format!("${}", h.handle))
+                    .map(|h| format!("${h}"))
                     .collect::<Vec<_>>()
                     .join(", ")
             };
@@ -1849,7 +1875,7 @@ fn project_section(
                         }
                     }
                 });
-            b.p(panel).text(if claimed_handles.len() > 1 {
+            b.p(panel).text(if claimed_handle_names.len() > 1 {
                 format!("Handles: {handle_display}")
             } else {
                 format!("Handle: {handle_display}")
@@ -1858,7 +1884,7 @@ fn project_section(
             b.p(panel).text(format!("Identity key: {}", vm.profile.identity_key));
             b.p(panel).text(format!("Pay address: {}", vm.profile.address));
             {
-                let claim_label = if claimed_handles.is_empty() {
+                let claim_label = if claimed_handle_names.is_empty() {
                     "Claim existing handle"
                 } else {
                     "Claim another handle"

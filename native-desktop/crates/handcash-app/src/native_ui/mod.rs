@@ -568,6 +568,7 @@ pub struct HandCashTreeApp {
     wake_handle: Option<aeon_native::AeonWakeHandle>,
     patch_wake_spawned: bool,
     watcher_stop: Arc<std::sync::atomic::AtomicBool>,
+    handle_preview_gen: Arc<std::sync::atomic::AtomicU64>,
     auto_lock: crate::state::AutoLockTracker,
     scan_phase: ScanLoginPhase,
     swap_async_tx: std::sync::mpsc::Sender<SwapAsyncEvent>,
@@ -651,7 +652,13 @@ enum SwapAsyncEvent {
     BuyHandleDone { handle: String, txid: String, price_sats: u64 },
     BuyHandleFailed(String),
     ResumeHandlePurchasesDone { issued: Vec<String>, errors: Vec<String> },
-    HandleCardPreviewLoaded { gen: u64, handle: String, glb: Vec<u8> },
+    HandleCardPreviewLoaded {
+        gen: u64,
+        handle: String,
+        glb: Vec<u8>,
+        scene: Option<Arc<crate::handle_card_3d::ParsedGlbScene>>,
+    },
+    HandleCardPreviewFailed { gen: u64 },
     LegacyImportScanDone(Result<String, String>),
     DeviceUnlockDone(Result<SessionSummary, String>),
     OnboardProtectDone(Result<(), String>),
@@ -698,6 +705,7 @@ impl HandCashTreeApp {
             wake_handle: None,
             patch_wake_spawned: false,
             watcher_stop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            handle_preview_gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             auto_lock: crate::state::AutoLockTracker::new(crate::state::now_ms() as u64),
             scan_phase: ScanLoginPhase::Idle,
             swap_async_tx: {
@@ -1899,12 +1907,18 @@ impl HandCashTreeApp {
                         self.identity_handle.error = None;
                     }
                 }
-                SwapAsyncEvent::HandleCardPreviewLoaded { gen, handle, glb } => {
+                SwapAsyncEvent::HandleCardPreviewLoaded { gen, handle, glb, scene } => {
                     if gen == self.identity_handle.preview_gen {
                         self.identity_handle.preview_loading = false;
                         self.identity_handle.preview_handle = Some(handle);
                         self.identity_handle.preview_glb = Some(glb);
+                        self.identity_handle.preview_scene = scene;
                         self.rerender_handle_card_preview();
+                    }
+                }
+                SwapAsyncEvent::HandleCardPreviewFailed { gen } => {
+                    if gen == self.identity_handle.preview_gen {
+                        self.identity_handle.preview_loading = false;
                     }
                 }
                 SwapAsyncEvent::LegacyImportScanDone(res) => {
@@ -2024,19 +2038,28 @@ impl HandCashTreeApp {
     }
 
     fn rerender_handle_card_preview(&mut self) {
-        let glb = self
-            .identity_handle
-            .preview_glb
-            .clone()
-            .unwrap_or_else(crate::handle_card_3d::build_minimal_card_glb);
-        if let Ok((w, h, rgba)) = crate::handle_card_3d::render_glb_to_rgba_orbit(
-            &glb,
-            320,
-            200,
-            self.identity_handle.preview_yaw_deg,
-            self.identity_handle.preview_pitch_deg,
-            self.identity_handle.preview_zoom,
-        ) {
+        if self.identity_handle.preview_scene.is_none() {
+            let parsed = self
+                .identity_handle
+                .preview_glb
+                .as_deref()
+                .and_then(|glb| crate::handle_card_3d::parse_glb_scene(glb).ok())
+                .or_else(|| {
+                    let fallback = crate::handle_card_3d::build_minimal_card_glb();
+                    crate::handle_card_3d::parse_glb_scene(&fallback).ok()
+                });
+            self.identity_handle.preview_scene = parsed.map(Arc::new);
+        }
+        if let Some(scene) = self.identity_handle.preview_scene.as_deref() {
+            let (w, h, rgba) = crate::handle_card_3d::render_parsed_glb_orbit(
+                scene,
+                320,
+                200,
+                self.identity_handle.preview_yaw_deg,
+                self.identity_handle.preview_pitch_deg,
+                self.identity_handle.preview_zoom,
+                true,
+            );
             if let Ok(pixels) = ImagePixels::rgba8(w, h, rgba) {
                 self.identity_handle.preview_image = Some(ImageAttr::new(pixels));
             }
@@ -2056,6 +2079,11 @@ impl HandCashTreeApp {
         if self.identity_handle.preview_handle.as_deref() == Some(target.as_str())
             && self.identity_handle.preview_glb.is_some()
         {
+            let cancel_gen = self.identity_handle.preview_gen.wrapping_add(1);
+            self.identity_handle.preview_gen = cancel_gen;
+            self.handle_preview_gen
+                .store(cancel_gen, std::sync::atomic::Ordering::Release);
+            self.identity_handle.preview_loading = false;
             return;
         }
         let Some(svc) = self.services.clone() else {
@@ -2068,25 +2096,46 @@ impl HandCashTreeApp {
             .unwrap_or_default();
         self.identity_handle.preview_gen = self.identity_handle.preview_gen.wrapping_add(1);
         let gen = self.identity_handle.preview_gen;
+        let gen_counter = Arc::clone(&self.handle_preview_gen);
+        gen_counter.store(gen, std::sync::atomic::Ordering::Release);
         self.identity_handle.preview_loading = true;
         let tx = self.swap_async_tx.clone();
         let wake = self.wake_handle.clone();
         let base_url = crate::health::PUBLIC_BRC_CLOUD_ORIGIN.to_string();
         svc.engine.runtime_handle().spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            if gen_counter.load(std::sync::atomic::Ordering::Acquire) != gen {
+                return;
+            }
             let client = crate::native_services::shared_http_client()
                 .cloned()
                 .unwrap_or_else(|_| reqwest::Client::new());
-            if let Ok(glb) =
-                crate::handle_card_3d::fetch_handle_card_glb(&client, &base_url, &target, &ik).await
+            match crate::handle_card_3d::fetch_handle_card_glb(&client, &base_url, &target, &ik).await
             {
-                let _ = tx.send(SwapAsyncEvent::HandleCardPreviewLoaded {
-                    gen,
-                    handle: target,
-                    glb,
-                });
-                if let Some(w) = wake {
-                    w.wake();
+                Ok(glb) => {
+                    if gen_counter.load(std::sync::atomic::Ordering::Acquire) != gen {
+                        return;
+                    }
+                    let glb_for_parse = glb.clone();
+                    let scene = tokio::task::spawn_blocking(move || {
+                        crate::handle_card_3d::parse_glb_scene(&glb_for_parse).ok().map(Arc::new)
+                    })
+                    .await
+                    .ok()
+                    .flatten();
+                    let _ = tx.send(SwapAsyncEvent::HandleCardPreviewLoaded {
+                        gen,
+                        handle: target,
+                        glb,
+                        scene,
+                    });
                 }
+                Err(_) => {
+                    let _ = tx.send(SwapAsyncEvent::HandleCardPreviewFailed { gen });
+                }
+            }
+            if let Some(w) = wake {
+                w.wake();
             }
         });
     }

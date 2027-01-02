@@ -2707,7 +2707,35 @@ const MAX_ENGINE_BLOB_ART_CACHE_ENTRIES: usize = 256;
 const MAX_ENGINE_BLOB_ART_CACHE_BYTES: usize = 48 * 1024 * 1024;
 const MAX_VIEWED_CLOUD_SNAPSHOTS: usize = 4;
 const MAX_BAP_IDENTITY_CACHE_ENTRIES: usize = 64;
+const MAX_CLAIMED_HANDLES_CACHE_ENTRIES: usize = 64;
+const MAX_OWNER_BAP_ID_CACHE_ENTRIES: usize = 64;
+const MAX_PUBLIC_IDENTITIES_VIEW_CACHE_ENTRIES: usize = 32;
+const CLAIMED_HANDLES_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(2);
+const PUBLIC_IDENTITIES_VIEW_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(2);
 const MAX_META_BACKFILL_ASKED_ENTRIES: usize = 4_096;
+
+type ClaimedHandlesCacheKey = (String, u32, String);
+
+#[derive(Clone)]
+struct ClaimedHandlesCacheEntry {
+    durable_fps: Vec<Option<(u64, u128)>>,
+    active_engine: Option<(String, u64)>,
+    patch_seq: u64,
+    computed_at: std::time::Instant,
+    handles: Vec<crate::brc100_native::ClaimedHandleState>,
+}
+
+type PublicIdentitiesCacheKey = (String, u32, String);
+
+#[derive(Clone)]
+struct PublicIdentitiesCacheEntry {
+    store_fps: Vec<Option<(u64, u128)>>,
+    profile_fps: Vec<(String, Option<(u64, u128)>)>,
+    owner_bap_id: Option<String>,
+    revision: u64,
+    computed_at: std::time::Instant,
+    view: PublicIdentitiesView,
+}
 
 fn insert_bounded<K: Eq + std::hash::Hash + Clone, V>(
     map: &mut HashMap<K, V>,
@@ -2807,6 +2835,22 @@ pub struct AppServices {
     /// Prevents repeated BEEF decode, B:// / ord:// base64 re-encoding, and AIP ECDSA checks
     /// on every render of `WalletAccountMenu` and `IdentityPanel`.
     bap_identity_cache: Mutex<HashMap<String, ([u8; 32], Option<VerifiedBapIdentity>)>>,
+    /// Bounded fingerprint + patch-seq + TTL cache for `claimed_handles_for`,
+    /// keyed by `(chain, account_index, identity_key)`.
+    claimed_handles_cache: Mutex<HashMap<ClaimedHandlesCacheKey, ClaimedHandlesCacheEntry>>,
+    /// Bounded cache of derived BAP IDs (`bap_id_for_deriver`) keyed by `(account_id, identity_key)`.
+    /// Derived strictly outside `self.session` lock so UI renders never block session access.
+    owner_bap_id_cache: Mutex<HashMap<(String, String), String>>,
+    /// Bounded revision + fingerprint + TTL cache for `list_public_identities_view`.
+    public_identities_view_cache: Mutex<HashMap<PublicIdentitiesCacheKey, PublicIdentitiesCacheEntry>>,
+    /// Monotonic invalidation counter bumped on public-identity/profile mutations and lock.
+    public_identities_rev: std::sync::atomic::AtomicU64,
+    #[cfg(test)]
+    claimed_handles_computes: std::sync::atomic::AtomicU64,
+    #[cfg(test)]
+    owner_bap_id_computes: std::sync::atomic::AtomicU64,
+    #[cfg(test)]
+    public_identities_view_computes: std::sync::atomic::AtomicU64,
     /// Per-account in-memory snapshot cache (`account_id -> WalletSnapshot`, O(1) Arc clones)
     /// so switching accounts is instant without blocking the UI thread on SQLite scans.
     snapshot_cache: Mutex<HashMap<String, WalletSnapshot>>,
@@ -2995,6 +3039,16 @@ impl AppServices {
             item_art_durable_cache: Mutex::new(None),
             bnt_ledger_cache: Mutex::new(HashMap::new()),
             bap_identity_cache: Mutex::new(HashMap::new()),
+            claimed_handles_cache: Mutex::new(HashMap::new()),
+            owner_bap_id_cache: Mutex::new(HashMap::new()),
+            public_identities_view_cache: Mutex::new(HashMap::new()),
+            public_identities_rev: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
+            claimed_handles_computes: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
+            owner_bap_id_computes: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
+            public_identities_view_computes: std::sync::atomic::AtomicU64::new(0),
             snapshot_cache: Mutex::new(HashMap::new()),
             connected_apps_cache: Mutex::new(None),
             activity_pages_loaded: Mutex::new(HashMap::new()),
@@ -6234,6 +6288,11 @@ impl AppServices {
         if let Ok(mut bap) = self.bap_identity_cache.lock() {
             bap.clear();
         }
+        self.invalidate_claimed_handles_cache();
+        if let Ok(mut owner_bap) = self.owner_bap_id_cache.lock() {
+            owner_bap.clear();
+        }
+        self.invalidate_public_identities_cache();
         if let Ok(mut snaps) = self.snapshot_cache.lock() {
             snaps.clear();
         }
@@ -12020,6 +12079,8 @@ impl AppServices {
     /// Decrypt and merge a `.brc39` (or plain `.json` BRC-38) backup into the active account's SQLite WAL store.
     /// Merge-only: never drops existing outputs or downgrades proven BRC-150 items.
     pub fn notify_snapshot_changed(&self) {
+        self.invalidate_claimed_handles_cache();
+        self.invalidate_public_identities_cache();
         let next = self.patch_tx.borrow().wrapping_add(1);
         let _ = self.patch_tx.send(next);
     }
@@ -13864,6 +13925,65 @@ impl AppServices {
         }
     }
 
+    pub(crate) fn invalidate_claimed_handles_cache(&self) {
+        if let Ok(mut cache) = self.claimed_handles_cache.lock() {
+            cache.clear();
+        }
+    }
+
+    fn claimed_handle_durable_keys(
+        chain: &str,
+        account_index: u32,
+        identity_key: &str,
+        ik_lower: &str,
+    ) -> (String, Vec<(String, bool)>, Vec<String>, String) {
+        let multi_key = format!(
+            "handcash.brc169.claimedHandles.v1:wallet:{chain}:{account_index}:{ik_lower}"
+        );
+        let mut legacy_keys: Vec<(String, bool)> = Vec::with_capacity(7);
+        let mut push_legacy = |key: String, allow_missing_ik: bool| {
+            if let Some(existing) = legacy_keys.iter_mut().find(|(k, _)| k == &key) {
+                existing.1 |= allow_missing_ik;
+            } else {
+                legacy_keys.push((key, allow_missing_ik));
+            }
+        };
+        push_legacy(
+            format!("handcash.brc169.claimedHandle.v1:wallet:{chain}:{account_index}:{ik_lower}"),
+            true,
+        );
+        push_legacy(
+            format!("handcash.brc100.claimedHandle:wallet:{chain}:{account_index}:{ik_lower}"),
+            true,
+        );
+        push_legacy(
+            format!("handcash.brc100.claimedHandle:wallet:{chain}:{account_index}:{identity_key}"),
+            true,
+        );
+        push_legacy(format!("handcash.cloudHandle.v1:{ik_lower}"), true);
+        push_legacy(format!("handcash.cloudHandle.v1:{identity_key}"), true);
+        push_legacy(format!("handcash.brc100.claimedHandle:{identity_key}"), true);
+        push_legacy("handcash.cloudHandle.v1".to_string(), account_index == 0);
+
+        let mut act_keys: Vec<String> = Vec::with_capacity(3);
+        for key in [
+            crate::account_metadata::account_scoped_key(
+                APP_ACTIVITY_STORAGE_KEY,
+                chain,
+                account_index,
+                identity_key,
+            ),
+            format!("{APP_ACTIVITY_STORAGE_KEY}:{chain}:{identity_key}"),
+            format!("{APP_ACTIVITY_STORAGE_KEY}:{chain}:{ik_lower}"),
+        ] {
+            if !act_keys.contains(&key) {
+                act_keys.push(key);
+            }
+        }
+        let cert_key = format!("handcash.brc100.certificates.v1.{ik_lower}");
+        (multi_key, legacy_keys, act_keys, cert_key)
+    }
+
     /// Return all claimed / owned handles for `(chain, account_index, identity_key)`,
     /// aggregating the multi-handle store, legacy single-slot records, durable
     /// `handle-ipt:*` activity rows, held `iptnft` outputs, and held BRC-169
@@ -13875,7 +13995,43 @@ impl AppServices {
         identity_key: &str,
     ) -> Vec<crate::brc100_native::ClaimedHandleState> {
         use crate::brc100_native::{ClaimedHandleIpt, ClaimedHandleState, BRC169_HANDLE_CERT_TYPE, HOME_HANDLE_DOMAIN};
-        let ik_lower = identity_key.trim().to_ascii_lowercase();
+        let ik_trim = identity_key.trim();
+        let ik_lower = ik_trim.to_ascii_lowercase();
+        let (multi_key, legacy_keys, act_keys, cert_key) =
+            Self::claimed_handle_durable_keys(chain, account_index, identity_key, &ik_lower);
+        let mut durable_fps = Vec::with_capacity(2 + legacy_keys.len() + act_keys.len());
+        durable_fps.push(self.durable.file_fingerprint(&multi_key));
+        for (key, _) in &legacy_keys {
+            durable_fps.push(self.durable.file_fingerprint(key));
+        }
+        for key in &act_keys {
+            durable_fps.push(self.durable.file_fingerprint(key));
+        }
+        durable_fps.push(self.durable.file_fingerprint(&cert_key));
+
+        let active_engine = self
+            .current_session_summary()
+            .filter(|s| s.chain == chain && s.identity_key.eq_ignore_ascii_case(&ik_lower))
+            .map(|s| (s.account_id, s.generation));
+        let patch_seq = *self.patch_tx.borrow();
+        let cache_key = (chain.to_string(), account_index, identity_key.to_string());
+
+        if let Ok(cache) = self.claimed_handles_cache.lock() {
+            if let Some(entry) = cache.get(&cache_key) {
+                if entry.durable_fps == durable_fps
+                    && entry.active_engine == active_engine
+                    && entry.patch_seq == patch_seq
+                    && entry.computed_at.elapsed() < CLAIMED_HANDLES_CACHE_TTL
+                {
+                    return entry.handles.clone();
+                }
+            }
+        }
+
+        #[cfg(test)]
+        self.claimed_handles_computes
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+
         let mut by_handle: std::collections::BTreeMap<String, ClaimedHandleState> =
             std::collections::BTreeMap::new();
 
@@ -13961,9 +14117,6 @@ impl AppServices {
 
         // 1. Multi-handle durable store (`handcash.brc169.claimedHandles.v1`).
         let mut explicit_handles: HashSet<String> = HashSet::new();
-        let multi_key = format!(
-            "handcash.brc169.claimedHandles.v1:wallet:{chain}:{account_index}:{ik_lower}"
-        );
         if let Some(raw) = self.durable.get(&multi_key) {
             if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(&raw) {
                 for entry in &arr {
@@ -13975,20 +14128,11 @@ impl AppServices {
             }
         }
 
-        // 2. Legacy single-slot keys (backwards compatibility).
-        let legacy_keys = [
-            (format!("handcash.brc169.claimedHandle.v1:wallet:{chain}:{account_index}:{ik_lower}"), true),
-            (format!("handcash.brc100.claimedHandle:wallet:{chain}:{account_index}:{ik_lower}"), true),
-            (format!("handcash.brc100.claimedHandle:wallet:{chain}:{account_index}:{identity_key}"), true),
-            (format!("handcash.cloudHandle.v1:{ik_lower}"), true),
-            (format!("handcash.cloudHandle.v1:{identity_key}"), true),
-            (format!("handcash.brc100.claimedHandle:{identity_key}"), true),
-            ("handcash.cloudHandle.v1".to_string(), account_index == 0),
-        ];
-        for (key, allow_missing_ik) in legacy_keys {
-            if let Some(raw) = self.durable.get(&key) {
+        // 2. Legacy single-slot keys (backwards compatibility, deduplicated).
+        for (key, allow_missing_ik) in &legacy_keys {
+            if let Some(raw) = self.durable.get(key) {
                 if let Ok(v) = serde_json::from_str::<Value>(&raw) {
-                    if let Some(st) = parse_record(&v, allow_missing_ik) {
+                    if let Some(st) = parse_record(&v, *allow_missing_ik) {
                         explicit_handles.insert(st.handle.clone());
                         merge_state(st);
                     }
@@ -13997,21 +14141,8 @@ impl AppServices {
         }
 
         // 3. Re-surface previously owned/overwritten IPT handles from durable `handle-ipt:*` activity rows.
-        let mut act_keys = vec![
-            crate::account_metadata::account_scoped_key(
-                APP_ACTIVITY_STORAGE_KEY,
-                chain,
-                account_index,
-                identity_key,
-            ),
-            format!("{APP_ACTIVITY_STORAGE_KEY}:{chain}:{identity_key}"),
-        ];
-        let lower_act_key = format!("{APP_ACTIVITY_STORAGE_KEY}:{chain}:{ik_lower}");
-        if lower_act_key != act_keys[0] {
-            act_keys.push(lower_act_key);
-        }
-        for act_key in act_keys {
-            if let Some(raw) = self.durable.get(&act_key) {
+        for act_key in &act_keys {
+            if let Some(raw) = self.durable.get(act_key) {
                 if let Ok(rows) = serde_json::from_str::<Vec<Value>>(&raw) {
                     for row in rows {
                         let is_handle_ipt = row
@@ -14082,52 +14213,49 @@ impl AppServices {
         // 4. Re-surface live held `iptnft` handle outputs directly from the active account's
         //    indexed `iptnft` basket (fast read-only WAL query; never call `read_snapshot()`
         //    or Tokio `block_on` here so UI renders stay instant and async handlers never panic).
-        if let Some(active) = self
-            .current_session_summary()
-            .filter(|s| s.chain == chain && s.identity_key.eq_ignore_ascii_case(&ik_lower))
-        {
-            if let Ok(page) = self.engine.read_items_page_sync(
-                &active.account_id,
-                active.generation,
-                "iptnft",
-                50,
-            ) {
-                for item in &page.items {
-                    let Some(handle) = Self::parse_handle_from_ipt_item_name(&item.name) else {
-                        continue;
-                    };
-                    let txid = item
-                        .outpoint
-                        .split('_')
-                        .next()
-                        .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
-                        .map(|s| s.to_ascii_lowercase());
-                    merge_state(ClaimedHandleState {
-                        display: format!("@{handle}@{HOME_HANDLE_DOMAIN}"),
-                        handle,
-                        identity_key: ik_lower.clone(),
-                        claimed_at: item.sort_key,
-                        certificate: None,
-                        ipt: Some(ClaimedHandleIpt {
-                            asset_id: item.origin_outpoint.clone(),
-                            outpoint: item.outpoint.clone(),
-                            txid,
-                            deploy_outpoint: None,
-                            beacon_outpoint: None,
-                            issuer_identity_key: item
-                                .issuer_key
-                                .as_deref()
-                                .map(|s| s.trim().to_ascii_lowercase())
-                                .filter(|s| !s.is_empty()),
-                            fee_mode: None,
-                        }),
-                    });
+        let mut engine_read_ok = true;
+        if let Some((ref account_id, generation)) = active_engine {
+            match self.engine.read_items_page_sync(account_id, generation, "iptnft", 50) {
+                Ok(page) => {
+                    for item in &page.items {
+                        let Some(handle) = Self::parse_handle_from_ipt_item_name(&item.name) else {
+                            continue;
+                        };
+                        let txid = item
+                            .outpoint
+                            .split('_')
+                            .next()
+                            .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+                            .map(|s| s.to_ascii_lowercase());
+                        merge_state(ClaimedHandleState {
+                            display: format!("@{handle}@{HOME_HANDLE_DOMAIN}"),
+                            handle,
+                            identity_key: ik_lower.clone(),
+                            claimed_at: item.sort_key,
+                            certificate: None,
+                            ipt: Some(ClaimedHandleIpt {
+                                asset_id: item.origin_outpoint.clone(),
+                                outpoint: item.outpoint.clone(),
+                                txid,
+                                deploy_outpoint: None,
+                                beacon_outpoint: None,
+                                issuer_identity_key: item
+                                    .issuer_key
+                                    .as_deref()
+                                    .map(|s| s.trim().to_ascii_lowercase())
+                                    .filter(|s| !s.is_empty()),
+                                fee_mode: None,
+                            }),
+                        });
+                    }
+                }
+                Err(_) => {
+                    engine_read_ok = false;
                 }
             }
         }
 
         // 5. Re-surface any held BRC-169 handle certificates with readable handle fields.
-        let cert_key = format!("handcash.brc100.certificates.v1.{ik_lower}");
         if let Some(raw) = self.durable.get(&cert_key) {
             if let Ok(certs) = serde_json::from_str::<Vec<Value>>(&raw) {
                 for cert in certs {
@@ -14164,6 +14292,22 @@ impl AppServices {
 
         let mut out: Vec<ClaimedHandleState> = by_handle.into_values().collect();
         out.sort_by(|a, b| b.claimed_at.cmp(&a.claimed_at).then_with(|| a.handle.cmp(&b.handle)));
+        if engine_read_ok {
+            if let Ok(mut cache) = self.claimed_handles_cache.lock() {
+                insert_bounded(
+                    &mut cache,
+                    MAX_CLAIMED_HANDLES_CACHE_ENTRIES,
+                    cache_key,
+                    ClaimedHandlesCacheEntry {
+                        durable_fps,
+                        active_engine,
+                        patch_seq,
+                        computed_at: std::time::Instant::now(),
+                        handles: out.clone(),
+                    },
+                );
+            }
+        }
         out
     }
 
@@ -14813,25 +14957,112 @@ impl AppServices {
         None
     }
 
+    pub(crate) fn invalidate_public_identities_cache(&self) {
+        self.public_identities_rev
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
+        if let Ok(mut cache) = self.public_identities_view_cache.lock() {
+            cache.clear();
+        }
+    }
+
+    /// Derive and memoize the active session's canonical BAP ID outside `self.session` lock.
+    /// Returns `None` if locked or if the active session does not match `target_ik_lower`.
+    fn owner_bap_id_for_identity(&self, target_ik_lower: &str) -> Option<String> {
+        let (account_id, session_ik) = {
+            let guard = self.session.lock().ok()?;
+            let s = guard.as_ref()?;
+            let ik = s.summary.identity_key.trim().to_ascii_lowercase();
+            if ik != target_ik_lower {
+                return None;
+            }
+            (s.summary.account_id.clone(), ik)
+        };
+        let cache_key = (account_id, session_ik);
+        if let Ok(cache) = self.owner_bap_id_cache.lock() {
+            if let Some(cached) = cache.get(&cache_key) {
+                return Some(cached.clone());
+            }
+        }
+        let deriver = {
+            let guard = self.session.lock().ok()?;
+            let s = guard.as_ref()?;
+            let ik = s.summary.identity_key.trim().to_ascii_lowercase();
+            if s.summary.account_id != cache_key.0 || ik != cache_key.1 {
+                return None;
+            }
+            s.deriver.clone()
+        };
+        #[cfg(test)]
+        self.owner_bap_id_computes
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let bap_id = bap_id_for_deriver(&deriver).ok()?;
+        if let Ok(mut cache) = self.owner_bap_id_cache.lock() {
+            insert_bounded(
+                &mut cache,
+                MAX_OWNER_BAP_ID_CACHE_ENTRIES,
+                cache_key,
+                bap_id.clone(),
+            );
+        }
+        Some(bap_id)
+    }
+
     pub fn list_public_identities_view(&self, profile: &SessionSummary) -> PublicIdentitiesView {
         let owner_trim = profile.identity_key.trim();
         let owner_ik = owner_trim.to_ascii_lowercase();
-        let store_val = [
-            format!("handcash.publicIdentities.v1:wallet:{}:{}:{owner_trim}", profile.chain, profile.account_index),
-            Self::public_identities_store_key(&profile.chain, profile.account_index, &owner_ik),
-        ]
-        .iter()
-        .find_map(|k| {
+        let raw_store_key = format!(
+            "handcash.publicIdentities.v1:wallet:{}:{}:{owner_trim}",
+            profile.chain, profile.account_index
+        );
+        let lower_store_key =
+            Self::public_identities_store_key(&profile.chain, profile.account_index, &owner_ik);
+        let mut store_keys = vec![raw_store_key];
+        if lower_store_key != store_keys[0] {
+            store_keys.push(lower_store_key);
+        }
+        let mut store_fps = Vec::with_capacity(store_keys.len() + 4);
+        for k in &store_keys {
+            store_fps.push(self.durable.file_fingerprint(k));
+        }
+        let profile_idx_key = format!("handcash.identityProfiles.v1:{}", profile.chain);
+        let issuer_idx_key = format!("handcash.issuerIdentities.v1:{}", profile.chain);
+        let cards_key = format!("handcash.identityCards.v1:{}", profile.chain);
+        let owner_profile_key = format!("handcash.identityProfiles.v1:{}:{owner_ik}", profile.chain);
+        store_fps.push(self.durable.file_fingerprint(&profile_idx_key));
+        store_fps.push(self.durable.file_fingerprint(&issuer_idx_key));
+        store_fps.push(self.durable.file_fingerprint(&cards_key));
+        store_fps.push(self.durable.file_fingerprint(&owner_profile_key));
+
+        let owner_bap_id = self.owner_bap_id_for_identity(&owner_ik);
+        let revision = self
+            .public_identities_rev
+            .load(std::sync::atomic::Ordering::Acquire);
+        let cache_key = (profile.chain.clone(), profile.account_index, owner_trim.to_string());
+        if let Ok(cache) = self.public_identities_view_cache.lock() {
+            if let Some(entry) = cache.get(&cache_key) {
+                if entry.revision == revision
+                    && entry.owner_bap_id == owner_bap_id
+                    && entry.store_fps == store_fps
+                    && entry.computed_at.elapsed() < PUBLIC_IDENTITIES_VIEW_CACHE_TTL
+                    && entry
+                        .profile_fps
+                        .iter()
+                        .all(|(k, fp)| self.durable.file_fingerprint(k) == *fp)
+                {
+                    return entry.view.clone();
+                }
+            }
+        }
+
+        #[cfg(test)]
+        self.public_identities_view_computes
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+
+        let store_val = store_keys.iter().find_map(|k| {
             self.durable
                 .get(k)
                 .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
         });
-
-        let owner_bap_id = self
-            .session
-            .lock()
-            .ok()
-            .and_then(|g| g.as_ref().and_then(|s| bap_id_for_deriver(&s.deriver).ok()));
 
         let selected_issuer = store_val
             .as_ref()
@@ -14880,7 +15111,23 @@ impl AppServices {
         }
 
         let mut rows = Vec::with_capacity(raw_entries.len());
+        let mut profile_fps: Vec<(String, Option<(u64, u128)>)> = Vec::new();
+        let mut record_fp = |key: String| {
+            if !profile_fps.iter().any(|(k, _)| k == &key) {
+                let fp = self.durable.file_fingerprint(&key);
+                profile_fps.push((key, fp));
+            }
+        };
         for (ik, signer, published) in raw_entries {
+            record_fp(format!("handcash.identityProfiles.v1:{}:{ik}", profile.chain));
+            if ik == owner_ik && owner_trim != owner_ik {
+                record_fp(format!("handcash.identityProfiles.v1:{}:{owner_trim}", profile.chain));
+            }
+            if let Some(ref bid) = published {
+                if let Some(norm) = normalize_bap_id(bid) {
+                    record_fp(format!("handcash.issuerIdentities.v1:{}:{norm}", profile.chain));
+                }
+            }
             let own_prof = self.identity_profile_for(&profile.chain, &ik).or_else(|| {
                 if ik == owner_ik {
                     self.account_profile_for(&profile.chain, profile.account_index, &profile.identity_key)
@@ -14892,6 +15139,9 @@ impl AppServices {
                 .as_deref()
                 .and_then(|bid| self.bap_identity_for(&profile.chain, bid))
                 .or_else(|| self.linked_bap_identity_for_key(&profile.chain, &ik));
+            if let Some(ref bap) = bap_prof {
+                record_fp(format!("handcash.issuerIdentities.v1:{}:{}", profile.chain, bap.bap_id));
+            }
             let bap_id = published
                 .clone()
                 .or_else(|| bap_prof.as_ref().map(|b| b.bap_id.clone()))
@@ -14949,12 +15199,28 @@ impl AppServices {
                 .map(|r| r.identity_key.clone())
         });
 
-        PublicIdentitiesView {
+        let view = PublicIdentitiesView {
             rows,
             selected_issuer,
             presented_key: effective_presented,
             signs_issuance,
+        };
+        if let Ok(mut cache) = self.public_identities_view_cache.lock() {
+            insert_bounded(
+                &mut cache,
+                MAX_PUBLIC_IDENTITIES_VIEW_CACHE_ENTRIES,
+                cache_key,
+                PublicIdentitiesCacheEntry {
+                    store_fps,
+                    profile_fps,
+                    owner_bap_id,
+                    revision,
+                    computed_at: std::time::Instant::now(),
+                    view: view.clone(),
+                },
+            );
         }
+        view
     }
 
     fn update_public_identities_store<F>(
@@ -14988,6 +15254,7 @@ impl AppServices {
             let json = serde_json::to_string(&Value::Object(store)).map_err(|e| e.to_string())?;
             Ok(Some(json))
         })?;
+        self.invalidate_public_identities_cache();
         Ok(())
     }
 
@@ -15476,6 +15743,9 @@ impl AppServices {
                 Ok(Some(encoded))
             });
         }
+        if migrated > 0 {
+            self.invalidate_public_identities_cache();
+        }
         migrated
     }
 
@@ -15578,6 +15848,7 @@ impl AppServices {
         if !self.durable.set(&key, &json, false) {
             return Err("Failed to save contact identity card.".into());
         }
+        self.invalidate_public_identities_cache();
         Ok(name)
     }
 
@@ -15935,6 +16206,7 @@ impl AppServices {
                 }
             }
         }
+        self.invalidate_public_identities_cache();
         Ok(format!("Restored {restored_count} identity profile(s)."))
     }
 
@@ -18302,6 +18574,221 @@ mod tests {
         svc.durable.set(&store_key, "{not-json", false);
         assert!(svc.switch_vault_account(0).is_err());
         assert!(svc.create_vault_account().is_err());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn claimed_handles_cache_hits_invalidates_and_isolates_accounts() {
+        use std::sync::atomic::Ordering;
+        let tmp = std::env::temp_dir().join(format!("hc-handles-cache-{}", now_ms()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let svc = AppServices::open_in(tmp.clone(), false).expect("open");
+        let (a0, _) = svc
+            .create_vault("alice", "StrongPass123!", "main")
+            .expect("create vault");
+        let (_, a1) = svc.create_vault_account().expect("create #1");
+        let _ = svc.switch_vault_account(0).expect("switch back to 0");
+        let ik0 = a0.identity_key.to_ascii_lowercase();
+
+        // Duplicate legacy/activity keys must be deduplicated within a single lookup.
+        let (_mk, legacy_keys, act_keys, _ck) =
+            AppServices::claimed_handle_durable_keys("main", 0, &ik0, &ik0);
+        let unique_act: HashSet<&String> = act_keys.iter().collect();
+        assert_eq!(unique_act.len(), act_keys.len(), "activity keys must be unique");
+        let unique_legacy: HashSet<&str> = legacy_keys.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(unique_legacy.len(), legacy_keys.len(), "legacy keys must be unique");
+
+        // Seed handle for account 0 and verify repeated reads hit the cache.
+        let multi0 = format!("handcash.brc169.claimedHandles.v1:wallet:main:0:{ik0}");
+        svc.durable.set(
+            &multi0,
+            &serde_json::json!([{
+                "handle": "alice",
+                "display": "@alice@handcash.io",
+                "identityKey": ik0,
+                "claimedAt": 1000
+            }])
+            .to_string(),
+            false,
+        );
+        svc.invalidate_claimed_handles_cache();
+        svc.claimed_handles_computes.store(0, Ordering::Relaxed);
+
+        let h1 = svc.claimed_handles_for("main", 0, &a0.identity_key);
+        assert_eq!(h1.len(), 1);
+        assert_eq!(h1[0].handle, "alice");
+        assert_eq!(svc.claimed_handles_computes.load(Ordering::Relaxed), 1);
+
+        // Repeated calls must hit the cache without recomputing.
+        let h2 = svc.claimed_handles_for("main", 0, &a0.identity_key);
+        let h3 = svc.claimed_handles_for("main", 0, &a0.identity_key);
+        assert_eq!(h2, h1);
+        assert_eq!(h3, h1);
+        assert_eq!(svc.claimed_handles_computes.load(Ordering::Relaxed), 1);
+
+        // Different (chain, account_index, identity_key) entries must never collide.
+        assert!(svc.claimed_handles_for("main", 1, &a1.identity_key).is_empty());
+        assert!(svc.claimed_handles_for("test", 0, &a0.identity_key).is_empty());
+        assert!(svc.claimed_handles_for("main", 1, &a0.identity_key).is_empty());
+        assert_eq!(svc.claimed_handles_computes.load(Ordering::Relaxed), 4);
+
+        // Caching for account 0 remains warm after querying other keys.
+        let h4 = svc.claimed_handles_for("main", 0, &a0.identity_key);
+        assert_eq!(h4[0].handle, "alice");
+        assert_eq!(svc.claimed_handles_computes.load(Ordering::Relaxed), 4);
+
+        // Durable write adding a second handle invalidates via file_fingerprint.
+        svc.durable.set(
+            &multi0,
+            &serde_json::json!([
+                {
+                    "handle": "bobby",
+                    "display": "@bobby@handcash.io",
+                    "identityKey": ik0,
+                    "claimedAt": 2000
+                },
+                {
+                    "handle": "alice",
+                    "display": "@alice@handcash.io",
+                    "identityKey": ik0,
+                    "claimedAt": 1000
+                }
+            ])
+            .to_string(),
+            false,
+        );
+        let h5 = svc.claimed_handles_for("main", 0, &a0.identity_key);
+        assert_eq!(h5.iter().map(|h| h.handle.as_str()).collect::<Vec<_>>(), vec!["bobby", "alice"]);
+        assert_eq!(svc.claimed_handles_computes.load(Ordering::Relaxed), 5);
+
+        // record_app_activity with handle-ipt:* row invalidates and surfaces the IPT handle.
+        svc.record_app_activity(
+            &a0,
+            serde_json::json!({
+                "id": "handle-ipt:abc_0",
+                "at": 3000,
+                "item": { "name": "$carol 3D Handle IPT", "origin": "abc_0", "outpoint": "abc_0" }
+            }),
+        );
+        let h6 = svc.claimed_handles_for("main", 0, &a0.identity_key);
+        assert_eq!(h6[0].handle, "carol");
+        assert_eq!(svc.claimed_handles_computes.load(Ordering::Relaxed), 6);
+
+        // Same-length overwrite with explicit invalidation refreshes cleanly.
+        svc.durable.set(
+            &multi0,
+            &serde_json::json!([{
+                "handle": "diana",
+                "display": "@diana@handcash.io",
+                "identityKey": ik0,
+                "claimedAt": 4000
+            }])
+            .to_string(),
+            false,
+        );
+        svc.invalidate_claimed_handles_cache();
+        let h7 = svc.claimed_handles_for("main", 0, &a0.identity_key);
+        assert_eq!(h7[0].handle, "diana");
+        assert_eq!(svc.claimed_handles_computes.load(Ordering::Relaxed), 7);
+
+        // notify_snapshot_changed invalidates the cache.
+        svc.notify_snapshot_changed();
+        let _ = svc.claimed_handles_for("main", 0, &a0.identity_key);
+        assert_eq!(svc.claimed_handles_computes.load(Ordering::Relaxed), 8);
+
+        // Account switch updates active_engine and never serves stale account handles.
+        let _ = svc.switch_vault_account(1).expect("switch to 1");
+        assert!(svc.claimed_handles_for("main", 1, &a1.identity_key).is_empty());
+        assert!(svc.claimed_handles_cache.lock().unwrap().contains_key(&("main".to_string(), 1, a1.identity_key.clone())));
+
+        // Lock clears the cache.
+        svc.lock();
+        assert!(svc.claimed_handles_cache.lock().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn public_identities_view_caches_bap_id_outside_session_lock_and_invalidates() {
+        use std::sync::atomic::Ordering;
+        let tmp = std::env::temp_dir().join(format!("hc-pubid-cache-{}", now_ms()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let svc = AppServices::open_in(tmp.clone(), false).expect("open");
+        let (a0, _) = svc
+            .create_vault("alice", "StrongPass123!", "main")
+            .expect("create vault");
+        let (_, a1) = svc.create_vault_account().expect("create #1");
+        let _ = svc.switch_vault_account(0).expect("switch back to 0");
+
+        let expected_bap0 = {
+            let guard = svc.session.lock().unwrap();
+            bap_id_for_deriver(&guard.as_ref().unwrap().deriver).expect("bap0")
+        };
+        svc.owner_bap_id_computes.store(0, Ordering::Relaxed);
+        svc.public_identities_view_computes.store(0, Ordering::Relaxed);
+
+        let v1 = svc.list_public_identities_view(&a0);
+        assert_eq!(v1.rows[0].bap_id, expected_bap0);
+        assert!(svc.session.try_lock().is_ok(), "session lock must be released");
+        assert_eq!(svc.owner_bap_id_computes.load(Ordering::Relaxed), 1);
+        assert_eq!(svc.public_identities_view_computes.load(Ordering::Relaxed), 1);
+
+        // Repeated calls hit both owner_bap_id and view caches.
+        let v2 = svc.list_public_identities_view(&a0);
+        assert_eq!(v2, v1);
+        assert_eq!(svc.owner_bap_id_computes.load(Ordering::Relaxed), 1);
+        assert_eq!(svc.public_identities_view_computes.load(Ordering::Relaxed), 1);
+
+        // Querying inactive account 1 must NOT leak account 0's derived BAP ID or collide.
+        let v_other = svc.list_public_identities_view(&a1);
+        assert_ne!(v_other.rows[0].bap_id, expected_bap0);
+        let v_test = svc.list_public_identities_view(&SessionSummary {
+            chain: "test".to_string(),
+            ..a0.clone()
+        });
+        assert_eq!(v_test.rows[0].bap_id, expected_bap0);
+        assert_eq!(svc.owner_bap_id_computes.load(Ordering::Relaxed), 1);
+        assert_eq!(svc.public_identities_view_computes.load(Ordering::Relaxed), 3);
+
+        // Save profile, toggle signs_issuance, select, and present invalidate view
+        // while keeping owner_bap_id cached.
+        svc.save_public_identity_profile(&a0, &a0.identity_key, "Alice Studio", "Bio", None)
+            .expect("save profile");
+        let v3 = svc.list_public_identities_view(&a0);
+        assert_eq!(v3.rows[0].name.as_deref(), Some("Alice Studio"));
+        assert_eq!(svc.owner_bap_id_computes.load(Ordering::Relaxed), 1);
+        assert_eq!(svc.public_identities_view_computes.load(Ordering::Relaxed), 4);
+
+        svc.set_signs_issuance(&a0, false).expect("set unsigned");
+        let v4 = svc.list_public_identities_view(&a0);
+        assert!(!v4.signs_issuance);
+        assert_eq!(svc.owner_bap_id_computes.load(Ordering::Relaxed), 1);
+        assert_eq!(svc.public_identities_view_computes.load(Ordering::Relaxed), 5);
+
+        let fake_ik = "02".to_string() + &"ab".repeat(32);
+        svc.select_public_identity_issuer(&a0, &fake_ik).expect("select");
+        assert_eq!(svc.list_public_identities_view(&a0).selected_issuer, fake_ik);
+        svc.present_public_identity(&a0, &a0.identity_key).expect("present");
+        assert_eq!(
+            svc.list_public_identities_view(&a0).presented_key.as_deref(),
+            Some(a0.identity_key.to_ascii_lowercase().as_str())
+        );
+        assert_eq!(svc.owner_bap_id_computes.load(Ordering::Relaxed), 1);
+
+        // Switching to account 1 derives account 1's distinct BAP ID.
+        let _ = svc.switch_vault_account(1).expect("switch to 1");
+        let expected_bap1 = {
+            let guard = svc.session.lock().unwrap();
+            bap_id_for_deriver(&guard.as_ref().unwrap().deriver).expect("bap1")
+        };
+        assert_ne!(expected_bap1, expected_bap0);
+        let v_a1 = svc.list_public_identities_view(&a1);
+        assert_eq!(v_a1.rows[0].bap_id, expected_bap1);
+        assert_eq!(svc.owner_bap_id_computes.load(Ordering::Relaxed), 2);
+
+        // Lock clears both caches.
+        svc.lock();
+        assert!(svc.owner_bap_id_cache.lock().unwrap().is_empty());
+        assert!(svc.public_identities_view_cache.lock().unwrap().is_empty());
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }
