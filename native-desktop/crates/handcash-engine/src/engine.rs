@@ -304,17 +304,30 @@ impl WalletEngine {
         };
         let background = spawn_background_runtime(self.rt.handle(), bg_ctx);
 
-        let old = {
-            let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
-            active.replace(ActiveRuntime {
-                account_id: trimmed.to_string(),
-                generation,
-                store,
-                holding,
-                active_keys,
-                background,
-            })
+        let (old, stale) = {
+            let current_gen = self.generation_seq.lock().unwrap_or_else(|e| e.into_inner());
+            if *current_gen != generation {
+                (None, Some((*current_gen, background)))
+            } else {
+                let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+                (active.replace(ActiveRuntime {
+                    account_id: trimmed.to_string(),
+                    generation,
+                    store: Arc::clone(&store),
+                    holding,
+                    active_keys,
+                    background,
+                }), None)
+            }
         };
+        if let Some((expected, stale_bg)) = stale {
+            stale_bg.stop();
+            self.rt.handle().spawn_blocking(move || drop((store, stale_bg)));
+            return Err(EngineError::StaleGeneration {
+                expected,
+                got: generation,
+            });
+        }
         if let Some(old) = old {
             // Cancel background tasks immediately, then drop the previous AccountStore
             // off the calling thread so closing a large SQLite WAL never stalls switching.
@@ -557,12 +570,16 @@ impl WalletEngine {
 
     /// Lock / deactivate the current account runtime and cancel all background tasks.
     pub fn lock(&self) {
-        let mut gen = self.generation_seq.lock().unwrap_or_else(|e| e.into_inner());
-        *gen = gen.saturating_add(1);
+        let next_gen = {
+            let mut gen = self.generation_seq.lock().unwrap_or_else(|e| e.into_inner());
+            *gen = gen.saturating_add(1);
+            *gen
+        };
         let old = {
             let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
             active.take()
         };
+        self.projector.clear_for_generation(next_gen);
         if let Some(old) = old {
             old.background.stop();
             self.rt.handle().spawn_blocking(move || drop(old));

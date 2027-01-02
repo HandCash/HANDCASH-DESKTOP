@@ -533,7 +533,10 @@ fn with_persistent_arboard<T>(
             arboard::Clipboard::new().map_err(|e| format!("Clipboard unavailable: {e}"))?,
         );
     }
-    match f(guard.as_mut().expect("initialized clipboard")) {
+    let Some(clipboard) = guard.as_mut() else {
+        return Err("Clipboard unavailable".to_string());
+    };
+    match f(clipboard) {
         Ok(v) => Ok(v),
         Err(_) => {
             let mut fresh =

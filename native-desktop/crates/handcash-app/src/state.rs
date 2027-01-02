@@ -9815,7 +9815,7 @@ impl AppServices {
             MarketCoin::Ltc | MarketCoin::Btc | MarketCoin::Bch | MarketCoin::Doge
         ) {
             let live_fee = crate::coin_tx::CoinChainClient::new().ok().map(|client| {
-                let rate = self.engine.runtime_handle().block_on(client.fee_rate(coin));
+                let rate = self.engine.block_on(client.fee_rate(coin));
                 // Estimate a 1-input, 2-output transaction (with change output).
                 ((148 + 2 * 34 + 10) as f64 * rate).ceil() as u64
             });
@@ -9844,7 +9844,7 @@ impl AppServices {
         }
         let _ = self.preview_coin_send(coin, recipient, units)?;
         if coin == MarketCoin::ArcUsd {
-            let res = self.engine.runtime_handle().block_on(
+            let res = self.engine.block_on(
                 crate::arc_usd::send_arc_usd_async(self, recipient, units as u128, None, None),
             )?;
             return Ok(format!(
@@ -9854,7 +9854,7 @@ impl AppServices {
                 res.txid
             ));
         }
-        let res = self.engine.runtime_handle().block_on(
+        let res = self.engine.block_on(
             crate::coin_wallet::send_coin_payment_async(
                 self, coin, recipient, units, None, None, None, None,
             ),
@@ -9881,7 +9881,7 @@ impl AppServices {
             locking_script: script.clone(),
         };
         if let Some(summary) = self.current_session_summary() {
-            if let Ok(rows) = self.engine.runtime_handle().block_on(
+            if let Ok(rows) = self.engine.block_on(
                 self.engine.list_utxos_by_basket(
                     &summary.account_id,
                     summary.generation,

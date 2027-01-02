@@ -132,7 +132,21 @@ impl ViewProjector {
         });
     }
 
+    /// Discard any queued patch from earlier generations and prevent them from re-dirtying
+    /// the projector after an account switch or `lock()`.
+    pub fn clear_for_generation(&self, generation: u64) {
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if generation >= state.generation {
+            state.account_id.clear();
+            state.generation = generation;
+            state.dirty = DirtySlices::default();
+            state.balance = None;
+        }
+    }
+
     /// Mark slices dirty for `(account_id, generation)`. Coalesces bursts into one push.
+    /// Ignores stale generations so in-flight background tasks from a previous account
+    /// or before `lock()` can never rewind the projector or leak stale balances.
     pub fn mark_dirty(
         &self,
         account_id: &str,
@@ -145,6 +159,9 @@ impl ViewProjector {
         }
         {
             let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if generation < state.generation {
+                return;
+            }
             if state.account_id != account_id || state.generation != generation {
                 state.account_id = account_id.to_string();
                 state.generation = generation;
@@ -194,5 +211,34 @@ mod tests {
         assert!(patches[0].dirty.balance);
         assert!(patches[0].dirty.items);
         assert_eq!(patches[0].generation, 1);
+    }
+
+    #[tokio::test]
+    async fn ignores_stale_generation_and_clears_on_lock() {
+        let projector = ViewProjector::new();
+        let received = Arc::new(Mutex::new(Vec::<EngineViewPatch>::new()));
+        let rec_clone = Arc::clone(&received);
+        projector.set_push_handler(move |p| {
+            rec_clone.lock().unwrap().push(p);
+        });
+        projector.spawn_flusher(&tokio::runtime::Handle::current());
+
+        projector.mark_dirty("acct-2", 2, DirtySlices::all(), None);
+        // Stale generation 1 must not rewind generation 2 or replace acct-2.
+        projector.mark_dirty("acct-1", 1, DirtySlices::all(), None);
+        // Advancing/clearing for lock(3) must drop queued acct-2 patch.
+        projector.clear_for_generation(3);
+        // Stale generation 2 arriving after lock(3) must also be dropped.
+        projector.mark_dirty("acct-2", 2, DirtySlices::all(), None);
+
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(received.lock().unwrap().is_empty());
+
+        projector.mark_dirty("acct-3", 4, DirtySlices { balance: true, ..DirtySlices::default() }, None);
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let patches = received.lock().unwrap();
+        assert_eq!(patches.len(), 1);
+        assert_eq!(patches[0].account_id, "acct-3");
+        assert_eq!(patches[0].generation, 4);
     }
 }

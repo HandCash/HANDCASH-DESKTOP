@@ -409,14 +409,14 @@ impl Brc100Bridge {
 
     #[cfg(test)]
     fn set_request_deadline_override(&self, deadline: Option<Duration>) {
-        *self.request_deadline_override.lock().unwrap() = deadline;
+        *self.request_deadline_override.lock().unwrap_or_else(|e| e.into_inner()) = deadline;
     }
 
     pub fn set_push_handler<F>(&self, f: F)
     where
         F: Fn(&str, Value) + Send + Sync + 'static,
     {
-        *self.push.lock().unwrap() = Some(Arc::new(f));
+        *self.push.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(f));
     }
 
     /// Install an in-process Rust BRC-100 request handler (used by the pure-Rust
@@ -425,7 +425,7 @@ impl Brc100Bridge {
     where
         F: Fn(&str, &str, &HashMap<String, String>, &str) -> BridgeReply + Send + Sync + 'static,
     {
-        *self.direct_handler.lock().unwrap() = Some(Arc::new(f));
+        *self.direct_handler.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(f));
     }
 
     /// Install an in-process Rust LAN device-peer request handler (`/handcash-device/v1/*`)
@@ -434,7 +434,7 @@ impl Brc100Bridge {
     where
         F: Fn(&str, &str, &HashMap<String, String>, &str) -> BridgeReply + Send + Sync + 'static,
     {
-        *self.direct_device_peer_handler.lock().unwrap() = Some(Arc::new(f));
+        *self.direct_device_peer_handler.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(f));
     }
 
     /// Update the active internal account context for BRC-185 Section 6 epoch invalidation.
@@ -459,13 +459,13 @@ impl Brc100Bridge {
     }
 
     fn emit(&self, channel: &str, payload: Value) {
-        if let Some(cb) = self.push.lock().unwrap().clone() {
+        if let Some(cb) = self.push.lock().unwrap_or_else(|e| e.into_inner()).clone() {
             cb(channel, payload);
         }
     }
 
     pub fn status_snapshot(&self) -> Value {
-        let s = self.status.lock().unwrap();
+        let s = self.status.lock().unwrap_or_else(|e| e.into_inner());
         json!({
             "online": s.online,
             "httpUrl": s.http_url,
@@ -480,23 +480,23 @@ impl Brc100Bridge {
     /// Configure the port used when the on-demand LAN device-peer listener binds
     /// (defaults to `DEVICE_PEER_PORT` = 3340; pass `0` for an ephemeral OS port in tests).
     pub fn set_device_peer_port(&self, port: u16) {
-        *self.device_peer_port.lock().unwrap() = port;
-        let mut s = self.status.lock().unwrap();
+        *self.device_peer_port.lock().unwrap_or_else(|e| e.into_inner()) = port;
+        let mut s = self.status.lock().unwrap_or_else(|e| e.into_inner());
         if !s.device_peer_online {
             s.device_peer_port = port;
         }
     }
 
     pub fn is_device_peer_online(&self) -> bool {
-        self.status.lock().unwrap().device_peer_online
+        self.status.lock().unwrap_or_else(|e| e.into_inner()).device_peer_online
     }
 
     pub fn device_peer_lan_urls(&self) -> Vec<String> {
-        self.status.lock().unwrap().device_peer_lan_urls.clone()
+        self.status.lock().unwrap_or_else(|e| e.into_inner()).device_peer_lan_urls.clone()
     }
 
     pub fn device_peer_bound_port(&self) -> u16 {
-        self.status.lock().unwrap().device_peer_port
+        self.status.lock().unwrap_or_else(|e| e.into_inner()).device_peer_port
     }
 
     /// Bind the LAN device-peer listener (`0.0.0.0:3340`, or the configured port)
@@ -505,10 +505,10 @@ impl Brc100Bridge {
     /// shuts the listener down immediately.
     pub fn acquire_device_peer_lease(self: &Arc<Self>) -> DevicePeerLease {
         let should_emit = {
-            let mut dp = self.device_peer.lock().unwrap();
+            let mut dp = self.device_peer.lock().unwrap_or_else(|e| e.into_inner());
             dp.active_leases += 1;
             if dp.listener.is_none() {
-                let target_port = *self.device_peer_port.lock().unwrap();
+                let target_port = *self.device_peer_port.lock().unwrap_or_else(|e| e.into_inner());
                 match TcpListener::bind(("0.0.0.0", target_port)) {
                     Ok(listener) => {
                         let bound_addr = listener.local_addr().ok();
@@ -532,7 +532,7 @@ impl Brc100Bridge {
                                 urls.len()
                             ),
                         );
-                        let mut s = self.status.lock().unwrap();
+                        let mut s = self.status.lock().unwrap_or_else(|e| e.into_inner());
                         s.device_peer_port = bound_port;
                         s.device_peer_lan_urls = urls;
                         s.device_peer_online = true;
@@ -544,7 +544,7 @@ impl Brc100Bridge {
                             "device-peer",
                             &format!("Device peer server failed: {e}"),
                         );
-                        let mut s = self.status.lock().unwrap();
+                        let mut s = self.status.lock().unwrap_or_else(|e| e.into_inner());
                         s.device_peer_port = target_port;
                         s.device_peer_lan_urls.clear();
                         s.device_peer_online = false;
@@ -566,7 +566,7 @@ impl Brc100Bridge {
 
     fn release_device_peer_lease(&self) {
         let stopped = {
-            let mut dp = self.device_peer.lock().unwrap();
+            let mut dp = self.device_peer.lock().unwrap_or_else(|e| e.into_inner());
             dp.active_leases = dp.active_leases.saturating_sub(1);
             if dp.active_leases == 0 {
                 if let Some(peer) = dp.listener.take() {
@@ -598,14 +598,14 @@ impl Brc100Bridge {
         if let Some(handle) = peer.thread {
             let _ = handle.join();
         }
-        let mut pending = self.pending_peer.lock().unwrap();
+        let mut pending = self.pending_peer.lock().unwrap_or_else(|e| e.into_inner());
         for (_, tx) in pending.drain() {
             let _ = tx.send(Err("DEVICE_PEER_SHUTDOWN".into()));
         }
         drop(pending);
-        let configured_port = *self.device_peer_port.lock().unwrap();
+        let configured_port = *self.device_peer_port.lock().unwrap_or_else(|e| e.into_inner());
         {
-            let mut s = self.status.lock().unwrap();
+            let mut s = self.status.lock().unwrap_or_else(|e| e.into_inner());
             s.device_peer_online = false;
             s.device_peer_port = configured_port;
             s.device_peer_lan_urls.clear();
@@ -615,7 +615,7 @@ impl Brc100Bridge {
     }
 
     pub fn mark_renderer_ready(&self) {
-        let mut ready = self.renderer_ready.lock().unwrap();
+        let mut ready = self.renderer_ready.lock().unwrap_or_else(|e| e.into_inner());
         let was_ready = *ready;
         *ready = true;
         self.renderer_ready_cv.notify_all();
@@ -645,7 +645,7 @@ impl Brc100Bridge {
         };
         let reply = BridgeReply { status, body };
         self.spend_ledger.settle(request_id, reply.clone());
-        let pending = self.pending_brc100.lock().unwrap().remove(&request_id);
+        let pending = self.pending_brc100.lock().unwrap_or_else(|e| e.into_inner()).remove(&request_id);
         match pending {
             Some(entry) => {
                 let _ = entry.tx.send(Ok(reply));
@@ -676,7 +676,7 @@ impl Brc100Bridge {
             Some(other) if !other.is_null() => other.to_string(),
             _ => String::new(),
         };
-        if let Some(tx) = self.pending_peer.lock().unwrap().remove(&request_id) {
+        if let Some(tx) = self.pending_peer.lock().unwrap_or_else(|e| e.into_inner()).remove(&request_id) {
             let _ = tx.send(Ok(BridgeReply { status, body }));
         }
     }
@@ -693,7 +693,7 @@ impl Brc100Bridge {
         bind_ipv6: bool,
     ) {
         {
-            if self.servers.lock().unwrap().is_some() {
+            if self.servers.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
                 return;
             }
         }
@@ -705,7 +705,7 @@ impl Brc100Bridge {
             Err(e) => {
                 let msg = format!("TLS certificate error: {e}");
                 self.log.append("error", "brc100", &msg);
-                let mut s = self.status.lock().unwrap();
+                let mut s = self.status.lock().unwrap_or_else(|e| e.into_inner());
                 s.online = false;
                 s.error = Some(msg);
                 drop(s);
@@ -724,7 +724,7 @@ impl Brc100Bridge {
                         format!("BRC-100 HTTPS bind failed: {e}")
                     };
                     self.log.append("error", "brc100", &msg);
-                    let mut s = self.status.lock().unwrap();
+                    let mut s = self.status.lock().unwrap_or_else(|e| e.into_inner());
                     s.online = false;
                     s.error = Some(msg);
                     drop(s);
@@ -743,7 +743,7 @@ impl Brc100Bridge {
                         format!("BRC-100 HTTP bind failed: {e}")
                     };
                     self.log.append("error", "brc100", &msg);
-                    let mut s = self.status.lock().unwrap();
+                    let mut s = self.status.lock().unwrap_or_else(|e| e.into_inner());
                     s.online = false;
                     s.error = Some(msg);
                     drop(s);
@@ -755,7 +755,7 @@ impl Brc100Bridge {
         let https_has_ipv6 = https_v6.is_some();
         let http_has_ipv6 = http_v6.is_some();
         {
-            let mut ep = self.bound_endpoints.lock().unwrap();
+            let mut ep = self.bound_endpoints.lock().unwrap_or_else(|e| e.into_inner());
             ep.http_port = actual_http_port;
             ep.http_has_ipv6 = http_has_ipv6;
             ep.https_port = actual_https_port;
@@ -795,7 +795,7 @@ impl Brc100Bridge {
 
         // Record the configured LAN device-peer port; 0.0.0.0:<port> is bound only on demand
         // while a scan-login or LAN device-pairing session holds a DevicePeerLease.
-        *self.device_peer_port.lock().unwrap() = peer_port;
+        *self.device_peer_port.lock().unwrap_or_else(|e| e.into_inner()) = peer_port;
 
         // Spawn a lightweight wake-from-sleep watchdog: when the OS suspends and resumes
         // (wall-clock jump > 15s relative to the 5s poll cadence), probe the loopback HTTP
@@ -856,14 +856,14 @@ impl Brc100Bridge {
             }
         }
 
-        *self.servers.lock().unwrap() = Some(RunningServers {
+        *self.servers.lock().unwrap_or_else(|e| e.into_inner()) = Some(RunningServers {
             running,
             addrs,
             threads,
         });
 
         {
-            let mut s = self.status.lock().unwrap();
+            let mut s = self.status.lock().unwrap_or_else(|e| e.into_inner());
             s.online = true;
             s.http_url = format!("http://127.0.0.1:{actual_http_port}");
             s.https_url = format!("https://127.0.0.1:{actual_https_port}");
@@ -878,7 +878,7 @@ impl Brc100Bridge {
 
     /// Probe the currently bound loopback HTTP listener with a short TCP connect.
     pub fn probe_loopback_http(&self) -> bool {
-        let port = self.bound_endpoints.lock().unwrap().http_port;
+        let port = self.bound_endpoints.lock().unwrap_or_else(|e| e.into_inner()).http_port;
         if port == 0 {
             return false;
         }
@@ -906,7 +906,7 @@ impl Brc100Bridge {
         self.prompt_open.store(false, Ordering::Relaxed);
         self.brc185.clear_all_bindings();
         self.fail_all_pending("WALLET_BRIDGE_UNAVAILABLE: HTTP server shutting down");
-        if let Some(srv) = self.servers.lock().unwrap().take() {
+        if let Some(srv) = self.servers.lock().unwrap_or_else(|e| e.into_inner()).take() {
             srv.running.store(false, Ordering::Relaxed);
             for addr in &srv.addrs {
                 let wake = match addr.ip() {
@@ -922,17 +922,17 @@ impl Brc100Bridge {
             }
         }
         {
-            *self.bound_endpoints.lock().unwrap() = BoundEndpoints::default();
+            *self.bound_endpoints.lock().unwrap_or_else(|e| e.into_inner()) = BoundEndpoints::default();
         }
         {
-            let mut dp = self.device_peer.lock().unwrap();
+            let mut dp = self.device_peer.lock().unwrap_or_else(|e| e.into_inner());
             dp.active_leases = 0;
             if let Some(peer) = dp.listener.take() {
                 self.stop_device_peer_locked(peer);
             }
         }
         {
-            let mut s = self.status.lock().unwrap();
+            let mut s = self.status.lock().unwrap_or_else(|e| e.into_inner());
             s.online = false;
             s.device_peer_online = false;
             s.device_peer_lan_urls.clear();
@@ -947,7 +947,7 @@ impl Brc100Bridge {
             ),
             "",
         ));
-        let mut brc = self.pending_brc100.lock().unwrap();
+        let mut brc = self.pending_brc100.lock().unwrap_or_else(|e| e.into_inner());
         for (_, entry) in brc.drain() {
             let msg = if is_spend_method_path(&entry.path) {
                 format!(
@@ -959,14 +959,14 @@ impl Brc100Bridge {
             };
             let _ = entry.tx.send(Err(msg));
         }
-        let mut peer = self.pending_peer.lock().unwrap();
+        let mut peer = self.pending_peer.lock().unwrap_or_else(|e| e.into_inner());
         for (_, tx) in peer.drain() {
             let _ = tx.send(Err("DEVICE_PEER_SHUTDOWN".into()));
         }
     }
 
     fn wait_renderer_ready(&self) -> Result<(), String> {
-        let mut ready = self.renderer_ready.lock().unwrap();
+        let mut ready = self.renderer_ready.lock().unwrap_or_else(|e| e.into_inner());
         if *ready {
             return Ok(());
         }
@@ -1392,7 +1392,7 @@ impl Brc100Bridge {
         responding_port: u16,
         responding_https: bool,
     ) -> WalletDescriptor {
-        let ep = self.bound_endpoints.lock().unwrap().clone();
+        let ep = self.bound_endpoints.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let mut endpoints = Vec::new();
         if ep.http_port != 0 {
             let host = if !responding_https {
@@ -1846,7 +1846,7 @@ impl Brc100Bridge {
             }
         }
 
-        if let Some(handler) = self.direct_handler.lock().unwrap().clone() {
+        if let Some(handler) = self.direct_handler.lock().unwrap_or_else(|e| e.into_inner()).clone() {
             let reply = handler(&req.method, &req.path, &req.headers, &body_str);
             self.spend_ledger.settle(request_id, reply.clone());
             self.spend_ledger.done(request_id);
@@ -1873,7 +1873,7 @@ impl Brc100Bridge {
         }
 
         let (tx, rx) = mpsc::channel();
-        self.pending_brc100.lock().unwrap().insert(
+        self.pending_brc100.lock().unwrap_or_else(|e| e.into_inner()).insert(
             request_id,
             PendingBrc100 {
                 tx,
@@ -1912,7 +1912,7 @@ impl Brc100Bridge {
             .lock()
             .unwrap()
             .unwrap_or_else(|| Duration::from_millis(bridge_deadline_ms(&req.path)));
-        let max_prompt_wait = *self.max_prompt_wait.lock().unwrap();
+        let max_prompt_wait = *self.max_prompt_wait.lock().unwrap_or_else(|e| e.into_inner());
         let started = Instant::now();
         let max_total_deadline = base_deadline.saturating_add(max_prompt_wait);
         let mut held_for_prompt = false;
@@ -1925,7 +1925,7 @@ impl Brc100Bridge {
                 base_deadline
             };
             let Some(remaining) = effective_limit.checked_sub(elapsed) else {
-                self.pending_brc100.lock().unwrap().remove(&request_id);
+                self.pending_brc100.lock().unwrap_or_else(|e| e.into_inner()).remove(&request_id);
                 self.spend_ledger.orphan(request_id);
                 let reason = if held_for_prompt {
                     "WALLET_BRIDGE_PROMPT_TIMEOUT"
@@ -1961,7 +1961,7 @@ impl Brc100Bridge {
                                 continue;
                             }
                         }
-                        self.pending_brc100.lock().unwrap().remove(&request_id);
+                        self.pending_brc100.lock().unwrap_or_else(|e| e.into_inner()).remove(&request_id);
                         self.spend_ledger.orphan(request_id);
                         let reason = if held_for_prompt {
                             "WALLET_BRIDGE_PROMPT_TIMEOUT"
@@ -1976,7 +1976,7 @@ impl Brc100Bridge {
                     }
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    self.pending_brc100.lock().unwrap().remove(&request_id);
+                    self.pending_brc100.lock().unwrap_or_else(|e| e.into_inner()).remove(&request_id);
                     self.spend_ledger.orphan(request_id);
                     break Err("WALLET_BRIDGE_UNAVAILABLE: bridge channel closed".into());
                 }
@@ -2075,7 +2075,7 @@ impl Brc100Bridge {
             return;
         }
 
-        let direct_peer = self.direct_device_peer_handler.lock().unwrap().clone();
+        let direct_peer = self.direct_device_peer_handler.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if let Some(handler) = direct_peer {
             let body_str = String::from_utf8_lossy(&req.body).into_owned();
             let reply = handler(&req.method, &req.path, &req.headers, &body_str);
@@ -2103,7 +2103,7 @@ impl Brc100Bridge {
 
         let request_id = self.next_peer_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel();
-        self.pending_peer.lock().unwrap().insert(request_id, tx);
+        self.pending_peer.lock().unwrap_or_else(|e| e.into_inner()).insert(request_id, tx);
 
         let headers_val: serde_json::Map<String, Value> = req
             .headers
@@ -2154,7 +2154,7 @@ impl Brc100Bridge {
                 );
             }
             Err(_) => {
-                self.pending_peer.lock().unwrap().remove(&request_id);
+                self.pending_peer.lock().unwrap_or_else(|e| e.into_inner()).remove(&request_id);
                 let body = json!({
                     "status": "error",
                     "code": "DEVICE_PEER_UNAVAILABLE",
