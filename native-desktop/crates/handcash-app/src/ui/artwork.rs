@@ -9,17 +9,19 @@ mod loader {
     use base64::Engine;
     use std::{
         collections::HashMap,
-        sync::{
-            atomic::{AtomicU64, Ordering},
-            Arc, Mutex, OnceLock,
-        },
+        hash::Hash,
+        sync::{Arc, Mutex, OnceLock},
     };
     const MAX_ENCODED: usize = 2 * 1024 * 1024;
-    const INLINE_AVATAR_SYNC_MAX_BYTES: usize = 128 * 1024;
+    pub const INLINE_AVATAR_SYNC_MAX_BYTES: usize = 64 * 1024;
     const CACHE_BYTES: usize = 64 * 1024 * 1024;
     const MAX_PREWARMED_BYTES: usize = 16 * 1024 * 1024;
     /// Full SHA-256 content digest + max_dim (`HC-S48-02`).
     type CacheKey = ([u8; 32], u32);
+    #[cfg(test)]
+    std::thread_local! {
+        pub static HASH_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
     #[derive(Clone)]
     pub struct DecodedArtwork {
         pub pixels: ImagePixels,
@@ -30,94 +32,272 @@ mod loader {
         rgba.chunks_exact(4).any(|px| px[3] < 255)
     }
 
-    struct CacheState {
-        entries: HashMap<CacheKey, (u64, usize, DecodedArtwork)>,
+    struct LruNode<K, V> {
+        key: K,
+        value: V,
+        prev: Option<usize>, // toward MRU (head)
+        next: Option<usize>, // toward LRU (tail)
+    }
+
+    struct LruMap<K, V> {
+        index: HashMap<K, usize>,
+        nodes: Vec<Option<LruNode<K, V>>>,
+        free: Vec<usize>,
+        head: Option<usize>, // MRU
+        tail: Option<usize>, // LRU
+    }
+
+    impl<K: Copy + Eq + Hash, V> LruMap<K, V> {
+        fn new() -> Self {
+            Self {
+                index: HashMap::new(),
+                nodes: Vec::new(),
+                free: Vec::new(),
+                head: None,
+                tail: None,
+            }
+        }
+
+        fn len(&self) -> usize {
+            self.index.len()
+        }
+
+        fn contains_key(&self, key: &K) -> bool {
+            self.index.contains_key(key)
+        }
+
+        fn unlink(&mut self, idx: usize) {
+            let (prev, next) = {
+                let Some(node) = self.nodes[idx].as_ref() else {
+                    return;
+                };
+                (node.prev, node.next)
+            };
+            match prev {
+                Some(p) => {
+                    if let Some(node) = self.nodes[p].as_mut() {
+                        node.next = next;
+                    }
+                }
+                None => self.head = next,
+            }
+            match next {
+                Some(n) => {
+                    if let Some(node) = self.nodes[n].as_mut() {
+                        node.prev = prev;
+                    }
+                }
+                None => self.tail = prev,
+            }
+        }
+
+        fn push_front(&mut self, idx: usize) {
+            let old_head = self.head;
+            if let Some(node) = self.nodes[idx].as_mut() {
+                node.prev = None;
+                node.next = old_head;
+            }
+            match old_head {
+                Some(h) => {
+                    if let Some(node) = self.nodes[h].as_mut() {
+                        node.prev = Some(idx);
+                    }
+                }
+                None => self.tail = Some(idx),
+            }
+            self.head = Some(idx);
+        }
+
+        fn move_to_front(&mut self, idx: usize) {
+            if self.head == Some(idx) {
+                return;
+            }
+            self.unlink(idx);
+            self.push_front(idx);
+        }
+
+        fn peek(&self, key: &K) -> Option<&V> {
+            let idx = *self.index.get(key)?;
+            self.nodes[idx].as_ref().map(|node| &node.value)
+        }
+
+        fn get_mut(&mut self, key: &K) -> Option<&mut V> {
+            let idx = *self.index.get(key)?;
+            self.move_to_front(idx);
+            self.nodes[idx].as_mut().map(|node| &mut node.value)
+        }
+
+        fn insert(&mut self, key: K, value: V) -> Option<V> {
+            if let Some(&idx) = self.index.get(&key) {
+                let old = self.nodes[idx]
+                    .as_mut()
+                    .map(|node| std::mem::replace(&mut node.value, value));
+                self.move_to_front(idx);
+                return old;
+            }
+            let node = LruNode {
+                key,
+                value,
+                prev: None,
+                next: None,
+            };
+            let idx = if let Some(slot) = self.free.pop() {
+                self.nodes[slot] = Some(node);
+                slot
+            } else {
+                let slot = self.nodes.len();
+                self.nodes.push(Some(node));
+                slot
+            };
+            self.index.insert(key, idx);
+            self.push_front(idx);
+            None
+        }
+
+        fn remove(&mut self, key: &K) -> Option<V> {
+            let idx = self.index.remove(key)?;
+            self.unlink(idx);
+            let node = self.nodes[idx].take()?;
+            self.free.push(idx);
+            Some(node.value)
+        }
+
+        fn pop_lru(&mut self) -> Option<(K, V)> {
+            let idx = self.tail?;
+            self.unlink(idx);
+            let node = self.nodes[idx].take()?;
+            self.free.push(idx);
+            self.index.remove(&node.key);
+            Some((node.key, node.value))
+        }
+
+        fn peek_lru(&self) -> Option<(&K, &V)> {
+            let idx = self.tail?;
+            self.nodes[idx].as_ref().map(|node| (&node.key, &node.value))
+        }
+    }
+
+    pub struct CacheState {
+        entries: LruMap<CacheKey, (usize, DecodedArtwork)>,
         total_bytes: usize,
     }
+
+    impl CacheState {
+        pub fn new() -> Self {
+            Self {
+                entries: LruMap::new(),
+                total_bytes: 0,
+            }
+        }
+
+        #[cfg(test)]
+        pub fn len(&self) -> usize {
+            self.entries.len()
+        }
+
+        #[cfg(test)]
+        pub fn total_bytes(&self) -> usize {
+            self.total_bytes
+        }
+
+        #[cfg(test)]
+        pub fn touch(&mut self, key: &CacheKey) -> bool {
+            self.entries.get_mut(key).is_some()
+        }
+
+        #[cfg(test)]
+        pub fn contains(&self, key: &CacheKey) -> bool {
+            self.entries.contains_key(key)
+        }
+    }
+
     struct PrewarmedState {
-        entries: HashMap<[u8; 32], (u64, Vec<u8>)>,
+        entries: LruMap<[u8; 32], Vec<u8>>,
         total_bytes: usize,
     }
     static CACHE: OnceLock<Mutex<CacheState>> = OnceLock::new();
     static PREWARMED_BYTES: OnceLock<Mutex<PrewarmedState>> = OnceLock::new();
-    static TICK: AtomicU64 = AtomicU64::new(1);
 
     fn prewarmed_store() -> &'static Mutex<PrewarmedState> {
         PREWARMED_BYTES.get_or_init(|| {
             Mutex::new(PrewarmedState {
-                entries: HashMap::new(),
+                entries: LruMap::new(),
                 total_bytes: 0,
             })
         })
     }
 
-    fn insert_decoded_lru(state: &mut CacheState, key: CacheKey, decoded: DecodedArtwork) {
-        let px_size = decoded.pixels.width() as usize * decoded.pixels.height() as usize * 4;
-        if px_size > CACHE_BYTES {
+    pub fn insert_decoded_lru_with_cap(
+        state: &mut CacheState,
+        key: CacheKey,
+        decoded: DecodedArtwork,
+        max_bytes: usize,
+    ) {
+        let px_size = (decoded.pixels.width() as usize)
+            .saturating_mul(decoded.pixels.height() as usize)
+            .saturating_mul(4);
+        if px_size > max_bytes {
             return;
         }
-        if let Some((_, old_size, _)) = state.entries.remove(&key) {
+        if let Some((old_size, _)) = state.entries.remove(&key) {
             state.total_bytes = state.total_bytes.saturating_sub(old_size);
         }
-        while state.total_bytes + px_size > CACHE_BYTES {
-            let Some(oldest_key) = state
-                .entries
-                .iter()
-                .min_by_key(|(_, (tick, _, _))| *tick)
-                .map(|(k, _)| *k)
-            else {
+        while state.total_bytes + px_size > max_bytes {
+            let Some((_, (evicted_size, _))) = state.entries.pop_lru() else {
                 break;
             };
-            if let Some((_, evicted_size, _)) = state.entries.remove(&oldest_key) {
-                state.total_bytes = state.total_bytes.saturating_sub(evicted_size);
-            }
+            state.total_bytes = state.total_bytes.saturating_sub(evicted_size);
         }
-        let tick = TICK.fetch_add(1, Ordering::Relaxed);
-        state.entries.insert(key, (tick, px_size, decoded));
+        state.entries.insert(key, (px_size, decoded));
         state.total_bytes += px_size;
     }
 
+    fn insert_decoded_lru(state: &mut CacheState, key: CacheKey, decoded: DecodedArtwork) {
+        insert_decoded_lru_with_cap(state, key, decoded, CACHE_BYTES);
+    }
+
     fn cache() -> &'static Mutex<CacheState> {
-        CACHE.get_or_init(|| {
-            Mutex::new(CacheState {
-                entries: HashMap::new(),
-                total_bytes: 0,
+        CACHE.get_or_init(|| Mutex::new(CacheState::new()))
+    }
+
+    fn http_client() -> Option<&'static reqwest::Client> {
+        static CLIENT: OnceLock<Option<reqwest::Client>> = OnceLock::new();
+        CLIENT
+            .get_or_init(|| {
+                reqwest::Client::builder()
+                    .connect_timeout(std::time::Duration::from_secs(4))
+                    .timeout(std::time::Duration::from_secs(8))
+                    .build()
+                    .map_err(|err| log::warn!("artwork http client init failed: {err}"))
+                    .ok()
             })
-        })
+            .as_ref()
     }
 
-    fn http_client() -> &'static reqwest::Client {
-        static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-        CLIENT.get_or_init(|| {
-            reqwest::Client::builder()
-                .connect_timeout(std::time::Duration::from_secs(4))
-                .timeout(std::time::Duration::from_secs(8))
-                .build()
-                .expect("artwork http client")
-        })
-    }
-
-    fn favicon_http_client() -> &'static reqwest::Client {
-        static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-        CLIENT.get_or_init(|| {
-            reqwest::Client::builder()
-                .connect_timeout(std::time::Duration::from_secs(2))
-                .timeout(std::time::Duration::from_secs(4))
-                .build()
-                .expect("favicon http client")
-        })
+    fn favicon_http_client() -> Option<&'static reqwest::Client> {
+        static CLIENT: OnceLock<Option<reqwest::Client>> = OnceLock::new();
+        CLIENT
+            .get_or_init(|| {
+                reqwest::Client::builder()
+                    .connect_timeout(std::time::Duration::from_secs(2))
+                    .timeout(std::time::Duration::from_secs(4))
+                    .build()
+                    .map_err(|err| log::warn!("favicon http client init failed: {err}"))
+                    .ok()
+            })
+            .as_ref()
     }
 
     const MAX_FAILED_CACHE_ENTRIES: usize = 1024;
     const FAILED_TTL: std::time::Duration = std::time::Duration::from_secs(300);
 
-    static FAILED_CACHE: OnceLock<Mutex<HashMap<CacheKey, std::time::Instant>>> = OnceLock::new();
+    static FAILED_CACHE: OnceLock<Mutex<LruMap<CacheKey, std::time::Instant>>> = OnceLock::new();
     static INFLIGHT: OnceLock<
         Mutex<HashMap<CacheKey, tokio::sync::broadcast::Sender<Option<DecodedArtwork>>>>,
     > = OnceLock::new();
 
-    fn failed_cache() -> &'static Mutex<HashMap<CacheKey, std::time::Instant>> {
-        FAILED_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+    fn failed_cache() -> &'static Mutex<LruMap<CacheKey, std::time::Instant>> {
+        FAILED_CACHE.get_or_init(|| Mutex::new(LruMap::new()))
     }
 
     fn inflight_map() -> &'static Mutex<HashMap<CacheKey, tokio::sync::broadcast::Sender<Option<DecodedArtwork>>>> {
@@ -128,7 +308,7 @@ mod loader {
         let Ok(mut map) = failed_cache().lock() else {
             return false;
         };
-        let Some(&failed_at) = map.get(key) else {
+        let Some(&failed_at) = map.peek(key) else {
             return false;
         };
         if failed_at.elapsed() < FAILED_TTL {
@@ -142,19 +322,22 @@ mod loader {
         let Ok(mut map) = failed_cache().lock() else {
             return;
         };
+        while map
+            .peek_lru()
+            .is_some_and(|(_, ts)| ts.elapsed() >= FAILED_TTL)
+        {
+            map.pop_lru();
+        }
         if !map.contains_key(&key) && map.len() >= MAX_FAILED_CACHE_ENTRIES {
-            map.retain(|_, ts| ts.elapsed() < FAILED_TTL);
-            if map.len() >= MAX_FAILED_CACHE_ENTRIES {
-                if let Some(evict) = map.iter().min_by_key(|(_, ts)| **ts).map(|(k, _)| *k) {
-                    map.remove(&evict);
-                }
-            }
+            map.pop_lru();
         }
         map.insert(key, std::time::Instant::now());
     }
 
     /// Cryptographic SHA-256 cache key over the full URI/data string (`HC-S48-02`).
     pub fn cache_key(src: &str, max_dim: u32) -> CacheKey {
+        #[cfg(test)]
+        HASH_CALLS.with(|c| c.set(c.get() + 1));
         (handcash_primitives::encoding::sha256(src.as_bytes()), max_dim)
     }
 
@@ -165,15 +348,17 @@ mod loader {
         }
     }
 
-    pub fn runtime() -> &'static tokio::runtime::Runtime {
-        static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+    pub fn runtime() -> Option<&'static tokio::runtime::Runtime> {
+        static RT: OnceLock<Option<tokio::runtime::Runtime>> = OnceLock::new();
         RT.get_or_init(|| {
             tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(4)
                 .enable_all()
                 .build()
-                .expect("artwork runtime")
+                .map_err(|err| log::warn!("artwork runtime init failed: {err}"))
+                .ok()
         })
+        .as_ref()
     }
 
     #[cfg(test)]
@@ -238,17 +423,15 @@ mod loader {
         Some(DecodedArtwork { pixels, has_transparency })
     }
 
-    pub fn get_cached(src: &str, max_dim: u32) -> Option<ImagePixels> {
-        get_cached_meta(src, max_dim).map(|d| d.pixels)
+    pub fn get_cached_by_key(key: CacheKey) -> Option<ImagePixels> {
+        get_cached_meta_by_key(key).map(|d| d.pixels)
     }
 
-    pub fn get_cached_meta(src: &str, max_dim: u32) -> Option<DecodedArtwork> {
-        let max_dim = max_dim.clamp(64, 512);
-        let key = cache_key(src, max_dim);
+    pub fn get_cached_meta_by_key(key: CacheKey) -> Option<DecodedArtwork> {
+        let key = (key.0, key.1.clamp(64, 512));
         if let Ok(mut state) = cache().lock() {
             if let Some(entry) = state.entries.get_mut(&key) {
-                entry.0 = TICK.fetch_add(1, Ordering::Relaxed);
-                return Some(entry.2.clone());
+                return Some(entry.1.clone());
             }
         }
         // If the URI was prewarmed (e.g. demo/bundled artwork), decode synchronously
@@ -256,24 +439,29 @@ mod loader {
         let prewarmed = PREWARMED_BYTES
             .get()
             .and_then(|m| m.lock().ok())
-            .and_then(|mut m| {
-                let entry = m.entries.get_mut(&key.0)?;
-                entry.0 = TICK.fetch_add(1, Ordering::Relaxed);
-                Some(entry.1.clone())
-            })?;
-        let decoded = decode_capped_meta(&prewarmed, max_dim)?;
+            .and_then(|mut m| m.entries.get_mut(&key.0).cloned())?;
+        let decoded = decode_capped_meta(&prewarmed, key.1)?;
         if let Ok(mut state) = cache().lock() {
             insert_decoded_lru(&mut state, key, decoded.clone());
         }
         Some(decoded)
     }
 
+    #[cfg(test)]
+    pub fn get_cached_meta(src: &str, max_dim: u32) -> Option<DecodedArtwork> {
+        let max_dim = max_dim.clamp(64, 512);
+        get_cached_meta_by_key(cache_key(src, max_dim))
+    }
+
     /// Check the decoded LRU/prewarm cache first; for small inline `data:image/*;base64,...`
     /// avatars (like cached local PFPs <= 64 KB), decode immediately without waiting on an
     /// async worker or network fetch, and cache the result for subsequent frames.
-    pub fn get_cached_or_inline_data_meta(src: &str, max_dim: u32) -> Option<DecodedArtwork> {
-        let max_dim = max_dim.clamp(64, 512);
-        if let Some(decoded) = get_cached_meta(src, max_dim) {
+    pub fn get_cached_or_inline_data_meta_by_key(
+        src: &str,
+        key: CacheKey,
+    ) -> Option<DecodedArtwork> {
+        let key = (key.0, key.1.clamp(64, 512));
+        if let Some(decoded) = get_cached_meta_by_key(key) {
             return Some(decoded);
         }
         if !src.starts_with("data:image/") || src.len() > INLINE_AVATAR_SYNC_MAX_BYTES {
@@ -284,69 +472,81 @@ mod loader {
             return None;
         }
         let bytes = base64::engine::general_purpose::STANDARD.decode(body).ok()?;
-        let decoded = decode_capped_meta(&bytes, max_dim)?;
-        let key = cache_key(src, max_dim);
+        let decoded = decode_capped_meta(&bytes, key.1)?;
         if let Ok(mut state) = cache().lock() {
             insert_decoded_lru(&mut state, key, decoded.clone());
         }
         Some(decoded)
     }
 
+    #[cfg(test)]
+    pub fn get_cached_or_inline_data_meta(src: &str, max_dim: u32) -> Option<DecodedArtwork> {
+        let max_dim = max_dim.clamp(64, 512);
+        get_cached_or_inline_data_meta_by_key(src, cache_key(src, max_dim))
+    }
+
     pub fn prewarm_bytes(src: &str, bytes: &[u8], max_dims: &[u32]) {
         let base_key = cache_key(src, 0);
         if bytes.len() <= MAX_ENCODED && bytes.len() <= MAX_PREWARMED_BYTES {
             if let Ok(mut store) = prewarmed_store().lock() {
-                if let Some(entry) = store.entries.get_mut(&base_key.0) {
-                    entry.0 = TICK.fetch_add(1, Ordering::Relaxed);
-                } else {
+                if store.entries.get_mut(&base_key.0).is_none() {
                     let add_len = bytes.len();
                     while store.total_bytes + add_len > MAX_PREWARMED_BYTES {
-                        let Some(oldest_key) = store
-                            .entries
-                            .iter()
-                            .min_by_key(|(_, (tick, _))| *tick)
-                            .map(|(k, _)| *k)
-                        else {
+                        let Some((_, evicted)) = store.entries.pop_lru() else {
                             break;
                         };
-                        if let Some((_, evicted)) = store.entries.remove(&oldest_key) {
-                            store.total_bytes = store.total_bytes.saturating_sub(evicted.len());
-                        }
+                        store.total_bytes = store.total_bytes.saturating_sub(evicted.len());
                     }
-                    let tick = TICK.fetch_add(1, Ordering::Relaxed);
-                    store.entries.insert(base_key.0, (tick, bytes.to_vec()));
+                    store.entries.insert(base_key.0, bytes.to_vec());
                     store.total_bytes += add_len;
                 }
             }
         }
         for &raw_dim in max_dims {
             let max_dim = raw_dim.clamp(64, 512);
-            if get_cached_meta(src, max_dim).is_some() {
+            let key = (base_key.0, max_dim);
+            if get_cached_meta_by_key(key).is_some() {
                 continue;
             }
             let Some(decoded) = decode_capped_meta(bytes, max_dim) else {
                 continue;
             };
-            let key = cache_key(src, max_dim);
             if let Ok(mut state) = cache().lock() {
                 insert_decoded_lru(&mut state, key, decoded);
             }
         }
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub async fn load(src: String) -> Option<ImagePixels> {
         load_capped(src, 512).await
     }
 
+    pub async fn load_capped_by_key(src: String, key: CacheKey) -> Option<ImagePixels> {
+        load_capped_shared_by_key(Arc::<str>::from(src), key).await
+    }
+
+    pub async fn load_capped_meta_by_key(src: String, key: CacheKey) -> Option<DecodedArtwork> {
+        load_capped_shared_meta_by_key(Arc::<str>::from(src), key).await
+    }
+
+    pub async fn load_capped_shared_by_key(src: Arc<str>, key: CacheKey) -> Option<ImagePixels> {
+        load_capped_shared_meta_by_key(src, key)
+            .await
+            .map(|d| d.pixels)
+    }
+
+    #[cfg(test)]
     pub async fn load_capped(src: String, max_dim: u32) -> Option<ImagePixels> {
         load_capped_shared(Arc::<str>::from(src), max_dim).await
     }
 
+    #[cfg(test)]
     pub async fn load_capped_meta(src: String, max_dim: u32) -> Option<DecodedArtwork> {
         load_capped_shared_meta(Arc::<str>::from(src), max_dim).await
     }
 
+    #[cfg(test)]
     pub async fn load_capped_shared(src: Arc<str>, max_dim: u32) -> Option<ImagePixels> {
         load_capped_shared_meta(src, max_dim).await.map(|d| d.pixels)
     }
@@ -366,7 +566,7 @@ mod loader {
         if !is_allowed_artwork_url(&url) {
             return None;
         }
-        let mut response = http_client()
+        let mut response = http_client()?
             .get(url)
             .send()
             .await
@@ -463,19 +663,21 @@ mod loader {
         base.set_query(None);
         base.set_fragment(None);
         let mut candidates: Vec<reqwest::Url> = Vec::new();
-        if let Ok(resp) = favicon_http_client().get(base.clone()).send().await {
-            if let Ok(mut resp) = resp.error_for_status() {
-                let final_url = resp.url().clone();
-                let mut html_bytes = Vec::new();
-                while let Ok(Some(chunk)) = resp.chunk().await {
-                    let take = (MAX_HTML.saturating_sub(html_bytes.len())).min(chunk.len());
-                    html_bytes.extend_from_slice(&chunk[..take]);
-                    if html_bytes.len() >= MAX_HTML {
-                        break;
+        if let Some(client) = favicon_http_client() {
+            if let Ok(resp) = client.get(base.clone()).send().await {
+                if let Ok(mut resp) = resp.error_for_status() {
+                    let final_url = resp.url().clone();
+                    let mut html_bytes = Vec::new();
+                    while let Ok(Some(chunk)) = resp.chunk().await {
+                        let take = (MAX_HTML.saturating_sub(html_bytes.len())).min(chunk.len());
+                        html_bytes.extend_from_slice(&chunk[..take]);
+                        if html_bytes.len() >= MAX_HTML {
+                            break;
+                        }
                     }
-                }
-                if let Ok(html) = std::str::from_utf8(&html_bytes) {
-                    candidates.extend(extract_html_icon_urls(html, &final_url));
+                    if let Ok(html) = std::str::from_utf8(&html_bytes) {
+                        candidates.extend(extract_html_icon_urls(html, &final_url));
+                    }
                 }
             }
         }
@@ -497,12 +699,22 @@ mod loader {
         None
     }
 
+    #[cfg(test)]
     pub async fn load_capped_shared_meta(src: Arc<str>, max_dim: u32) -> Option<DecodedArtwork> {
         let max_dim = max_dim.clamp(64, 512);
-        if let Some(decoded) = get_cached_meta(&src, max_dim) {
+        let key = cache_key(&src, max_dim);
+        load_capped_shared_meta_by_key(src, key).await
+    }
+
+    pub async fn load_capped_shared_meta_by_key(
+        src: Arc<str>,
+        key: CacheKey,
+    ) -> Option<DecodedArtwork> {
+        let key = (key.0, key.1.clamp(64, 512));
+        let max_dim = key.1;
+        if let Some(decoded) = get_cached_meta_by_key(key) {
             return Some(decoded);
         }
-        let key = cache_key(&src, max_dim);
         if is_recently_failed(&key) {
             return None;
         }
@@ -542,7 +754,7 @@ mod loader {
         } else {
             NET_FETCH_SLOTS.acquire().await.ok()?
         };
-        if let Some(decoded) = get_cached_meta(&src, max_dim) {
+        if let Some(decoded) = get_cached_meta_by_key(key) {
             if let Some(tx) = tx_owner {
                 let _ = tx.send(Some(decoded.clone()));
             }
@@ -628,7 +840,7 @@ pub fn SharedArtworkImage(
     {
         let max_dim = loader::target_max_dim(width, height);
         let key = loader::cache_key(&src.0, max_dim);
-        let cached = loader::get_cached(&src.0, max_dim);
+        let cached = loader::get_cached_by_key(key);
         let src_for_load = if cached.is_some() { None } else { Some(Arc::clone(&src.0)) };
         let result = use_resource(use_reactive((&key,), move |(key,)| {
             let src_opt = src_for_load.clone();
@@ -636,14 +848,17 @@ pub fn SharedArtworkImage(
                 let Some(src) = src_opt else {
                     return (key, None);
                 };
-                if let Some(pixels) = loader::get_cached(&src, key.1) {
+                if let Some(pixels) = loader::get_cached_by_key(key) {
                     return (key, Some(pixels));
                 }
-                let pixels = loader::runtime()
-                    .spawn(loader::load_capped_shared(src, key.1))
-                    .await
-                    .ok()
-                    .flatten();
+                let pixels = match loader::runtime() {
+                    Some(rt) => rt
+                        .spawn(loader::load_capped_shared_by_key(src, key))
+                        .await
+                        .ok()
+                        .flatten(),
+                    None => None,
+                };
                 (key, pixels)
             }
         }));
@@ -685,7 +900,8 @@ pub fn use_avatar_load_state(src: Option<String>, max_dim: u32) -> AvatarLoadSta
     let key = src.as_deref().map(|s| loader::cache_key(s, max_dim));
     let cached = src
         .as_deref()
-        .and_then(|s| loader::get_cached_or_inline_data_meta(s, max_dim));
+        .zip(key)
+        .and_then(|(s, k)| loader::get_cached_or_inline_data_meta_by_key(s, k));
     let src_for_load = if cached.is_some() { None } else { src };
     let result = use_resource(use_reactive((&key,), move |(key,)| {
         let src_opt = src_for_load.clone();
@@ -693,14 +909,17 @@ pub fn use_avatar_load_state(src: Option<String>, max_dim: u32) -> AvatarLoadSta
             let (Some(k), Some(s)) = (key, src_opt) else {
                 return (key, None);
             };
-            if let Some(decoded) = loader::get_cached_meta(&s, k.1) {
+            if let Some(decoded) = loader::get_cached_meta_by_key(k) {
                 return (Some(k), Some(decoded));
             }
-            let decoded = loader::runtime()
-                .spawn(loader::load_capped_meta(s, k.1))
-                .await
-                .ok()
-                .flatten();
+            let decoded = match loader::runtime() {
+                Some(rt) => rt
+                    .spawn(loader::load_capped_meta_by_key(s, k))
+                    .await
+                    .ok()
+                    .flatten(),
+                None => None,
+            };
             (Some(k), decoded)
         }
     }));
@@ -749,7 +968,7 @@ pub fn ArtworkImage(
     {
         let max_dim = loader::target_max_dim(width, height);
         let key = loader::cache_key(&src, max_dim);
-        let cached = loader::get_cached(&src, max_dim);
+        let cached = loader::get_cached_by_key(key);
         let src_for_load = if cached.is_some() { None } else { Some(src.clone()) };
         let result = use_resource(use_reactive((&key,), move |(key,)| {
             let src_opt = src_for_load.clone();
@@ -757,14 +976,17 @@ pub fn ArtworkImage(
                 let Some(src) = src_opt else {
                     return (key, None);
                 };
-                if let Some(pixels) = loader::get_cached(&src, key.1) {
+                if let Some(pixels) = loader::get_cached_by_key(key) {
                     return (key, Some(pixels));
                 }
-                let pixels = loader::runtime()
-                    .spawn(loader::load_capped(src, key.1))
-                    .await
-                    .ok()
-                    .flatten();
+                let pixels = match loader::runtime() {
+                    Some(rt) => rt
+                        .spawn(loader::load_capped_by_key(src, key))
+                        .await
+                        .ok()
+                        .flatten(),
+                    None => None,
+                };
                 (key, pixels)
             }
         }));
@@ -814,7 +1036,7 @@ pub fn DeferredArtworkImage(
     {
         let max_dim = loader::target_max_dim(width, height);
         let key = loader::cache_key(&src, max_dim);
-        let cached = loader::get_cached(&src, max_dim);
+        let cached = loader::get_cached_by_key(key);
         let src_for_load = if cached.is_some() { None } else { Some(src.clone()) };
         let result = use_resource(use_reactive((&key,), move |(key,)| {
             let src_opt = src_for_load.clone();
@@ -822,14 +1044,17 @@ pub fn DeferredArtworkImage(
                 let Some(src) = src_opt else {
                     return (key, None);
                 };
-                if let Some(pixels) = loader::get_cached(&src, key.1) {
+                if let Some(pixels) = loader::get_cached_by_key(key) {
                     return (key, Some(pixels));
                 }
-                let pixels = loader::runtime()
-                    .spawn(loader::load_capped(src, key.1))
-                    .await
-                    .ok()
-                    .flatten();
+                let pixels = match loader::runtime() {
+                    Some(rt) => rt
+                        .spawn(loader::load_capped_by_key(src, key))
+                        .await
+                        .ok()
+                        .flatten(),
+                    None => None,
+                };
                 (key, pixels)
             }
         }));
@@ -912,7 +1137,7 @@ mod tests {
         image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(2, 3, image::Rgba([255, 0, 0, 255])))
             .write_to(&mut encoded, image::ImageFormat::Png).unwrap();
         let uri = format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(encoded.into_inner()));
-        let p = loader::runtime().block_on(loader::load(uri)).unwrap();
+        let p = loader::runtime().unwrap().block_on(loader::load(uri)).unwrap();
         assert_eq!((p.width(), p.height()), (2, 3));
         let mut big = std::io::Cursor::new(Vec::new());
         image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(1024, 512, image::Rgba([0, 255, 0, 255])))
@@ -923,7 +1148,7 @@ mod tests {
         let vector = loader::decode(svg).unwrap();
         assert_eq!((vector.width(), vector.height()), (24, 12));
         assert!(loader::decode(b"not an image").is_none());
-        assert!(loader::runtime().block_on(loader::load("file:///etc/passwd".into())).is_none());
+        assert!(loader::runtime().unwrap().block_on(loader::load("file:///etc/passwd".into())).is_none());
 
         // Transparency detection distinguishes opaque vs transparent icons.
         let mut opaque_buf = std::io::Cursor::new(Vec::new());
@@ -975,6 +1200,7 @@ mod tests {
         });
         let ico_url = format!("http://{ico_addr}/favicon.ico");
         let loaded_ico = loader::runtime()
+            .unwrap()
             .block_on(loader::load_capped_meta(ico_url, 96))
             .expect("ICO favicon must load and decode");
         assert_eq!((loaded_ico.pixels.width(), loaded_ico.pixels.height()), (16, 16));
@@ -1005,6 +1231,7 @@ mod tests {
         });
         let fallback_url = format!("http://{html_addr}/favicon.ico");
         let loaded_html_icon = loader::runtime()
+            .unwrap()
             .block_on(loader::load_capped_meta(fallback_url, 96))
             .expect("HTML link icon fallback must load and decode");
         assert_eq!((loaded_html_icon.pixels.width(), loaded_html_icon.pixels.height()), (24, 24));
@@ -1023,6 +1250,7 @@ mod tests {
         assert_eq!(a, b);
         assert!(std::sync::Arc::ptr_eq(&a.0, &b.0));
         let p = loader::runtime()
+            .unwrap()
             .block_on(loader::load_capped_shared(std::sync::Arc::clone(&a.0), 64))
             .unwrap();
         assert_eq!((p.width(), p.height()), (16, 16));
@@ -1096,5 +1324,144 @@ mod tests {
         assert!(loader::get_cached_meta(data_url, 96).is_some());
         // Remote HTTPS URLs must never block the UI thread synchronously.
         assert!(loader::get_cached_or_inline_data_meta("https://example.com/pfp.png", 96).is_none());
+    }
+
+    fn solid_artwork(rgba: [u8; 4], w: u32, h: u32) -> loader::DecodedArtwork {
+        let raw = rgba.repeat((w * h) as usize);
+        let pixels = aeon_native::ImagePixels::rgba8(w, h, raw).unwrap();
+        loader::DecodedArtwork {
+            pixels,
+            has_transparency: rgba[3] < 255,
+        }
+    }
+
+    #[test]
+    fn lru_cache_hit_promotes_and_evicts_oldest_within_cap() {
+        let mut state = loader::CacheState::new();
+        let ka = loader::cache_key("lru://a", 64);
+        let kb = loader::cache_key("lru://b", 64);
+        let kc = loader::cache_key("lru://c", 64);
+        let kd = loader::cache_key("lru://d", 64);
+        // Each 4x4 RGBA image is 64 bytes; cap at 128 bytes (2 entries).
+        let cap = 128;
+        loader::insert_decoded_lru_with_cap(&mut state, ka, solid_artwork([1, 0, 0, 255], 4, 4), cap);
+        loader::insert_decoded_lru_with_cap(&mut state, kb, solid_artwork([2, 0, 0, 255], 4, 4), cap);
+        assert_eq!(state.len(), 2);
+        assert_eq!(state.total_bytes(), 128);
+
+        // Cache hit promotes A to MRU, so B becomes the least-recently-used entry.
+        assert!(state.touch(&ka));
+        loader::insert_decoded_lru_with_cap(&mut state, kc, solid_artwork([3, 0, 0, 255], 4, 4), cap);
+        assert!(!state.contains(&kb), "LRU entry B must be evicted after A was touched");
+        assert!(state.contains(&ka), "MRU entry A must remain cached");
+        assert!(state.contains(&kc), "newly inserted C must remain cached");
+        assert_eq!(state.total_bytes(), 128);
+
+        // Re-inserting existing key A updates in place and promotes A ahead of C.
+        loader::insert_decoded_lru_with_cap(&mut state, ka, solid_artwork([4, 0, 0, 255], 4, 4), cap);
+        assert_eq!(state.len(), 2);
+        assert_eq!(state.total_bytes(), 128);
+        assert!(state.contains(&ka) && state.contains(&kc));
+
+        // Inserting D now must evict C (reusing freed node slot cleanly).
+        loader::insert_decoded_lru_with_cap(&mut state, kd, solid_artwork([5, 0, 0, 255], 4, 4), cap);
+        assert!(!state.contains(&kc), "C must be evicted after A was re-inserted");
+        assert!(state.contains(&ka) && state.contains(&kd));
+        assert_eq!(state.total_bytes(), 128);
+
+        // Entries larger than the cap are rejected without disturbing existing cache.
+        let huge = solid_artwork([6, 0, 0, 255], 8, 8); // 256 bytes > 128
+        loader::insert_decoded_lru_with_cap(&mut state, kb, huge, cap);
+        assert!(!state.contains(&kb));
+        assert!(state.contains(&ka) && state.contains(&kd));
+        assert_eq!(state.total_bytes(), 128);
+    }
+
+    #[test]
+    fn single_hash_cache_key_reused_for_inline_decode_and_cache_hit() {
+        let mut png_bytes = Vec::new();
+        image::RgbaImage::from_pixel(1, 1, image::Rgba([0x12, 0x34, 0x56, 0xff]))
+            .write_to(&mut std::io::Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+            .expect("encode 1x1 test PNG");
+        let data_url = format!(
+            "data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(&png_bytes)
+        );
+        let data_url = data_url.as_str();
+        // Cold inline decode: compute key once, reuse across lookup and insert.
+        loader::HASH_CALLS.with(|c| c.set(0));
+        let key = loader::cache_key(data_url, 96);
+        assert_eq!(key.0, handcash_primitives::encoding::sha256(data_url.as_bytes()));
+        let decoded = loader::get_cached_or_inline_data_meta_by_key(data_url, key)
+            .expect("small inline PNG must decode synchronously");
+        assert_eq!((decoded.pixels.width(), decoded.pixels.height()), (1, 1));
+        assert_eq!(
+            loader::HASH_CALLS.with(|c| c.get()),
+            1,
+            "cold inline decode must hash URI exactly once"
+        );
+
+        // Warm cache hit via keyed inline helper: still exactly one hash.
+        loader::HASH_CALLS.with(|c| c.set(0));
+        let hit_key = loader::cache_key(data_url, 96);
+        assert!(loader::get_cached_or_inline_data_meta_by_key(data_url, hit_key).is_some());
+        assert_eq!(
+            loader::HASH_CALLS.with(|c| c.get()),
+            1,
+            "warm inline cache hit must hash URI exactly once"
+        );
+
+        // Warm cache hit via keyed pixel lookup: still exactly one hash.
+        loader::HASH_CALLS.with(|c| c.set(0));
+        let px_key = loader::cache_key(data_url, 96);
+        assert!(loader::get_cached_by_key(px_key).is_some());
+        assert_eq!(
+            loader::HASH_CALLS.with(|c| c.get()),
+            1,
+            "warm pixel cache hit must hash URI exactly once"
+        );
+    }
+
+    #[test]
+    fn inline_data_uri_sync_threshold_matches_64kb() {
+        assert_eq!(loader::INLINE_AVATAR_SYNC_MAX_BYTES, 64 * 1024);
+
+        let prefix = "data:image/svg+xml;base64,";
+        let svg_head = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"16\" height=\"16\"><rect width=\"16\" height=\"16\" fill=\"green\"/><!--";
+        let svg_tail = "--></svg>";
+        let make_svg_uri = |pad_len: usize| {
+            let mut svg = String::with_capacity(svg_head.len() + pad_len + svg_tail.len());
+            svg.push_str(svg_head);
+            svg.extend(std::iter::repeat_n('x', pad_len));
+            svg.push_str(svg_tail);
+            format!("{prefix}{}", base64::engine::general_purpose::STANDARD.encode(svg.as_bytes()))
+        };
+
+        // Just under / at 64 KB: decodes synchronously.
+        let max_raw = (64 * 1024 - prefix.len()) / 4 * 3;
+        let pad_under = max_raw - svg_head.len() - svg_tail.len();
+        let under_64k = make_svg_uri(pad_under);
+        assert!(under_64k.len() <= 64 * 1024);
+        assert!(
+            loader::get_cached_or_inline_data_meta(&under_64k, 64).is_some(),
+            "inline data URI <= 64 KB (len={}) must decode synchronously",
+            under_64k.len()
+        );
+
+        // Just over 64 KB (well under old 128 KB limit): must defer off the UI thread.
+        let over_64k = make_svg_uri(pad_under + 6);
+        assert!(over_64k.len() > 64 * 1024 && over_64k.len() < 128 * 1024);
+        assert!(
+            loader::get_cached_or_inline_data_meta(&over_64k, 64).is_none(),
+            "inline data URI > 64 KB (len={}) must not decode synchronously",
+            over_64k.len()
+        );
+        let async_decoded = loader::runtime()
+            .expect("artwork runtime must initialize")
+            .block_on(loader::load_capped_meta(over_64k, 64));
+        assert!(
+            async_decoded.is_some(),
+            "inline data URI > 64 KB must still decode asynchronously"
+        );
     }
 }
